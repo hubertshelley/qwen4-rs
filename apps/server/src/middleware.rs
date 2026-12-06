@@ -43,6 +43,16 @@ impl ApiError {
         }
     }
 
+    /// `403 Forbidden`.
+    #[must_use]
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            kind: "permission_error",
+            message: msg.into(),
+        }
+    }
+
     /// `404 Not Found`.
     #[must_use]
     pub fn not_found(msg: impl Into<String>) -> Self {
@@ -112,6 +122,56 @@ pub async fn auth_middleware(
     let provided = extract_api_key(req.headers());
     if !cfg.verify_api_key(provided) {
         return Err(ApiError::unauthorized("invalid or missing API key"));
+    }
+    Ok(next.run(req).await)
+}
+
+/// Extracts the bare host portion of an HTTP `Host` header (stripping optional `:port` while
+/// preserving bracketed IPv6 literals such as `[::1]:8080`).
+fn parse_host_without_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host
+        }
+        _ => trimmed,
+    }
+}
+
+/// Returns `true` when `host` is a local loopback hostname (`localhost`, `127.0.0.1`, `::1`).
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Axum middleware blocking browser DNS-rebinding attacks against unauthenticated loopback
+/// listeners (`clade:REV-57` H5).
+///
+/// When the server is bound to loopback without an `api_key`, any request carrying a `Host`
+/// header whose hostname is not `localhost`, `127.0.0.1`, or `::1` is rejected with `403`.
+pub async fn host_validation_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, ApiError> {
+    let cfg = state.config.load();
+    if cfg.api_key.is_none()
+        && cfg.listen_addr.ip().is_loopback()
+        && let Some(raw_host) = req.headers().get(header::HOST)
+    {
+        let Ok(host_str) = raw_host.to_str() else {
+            return Err(ApiError::forbidden("invalid Host header"));
+        };
+        let host = parse_host_without_port(host_str);
+        if !is_loopback_host(host) {
+            return Err(ApiError::forbidden(
+                "disallowed Host header for loopback listener",
+            ));
+        }
     }
     Ok(next.run(req).await)
 }

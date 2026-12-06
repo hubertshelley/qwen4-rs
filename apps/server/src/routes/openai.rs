@@ -20,7 +20,9 @@ use qwen4_rs_core::{
     ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
     ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
 };
-use qwen4_rs_tokenizer::{IncrementalDecoder, StreamDelta, StreamEventParser};
+use qwen4_rs_tokenizer::{
+    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas, extract_tool_param_types,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -186,7 +188,25 @@ pub(crate) async fn chat_completions(
         .resolve_alias(&req.model)
         .ok_or_else(|| ApiError::not_found(format!("unknown model `{}`", req.model)))?;
 
-    let effort = resolve_effort(alias, req.reasoning_effort, req.enable_thinking)?;
+    let constraint = parse_response_format(req.response_format)?;
+    // H2 / Owner Decision 3 (`clade:REV-57`): requests with `response_format` default to
+    // `ReasoningEffort::Off` (constraint active from token 0) unless the caller explicitly
+    // enabled thinking, in which case thinking runs freely until `</think>` and the grammar
+    // activates on the very next token.
+    let explicit_thinking_requested = req.enable_thinking == Some(true)
+        || matches!(req.reasoning_effort, Some(e) if e != ReasoningEffort::Off);
+    let effort = if constraint.is_some() && !explicit_thinking_requested {
+        // Still validate conflicting explicit flags (`enable_thinking=false` + effort, etc.).
+        let _ = resolve_effort(alias, req.reasoning_effort, req.enable_thinking)?;
+        ReasoningEffort::Off
+    } else {
+        resolve_effort(alias, req.reasoning_effort, req.enable_thinking)?
+    };
+    let matcher_activate_after = if constraint.is_some() && effort.thinking_enabled() {
+        state.tokenizer.token_id("</think>")
+    } else {
+        None
+    };
 
     let stop_sequences = match req.stop {
         Some(StopSpec::Single(s)) => vec![s],
@@ -209,7 +229,17 @@ pub(crate) async fn chat_completions(
         .validate()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    let constraint = parse_response_format(req.response_format)?;
+    // N2 (`clade:REV-57`): acquire concurrency permit BEFORE tokenization & grammar compilation so
+    // burst traffic cannot exhaust CPU/RAM behind the semaphore gate.
+    let permit = state
+        .concurrency
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+
+    let tool_schemas = extract_tool_param_types(&req.tools);
     let chat_messages = convert_messages(req.messages)?;
     let (encoded, matcher) = prepare_prompt_and_guidance(
         &state.tokenizer,
@@ -223,13 +253,16 @@ pub(crate) async fn chat_completions(
     )
     .await?;
 
-    let permit = state
-        .concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+    // P7 (`clade:REV-57`): reject requests whose prompt + max_tokens exceeds max_context_tokens.
+    let projected_tokens = encoded.token_ids.len().saturating_add(params.max_tokens);
+    if projected_tokens > cfg.max_context_tokens {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({}) + max_tokens ({}) exceeds max_context_tokens ({})",
+            encoded.token_ids.len(),
+            params.max_tokens,
+            cfg.max_context_tokens
+        )));
+    }
 
     let (tx, rx) = mpsc::unbounded_channel();
     state
@@ -241,6 +274,7 @@ pub(crate) async fn chat_completions(
             save_state: req.save_state,
             params,
             matcher,
+            matcher_activate_after,
             cancel,
             tx,
         })))
@@ -262,6 +296,7 @@ pub(crate) async fn chat_completions(
             model_name,
             starts_in_thinking,
             stop_sequences,
+            tool_schemas,
         );
         Ok(sse.into_response())
     } else {
@@ -277,6 +312,7 @@ pub(crate) async fn chat_completions(
                 model_name,
                 starts_in_thinking,
                 stop_sequences,
+                tool_schemas,
             ),
         )
         .await
@@ -308,6 +344,7 @@ fn build_openai_sse(
     model_name: String,
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
+    tool_schemas: ToolParamSchemas,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct SseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
@@ -341,7 +378,8 @@ fn build_openai_sse(
         rx,
         guard,
         decoder: IncrementalDecoder::new(tokenizer),
-        parser: StreamEventParser::new(starts_in_thinking, stop_sequences),
+        parser: StreamEventParser::new(starts_in_thinking, stop_sequences)
+            .with_tool_schemas(tool_schemas),
         completion_id,
         created,
         model_name,
@@ -433,7 +471,9 @@ fn build_openai_sse(
                         p2.deltas,
                     );
 
-                    let finish = if st.parser.saw_tool_call() {
+                    let finish = if st.parser.matched_stop_sequence().is_some() {
+                        FinishReason::StopSequence
+                    } else if st.parser.saw_tool_call() {
                         FinishReason::ToolCalls
                     } else {
                         stats.finish_reason
@@ -541,6 +581,7 @@ async fn collect_openai_json(
     model_name: String,
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
+    tool_schemas: ToolParamSchemas,
 ) -> Result<Value, ApiError> {
     let has_stops = !stop_sequences.is_empty();
     let mut decoder = has_stops.then(|| IncrementalDecoder::new(tokenizer.clone()));
@@ -549,7 +590,8 @@ async fn collect_openai_json(
     } else {
         Vec::with_capacity(256)
     };
-    let mut parser = StreamEventParser::new(starts_in_thinking, stop_sequences);
+    let mut parser =
+        StreamEventParser::new(starts_in_thinking, stop_sequences).with_tool_schemas(tool_schemas);
     let mut thinking = String::new();
     let mut content = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -597,7 +639,9 @@ async fn collect_openai_json(
                 }
                 apply(parser.finish().deltas);
 
-                let finish = if !tool_calls.is_empty() {
+                let finish = if parser.matched_stop_sequence().is_some() {
+                    FinishReason::StopSequence
+                } else if !tool_calls.is_empty() {
                     FinishReason::ToolCalls
                 } else {
                     stats.finish_reason

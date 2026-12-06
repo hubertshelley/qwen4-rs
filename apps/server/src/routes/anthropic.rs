@@ -24,7 +24,9 @@ use qwen4_rs_core::{
     ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
     ReasoningEffort, SamplingParams, StateId, ToolCall, ToolDefinition,
 };
-use qwen4_rs_tokenizer::{IncrementalDecoder, StreamDelta, StreamEventParser};
+use qwen4_rs_tokenizer::{
+    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas, extract_tool_param_types,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -179,6 +181,16 @@ pub(crate) async fn create_message(
         .validate()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    // N2 (`clade:REV-57`): acquire concurrency permit BEFORE tokenization so burst traffic cannot
+    // exhaust CPU/RAM behind the semaphore gate.
+    let permit = state
+        .concurrency
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+
     let chat_messages = convert_anthropic_messages(req.system, req.messages);
     let tools: Vec<ToolDefinition> = req
         .tools
@@ -192,6 +204,7 @@ pub(crate) async fn create_message(
             }),
         })
         .collect();
+    let tool_schemas = extract_tool_param_types(&tools);
 
     let (encoded, _) = prepare_prompt_and_guidance(
         &state.tokenizer,
@@ -206,13 +219,13 @@ pub(crate) async fn create_message(
     .await?;
     let input_tokens_est = encoded.token_ids.len();
 
-    let permit = state
-        .concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+    // P7 (`clade:REV-57`): reject requests whose prompt + max_tokens exceeds max_context_tokens.
+    if input_tokens_est.saturating_add(params.max_tokens) > cfg.max_context_tokens {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({input_tokens_est}) + max_tokens ({}) exceeds max_context_tokens ({})",
+            params.max_tokens, cfg.max_context_tokens
+        )));
+    }
 
     let (tx, rx) = mpsc::unbounded_channel();
     state
@@ -224,6 +237,7 @@ pub(crate) async fn create_message(
             save_state: req.save_state,
             params,
             matcher: None,
+            matcher_activate_after: None,
             cancel,
             tx,
         })))
@@ -244,6 +258,7 @@ pub(crate) async fn create_message(
             input_tokens_est,
             starts_in_thinking,
             req.stop_sequences,
+            tool_schemas,
         );
         Ok(sse.into_response())
     } else {
@@ -258,6 +273,7 @@ pub(crate) async fn create_message(
                 model_name,
                 starts_in_thinking,
                 req.stop_sequences,
+                tool_schemas,
             ),
         )
         .await
@@ -316,6 +332,7 @@ fn build_anthropic_sse(
     input_tokens_est: usize,
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
+    tool_schemas: ToolParamSchemas,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct SseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
@@ -339,7 +356,8 @@ fn build_anthropic_sse(
         rx,
         guard,
         decoder: IncrementalDecoder::new(tokenizer),
-        parser: StreamEventParser::new(starts_in_thinking, stop_sequences),
+        parser: StreamEventParser::new(starts_in_thinking, stop_sequences)
+            .with_tool_schemas(tool_schemas),
         msg_id,
         model_name,
         input_tokens_est,
@@ -454,7 +472,10 @@ fn build_anthropic_sse(
                     );
                     close_active_block(&mut st.pending, &mut st.active_block);
 
-                    let finish = if st.parser.saw_tool_call() {
+                    let matched_stop = st.parser.matched_stop_sequence();
+                    let finish = if matched_stop.is_some() {
+                        FinishReason::StopSequence
+                    } else if st.parser.saw_tool_call() {
                         FinishReason::ToolCalls
                     } else {
                         stats.finish_reason
@@ -463,7 +484,7 @@ fn build_anthropic_sse(
                         "type": "message_delta",
                         "delta": {
                             "stop_reason": finish.as_anthropic_str(),
-                            "stop_sequence": null,
+                            "stop_sequence": matched_stop,
                         },
                         "usage": {
                             "output_tokens": stats.generated_tokens,
@@ -640,6 +661,7 @@ async fn collect_anthropic_json(
     model_name: String,
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
+    tool_schemas: ToolParamSchemas,
 ) -> Result<Value, ApiError> {
     let has_stops = !stop_sequences.is_empty();
     let mut decoder = has_stops.then(|| IncrementalDecoder::new(tokenizer.clone()));
@@ -648,7 +670,8 @@ async fn collect_anthropic_json(
     } else {
         Vec::with_capacity(256)
     };
-    let mut parser = StreamEventParser::new(starts_in_thinking, stop_sequences);
+    let mut parser =
+        StreamEventParser::new(starts_in_thinking, stop_sequences).with_tool_schemas(tool_schemas);
     let mut thinking = String::new();
     let mut text = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -711,7 +734,10 @@ async fn collect_anthropic_json(
                         "input": tc.arguments,
                     }));
                 }
-                let finish = if !tool_calls.is_empty() {
+                let matched_stop = parser.matched_stop_sequence();
+                let finish = if matched_stop.is_some() {
+                    FinishReason::StopSequence
+                } else if !tool_calls.is_empty() {
                     FinishReason::ToolCalls
                 } else {
                     stats.finish_reason
@@ -723,7 +749,7 @@ async fn collect_anthropic_json(
                     "model": model_name,
                     "content": blocks,
                     "stop_reason": finish.as_anthropic_str(),
-                    "stop_sequence": null,
+                    "stop_sequence": matched_stop,
                     "usage": {
                         "input_tokens": stats.prompt_tokens,
                         "output_tokens": stats.generated_tokens,
@@ -783,10 +809,31 @@ fn convert_anthropic_messages(
                 });
             }
             AnthropicContent::Blocks(blocks) => {
+                // H6 (`clade:REV-57`): preserve exact content-block order so `tool_result` blocks
+                // stay immediately adjacent to the preceding assistant `tool_calls` instead of
+                // being pushed behind interleaved text blocks.
                 let mut text = String::new();
                 let mut thinking = String::new();
                 let mut tool_calls = Vec::new();
-                let mut tool_results = Vec::new();
+                let role = msg.role;
+
+                let flush_segment =
+                    |out: &mut Vec<ChatMessage>,
+                     role: &str,
+                     text: &mut String,
+                     thinking: &mut String,
+                     tool_calls: &mut Vec<ChatToolCallMessage>| {
+                        if !text.is_empty() || !thinking.is_empty() || !tool_calls.is_empty() {
+                            out.push(ChatMessage {
+                                role: role.to_owned(),
+                                content: std::mem::take(text),
+                                reasoning_content: (!thinking.is_empty())
+                                    .then(|| std::mem::take(thinking)),
+                                tool_calls: std::mem::take(tool_calls),
+                                tool_call_id: None,
+                            });
+                        }
+                    };
 
                 for b in blocks {
                     match b {
@@ -803,6 +850,13 @@ fn convert_anthropic_messages(
                             tool_use_id,
                             content,
                         } => {
+                            flush_segment(
+                                &mut out,
+                                &role,
+                                &mut text,
+                                &mut thinking,
+                                &mut tool_calls,
+                            );
                             let tr_text = match content {
                                 None => String::new(),
                                 Some(AnthropicToolResultContent::Text(s)) => s,
@@ -812,29 +866,18 @@ fn convert_anthropic_messages(
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                             };
-                            tool_results.push((tool_use_id, tr_text));
+                            out.push(ChatMessage {
+                                role: "tool".to_owned(),
+                                content: tr_text,
+                                reasoning_content: None,
+                                tool_calls: Vec::new(),
+                                tool_call_id: Some(tool_use_id),
+                            });
                         }
                     }
                 }
 
-                if !text.is_empty() || !thinking.is_empty() || !tool_calls.is_empty() {
-                    out.push(ChatMessage {
-                        role: msg.role,
-                        content: text,
-                        reasoning_content: (!thinking.is_empty()).then_some(thinking),
-                        tool_calls,
-                        tool_call_id: None,
-                    });
-                }
-                for (cid, tr_text) in tool_results {
-                    out.push(ChatMessage {
-                        role: "tool".to_owned(),
-                        content: tr_text,
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
-                        tool_call_id: Some(cid),
-                    });
-                }
+                flush_segment(&mut out, &role, &mut text, &mut thinking, &mut tool_calls);
             }
         }
     }

@@ -139,6 +139,18 @@ impl MtpGenerationReport {
     }
 }
 
+/// Result returned by a structured-output mask provider on each decode step (`clade:REV-57` H2).
+#[derive(Debug)]
+pub enum MaskAction {
+    /// Allow all vocabulary tokens unconstrained (e.g., inside `<think>...</think>` before
+    /// `</think>` activates structured output per `clade:REV-57` Decision 3).
+    Unconstrained,
+    /// Restrict logits to tokens whose bit is set in the compact `u32` bitmask.
+    Bitmask(Vec<u32>),
+    /// Grammar reached a mandatory stop state; terminate generation cleanly.
+    Stop,
+}
+
 /// Telemetry returned by [`Qwen4Model::generate_streaming`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -890,7 +902,7 @@ impl Qwen4Model {
             &cancel,
             &[],
             |_, _| {},
-            None::<fn(Option<u32>) -> std::result::Result<Option<Vec<u32>>, String>>,
+            None::<fn(Option<u32>) -> std::result::Result<MaskAction, String>>,
             |_| true,
         )?;
         let _ = mlx_rs::memory::clear_cache();
@@ -1034,7 +1046,7 @@ impl Qwen4Model {
     ) -> Result<StreamGenerationStats>
     where
         F: FnMut(u32) -> bool,
-        M: FnMut(Option<u32>) -> std::result::Result<Option<Vec<u32>>, String>,
+        M: FnMut(Option<u32>) -> std::result::Result<MaskAction, String>,
         C: FnMut(&HybridModelCache, usize),
     {
         if new_prompt_ids.is_empty() {
@@ -1140,8 +1152,9 @@ impl Qwen4Model {
         let mut fed_generated = Vec::with_capacity(params.max_tokens.min(1024));
         let first_mask = match mask_provider.as_mut() {
             Some(prov) => match prov(None).map_err(ModelError::InvalidInput)? {
-                Some(words) => Some(words),
-                None => {
+                MaskAction::Unconstrained => None,
+                MaskAction::Bitmask(words) => Some(words),
+                MaskAction::Stop => {
                     return Ok(StreamGenerationStats {
                         prompt_tokens: total_prompt,
                         cached_prefix_tokens,
@@ -1241,14 +1254,17 @@ impl Qwen4Model {
                 transforms::async_eval([&step_logits])?;
                 fed_generated.push(prev_tok);
 
-                let Some(mask_words) = prov(Some(prev_tok)).map_err(ModelError::InvalidInput)?
-                else {
-                    transforms::eval([&step_logits])?;
-                    finish_reason = FinishReason::Stop;
-                    break;
+                let step_mask = match prov(Some(prev_tok)).map_err(ModelError::InvalidInput)? {
+                    MaskAction::Unconstrained => None,
+                    MaskAction::Bitmask(words) => Some(words),
+                    MaskAction::Stop => {
+                        transforms::eval([&step_logits])?;
+                        finish_reason = FinishReason::Stop;
+                        break;
+                    }
                 };
                 cur_tok_arr =
-                    sample_next_token(&step_logits, params, Some(&mask_words), &generated)?;
+                    sample_next_token(&step_logits, params, step_mask.as_deref(), &generated)?;
                 transforms::eval([&cur_tok_arr])?;
                 let emitted = cur_tok_arr.item_exact::<u32>();
                 if eos_ids.contains(&emitted) {
