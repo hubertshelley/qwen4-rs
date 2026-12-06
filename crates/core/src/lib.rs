@@ -1,4 +1,16 @@
-//! Core library for qwen4-rs.
+//! Core domain types, validated boundary primitives, and YAML configuration for `qwen4-rs`.
+
+pub mod config;
+pub mod error;
+pub mod types;
+
+pub use config::{ServerConfig, VirtualModelAlias, default_aliases};
+pub use error::{CoreError, Result};
+pub use types::{
+    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
+    MAX_GENERATION_TOKENS, MAX_STATE_ID_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
+    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
+};
 
 /// Crate version, taken from `Cargo.toml` at compile time.
 ///

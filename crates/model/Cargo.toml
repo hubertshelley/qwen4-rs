@@ -12,6 +12,7 @@ readme.workspace = true
 
 [dependencies]
 mlx-rs.workspace = true
+qwen4-rs-core.workspace = true
 qwen4-rs-kernels.workspace = true
 qwen4-rs-loader.workspace = true
 thiserror.workspace = true

@@ -1,0 +1,55 @@
+# qwen4-rs-server configuration (clade:RFC-62)
+# Override any field via CLI flags or QWEN4_<FIELD> environment variables.
+
+listenAddr: "127.0.0.1:8080"
+
+# Path to local Qwen4 MLX weights directory (e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp)
+modelDir: ""
+
+# Optional explicit paths when tokenizer.json / chat_template.jinja live in a sibling snapshot
+# tokenizerPath: "/path/to/Qwen4-35B-A3B-4bit-text/tokenizer.json"
+# chatTemplatePath: "/path/to/Qwen4-35B-A3B-4bit-text/chat_template.jinja"
+
+# Wired GPU memory limit in GiB (48 GiB recommended on 64 GB Apple M5 Pro)
+wiredLimitGib: 48
+
+# Lightning MTP speculative decoding (K=2 is Pareto-optimal on M5 Pro 307 GB/s)
+mtpEnabled: true
+mtpDraftDepth: 2
+
+# HTTP & concurrency guardrails
+maxBodyBytes: 8388608
+maxConcurrency: 8
+requestTimeoutSecs: 300
+
+# Resident hybrid state pools (DeltaNet recurrent state + PLE + QSA sparse KV)
+maxStates: 32
+maxPrefixCache: 8
+
+# Optional Bearer / x-api-key authentication (mandatory for non-loopback listenAddr)
+# apiKey: "replace-with-strong-secret"
+allowUnauthenticatedRemote: false
+
+# Virtual model aliases mapped onto the single resident Qwen4-35B-A3B weights
+aliases:
+  qwen4-instant:
+    description: "Low-latency non-thinking alias (enable_thinking=false)"
+    reasoningEffort: "off"
+    defaultTemperature: 0.2
+    defaultTopP: 0.9
+    defaultMaxTokens: 4096
+    allowEffortOverride: false
+  qwen4-reasoner:
+    description: "High-effort reasoning alias (reasoning_effort=high)"
+    reasoningEffort: "high"
+    defaultTemperature: 0.6
+    defaultTopP: 0.95
+    defaultMaxTokens: 16384
+    allowEffortOverride: true
+  qwen4-35b-a3b:
+    description: "Default Qwen4-35B-A3B balanced alias (reasoning_effort=low)"
+    reasoningEffort: "low"
+    defaultTemperature: 0.3
+    defaultTopP: 0.95
+    defaultMaxTokens: 8192
+    allowEffortOverride: true

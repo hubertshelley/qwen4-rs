@@ -15,19 +15,38 @@ readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+arc-swap = "1.9.5"
+axum = { version = "0.8.9", features = ["macros"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+config = { version = "0.15.27", default-features = false, features = ["yaml"] }
+flume = "0.12.0"
+futures-util = "0.3.32"
+llguidance = "1.9.1"
+minijinja = { version = "3.1.0", features = ["builtins", "json", "loop_controls", "serde", "urlencode"] }
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 mlx-rs = { version = "0.34.0", features = ["metal", "accelerate"] }
+secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+subtle = "2.6.1"
 thiserror = "2.0.18"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+toktrie = "1.9.1"
+toktrie_hf_tokenizers = "1.9.1"
+tower = { version = "0.5.3", features = ["limit", "timeout"] }
+tower-http = { version = "0.7.1", features = ["cors", "limit", "trace"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # workspace crates
 qwen4-rs-core = { path = "crates/core" }
 qwen4-rs-kernels = { path = "crates/kernels" }
 qwen4-rs-loader = { path = "crates/loader" }
 qwen4-rs-mlx-bridge = { path = "crates/mlx-bridge" }
+qwen4-rs-model = { path = "crates/model" }
+qwen4-rs-tokenizer = { path = "crates/tokenizer" }
 
 [profile.release]
 opt-level = 3

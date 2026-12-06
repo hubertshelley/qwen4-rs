@@ -10,6 +10,13 @@ m1-generate:
 m2-mtp:
 	@cargo run --release -p qwen4-rs-model --example m2_mtp_bench -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(MAX_TOKENS),256) $(or $(DEPTHS),3,4,5)
 
+serve:
+	@cargo run --release -p qwen4-rs-server -- \
+		$(if $(CONFIG),--config $(CONFIG),) \
+		$(if $(MODEL_DIR),--model-dir $(MODEL_DIR),) \
+		$(if $(TOKENIZER),--tokenizer $(TOKENIZER),) \
+		$(if $(LISTEN),--listen $(LISTEN),)
+
 setup-mlx-0325:
 	@if [ ! -d vendors/mlx-rs ]; then \
 		mkdir -p vendors && \
@@ -76,4 +83,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
