@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 
 use mlx_rs::{
-    Array, Dtype, fast, nn, ops,
+    Array, fast, ops,
     ops::{
         DequantizeOptions, GatherQmmOptions, QuantizedMatmulOptions, dequantize, gather_qmm,
         matmul, quantized_matmul,
     },
 };
+use qwen4_rs_kernels::{hc_grouped_rms_norm, rms_norm_gated};
 use qwen4_rs_loader::{ModuleQuantSpec, QuantizationConfig};
 
 use crate::error::{ModelError, Result};
@@ -321,6 +322,18 @@ pub struct RmsNorm {
 }
 
 impl RmsNorm {
+    /// Returns the underlying weight tensor.
+    #[must_use]
+    pub(crate) const fn weight(&self) -> &Array {
+        &self.weight
+    }
+
+    /// Returns the normalization epsilon.
+    #[must_use]
+    pub(crate) const fn eps(&self) -> f32 {
+        self.eps
+    }
+
     /// Loads `{prefix}.weight` (expecting `1 + w` already folded by sanitizer).
     ///
     /// # Errors
@@ -349,13 +362,8 @@ impl RmsNorm {
         let Some(gs) = self.group_size else {
             return Ok(fast::rms_norm(x, Some(&self.weight), self.eps)?);
         };
-        let orig_shape = x.shape().to_vec();
-        let mut grouped_shape = orig_shape[..orig_shape.len().saturating_sub(1)].to_vec();
-        grouped_shape.push(-1);
-        grouped_shape.push(gs);
-        let normed =
-            fast::rms_norm(&x.reshape(&grouped_shape)?, None, self.eps)?.reshape(&orig_shape)?;
-        Ok(normed.multiply(&self.weight)?)
+        let hc = *self.weight.shape().first().unwrap_or(&gs) / gs;
+        Ok(hc_grouped_rms_norm(x, &self.weight, hc, gs, self.eps)?)
     }
 }
 
@@ -393,13 +401,12 @@ impl RmsNormGated {
     ///
     /// Propagates MLX errors.
     pub fn forward(&self, x: &Array, gate: &Array) -> Result<Array> {
-        let out = fast::rms_norm(x, Some(&self.weight), self.eps)?;
-        let g_f32 = gate.as_dtype(Dtype::Float32)?;
-        let act_g = if self.use_sigmoid {
-            ops::sigmoid(&g_f32)?
-        } else {
-            nn::silu(&g_f32)?
-        };
-        Ok(out.multiply(&act_g)?.as_dtype(x.dtype())?)
+        Ok(rms_norm_gated(
+            x,
+            gate,
+            &self.weight,
+            self.use_sigmoid,
+            self.eps,
+        )?)
     }
 }

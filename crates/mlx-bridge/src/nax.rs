@@ -227,11 +227,13 @@ pub fn enforce_nax_policy(
 pub fn check_nax_policy(report: &NaxAuditReport, allow_missing_nax: bool) -> Result<()> {
     match report.status {
         NaxStatus::Present => {
+            let runtime_nax = mlx_rs::metal::is_nax_available().unwrap_or(false);
             tracing::info!(
                 chip = %report.hardware.chip_brand,
                 metallib = ?report.metallib_path,
                 metallib_mb = report.metallib_bytes.unwrap_or(0) / (1024 * 1024),
                 symbol = NAX_GEMM_SYMBOL,
+                runtime_nax,
                 "verified M5 NAX GEMM kernels in mlx.metallib"
             );
             Ok(())

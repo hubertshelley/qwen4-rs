@@ -15,12 +15,16 @@ use mlx_rs::{
     ops::indexing::{TryIndexOp, take_along_axis},
 };
 use qwen4_rs_kernels::{
-    SparseAttnVariant, gated_delta_step, ple_ngram_hash, qsa_indexed_attention,
+    SparseAttnVariant, compute_g_beta, gated_delta_step, hc_inject_add, hc_inject_and_norm,
+    hc_post_mix, hc_scale_silu, mul_sigmoid, ple_ngram_hash, qsa_indexed_attention, swiglu_fused,
 };
 use qwen4_rs_loader::{LayerKind, NgramLayout, QuantizationConfig, TextConfig};
 
 use crate::{
-    cache::{ChunkedKvCache, DeltaNetLayerCache, LayerCache},
+    cache::{
+        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, LayerCache, LayerVerifyTrace,
+        PleVerifyTrace,
+    },
     error::{ModelError, Result},
     linear::{EmbeddingLayer, LinearLayer, RmsNorm, RmsNormGated, SwitchLinear, take_weight},
 };
@@ -78,50 +82,63 @@ impl GatedResidual {
         })
     }
 
+    fn forward_from_normed(&self, normed: &Array) -> Result<(Array, Option<Array>)> {
+        let down = self.input_mix_weight_down.forward(normed)?;
+        let w = hc_scale_silu(&down, self.lowrank, self.hc)?;
+        let up = self.input_mix_weight_up.forward(&w)?;
+        Ok(hc_post_mix(
+            &up,
+            normed,
+            &down,
+            self.hc,
+            self.d,
+            self.lowrank,
+            self.use_combine,
+        )?)
+    }
+
     /// Mixes the 4 streams into `(mixed [B, S, d], optional inject [B, S, hc])`.
     ///
     /// # Errors
     ///
     /// Propagates MLX errors.
     pub fn forward(&self, hyper: &Array) -> Result<(Array, Option<Array>)> {
-        let shape = hyper.shape();
-        let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
-        let hc_scale = Array::from_f32((self.hc as f32).recip()).as_dtype(hyper.dtype())?;
-
         let normed = self.hc_norm.forward(hyper)?;
-        let down = self.input_mix_weight_down.forward(&normed)?;
+        self.forward_from_normed(&normed)
+    }
 
-        let low = down.try_index((.., .., ..self.lowrank))?;
-        let w = nn::silu(&low.multiply(&hc_scale)?)?;
-        let w = ops::sigmoid(&self.input_mix_weight_up.forward(&w)?)?
-            .reshape(&[b, s, self.hc, self.d])?;
-        let normed_4 = normed.reshape(&[b, s, self.hc, self.d])?;
-        let mixed = w.multiply(&normed_4)?.mean_axis(-2, false)?;
-
-        if !self.use_combine {
-            return Ok((mixed, None));
-        }
-        let inj_raw = down.try_index((.., .., self.lowrank..))?;
-        let two = Array::from_f32(2.0).as_dtype(inj_raw.dtype())?;
-        let inject = ops::sigmoid(&inj_raw.multiply(&hc_scale)?)?.multiply(&two)?;
-        Ok((mixed, Some(inject)))
+    /// Applies a deferred residual write `(prev_x, prev_inject)` fused with `self.hc_norm` in one
+    /// Metal launch, returning `(updated_hyper, mixed, optional next_inject)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX or Metal kernel errors.
+    pub fn forward_with_inject(
+        &self,
+        hyper: &Array,
+        prev_x: &Array,
+        prev_inject: &Array,
+    ) -> Result<(Array, Array, Option<Array>)> {
+        let (h_updated, normed) = hc_inject_and_norm(
+            hyper,
+            prev_x,
+            prev_inject,
+            self.hc_norm.weight(),
+            self.hc,
+            self.d,
+            self.hc_norm.eps(),
+        )?;
+        let (mixed, next_inject) = self.forward_from_normed(&normed)?;
+        Ok((h_updated, mixed, next_inject))
     }
 }
 
 /// Adds `x` (`[B, S, d]`) back into every Hyper-Connection stream scaled by `inject` (`[B, S,
 /// hc]`).
 fn inject_residual(hyper: &Array, x: &Array, inject: &Array) -> Result<Array> {
-    let shape = x.shape();
-    let (b, s, d) = (
-        *shape.first().unwrap_or(&1),
-        *shape.get(1).unwrap_or(&1),
-        *shape.get(2).unwrap_or(&1),
-    );
+    let d = *x.shape().get(2).unwrap_or(&1);
     let hc = *inject.shape().get(2).unwrap_or(&1);
-    let x_exp = x.reshape(&[b, s, 1, d])?;
-    let inj_exp = inject.reshape(&[b, s, hc, 1])?;
-    let scaled = x_exp.multiply(&inj_exp)?.reshape(&[b, s, hc * d])?;
-    Ok(hyper.add(&scaled)?)
+    Ok(hc_inject_add(hyper, x, inject, hc, d)?)
 }
 
 /// Gated DeltaNet recurrent linear attention layer (30 of 40 layers).
@@ -198,10 +215,17 @@ impl GatedDeltaNet {
 
     /// Runs Gated DeltaNet forward + updates `cache` in-place via fused `gated_delta_step.metal`.
     ///
+    /// When `trace_out` is `Some`, records lightweight rollback tensors for speculative verify.
+    ///
     /// # Errors
     ///
     /// Propagates MLX or Metal kernel errors.
-    pub fn forward(&self, x: &Array, cache: &mut DeltaNetLayerCache) -> Result<Array> {
+    pub fn forward(
+        &self,
+        x: &Array,
+        cache: &mut DeltaNetLayerCache,
+        trace_out: Option<&mut Option<DeltaNetVerifyTrace>>,
+    ) -> Result<Array> {
         let shape = x.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
 
@@ -255,15 +279,8 @@ impl GatedDeltaNet {
         let k_norm = fast::rms_norm(&k, None, rms_eps)?
             .multiply(&Array::from_f32(inv_scale).as_dtype(k.dtype())?)?;
 
-        // Compute scalar decay `g` and step size `beta` in float32 (matching MLX 0.32.5 #4760).
-        let beta = ops::sigmoid(&b_proj.as_dtype(Dtype::Float32)?)?;
-        let a_exp = self.a_log.as_dtype(Dtype::Float32)?.exp()?;
-        let sp = nn::softplus(
-            &a_proj
-                .as_dtype(Dtype::Float32)?
-                .add(&self.dt_bias.as_dtype(Dtype::Float32)?)?,
-        )?;
-        let g = a_exp.negative()?.multiply(&sp)?.exp()?;
+        // Fused float32 scalar decay `g` and step size `beta` (1 launch replacing 8 ops).
+        let (g, beta) = compute_g_beta(&a_proj, &b_proj, &self.a_log, &self.dt_bias)?;
 
         let state_in = match &cache.recurrent_state {
             Some(st) => st.clone(),
@@ -272,6 +289,20 @@ impl GatedDeltaNet {
 
         let (out, state_out) = gated_delta_step(&q_norm, &k_norm, &v, &g, &beta, &state_in, None)?;
         cache.recurrent_state = Some(state_out);
+
+        if let Some(slot) = trace_out {
+            *slot = Some(DeltaNetVerifyTrace {
+                prev_state: state_in,
+                conv_input,
+                conv_keep: keep,
+                q: q_norm,
+                k: k_norm,
+                v,
+                g,
+                beta,
+                ple: None,
+            });
+        }
 
         let gated = self.norm.forward(&out, &z)?.reshape(&[b, s, -1])?;
         self.out_proj.forward(&gated)
@@ -580,6 +611,8 @@ impl QsaAttention {
 
     /// Runs QSA attention and updates both `kv_cache` and `idx_cache`.
     ///
+    /// When `trace_out` is `Some`, records the pre-verify cache offset for O(1) rollback.
+    ///
     /// # Errors
     ///
     /// Propagates MLX or Metal kernel errors.
@@ -588,10 +621,16 @@ impl QsaAttention {
         x: &Array,
         kv_cache: &mut ChunkedKvCache,
         idx_cache: &mut ChunkedKvCache,
+        trace_out: Option<&mut Option<LayerVerifyTrace>>,
     ) -> Result<Array> {
         let shape = x.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
         let offset = kv_cache.offset();
+        if let Some(slot) = trace_out {
+            *slot = Some(LayerVerifyTrace::Qsa {
+                prev_offset: offset,
+            });
+        }
 
         let q_and_gate =
             self.q_proj
@@ -659,7 +698,7 @@ impl QsaAttention {
         let out =
             out.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.n_heads * self.head_dim])?;
-        let gated = out.multiply(&ops::sigmoid(&gate)?)?;
+        let gated = mul_sigmoid(&out, &gate)?;
         self.o_proj.forward(&gated)
     }
 
@@ -778,10 +817,17 @@ impl NGramEmbedding {
     /// Computes exact 64-bit `splitmix64` n-gram row hashes directly on Metal GPU (zero CPU
     /// syncs) and gathers + dequantizes only the active rows across all 16 prime tables.
     ///
+    /// When `trace_history` is `Some`, records `(history, prev_len)` for O(1) rollback.
+    ///
     /// # Errors
     ///
     /// Propagates Metal kernel or MLX indexing/dequantization errors.
-    pub fn forward(&self, ids: &Array, cache: &mut DeltaNetLayerCache) -> Result<Array> {
+    pub fn forward(
+        &self,
+        ids: &Array,
+        cache: &mut DeltaNetLayerCache,
+        trace_history: Option<&mut Option<(Array, i32)>>,
+    ) -> Result<Array> {
         let prev_len = self.ngram_size - 1;
         let ids_i32 = ids.as_dtype(Dtype::Int32)?;
         let prev = match &cache.ple_ngram_tail {
@@ -804,6 +850,9 @@ impl NGramEmbedding {
             self.ngram_size,
             self.heads_per_ngram,
         )?;
+        if let Some(slot) = trace_history {
+            *slot = Some((history, prev_len));
+        }
 
         let mut head_embs = Vec::with_capacity(self.tables.len());
         for (h, table) in self.tables.iter().enumerate() {
@@ -893,6 +942,8 @@ impl PleLayer {
 
     /// Computes PLE additive residual over the 4-stream hidden tensor `hidden` (`[1, S, hc*d]`).
     ///
+    /// When `trace_out` is `Some`, records O(1) rollback slices for short-conv and n-gram history.
+    ///
     /// # Errors
     ///
     /// Propagates MLX errors.
@@ -901,9 +952,13 @@ impl PleLayer {
         hidden: &Array,
         ids: &Array,
         cache: &mut DeltaNetLayerCache,
+        trace_out: Option<&mut Option<PleVerifyTrace>>,
     ) -> Result<Array> {
         let s = *ids.shape().get(1).unwrap_or(&1);
-        let emb = self.ple_embedding.forward(ids, cache)?;
+        let mut ngram_trace = None;
+        let emb =
+            self.ple_embedding
+                .forward(ids, cache, trace_out.as_ref().map(|_| &mut ngram_trace))?;
 
         let key = self
             .norm_key
@@ -949,6 +1004,15 @@ impl PleLayer {
             self.hc * self.d,
         )?)?;
 
+        if let (Some(slot), Some((ngram_history, ngram_keep))) = (trace_out, ngram_trace) {
+            *slot = Some(PleVerifyTrace {
+                conv_full: full,
+                conv_keep: n,
+                ngram_history,
+                ngram_keep,
+            });
+        }
+
         Ok(gated.add(&short_conv)?)
     }
 }
@@ -975,9 +1039,9 @@ impl SharedMlp {
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let g = nn::silu(&self.gate_proj.forward(x)?)?;
+        let g = self.gate_proj.forward(x)?;
         let u = self.up_proj.forward(x)?;
-        self.down_proj.forward(&g.multiply(&u)?)
+        self.down_proj.forward(&swiglu_fused(&g, &u)?)
     }
 }
 
@@ -1071,21 +1135,21 @@ impl SparseMoeBlock {
                 .take_axis(&order, 0)?
                 .reshape(&[num_tokens * self.top_k, 1])?;
 
-            let g = nn::silu(&self.switch_gate.forward(&x_sorted, &idx_sorted, true)?)?;
+            let g = self.switch_gate.forward(&x_sorted, &idx_sorted, true)?;
             let u = self.switch_up.forward(&x_sorted, &idx_sorted, true)?;
             let down = self
                 .switch_down
-                .forward(&g.multiply(&u)?, &idx_sorted, true)?
+                .forward(&swiglu_fused(&g, &u)?, &idx_sorted, true)?
                 .reshape(&[num_tokens * self.top_k, d])?;
             down.take_axis(&inv_order, 0)?
                 .reshape(&[b, s, self.top_k, d])?
         } else {
             // Decode path: direct unsorted gather_qmm.
             let x_exp = x.reshape(&[b, s, 1, 1, d])?;
-            let g = nn::silu(&self.switch_gate.forward(&x_exp, &idx, false)?)?;
+            let g = self.switch_gate.forward(&x_exp, &idx, false)?;
             let u = self.switch_up.forward(&x_exp, &idx, false)?;
             self.switch_down
-                .forward(&g.multiply(&u)?, &idx, false)?
+                .forward(&swiglu_fused(&g, &u)?, &idx, false)?
                 .reshape(&[b, s, self.top_k, d])?
         };
 
@@ -1120,7 +1184,7 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    /// Loads decoder layer `layer_idx` (`0..num_hidden_layers`).
+    /// Loads decoder layer `layer_idx` (`0..num_hidden_layers`) from `model.layers.{layer_idx}`.
     ///
     /// # Errors
     ///
@@ -1132,6 +1196,22 @@ impl DecoderLayer {
         quant_cfg: Option<&QuantizationConfig>,
     ) -> Result<Self> {
         let prefix = format!("model.layers.{layer_idx}");
+        Self::load_at_prefix(weights, &prefix, layer_idx, cfg, quant_cfg)
+    }
+
+    /// Loads a decoder layer at an explicit weight `prefix` (e.g. `model.layers.{i}` or
+    /// `mtp.layers.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if any required weight is missing.
+    pub fn load_at_prefix(
+        weights: &mut HashMap<String, Array>,
+        prefix: &str,
+        layer_idx: usize,
+        cfg: &TextConfig,
+        quant_cfg: Option<&QuantizationConfig>,
+    ) -> Result<Self> {
         let mixer = match cfg.layer_kind(layer_idx)? {
             LayerKind::LinearAttention => LayerMixer::Linear(Box::new(GatedDeltaNet::load(
                 weights,
@@ -1181,29 +1261,62 @@ impl DecoderLayer {
         })
     }
 
-    /// Runs one Qwen4 decoder layer over the 4-stream residual state `h`.
+    /// Runs one Qwen4 decoder layer over the 4-stream residual state `h` with a deferred residual
+    /// write `(prev_x, prev_inject)` from the preceding block, returning `(h,
+    /// next_deferred_write)`.
+    ///
+    /// Fuses both `prev_mlp_inject + attn_hc.norm` and `attn_inject + mlp_hc.norm` via
+    /// [`hc_inject_and_norm`], cutting 80 launches and 80 global-memory round-trips per pass.
     ///
     /// # Errors
     ///
     /// Returns [`ModelError`] on mismatched cache variant or MLX errors.
-    pub fn forward(&self, mut h: Array, ids: &Array, cache: &mut LayerCache) -> Result<Array> {
-        if let Some(ref ple) = self.ple {
+    pub fn forward_deferred(
+        &self,
+        mut h: Array,
+        pending: Option<(Array, Array)>,
+        ids: &Array,
+        cache: &mut LayerCache,
+        mut trace_out: Option<&mut Option<LayerVerifyTrace>>,
+    ) -> Result<(Array, Option<(Array, Array)>)> {
+        let mut ple_trace = None;
+        let (x, attn_inject) = if let Some(ref ple) = self.ple {
+            if let Some((ref px, ref pinj)) = pending {
+                h = inject_residual(&h, px, pinj)?;
+            }
             let LayerCache::DeltaNet(dn_cache) = cache else {
                 return Err(ModelError::InvalidInput(
                     "PLE layer requires DeltaNet cache slot".to_owned(),
                 ));
             };
-            let ple_out = ple.forward(&h, ids, dn_cache)?;
+            let ple_out = ple.forward(
+                &h,
+                ids,
+                dn_cache,
+                trace_out.as_ref().map(|_| &mut ple_trace),
+            )?;
             h = h.add(&ple_out)?;
-        }
+            self.attn_hc.forward(&h)?
+        } else if let Some((ref px, ref pinj)) = pending {
+            let (h_new, x_attn, inj) = self.attn_hc.forward_with_inject(&h, px, pinj)?;
+            h = h_new;
+            (x_attn, inj)
+        } else {
+            self.attn_hc.forward(&h)?
+        };
 
-        let (x, attn_inject) = self.attn_hc.forward(&h)?;
         let mixed = match (&self.mixer, cache) {
             (LayerMixer::Linear(gdn), LayerCache::DeltaNet(dn_cache)) => {
-                gdn.forward(&x, dn_cache)?
+                let mut dn_trace = None;
+                let out = gdn.forward(&x, dn_cache, trace_out.as_ref().map(|_| &mut dn_trace))?;
+                if let (Some(slot), Some(mut t)) = (trace_out.take(), dn_trace) {
+                    t.ple = ple_trace;
+                    *slot = Some(LayerVerifyTrace::DeltaNet(Box::new(t)));
+                }
+                out
             }
             (LayerMixer::Full(qsa), LayerCache::Qsa { kv, indexer }) => {
-                qsa.forward(&x, kv, indexer)?
+                qsa.forward(&x, kv, indexer, trace_out)?
             }
             _ => {
                 return Err(ModelError::InvalidInput(
@@ -1211,14 +1324,35 @@ impl DecoderLayer {
                 ));
             }
         };
-        if let Some(ref inj) = attn_inject {
-            h = inject_residual(&h, &mixed, inj)?;
-        }
 
-        let (x, mlp_inject) = self.mlp_hc.forward(&h)?;
-        let mlp_out = self.mlp.forward(&x)?;
-        if let Some(ref inj) = mlp_inject {
-            h = inject_residual(&h, &mlp_out, inj)?;
+        let (x_mlp, mlp_inject) = if let Some(ref inj) = attn_inject {
+            let (h_new, xm, minj) = self.mlp_hc.forward_with_inject(&h, &mixed, inj)?;
+            h = h_new;
+            (xm, minj)
+        } else {
+            self.mlp_hc.forward(&h)?
+        };
+        let mlp_out = self.mlp.forward(&x_mlp)?;
+        let next_pending = mlp_inject.map(|inj| (mlp_out, inj));
+        Ok((h, next_pending))
+    }
+
+    /// Runs one Qwen4 decoder layer over the 4-stream residual state `h` (materializing the final
+    /// MLP residual write before returning).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on mismatched cache variant or MLX errors.
+    pub fn forward(
+        &self,
+        h: Array,
+        ids: &Array,
+        cache: &mut LayerCache,
+        trace_out: Option<&mut Option<LayerVerifyTrace>>,
+    ) -> Result<Array> {
+        let (mut h, pending) = self.forward_deferred(h, None, ids, cache, trace_out)?;
+        if let Some((ref px, ref pinj)) = pending {
+            h = inject_residual(&h, px, pinj)?;
         }
         Ok(h)
     }

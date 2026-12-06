@@ -7,6 +7,19 @@ bench-m0:
 m1-generate:
 	@cargo run --release -p qwen4-rs-model --example m1_generate -- $(MODEL_DIR) $(or $(MAX_TOKENS),128)
 
+m2-mtp:
+	@cargo run --release -p qwen4-rs-model --example m2_mtp_bench -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(MAX_TOKENS),256) $(or $(DEPTHS),3,4,5)
+
+setup-mlx-0325:
+	@if [ ! -d vendors/mlx-rs ]; then \
+		mkdir -p vendors && \
+		git clone --depth 1 https://github.com/oxiglade/mlx-rs.git vendors/mlx-rs && \
+		git -C vendors/mlx-rs submodule update --init --depth 1 mlx-sys/src/mlx-c && \
+		git -C vendors/mlx-rs/mlx-sys/src/mlx-c fetch --depth 1 origin main && \
+		git -C vendors/mlx-rs/mlx-sys/src/mlx-c checkout 663004b70284 && \
+		git -C vendors/mlx-rs apply $(CURDIR)/patches/mlx-rs-0.32.5.patch; \
+	fi
+
 check:
 	@cargo check --workspace --all-targets --all-features
 
