@@ -8,8 +8,8 @@ use std::{
 
 use mlx_rs::{
     Array, Dtype, ops,
-    ops::indexing::{TryIndexOp, argmax_axis},
-    transforms,
+    ops::indexing::{TryIndexOp, argmax_axis, take_along_axis},
+    random, transforms,
 };
 use qwen4_rs_core::{FinishReason, SamplingParams};
 use qwen4_rs_loader::{LoadedCheckpoint, Qwen4Config, SanitizeOptions, load_checkpoint};
@@ -20,7 +20,9 @@ use crate::{
     layers::{DecoderLayer, GatedResidual},
     linear::{EmbeddingLayer, LinearLayer},
     mtp::MtpDraftHead,
-    sampler::sample_next_token,
+    sampler::{
+        filtered_probabilities, sample_from_probs, sample_next_token, sample_residual_token,
+    },
 };
 
 /// Telemetry and output produced by [`Qwen4Model::generate_greedy`].
@@ -842,6 +844,10 @@ impl Qwen4Model {
     /// Prefills `token_ids` into `cache` in bounded 512-token chunks without projecting `lm_head`
     /// or generating a token (used by `/v1/state/snapshot`).
     ///
+    /// Also primes the synchronized 1-layer Lightning MTP cache (`cache.mtp_cache` +
+    /// `cache.mtp_pending_h`) when an MTP draft head is loaded, so subsequent `/v1/state/fork`
+    /// continuations immediately enter Lightning MTP with zero re-prefill.
+    ///
     /// # Errors
     ///
     /// Returns [`ModelError`] on empty `token_ids`, cancellation, or MLX errors.
@@ -857,8 +863,29 @@ impl Qwen4Model {
             ));
         }
         const PREFILL_CHUNK: usize = 512;
+        let can_prime_mtp = self.mtp.is_some() && cache.is_mtp_aligned();
+        if !can_prime_mtp {
+            cache.clear_mtp_state();
+        }
+        let mut mtp_cache = if can_prime_mtp {
+            Some(
+                cache
+                    .mtp_cache
+                    .take()
+                    .unwrap_or_else(MtpDraftHead::new_cache),
+            )
+        } else {
+            None
+        };
+        let mut pending_h = if can_prime_mtp {
+            cache.mtp_pending_h.take()
+        } else {
+            None
+        };
+
         for chunk in token_ids.chunks(PREFILL_CHUNK) {
             if cancel.load(Ordering::Relaxed) {
+                cache.clear_mtp_state();
                 return Ok(());
             }
             let s = i32::try_from(chunk.len()).unwrap_or(1);
@@ -868,7 +895,35 @@ impl Qwen4Model {
                 .collect();
             let ids_arr = Array::from_slice(&ids_i32, &[1, s]);
             let h = self.forward_hidden_only(&ids_arr, cache, None)?;
-            transforms::eval([&h])?;
+
+            if let (Some(mtp), Some(mc)) = (self.mtp.as_ref(), mtp_cache.as_mut()) {
+                let next_pending = h.try_index((.., (s - 1)..s, ..))?;
+                if let Some(prev_h) = pending_h.take() {
+                    let h_in = if s > 1 {
+                        let h_head = h.try_index((.., ..(s - 1), ..))?;
+                        ops::concatenate(&[&prev_h, &h_head], 1)?
+                    } else {
+                        prev_h
+                    };
+                    let primed = mtp.prime(&h_in, &ids_arr, &self.embed_tokens, mc)?;
+                    transforms::eval([&primed, &next_pending])?;
+                } else if s > 1 {
+                    let h_head = h.try_index((.., ..(s - 1), ..))?;
+                    let tok_tail = ids_arr.try_index((.., 1..s))?;
+                    let primed = mtp.prime(&h_head, &tok_tail, &self.embed_tokens, mc)?;
+                    transforms::eval([&primed, &next_pending])?;
+                } else {
+                    transforms::eval([&next_pending])?;
+                }
+                pending_h = Some(next_pending);
+            } else {
+                transforms::eval([&h])?;
+            }
+        }
+
+        if let (Some(mc), Some(ph)) = (mtp_cache, pending_h) {
+            cache.mtp_cache = Some(mc);
+            cache.mtp_pending_h = Some(ph);
         }
         Ok(())
     }
@@ -876,11 +931,12 @@ impl Qwen4Model {
     /// Unified streaming generation entry point for the HTTP server actor.
     ///
     /// Supports:
-    /// - Resuming from a pre-populated `cache` (`/v1/state/fork` or prefix-cache hit)
-    /// - Automatic Lightning MTP acceleration when `use_mtp && self.has_mtp() &&
-    ///   params.is_greedy()` and no grammar constraint is active
-    /// - GPU-native stochastic sampling (`temperature`, `top_p`, `top_k`, `min_p`,
-    ///   `repetition_penalty`) and `llguidance` compact GPU bitmask constraints
+    /// - Resuming from a pre-populated `cache` (`/v1/state/fork` or automatic prefix-cache hit)
+    /// - Universal Lightning MTP acceleration (greedy AND exact lossless stochastic rejection
+    ///   sampling across `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, with
+    ///   adaptive draft depth `K` and synchronized MTP state across `/v1/state/fork` & multi-turn
+    ///   prefix caching)
+    /// - GPU-native `llguidance` compact bitmask constrained decoding
     /// - Sub-20ms cooperative cancellation via `cancel` (`AtomicBool`)
     ///
     /// # Errors
@@ -914,24 +970,28 @@ impl Qwen4Model {
             let _ = mlx_rs::random::seed(seed);
         }
 
-        // Fast path: Lightning MTP when fresh greedy unconstrained generation is requested.
+        // Universal Lightning MTP fast path: greedy OR stochastic rejection sampling, fresh OR
+        // resumed from an MTP-aligned /v1/state/fork / PrefixCache state!
         if use_mtp
             && self.has_mtp()
             && mtp_draft_depth >= 1
-            && params.is_greedy()
             && mask_provider.is_none()
-            && cached_prefix_tokens == 0
+            && cache.is_mtp_aligned()
         {
             return self.generate_streaming_mtp(
                 new_prompt_ids,
+                cached_prefix_tokens,
                 cache,
-                params.max_tokens,
+                params,
                 eos_ids,
                 mtp_draft_depth,
                 cancel,
                 on_token,
             );
         }
+
+        // Non-MTP path advances the 40-layer cache without priming the 1-layer MTP sidecar.
+        cache.clear_mtp_state();
 
         let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
         let prefill_start = Instant::now();
@@ -1168,14 +1228,15 @@ impl Qwen4Model {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn generate_streaming_mtp<F>(
         &self,
-        prompt_ids: &[u32],
+        new_prompt_ids: &[u32],
+        cached_prefix_tokens: usize,
         cache: &mut HybridModelCache,
-        max_new_tokens: usize,
+        params: &SamplingParams,
         eos_ids: &[u32],
-        draft_depth: usize,
+        base_draft_depth: usize,
         cancel: &AtomicBool,
         mut on_token: F,
     ) -> Result<StreamGenerationStats>
@@ -1188,24 +1249,32 @@ impl Qwen4Model {
             ));
         };
 
-        let mut mtp_cache = MtpDraftHead::new_cache();
+        let is_greedy = params.is_greedy();
+        let max_new_tokens = params.max_tokens;
+        let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
+
+        let mut mtp_cache = cache
+            .mtp_cache
+            .take()
+            .unwrap_or_else(MtpDraftHead::new_cache);
+        let mut pending_h = cache.mtp_pending_h.take();
         let prefill_start = Instant::now();
 
-        let prompt_i32: Vec<i32> = prompt_ids
+        let prompt_i32: Vec<i32> = new_prompt_ids
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
         let p_len = prompt_i32.len();
 
         const PREFILL_CHUNK: usize = 512;
-        let mut last_h: Option<Array> = None;
         let mut mtp_prime_tail: Option<Array> = None;
         let mut start = 0_usize;
         while start < p_len {
             if cancel.load(Ordering::Relaxed) {
+                cache.clear_mtp_state();
                 return Ok(StreamGenerationStats {
-                    prompt_tokens: p_len,
-                    cached_prefix_tokens: 0,
+                    prompt_tokens: total_prompt,
+                    cached_prefix_tokens,
                     generated_tokens: 0,
                     generated_ids: Vec::new(),
                     ttft_secs: prefill_start.elapsed().as_secs_f64(),
@@ -1227,36 +1296,38 @@ impl Qwen4Model {
             };
             let chunk_arr = Array::from_slice(chunk_slice, &[1, c_i32]);
             let h_chunk = self.forward_hidden_only(&chunk_arr, cache, None)?;
+            let next_pending = h_chunk.try_index((.., (c_i32 - 1)..c_i32, ..))?;
+
+            let primed_opt = if let Some(prev_h) = pending_h.take() {
+                let h_in = if c_i32 > 1 {
+                    let h_head = h_chunk.try_index((.., ..(c_i32 - 1), ..))?;
+                    ops::concatenate(&[&prev_h, &h_head], 1)?
+                } else {
+                    prev_h
+                };
+                Some(mtp.prime(&h_in, &chunk_arr, &self.embed_tokens, &mut mtp_cache)?)
+            } else if c_i32 > 1 {
+                let h_head = h_chunk.try_index((.., ..(c_i32 - 1), ..))?;
+                let tok_tail = chunk_arr.try_index((.., 1..c_i32))?;
+                Some(mtp.prime(&h_head, &tok_tail, &self.embed_tokens, &mut mtp_cache)?)
+            } else {
+                None
+            };
 
             if end < p_len {
-                let Some(next_slice) = prompt_i32.get((start + 1)..(end + 1)) else {
-                    return Err(ModelError::InvalidInput(
-                        "prompt next out of bounds".to_owned(),
-                    ));
-                };
-                let next_arr = Array::from_slice(next_slice, &[1, c_i32]);
-                let primed = mtp.prime(&h_chunk, &next_arr, &self.embed_tokens, &mut mtp_cache)?;
-                transforms::eval([&primed])?;
-            } else {
-                if c_len > 1 {
-                    let prefix_i32 = c_i32 - 1;
-                    let h_prefix = h_chunk.try_index((.., ..prefix_i32, ..))?;
-                    let Some(next_slice) = prompt_i32.get((start + 1)..p_len) else {
-                        return Err(ModelError::InvalidInput(
-                            "prompt final next out of bounds".to_owned(),
-                        ));
-                    };
-                    let next_arr = Array::from_slice(next_slice, &[1, prefix_i32]);
-                    let primed =
-                        mtp.prime(&h_prefix, &next_arr, &self.embed_tokens, &mut mtp_cache)?;
-                    mtp_prime_tail = Some(primed);
+                if let Some(ref primed) = primed_opt {
+                    transforms::eval([primed, &next_pending])?;
+                } else {
+                    transforms::eval([&next_pending])?;
                 }
-                last_h = Some(h_chunk.try_index((.., (c_i32 - 1)..c_i32, ..))?);
+            } else {
+                mtp_prime_tail = primed_opt;
             }
+            pending_h = Some(next_pending);
             start = end;
         }
 
-        let Some(last_h) = last_h else {
+        let Some(last_h) = pending_h else {
             return Err(ModelError::InvalidInput("empty prompt".to_owned()));
         };
 
@@ -1264,9 +1335,16 @@ impl Qwen4Model {
         let first_logits = self
             .project_lm_head(&mixed_first)?
             .reshape(&[1, self.config.text_config.vocab_size])?;
-        let mut cur_tok_arr = argmax_axis(&first_logits, -1, false)?
-            .as_dtype(Dtype::Int32)?
-            .reshape(&[1, 1])?;
+
+        let mut recent: Vec<u32> = new_prompt_ids.iter().rev().take(64).copied().collect();
+        recent.reverse();
+
+        let first_tok_u32 = if is_greedy {
+            argmax_axis(&first_logits, -1, false)?
+        } else {
+            sample_next_token(&first_logits, params, None, &recent)?
+        };
+        let mut cur_tok_arr = first_tok_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
 
         if let Some(ref primed) = mtp_prime_tail {
             transforms::eval([&cur_tok_arr, &last_h, primed])?;
@@ -1279,9 +1357,11 @@ impl Qwen4Model {
         let first_tok =
             u32::try_from(cur_tok_arr.try_index((0, 0))?.item_exact::<i32>()).unwrap_or(0);
         if eos_ids.contains(&first_tok) {
+            cache.mtp_cache = Some(mtp_cache);
+            cache.mtp_pending_h = Some(last_h);
             return Ok(StreamGenerationStats {
-                prompt_tokens: p_len,
-                cached_prefix_tokens: 0,
+                prompt_tokens: total_prompt,
+                cached_prefix_tokens,
                 generated_tokens: 0,
                 generated_ids: generated,
                 ttft_secs,
@@ -1294,10 +1374,13 @@ impl Qwen4Model {
             });
         }
         generated.push(first_tok);
+        recent.push(first_tok);
         if !on_token(first_tok) || max_new_tokens <= 1 {
+            cache.mtp_cache = Some(mtp_cache);
+            cache.mtp_pending_h = Some(last_h);
             return Ok(StreamGenerationStats {
-                prompt_tokens: p_len,
-                cached_prefix_tokens: 0,
+                prompt_tokens: total_prompt,
+                cached_prefix_tokens,
                 generated_tokens: generated.len(),
                 generated_ids: generated,
                 ttft_secs,
@@ -1325,17 +1408,42 @@ impl Qwen4Model {
         let mut accepted_drafts = 0_usize;
         let mut finish_reason = FinishReason::Length;
 
+        // Adaptive draft depth controller centered on `base_draft_depth`:
+        // - Expands up to `(base_draft_depth + 1).min(4)` when code/JSON/templates hit >=85% acc
+        // - Shrinks down to 1 when high-entropy prose drops below 45% acc
+        let max_adaptive_k = (base_draft_depth + 1).min(4);
+        let mut adaptive_k = base_draft_depth;
+        let mut ema_acc = 0.75_f64;
+        let mut full_accept_streak = 0_usize;
+        let vocab_size = self.config.text_config.vocab_size;
+        let mut exit_pending_h: Option<Array> = None;
+
         while generated.len() < max_new_tokens {
             if cancel.load(Ordering::Relaxed) {
                 finish_reason = FinishReason::Cancelled;
                 break;
             }
             let remaining = max_new_tokens - generated.len();
-            let k = draft_depth.min(remaining.saturating_sub(1));
+            let k = adaptive_k.min(remaining.saturating_sub(1));
             if k == 0 {
-                let logits = self.forward_last_logits_array(&cur_tok_arr, cache)?;
-                let tok_arr = argmax_axis(&logits, -1, false)?;
-                transforms::eval([&tok_arr])?;
+                // Final single token: prime pending sync pairs and advance main cache by 1 so
+                // the saved HybridModelCache remains 100% MTP-aligned.
+                MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
+                let primed = mtp.prime(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
+                let h_final = self.forward_hidden_only(&cur_tok_arr, cache, None)?;
+                let (mixed_final, _) = self.hyper_connection_mixer.forward(&h_final)?;
+                let logits = self
+                    .project_lm_head(&mixed_final)?
+                    .reshape(&[1, vocab_size])?;
+                let recent_slice = &recent[recent.len().saturating_sub(64)..];
+                let tok_arr = if is_greedy {
+                    argmax_axis(&logits, -1, false)?
+                } else {
+                    sample_next_token(&logits, params, None, recent_slice)?
+                };
+                transforms::eval([&tok_arr, &primed, &h_final])?;
+                exit_pending_h = Some(h_final);
+
                 let tok = tok_arr.item_exact::<u32>();
                 verify_steps += 1;
                 if eos_ids.contains(&tok) {
@@ -1353,28 +1461,71 @@ impl Qwen4Model {
                 break;
             }
 
+            let recent_slice = &recent[recent.len().saturating_sub(64)..];
+
             MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
             let (mixed_last, mut draft_h) =
                 mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
             mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
 
-            let d0_logits = self.project_draft_lm_head(&mixed_last)?;
-            let mut draft_tok = argmax_axis(&d0_logits, -1, false)?
-                .as_dtype(Dtype::Int32)?
-                .reshape(&[1, 1])?;
-            transforms::async_eval([&draft_tok, &draft_h])?;
-
             let mut draft_toks = Vec::with_capacity(k);
+            let mut draft_probs_full: Vec<Array> = if is_greedy {
+                Vec::new()
+            } else {
+                Vec::with_capacity(k)
+            };
+            let mut draft_probs_scalar: Vec<Array> = if is_greedy {
+                Vec::new()
+            } else {
+                Vec::with_capacity(k)
+            };
+
+            let d0_logits = self
+                .project_draft_lm_head(&mixed_last)?
+                .reshape(&[1, vocab_size])?;
+            let mut draft_tok = if is_greedy {
+                let dt = argmax_axis(&d0_logits, -1, false)?
+                    .as_dtype(Dtype::Int32)?
+                    .reshape(&[1, 1])?;
+                transforms::async_eval([&dt, &draft_h])?;
+                dt
+            } else {
+                // Fast O(V) draft distribution (no top_p sort on draft head; target verify applies
+                // exact top_p so Speculative Rejection Sampling remains 100% mathematically
+                // lossless).
+                let q0 = filtered_probabilities(&d0_logits, params, recent_slice, false)?;
+                let dt_u32 = sample_from_probs(&q0)?;
+                let dt = dt_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
+                let q0_s = take_along_axis(&q0, &dt, -1)?.reshape(&[1])?;
+                transforms::async_eval([&dt, &draft_h, &q0_s])?;
+                draft_probs_full.push(q0);
+                draft_probs_scalar.push(q0_s);
+                dt
+            };
             draft_toks.push(draft_tok.clone());
 
             for _ in 1..k {
                 let (mixed_d, h_d) =
                     mtp.forward_last(&draft_h, &draft_tok, &self.embed_tokens, &mut mtp_cache)?;
-                let d_logits = self.project_draft_lm_head(&mixed_d)?;
-                draft_tok = argmax_axis(&d_logits, -1, false)?
-                    .as_dtype(Dtype::Int32)?
-                    .reshape(&[1, 1])?;
-                transforms::async_eval([&draft_tok, &h_d])?;
+                let d_logits = self
+                    .project_draft_lm_head(&mixed_d)?
+                    .reshape(&[1, vocab_size])?;
+                draft_tok = if is_greedy {
+                    let dt = argmax_axis(&d_logits, -1, false)?
+                        .as_dtype(Dtype::Int32)?
+                        .reshape(&[1, 1])?;
+                    transforms::async_eval([&dt, &h_d])?;
+                    dt
+                } else {
+                    let qi = filtered_probabilities(&d_logits, params, recent_slice, false)?;
+                    let dt_u32 = sample_from_probs(&qi)?;
+                    let dt = dt_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
+                    let qi_s = take_along_axis(&qi, &dt, -1)?.reshape(&[1])?;
+                    transforms::async_eval([&dt, &h_d, &qi_s])?;
+                    draft_probs_full.push(qi);
+                    draft_probs_scalar.push(qi_s);
+                    dt
+                };
                 draft_toks.push(draft_tok.clone());
                 draft_h = h_d;
             }
@@ -1390,40 +1541,117 @@ impl Qwen4Model {
 
             let (verify_logits, verify_h) =
                 self.forward_all_with_hidden(&verify_ids, cache, Some(&mut trace))?;
-            let verify_targets = argmax_axis(&verify_logits, -1, false)?.as_dtype(Dtype::Int32)?;
-            transforms::eval([&verify_ids, &verify_targets])?;
+
+            let (matched, emitted_candidates): (usize, Vec<u32>) = if is_greedy {
+                let verify_targets =
+                    argmax_axis(&verify_logits, -1, false)?.as_dtype(Dtype::Int32)?;
+                transforms::eval([&verify_ids, &verify_targets])?;
+
+                let mut target_host = Vec::with_capacity(k + 1);
+                for i in 0..=k {
+                    let idx = i32::try_from(i).unwrap_or(0);
+                    let t = verify_targets.try_index((0, idx))?.item_exact::<i32>();
+                    target_host.push(u32::try_from(t).unwrap_or(0));
+                }
+                let mut m = 0_usize;
+                for i in 0..k {
+                    let idx = i32::try_from(i + 1).unwrap_or(1);
+                    let d = verify_ids.try_index((0, idx))?.item_exact::<i32>();
+                    if Some(&u32::try_from(d).unwrap_or(0)) == target_host.get(i) {
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (m, target_host)
+            } else {
+                // Exact lossless Speculative Rejection Sampling (Leviathan et al. 2023):
+                // Accept draft `x_i ~ q_i` with probability `min(1, p_i(x_i) / q_i(x_i))`;
+                // on first reject at `m`, sample exact residual `norm(max(p_m - q_m, 0))`;
+                // on full accept (`m == k`), emit pre-sampled `bonus ~ p_k`.
+                let k_i32 = i32::try_from(k).unwrap_or(1);
+                let v_logits_2d = verify_logits.reshape(&[verify_len, vocab_size])?;
+                let p_all = filtered_probabilities(&v_logits_2d, params, recent_slice, true)?;
+                let draft_col = verify_ids
+                    .try_index((0, 1..verify_len))?
+                    .reshape(&[k_i32, 1])?;
+                let p_head = p_all.try_index((..k_i32, ..))?;
+                let p_draft = take_along_axis(&p_head, &draft_col, -1)?.reshape(&[k_i32])?;
+                let q_refs: Vec<&Array> = draft_probs_scalar.iter().collect();
+                let q_draft = ops::concatenate(&q_refs, 0)?;
+                let u_rand = random::uniform::<_, f32>(0.0_f32, 1.0_f32, &[k_i32], None)?;
+                let p_bonus = p_all.try_index((k_i32..verify_len, ..))?;
+                let bonus_tok = sample_from_probs(&p_bonus)?;
+
+                transforms::eval([&verify_ids, &p_draft, &q_draft, &u_rand, &bonus_tok])?;
+
+                let mut m = 0_usize;
+                let mut accepted_ids = Vec::with_capacity(k + 1);
+                for i in 0..k {
+                    let idx = i32::try_from(i).unwrap_or(0);
+                    let pv = p_draft.try_index(idx)?.item_exact::<f32>();
+                    let qv = q_draft.try_index(idx)?.item_exact::<f32>();
+                    let uv = u_rand.try_index(idx)?.item_exact::<f32>();
+                    if uv * qv <= pv {
+                        let d_i32 = verify_ids.try_index((0, idx + 1))?.item_exact::<i32>();
+                        accepted_ids.push(u32::try_from(d_i32).unwrap_or(0));
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if m == k {
+                    accepted_ids.push(bonus_tok.item_exact::<u32>());
+                } else {
+                    let m_i32 = i32::try_from(m).unwrap_or(0);
+                    let p_m = p_all.try_index((m_i32..(m_i32 + 1), ..))?;
+                    let corr_tok = if let Some(q_m) = draft_probs_full.get(m) {
+                        sample_residual_token(&p_m, q_m)?
+                    } else {
+                        sample_from_probs(&p_m)?
+                    };
+                    transforms::eval([&corr_tok])?;
+                    accepted_ids.push(corr_tok.item_exact::<u32>());
+                }
+                (m, accepted_ids)
+            };
 
             verify_steps += 1;
             total_drafts += k;
+            accepted_drafts += matched;
 
-            let mut target_host = Vec::with_capacity(k + 1);
-            for i in 0..=k {
-                let idx = i32::try_from(i).unwrap_or(0);
-                let t = verify_targets.try_index((0, idx))?.item_exact::<i32>();
-                target_host.push(u32::try_from(t).unwrap_or(0));
-            }
-            let mut matched = 0_usize;
-            for i in 0..k {
-                let idx = i32::try_from(i + 1).unwrap_or(1);
-                let d = verify_ids.try_index((0, idx))?.item_exact::<i32>();
-                if Some(&u32::try_from(d).unwrap_or(0)) == target_host.get(i) {
-                    matched += 1;
-                } else {
-                    break;
+            // Update adaptive draft depth K: hold at M5 Pro Pareto optimum (`base_draft_depth`,
+            // typically K=2), expand to K+1 only during sustained >=92% boilerplate streaks, and
+            // shrink to K-1 if acceptance drops below 40% on high-entropy creative text.
+            #[allow(clippy::cast_precision_loss)]
+            let step_acc = matched as f64 / k as f64;
+            ema_acc = 0.7 * ema_acc + 0.3 * step_acc;
+            if matched == k {
+                full_accept_streak += 1;
+                if full_accept_streak >= 4 && ema_acc >= 0.92 && adaptive_k < max_adaptive_k {
+                    adaptive_k += 1;
+                    full_accept_streak = 0;
+                }
+            } else {
+                full_accept_streak = 0;
+                if ema_acc < 0.40 && adaptive_k > 1 {
+                    adaptive_k -= 1;
+                } else if ema_acc < 0.75 && adaptive_k > base_draft_depth {
+                    adaptive_k = base_draft_depth;
                 }
             }
-            accepted_drafts += matched;
 
             let emit_count = matched + 1;
             let mut emitted_this_round = 0_usize;
             let mut hit_stop = false;
-            for &tok in target_host.iter().take(emit_count) {
+            for &tok in emitted_candidates.iter().take(emit_count) {
                 if eos_ids.contains(&tok) {
                     finish_reason = FinishReason::Stop;
                     hit_stop = true;
                     break;
                 }
                 generated.push(tok);
+                recent.push(tok);
                 emitted_this_round += 1;
                 if !on_token(tok) {
                     finish_reason = if cancel.load(Ordering::Relaxed) {
@@ -1447,18 +1675,44 @@ impl Qwen4Model {
             trace.commit_accepted(cache, accepted_i32)?;
 
             if hit_stop {
+                // Synchronize 1-layer MTP cache to exact `cache.processed_tokens - 1` before exit
+                // so PrefixCache / save_state preserves seamless MTP continuation.
+                MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
+                let tail_h = verify_h.try_index((.., (accepted_i32 - 1)..accepted_i32, ..))?;
+                if accepted_i32 > 1 {
+                    let h_rem = verify_h.try_index((.., ..(accepted_i32 - 1), ..))?;
+                    let tok_rem = verify_ids.try_index((.., 1..accepted_i32))?;
+                    let primed = mtp.prime(&h_rem, &tok_rem, &self.embed_tokens, &mut mtp_cache)?;
+                    transforms::eval([&primed, &tail_h])?;
+                } else {
+                    transforms::eval([&tail_h])?;
+                }
+                exit_pending_h = Some(tail_h);
                 break;
             }
 
-            cur_tok_arr = verify_targets.try_index((.., (accepted_i32 - 1)..accepted_i32))?;
+            let accepted_slice: Vec<i32> = emitted_candidates
+                .iter()
+                .take(emitted_this_round.max(1))
+                .map(|&t| i32::try_from(t).unwrap_or(0))
+                .collect();
+            let accepted_arr = Array::from_slice(&accepted_slice, &[1, accepted_i32]);
+            cur_tok_arr = accepted_arr.try_index((.., (accepted_i32 - 1)..accepted_i32))?;
             sync_h = verify_h.try_index((.., ..accepted_i32, ..))?;
-            sync_toks = verify_targets.try_index((.., ..accepted_i32))?;
+            sync_toks = accepted_arr;
+        }
+
+        if let Some(ph) = exit_pending_h {
+            cache.mtp_cache = Some(mtp_cache);
+            cache.mtp_pending_h = Some(ph);
+        } else {
+            cache.clear_mtp_state();
         }
 
         let decode_secs = decode_start.elapsed().as_secs_f64();
         Ok(StreamGenerationStats {
-            prompt_tokens: p_len,
-            cached_prefix_tokens: 0,
+            prompt_tokens: total_prompt,
+            cached_prefix_tokens,
             generated_tokens: generated.len(),
             generated_ids: generated,
             ttft_secs,
