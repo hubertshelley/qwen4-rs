@@ -353,9 +353,11 @@ impl Qwen4Model {
         {
             let layer_trace = trace.as_deref_mut().and_then(|t| t.layers.get_mut(idx));
             (h, pending) = layer.forward_deferred(h, pending, ids_arr, layer_cache, layer_trace)?;
-            // Pipeline Metal command submission midway through speculative verify so the GPU
-            // starts executing layers 0..20 while the host encodes layers 20..40.
-            if idx == 19 && trace.is_some() {
+            // Pipeline Metal command submission midway through speculative verify and every 10
+            // layers during large prefill chunks (`s >= 512`).
+            if (idx == 19 && trace.is_some())
+                || (s >= 512 && (idx + 1).is_multiple_of(10) && idx + 1 < self.layers.len())
+            {
                 if let Some((ref px, ref pinj)) = pending {
                     transforms::async_eval([&h, px, pinj])?;
                 } else {
@@ -685,6 +687,9 @@ impl Qwen4Model {
         } else {
             transforms::eval([&cur_tok_arr, &last_h])?;
         }
+        if p_len >= 8_192 {
+            let _ = mlx_rs::memory::clear_cache();
+        }
         let ttft_secs = prefill_start.elapsed().as_secs_f64();
 
         let mut generated = Vec::with_capacity(max_new_tokens);
@@ -862,18 +867,29 @@ impl Qwen4Model {
                 "token_ids must be non-empty".to_owned(),
             ));
         }
-        const PREFILL_CHUNK: usize = 512;
+        const PREFILL_CHUNK: usize = 1024;
+        let reserve_total = usize::try_from(cache.processed_tokens)
+            .unwrap_or(0)
+            .saturating_add(token_ids.len());
+        cache.reserve(
+            reserve_total,
+            self.config.text_config.indexer_compress_ratio,
+        );
         let can_prime_mtp = self.mtp.is_some() && cache.is_mtp_aligned();
         if !can_prime_mtp {
             cache.clear_mtp_state();
         }
         let mut mtp_cache = if can_prime_mtp {
-            Some(
-                cache
-                    .mtp_cache
-                    .take()
-                    .unwrap_or_else(MtpDraftHead::new_cache),
-            )
+            let mut mc = cache
+                .mtp_cache
+                .take()
+                .unwrap_or_else(MtpDraftHead::new_cache);
+            if let crate::cache::LayerCache::Qsa { kv, indexer } = &mut mc {
+                let cap = i32::try_from(reserve_total).unwrap_or(i32::MAX);
+                kv.reserve(cap);
+                indexer.reserve_tokens(cap, self.config.text_config.indexer_compress_ratio);
+            }
+            Some(mc)
         } else {
             None
         };
@@ -994,8 +1010,12 @@ impl Qwen4Model {
         cache.clear_mtp_state();
 
         let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
+        cache.reserve(
+            total_prompt.saturating_add(params.max_tokens.min(512)),
+            self.config.text_config.indexer_compress_ratio,
+        );
         let prefill_start = Instant::now();
-        const PREFILL_CHUNK: usize = 512;
+        const PREFILL_CHUNK: usize = 1024;
 
         let mut last_logits: Option<Array> = None;
         for chunk in new_prompt_ids.chunks(PREFILL_CHUNK) {
@@ -1252,11 +1272,21 @@ impl Qwen4Model {
         let is_greedy = params.is_greedy();
         let max_new_tokens = params.max_tokens;
         let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
+        let reserve_total = total_prompt.saturating_add(max_new_tokens.min(512));
+        cache.reserve(
+            reserve_total,
+            self.config.text_config.indexer_compress_ratio,
+        );
 
         let mut mtp_cache = cache
             .mtp_cache
             .take()
             .unwrap_or_else(MtpDraftHead::new_cache);
+        if let crate::cache::LayerCache::Qsa { kv, indexer } = &mut mtp_cache {
+            let cap = i32::try_from(reserve_total).unwrap_or(i32::MAX);
+            kv.reserve(cap);
+            indexer.reserve_tokens(cap, self.config.text_config.indexer_compress_ratio);
+        }
         let mut pending_h = cache.mtp_pending_h.take();
         let prefill_start = Instant::now();
 
@@ -1266,7 +1296,8 @@ impl Qwen4Model {
             .collect();
         let p_len = prompt_i32.len();
 
-        const PREFILL_CHUNK: usize = 512;
+        // Use 1024-token chunks across all context lengths for peak M5 NAX GEMM throughput.
+        let prefill_chunk: usize = 1024;
         let mut mtp_prime_tail: Option<Array> = None;
         let mut start = 0_usize;
         while start < p_len {
@@ -1286,7 +1317,7 @@ impl Qwen4Model {
                     mtp_verify_steps: 0,
                 });
             }
-            let end = (start + PREFILL_CHUNK).min(p_len);
+            let end = (start + prefill_chunk).min(p_len);
             let c_len = end - start;
             let c_i32 = i32::try_from(c_len).unwrap_or(1);
             let Some(chunk_slice) = prompt_i32.get(start..end) else {
@@ -1350,6 +1381,9 @@ impl Qwen4Model {
             transforms::eval([&cur_tok_arr, &last_h, primed])?;
         } else {
             transforms::eval([&cur_tok_arr, &last_h])?;
+        }
+        if p_len >= 8_192 {
+            let _ = mlx_rs::memory::clear_cache();
         }
         let ttft_secs = prefill_start.elapsed().as_secs_f64();
 
