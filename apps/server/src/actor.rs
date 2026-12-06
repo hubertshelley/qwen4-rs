@@ -23,9 +23,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::metrics::ServerMetrics;
 
-/// Minimum shared prefix token count required to trigger an automatic prefix-cache hit
-/// (avoids bypassing Lightning MTP for short 12-token shared system headers).
-const MIN_AUTO_PREFIX_HIT: usize = 64;
+/// Minimum shared prefix token count required to trigger an automatic prefix-cache hit.
+/// Because `HybridModelCache` now carries a synchronized 1-layer Lightning MTP cache, prefix hits
+/// preserve full MTP acceleration even on short multi-turn chats.
+const MIN_AUTO_PREFIX_HIT: usize = 16;
 
 /// Streaming event pushed from the Metal actor back to a Tokio HTTP/SSE handler.
 #[derive(Debug)]
@@ -589,28 +590,33 @@ fn handle_generate(
     match res {
         Ok(stats) => {
             metrics.record_generation(&stats);
-            let total_tokens = stats.prompt_tokens + stats.generated_tokens;
 
             // Populate automatic prefix cache for multi-turn reuse when generation wasn't
-            // cancelled. Avoid an extra CoW fork when `save_state` is false.
+            // cancelled. Truncate `full_ids` to exact `cache.processed_tokens` (the last sampled
+            // token was not yet fed through the 40-layer decoder, so turn N+1 starts cleanly at it
+            // with exact RoPE / DeltaNet / MTP alignment).
+            let cached_len = usize::try_from(cache.processed_tokens).unwrap_or(0);
             let should_prefix_cache = req.base_state_id.is_none()
-                && stats.finish_reason != qwen4_rs_core::FinishReason::Cancelled;
+                && stats.finish_reason != qwen4_rs_core::FinishReason::Cancelled
+                && cached_len >= MIN_AUTO_PREFIX_HIT;
             let saved_state_id = if req.save_state {
                 if should_prefix_cache {
-                    let mut full_ids = Vec::with_capacity(total_tokens);
+                    let mut full_ids = Vec::with_capacity(cached_len);
                     full_ids.extend_from_slice(&req.prompt_ids);
                     full_ids.extend_from_slice(&stats.generated_ids);
+                    full_ids.truncate(cached_len);
                     prefix_cache.insert(full_ids, cache.fork());
                 }
                 let id = StateId::generate();
-                state_pool.insert(id.clone(), cache, total_tokens);
+                state_pool.insert(id.clone(), cache, cached_len);
                 metrics.set_active_states(state_pool.len());
                 Some(id)
             } else {
                 if should_prefix_cache {
-                    let mut full_ids = Vec::with_capacity(total_tokens);
+                    let mut full_ids = Vec::with_capacity(cached_len);
                     full_ids.extend_from_slice(&req.prompt_ids);
                     full_ids.extend_from_slice(&stats.generated_ids);
+                    full_ids.truncate(cached_len);
                     prefix_cache.insert(full_ids, cache);
                 }
                 None

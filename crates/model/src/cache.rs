@@ -340,13 +340,21 @@ impl VerifyTrace {
     }
 }
 
-/// Complete 40-layer hybrid inference state for one Qwen4 generation session.
+/// Complete 40-layer hybrid inference state (plus optional synchronized 1-layer Lightning MTP
+/// state) for one Qwen4 generation session.
 #[derive(Debug, Clone)]
 pub struct HybridModelCache {
     /// One cache slot per decoder layer (`len == num_hidden_layers`).
     pub layers: Vec<LayerCache>,
-    /// Total tokens processed so far.
+    /// Total tokens processed so far by the 40-layer main decoder.
     pub processed_tokens: i32,
+    /// Optional synchronized 1-layer Lightning MTP QSA cache (`offset == processed_tokens - 1`
+    /// whenever `mtp_pending_h` is `Some`), enabling zero-prefill MTP across `/v1/state/fork`
+    /// and multi-turn automatic prefix caching.
+    pub mtp_cache: Option<LayerCache>,
+    /// Pending final 4-stream hidden state `[1, 1, hc*d]` (~16 KB) from token `processed_tokens -
+    /// 1`, awaiting the next token ID (`tok_{processed_tokens}`) to prime `mtp_cache`.
+    pub mtp_pending_h: Option<Array>,
 }
 
 impl HybridModelCache {
@@ -373,16 +381,44 @@ impl HybridModelCache {
         Ok(Self {
             layers,
             processed_tokens: 0,
+            mtp_cache: None,
+            mtp_pending_h: None,
         })
     }
 
-    /// Forks the entire 40-layer hybrid state (30 DeltaNet + PLE + 10 QSA) into an independent
-    /// branch with zero re-prefill.
+    /// Returns `true` when this cache can seamlessly enter or resume Lightning MTP without
+    /// re-prefilling (either brand-new or its embedded `mtp_cache` is aligned with
+    /// `processed_tokens - 1`).
+    #[must_use]
+    pub fn is_mtp_aligned(&self) -> bool {
+        if self.processed_tokens == 0 {
+            return true;
+        }
+        if self.mtp_pending_h.is_none() {
+            return false;
+        }
+        matches!(
+            &self.mtp_cache,
+            Some(LayerCache::Qsa { kv, .. }) if kv.offset() == self.processed_tokens - 1
+        )
+    }
+
+    /// Invalidates the synchronized MTP sidecar (called when a non-MTP path advances the main
+    /// cache without priming `mtp_cache`).
+    pub fn clear_mtp_state(&mut self) {
+        self.mtp_cache = None;
+        self.mtp_pending_h = None;
+    }
+
+    /// Forks the entire 40-layer hybrid state (30 DeltaNet + PLE + 10 QSA + synchronized 1-layer
+    /// MTP state) into an independent branch with zero re-prefill.
     #[must_use]
     pub fn fork(&self) -> Self {
         Self {
             layers: self.layers.clone(),
             processed_tokens: self.processed_tokens,
+            mtp_cache: self.mtp_cache.clone(),
+            mtp_pending_h: self.mtp_pending_h.clone(),
         }
     }
 }
@@ -409,6 +445,8 @@ mod tests {
                 },
             ],
             processed_tokens: 4,
+            mtp_cache: None,
+            mtp_pending_h: None,
         };
 
         // Populate pre-verify QSA offset = 4, then advance by verify_len = 5 -> offset 9.
