@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/*", "apps/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Your Name <YourName@yourdomain.com>"]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+documentation = "https://docs.rs/"
+repository = "https://github.com/TODO"
+readme = "README.md"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# workspace crates
+qwen4-rs-core = { path = "crates/core" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
