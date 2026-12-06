@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 qwen4-rs-core.workspace = true
+qwen4-rs-mlx-bridge.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

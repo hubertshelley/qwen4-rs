@@ -1,6 +1,12 @@
 build:
 	@cargo build --workspace
 
+bench-m0:
+	@cargo run --release -p qwen4-rs-mlx-bridge --example m0_bench
+
+m1-generate:
+	@cargo run --release -p qwen4-rs-model --example m1_generate -- $(MODEL_DIR) $(or $(MAX_TOKENS),128)
+
 check:
 	@cargo check --workspace --all-targets --all-features
 

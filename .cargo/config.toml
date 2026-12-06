@@ -1,0 +1,5 @@
+[env]
+# Apple M5 GPU Neural Accelerator (NAX) kernels require macOS 26.2+ deployment target
+# during MLX Metal library compilation; lower targets silently drop NAX kernels.
+MACOSX_DEPLOYMENT_TARGET = "26.2"
+MLX_SYS_SYSTEM_SDK = "1"

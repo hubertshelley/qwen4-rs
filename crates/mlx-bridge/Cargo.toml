@@ -1,0 +1,24 @@
+[package]
+name = "qwen4-rs-mlx-bridge"
+description = "Safe MLX runtime initialization, M5 NAX metallib verification, GPU claim locking, and memory controls for qwen4-rs"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+mlx-rs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
