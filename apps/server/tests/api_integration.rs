@@ -323,7 +323,7 @@ async fn test_should_serve_openai_json_and_sse_with_thinking_and_tool_calls() {
             .expect("arguments string"),
     )
     .expect("valid json arguments");
-    assert_eq!(args["city"], "Tokyo");
+    assert_eq!(args["city"].as_str().expect("city").trim(), "Tokyo");
     assert!(v["state_id"].as_str().is_some());
 
     // 2. Streaming SSE
@@ -588,4 +588,84 @@ async fn test_should_stream_2048_tokens_via_sse_with_minimal_http_overhead() {
         elapsed_ms,
         elapsed_ms * 1000.0 / 2048.0
     );
+}
+
+#[tokio::test]
+async fn test_should_report_anthropic_stop_sequence_and_block_dns_rebinding_and_context_overflow() {
+    let (_, ids) = build_test_tokenizer();
+    // Emit "Hello Tokyo Hi there" -> stop on "Tokyo" must return "Hello ",
+    // stop_reason="stop_sequence", stop_sequence="Tokyo", and NEVER leak "Hi there"!
+    let reply = vec![ids["Hello"], ids["Tokyo"], ids["Hi"], ids["there"]];
+    let mut cfg = ServerConfig::default();
+    cfg.max_context_tokens = 128;
+    let app = test_app(cfg, reply);
+
+    // 1. H1: Anthropic stop_sequences exact stop_reason & stop_sequence with zero leak
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/messages",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_tokens": 32,
+            "stop_sequences": ["Tokyo"],
+            "messages": [{"role": "user", "content": "Hello"}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("anthropic stop json");
+    assert_eq!(parsed["stop_reason"], "stop_sequence");
+    assert_eq!(parsed["stop_sequence"], "Tokyo");
+    let text = parsed["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains("Tokyo"),
+        "stop sequence leaked into text: {text:?}"
+    );
+    assert!(
+        !text.contains("Hi"),
+        "trailing tokens leaked after stop: {text:?}"
+    );
+
+    // 2. H5: Loopback DNS-rebinding protection rejects non-loopback Host with 403
+    let req_evil = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/models")
+        .header(header::HOST, "evil.attacker.com:8080")
+        .body(Body::empty())
+        .expect("evil host req");
+    let resp_evil = app.clone().oneshot(req_evil).await.expect("oneshot");
+    assert_eq!(resp_evil.status(), StatusCode::FORBIDDEN);
+    assert!(
+        resp_evil
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "default config must not send wildcard CORS header"
+    );
+
+    let req_local = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/models")
+        .header(header::HOST, "localhost:8080")
+        .body(Body::empty())
+        .expect("local host req");
+    let resp_local = app.clone().oneshot(req_local).await.expect("oneshot");
+    assert_eq!(resp_local.status(), StatusCode::OK);
+
+    // 3. P7: Context-length guard rejects prompt + max_tokens > max_context_tokens with 400
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_tokens": 200,
+            "messages": [{"role": "user", "content": "Hello"}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

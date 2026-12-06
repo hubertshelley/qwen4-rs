@@ -17,13 +17,17 @@ use arc_swap::ArcSwap;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::{HeaderName, HeaderValue, Method, header},
     middleware as axum_mw,
     routing::{delete, get, post},
 };
 use qwen4_rs_core::ServerConfig;
 use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
 use tokio::sync::Semaphore;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
 
 use crate::{actor::ActorHandle, metrics::ServerMetrics};
 
@@ -44,9 +48,16 @@ pub struct AppState {
     pub concurrency: Arc<Semaphore>,
 }
 
-/// Builds the complete Axum HTTP router with auth, body size limits, CORS, and tracing.
+/// Builds the complete Axum HTTP router with auth, DNS-rebinding `Host` guard, body size limits,
+/// optional explicit-allowlist CORS (`clade:REV-57` H5), and tracing.
 pub fn build_router(state: AppState) -> Router {
-    let max_body_bytes = state.config.load().max_body_bytes;
+    let cfg = state.config.load();
+    let max_body_bytes = cfg.max_body_bytes;
+    let cors_origins: Vec<HeaderValue> = cfg
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect();
 
     let api_v1 = Router::new()
         .route("/v1/models", get(routes::openai::list_models))
@@ -72,12 +83,33 @@ pub fn build_router(state: AppState) -> Router {
         )
     });
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(routes::health))
         .route("/metrics", get(routes::metrics))
         .merge(api_v1)
-        .layer(DefaultBodyLimit::max(max_body_bytes))
-        .layer(CorsLayer::permissive())
-        .layer(trace_layer)
-        .with_state(state)
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::host_validation_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(max_body_bytes));
+
+    if !cors_origins.is_empty() {
+        let cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::list(cors_origins))
+            .allow_methods(AllowMethods::list([
+                Method::GET,
+                Method::POST,
+                Method::DELETE,
+                Method::OPTIONS,
+            ]))
+            .allow_headers(AllowHeaders::list([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                HeaderName::from_static("x-api-key"),
+                HeaderName::from_static("anthropic-version"),
+            ]));
+        router = router.layer(cors);
+    }
+
+    router.layer(trace_layer).with_state(state)
 }

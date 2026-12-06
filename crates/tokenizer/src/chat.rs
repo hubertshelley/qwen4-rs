@@ -4,11 +4,12 @@
 //! `chat_template.jinja`.
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
-use std::{fmt, path::Path, sync::Arc};
+use std::{collections::HashMap, fmt, path::Path, sync::Arc};
 
 use minijinja::{Environment, Error as JinjaError, ErrorKind, Value, context, value::Serde};
 use qwen4_rs_core::{ChatMessage, ReasoningEffort, ToolDefinition};
 use tokenizers::{DecoderWrapper, Tokenizer};
+use uuid::Uuid;
 
 use crate::error::{Result, TokenizerError};
 
@@ -39,6 +40,10 @@ pub struct EncodedChatPrompt {
 #[derive(Clone)]
 pub struct Qwen4Tokenizer {
     inner: Arc<Tokenizer>,
+    /// Optional twin tokenizer with `"added_tokens": []` used to encode untrusted message text
+    /// segments strictly as literal BPE subwords so user/tool payloads can never inject control
+    /// tokens like `<|im_end|>` or `<tool_call>` (`clade:REV-57` H4).
+    literal_inner: Option<Arc<Tokenizer>>,
     jinja: Arc<Environment<'static>>,
     vocab_size: usize,
     is_byte_level: bool,
@@ -90,8 +95,10 @@ impl Qwen4Tokenizer {
 
         let vocab_size = tokenizer.get_vocab_size(true);
         let is_byte_level = matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_)));
+        let literal_inner = build_literal_tokenizer(&tokenizer).map(Arc::new);
         Ok(Self {
             inner: Arc::new(tokenizer),
+            literal_inner,
             jinja: Arc::new(env),
             vocab_size,
             is_byte_level,
@@ -171,7 +178,23 @@ impl Qwen4Tokenizer {
         Ok(enc.get_ids().to_vec())
     }
 
-    /// Renders a chat prompt and tokenizes it directly into token IDs.
+    /// Encodes `text` strictly as literal subwords without matching added/special control tokens
+    /// (`clade:REV-57` H4 anti-injection).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Tokenizer`] if encoding fails.
+    pub fn encode_literal(&self, text: &str) -> Result<Vec<u32>> {
+        let tok = self.literal_inner.as_deref().unwrap_or(&self.inner);
+        let enc = tok
+            .encode(text, false)
+            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Renders a chat prompt and tokenizes it directly into token IDs with injection-proof
+    /// segmented encoding (template control tags use special tokens; untrusted message text is
+    /// encoded strictly literally via `encode_literal`, fixing `clade:REV-57` H4).
     ///
     /// # Errors
     ///
@@ -183,14 +206,19 @@ impl Qwen4Tokenizer {
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>> {
-        let rendered = self.render_chat(messages, tools, effort, add_generation_prompt)?;
-        self.encode(&rendered)
+        if self.literal_inner.is_none() || messages.is_empty() {
+            let rendered = self.render_chat(messages, tools, effort, add_generation_prompt)?;
+            return self.encode(&rendered);
+        }
+        let (sanitized, prefix, payloads) = substitute_message_sentinels(messages);
+        let rendered = self.render_chat(&sanitized, tools, effort, add_generation_prompt)?;
+        self.encode_segmented(&rendered, &prefix, &payloads)
     }
 
     /// Renders and encodes a full chat prompt along with exact prefix-cache checkpoint offsets
     /// at the `system+tools` boundary and the pre-generation message boundary (before
     /// `<|im_start|>assistant\n<think>`), enabling high-hit-rate multi-turn prefix caching
-    /// even in thinking modes (`clade:REV-57` C2).
+    /// even in thinking modes (`clade:REV-57` C2) while enforcing `H4` anti-injection.
     ///
     /// # Errors
     ///
@@ -202,23 +230,32 @@ impl Qwen4Tokenizer {
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) -> Result<EncodedChatPrompt> {
-        let header_msgs = if messages.first().is_some_and(|m| m.role == "system") {
-            &messages[..1]
+        let (sanitized, prefix, payloads) = if self.literal_inner.is_some() && !messages.is_empty()
+        {
+            let (s, p, m) = substitute_message_sentinels(messages);
+            (Some(s), p, m)
+        } else {
+            (None, String::new(), HashMap::new())
+        };
+        let render_msgs: &[ChatMessage] = sanitized.as_deref().unwrap_or(messages);
+        let header_msgs = if render_msgs.first().is_some_and(|m| m.role == "system") {
+            &render_msgs[..1]
         } else {
             &[]
         };
+
         let header_str = self.render_chat(header_msgs, tools, effort, false)?;
-        let pre_gen_str = self.render_chat(messages, tools, effort, false)?;
+        let pre_gen_str = self.render_chat(render_msgs, tools, effort, false)?;
         let full_str = if add_generation_prompt {
-            self.render_chat(messages, tools, effort, true)?
+            self.render_chat(render_msgs, tools, effort, true)?
         } else {
             pre_gen_str.clone()
         };
 
-        let header_ids = self.encode(&header_str)?;
-        let pre_gen_ids = self.encode(&pre_gen_str)?;
+        let header_ids = self.encode_segmented(&header_str, &prefix, &payloads)?;
+        let pre_gen_ids = self.encode_segmented(&pre_gen_str, &prefix, &payloads)?;
         let token_ids = if add_generation_prompt {
-            self.encode(&full_str)?
+            self.encode_segmented(&full_str, &prefix, &payloads)?
         } else {
             pre_gen_ids.clone()
         };
@@ -245,7 +282,8 @@ impl Qwen4Tokenizer {
     }
 
     /// Renders and encodes ONLY the incremental messages for a `/v1/state/*` continuation
-    /// without duplicating the leading system/tools header (`clade:REV-57` C3).
+    /// without duplicating the leading system/tools header (`clade:REV-57` C3) while enforcing
+    /// `H4` anti-injection.
     ///
     /// # Errors
     ///
@@ -256,9 +294,52 @@ impl Qwen4Tokenizer {
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>> {
-        let rendered =
-            self.render_chat_continuation(new_messages, effort, add_generation_prompt)?;
-        self.encode(&rendered)
+        if self.literal_inner.is_none() || new_messages.is_empty() {
+            let rendered =
+                self.render_chat_continuation(new_messages, effort, add_generation_prompt)?;
+            return self.encode(&rendered);
+        }
+        let (sanitized, prefix, payloads) = substitute_message_sentinels(new_messages);
+        let rendered = self.render_chat_continuation(&sanitized, effort, add_generation_prompt)?;
+        self.encode_segmented(&rendered, &prefix, &payloads)
+    }
+
+    fn encode_segmented(
+        &self,
+        rendered: &str,
+        prefix: &str,
+        payloads: &HashMap<String, String>,
+    ) -> Result<Vec<u32>> {
+        if prefix.is_empty() || payloads.is_empty() || self.literal_inner.is_none() {
+            return self.encode(rendered);
+        }
+        let mut out = Vec::new();
+        let mut rest = rendered;
+        while let Some(pos) = rest.find(prefix) {
+            let trusted = &rest[..pos];
+            if !trusted.is_empty() {
+                out.extend(self.encode(trusted)?);
+            }
+            let after_prefix = &rest[pos..];
+            if let Some(end_rel) = after_prefix.find('»') {
+                let end = end_rel + '»'.len_utf8();
+                let sentinel = &after_prefix[..end];
+                if let Some(raw_payload) = payloads.get(sentinel) {
+                    if !raw_payload.is_empty() {
+                        out.extend(self.encode_literal(raw_payload)?);
+                    }
+                    rest = &after_prefix[end..];
+                    continue;
+                }
+            }
+            // Fallback if sentinel marker was somehow altered: encode literally.
+            out.extend(self.encode_literal(&after_prefix[..prefix.len()])?);
+            rest = &after_prefix[prefix.len()..];
+        }
+        if !rest.is_empty() {
+            out.extend(self.encode(rest)?);
+        }
+        Ok(out)
     }
 
     /// Looks up a single vocabulary / special token ID by exact text (e.g. `</think>` or
@@ -408,6 +489,78 @@ impl IncrementalDecoder {
         self.pending.clear();
         Ok(delta)
     }
+}
+
+/// Builds a twin `Tokenizer` with `"added_tokens": []` so message payloads can be encoded strictly
+/// as literal BPE subwords without ever matching special control tokens (`clade:REV-57` H4).
+/// Returns `None` if the source tokenizer has no added tokens (nothing to strip).
+fn build_literal_tokenizer(tokenizer: &Tokenizer) -> Option<Tokenizer> {
+    let raw_json = tokenizer.to_string(false).ok()?;
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw_json).ok()?;
+    let added = parsed.get_mut("added_tokens")?.as_array_mut()?;
+    if added.is_empty() {
+        return None;
+    }
+    added.clear();
+    let stripped_bytes = serde_json::to_vec(&parsed).ok()?;
+    Tokenizer::from_bytes(&stripped_bytes).ok()
+}
+
+/// Substitutes untrusted message text fields with unique per-call sentinel markers so Jinja
+/// template control tokens stay trusted while message data is tokenized strictly literally
+/// (`clade:REV-57` H4).
+fn substitute_message_sentinels(
+    messages: &[ChatMessage],
+) -> (Vec<ChatMessage>, String, HashMap<String, String>) {
+    let nonce = Uuid::new_v4().simple().to_string();
+    let prefix = format!("«Q4S:{nonce}:");
+    let mut payloads = HashMap::new();
+    let mut next_id = 0_usize;
+    let mut alloc = |text: String| -> String {
+        let key = format!("{prefix}{next_id}»");
+        next_id += 1;
+        payloads.insert(key.clone(), text);
+        key
+    };
+
+    let mut sanitized = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut cloned = m.clone();
+        if m.role == "assistant" {
+            // Qwen4's Jinja template applies `| trim` to assistant `content` & `reasoning_content`
+            // and checks `if not reasoning`. Mirror that exact logic before substituting sentinels.
+            let c_trimmed = m.content.trim();
+            cloned.content = if c_trimmed.is_empty() {
+                String::new()
+            } else {
+                alloc(c_trimmed.to_owned())
+            };
+            cloned.reasoning_content = m.reasoning_content.as_deref().and_then(|r| {
+                let r_trimmed = r.trim();
+                if r_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(alloc(r_trimmed.to_owned()))
+                }
+            });
+            for tc in &mut cloned.tool_calls {
+                if let Some(obj) = tc.function.arguments.as_object_mut() {
+                    for val in obj.values_mut() {
+                        if let serde_json::Value::String(s) = val
+                            && !s.is_empty()
+                        {
+                            *s = alloc(std::mem::take(s));
+                        }
+                    }
+                }
+            }
+        } else if !m.content.is_empty() {
+            cloned.content = alloc(m.content.clone());
+        }
+        sanitized.push(cloned);
+    }
+
+    (sanitized, prefix, payloads)
 }
 
 /// Strips HuggingFace `{%- generation -%}` / `{%- endgeneration -%}` assistant-mask markers that

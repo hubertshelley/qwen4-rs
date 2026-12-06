@@ -9,4 +9,6 @@ pub mod parser;
 pub use chat::{EncodedChatPrompt, IncrementalDecoder, Qwen4Tokenizer};
 pub use error::{Result, TokenizerError};
 pub use guidance::{GuidanceFactory, GuidanceMatcher};
-pub use parser::{ParseStep, StreamDelta, StreamEventParser};
+pub use parser::{
+    ParseStep, StreamDelta, StreamEventParser, ToolParamSchemas, extract_tool_param_types,
+};

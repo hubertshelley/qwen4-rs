@@ -15,9 +15,14 @@ use axum::{
 use qwen4_rs_core::{ChatMessage, MAX_CHAT_MESSAGES, ReasoningEffort, StateId, ToolDefinition};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task};
 
-use crate::{AppState, actor::ActorCommand, middleware::ApiError, routes::RequestGuard};
+use crate::{
+    AppState,
+    actor::ActorCommand,
+    middleware::ApiError,
+    routes::{RequestGuard, prepare_prompt_and_guidance},
+};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SnapshotRequest {
@@ -56,37 +61,13 @@ pub(crate) async fn snapshot_state(
             "messages length must be <= {MAX_CHAT_MESSAGES}"
         )));
     }
-
-    let token_ids = if let Some(ref raw_prompt) = req.prompt {
-        if raw_prompt.is_empty() {
-            return Err(ApiError::bad_request("prompt must be non-empty"));
-        }
-        state
-            .tokenizer
-            .encode(raw_prompt)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?
-    } else if !req.messages.is_empty() {
-        let cfg = state.config.load();
-        let effort = req.reasoning_effort.unwrap_or_else(|| {
-            req.model
-                .as_deref()
-                .and_then(|m| cfg.resolve_alias(m))
-                .map_or(ReasoningEffort::Low, |a| a.reasoning_effort)
-        });
-        state
-            .tokenizer
-            .encode_chat(&req.messages, &req.tools, effort, false)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?
-    } else {
+    if req.prompt.is_none() && req.messages.is_empty() {
         return Err(ApiError::bad_request(
             "either `prompt` or non-empty `messages` is required",
         ));
-    };
-
-    if token_ids.is_empty() {
-        return Err(ApiError::bad_request("encoded prompt is empty"));
     }
 
+    // N2 (`clade:REV-57`): acquire concurrency permit BEFORE large-prompt tokenization.
     let permit = state
         .concurrency
         .clone()
@@ -94,6 +75,56 @@ pub(crate) async fn snapshot_state(
         .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+
+    let cfg = state.config.load();
+    let token_ids = if let Some(raw_prompt) = req.prompt {
+        if raw_prompt.is_empty() {
+            return Err(ApiError::bad_request("prompt must be non-empty"));
+        }
+        if raw_prompt.len() <= 2048 {
+            state
+                .tokenizer
+                .encode(&raw_prompt)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?
+        } else {
+            let tok = state.tokenizer.clone();
+            task::spawn_blocking(move || tok.encode(&raw_prompt))
+                .await
+                .map_err(|e| ApiError::internal(format!("snapshot tokenization task failed: {e}")))?
+                .map_err(|e| ApiError::bad_request(e.to_string()))?
+        }
+    } else {
+        let effort = req.reasoning_effort.unwrap_or_else(|| {
+            req.model
+                .as_deref()
+                .and_then(|m| cfg.resolve_alias(m))
+                .map_or(ReasoningEffort::Low, |a| a.reasoning_effort)
+        });
+        let (encoded, _) = prepare_prompt_and_guidance(
+            &state.tokenizer,
+            None,
+            req.messages,
+            req.tools,
+            effort,
+            false,
+            false,
+            None,
+        )
+        .await?;
+        encoded.token_ids
+    };
+
+    if token_ids.is_empty() {
+        return Err(ApiError::bad_request("encoded prompt is empty"));
+    }
+    // P7 (`clade:REV-57`): reject snapshots exceeding max_context_tokens.
+    if token_ids.len() > cfg.max_context_tokens {
+        return Err(ApiError::bad_request(format!(
+            "snapshot prompt ({} tokens) exceeds max_context_tokens ({})",
+            token_ids.len(),
+            cfg.max_context_tokens
+        )));
+    }
 
     let (reply_tx, reply_rx) = oneshot::channel();
     state

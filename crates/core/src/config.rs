@@ -96,6 +96,14 @@ pub struct ServerConfig {
     /// Maximum number of automatic prefix-cache entries kept for multi-turn reuse.
     #[serde(default = "default_max_prefix_cache")]
     pub max_prefix_cache: usize,
+    /// Maximum total context tokens (`prompt + max_tokens`) accepted per request (`clade:REV-57`
+    /// P7).
+    #[serde(default = "default_max_context_tokens")]
+    pub max_context_tokens: usize,
+    /// Explicit CORS allowlist of origins (empty by default: no cross-origin browser access,
+    /// fixing `clade:REV-57` H5).
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
     /// Optional Bearer / `x-api-key` secret. Required if `listen_addr` is non-loopback unless
     /// `allow_unauthenticated_remote` is explicitly `true`.
     #[serde(default)]
@@ -124,6 +132,8 @@ impl fmt::Debug for ServerConfig {
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("max_states", &self.max_states)
             .field("max_prefix_cache", &self.max_prefix_cache)
+            .field("max_context_tokens", &self.max_context_tokens)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field(
                 "allow_unauthenticated_remote",
@@ -164,6 +174,10 @@ const fn default_max_states() -> usize {
 
 const fn default_max_prefix_cache() -> usize {
     8
+}
+
+const fn default_max_context_tokens() -> usize {
+    131_072
 }
 
 /// Builds the default virtual model alias table from `clade:RFC-62`.
@@ -222,6 +236,8 @@ impl Default for ServerConfig {
             request_timeout_secs: default_request_timeout_secs(),
             max_states: default_max_states(),
             max_prefix_cache: default_max_prefix_cache(),
+            max_context_tokens: default_max_context_tokens(),
+            cors_allowed_origins: Vec::new(),
             api_key: None,
             allow_unauthenticated_remote: false,
             aliases: default_aliases(),
@@ -322,6 +338,12 @@ impl ServerConfig {
             return Err(CoreError::Validation {
                 field: "max_body_bytes",
                 reason: "must be within 1..=67108864 bytes".to_owned(),
+            });
+        }
+        if self.max_context_tokens == 0 || self.max_context_tokens > 262_144 {
+            return Err(CoreError::Validation {
+                field: "max_context_tokens",
+                reason: "must be within 1..=262144".to_owned(),
             });
         }
         let is_loopback = match self.listen_addr.ip() {

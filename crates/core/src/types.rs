@@ -279,8 +279,10 @@ pub enum ResponseConstraint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
-    /// Hit model EOS token, stop sequence, or grammar stop state.
+    /// Hit model EOS token or grammar stop state.
     Stop,
+    /// Matched a caller-configured stop sequence (`clade:REV-57` H1).
+    StopSequence,
     /// Reached caller-requested `max_tokens`.
     Length,
     /// Emitted one or more structured tool calls.
@@ -294,7 +296,7 @@ impl FinishReason {
     #[must_use]
     pub const fn as_openai_str(self) -> &'static str {
         match self {
-            Self::Stop | Self::Cancelled => "stop",
+            Self::Stop | Self::StopSequence | Self::Cancelled => "stop",
             Self::Length => "length",
             Self::ToolCalls => "tool_calls",
         }
@@ -305,6 +307,7 @@ impl FinishReason {
     pub const fn as_anthropic_str(self) -> &'static str {
         match self {
             Self::Stop | Self::Cancelled => "end_turn",
+            Self::StopSequence => "stop_sequence",
             Self::Length => "max_tokens",
             Self::ToolCalls => "tool_use",
         }

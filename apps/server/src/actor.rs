@@ -16,7 +16,7 @@ use std::{
 
 use qwen4_rs_core::{SamplingParams, ServerConfig, StateId};
 use qwen4_rs_mlx_bridge::{MemorySnapshot, RuntimeConfig, init_runtime};
-use qwen4_rs_model::{HybridModelCache, Qwen4Model, StreamGenerationStats};
+use qwen4_rs_model::{HybridModelCache, MaskAction, Qwen4Model, StreamGenerationStats};
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -31,6 +31,11 @@ const MIN_AUTO_PREFIX_HIT: usize = 16;
 /// Maximum total cached tokens held across all automatic `PrefixCache` entries (~3.1 GB KV
 /// ceiling at 128K on 64 GB M5 Pro, preventing stale long-context caches from starving new runs).
 const MAX_PREFIX_CACHE_TOKENS: usize = 131_072;
+
+/// Maximum total cached tokens held across all `/v1/state/*` pool entries (~6.2 GB KV ceiling on
+/// 64 GB M5 Pro, preventing 32 long-context snapshots from exhausting unified RAM per
+/// `clade:REV-57` P7).
+const MAX_STATE_POOL_TOKENS: usize = 262_144;
 
 /// Streaming event pushed from the Metal actor back to a Tokio HTTP/SSE handler.
 #[derive(Debug)]
@@ -103,6 +108,9 @@ pub struct GenerateCommand {
     pub params: SamplingParams,
     /// Optional compiled `llguidance` structured output matcher.
     pub matcher: Option<GuidanceMatcher>,
+    /// Optional trigger token ID (e.g., `</think>`) after which `matcher` activates. When `None`,
+    /// `matcher` constrains decoding from token 0 (`clade:REV-57` H2 / Decision 3).
+    pub matcher_activate_after: Option<u32>,
     /// Cooperative cancellation flag tripped on client disconnect or timeout.
     pub cancel: Arc<AtomicBool>,
     /// Streaming channel back to the Tokio HTTP task.
@@ -281,6 +289,7 @@ struct StatePool {
     max_entries: usize,
     entries: HashMap<StateId, StateEntry>,
     lru: VecDeque<StateId>,
+    total_tokens: usize,
 }
 
 impl StatePool {
@@ -289,18 +298,32 @@ impl StatePool {
             max_entries: max_entries.max(1),
             entries: HashMap::new(),
             lru: VecDeque::new(),
+            total_tokens: 0,
         }
     }
 
     fn insert(&mut self, id: StateId, cache: HybridModelCache, tokens: usize) {
         self.lru.retain(|k| k != &id);
-        while self.entries.len() >= self.max_entries {
+        if let Some(prev) = self.entries.remove(&id) {
+            self.total_tokens = self.total_tokens.saturating_sub(prev.tokens);
+        }
+        let mut evicted_large = false;
+        while self.entries.len() >= self.max_entries
+            || (self.total_tokens.saturating_add(tokens) > MAX_STATE_POOL_TOKENS
+                && !self.entries.is_empty())
+        {
             if let Some(oldest) = self.lru.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.total_tokens = self.total_tokens.saturating_sub(removed.tokens);
+                    if removed.tokens >= 16_384 {
+                        evicted_large = true;
+                    }
+                }
             } else {
                 break;
             }
         }
+        self.total_tokens = self.total_tokens.saturating_add(tokens);
         self.entries.insert(
             id.clone(),
             StateEntry {
@@ -310,6 +333,9 @@ impl StatePool {
             },
         );
         self.lru.push_back(id);
+        if evicted_large {
+            let _ = qwen4_rs_mlx_bridge::clear_and_reset_peak();
+        }
     }
 
     fn fork_one(&mut self, id: &StateId) -> Option<(HybridModelCache, usize)> {
@@ -323,7 +349,12 @@ impl StatePool {
 
     fn remove(&mut self, id: &StateId) -> bool {
         self.lru.retain(|k| k != id);
-        self.entries.remove(id).is_some()
+        if let Some(removed) = self.entries.remove(id) {
+            self.total_tokens = self.total_tokens.saturating_sub(removed.tokens);
+            true
+        } else {
+            false
+        }
     }
 
     fn list(&self) -> Vec<StateSummary> {
@@ -637,7 +668,20 @@ fn handle_generate(
     let (mut cache, cached_prefix_tokens, new_prompt_slice): (HybridModelCache, usize, &[u32]) =
         if let Some(ref base_id) = req.base_state_id {
             match state_pool.fork_one(base_id) {
-                Some((forked, base_tokens)) => (forked, base_tokens, &req.prompt_ids),
+                Some((forked, base_tokens)) => {
+                    let projected = base_tokens
+                        .saturating_add(req.prompt_ids.len())
+                        .saturating_add(req.params.max_tokens);
+                    if projected > cfg.max_context_tokens {
+                        metrics.record_failure();
+                        let _ = req.tx.send(TokenEvent::Error(format!(
+                            "total context ({projected} tokens) exceeds max_context_tokens ({})",
+                            cfg.max_context_tokens
+                        )));
+                        return;
+                    }
+                    (forked, base_tokens, &req.prompt_ids)
+                }
                 None => {
                     metrics.record_failure();
                     let _ = req
@@ -660,12 +704,25 @@ fn handle_generate(
             }
         };
 
+    let activate_after = req.matcher_activate_after;
+    let mut grammar_active = activate_after.is_none();
     let mask_provider = req.matcher.as_mut().map(|matcher| {
-        move |prev: Option<u32>| -> std::result::Result<Option<Vec<u32>>, String> {
-            if let Some(tok) = prev {
+        move |prev: Option<u32>| -> std::result::Result<MaskAction, String> {
+            if !grammar_active {
+                if let Some(tok) = prev
+                    && Some(tok) == activate_after
+                {
+                    grammar_active = true;
+                } else {
+                    return Ok(MaskAction::Unconstrained);
+                }
+            } else if let Some(tok) = prev {
                 matcher.commit_token(tok).map_err(|e| e.to_string())?;
             }
-            matcher.compute_mask_words().map_err(|e| e.to_string())
+            match matcher.compute_mask_words().map_err(|e| e.to_string())? {
+                Some(words) => Ok(MaskAction::Bitmask(words)),
+                None => Ok(MaskAction::Stop),
+            }
         }
     });
 
