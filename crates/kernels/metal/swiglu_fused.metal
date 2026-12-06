@@ -1,10 +1,10 @@
 // Fused SwiGLU elementwise kernel: out[i] = silu(gate[i]) * up[i] (80x/token).
-// Inputs: gate [TOTAL] (T), up [TOTAL] (T)
-// Output: out [TOTAL] (T)
-// Grid: (TOTAL, 1, 1), Threadgroup: (min(TOTAL, 256), 1, 1).
+// Inputs: gate [N] (T), up [N] (T)
+// Output: out [N] (T)
+// Grid: (N, 1, 1), Threadgroup: (min(N, 256), 1, 1).
 
 long i = static_cast<long>(thread_position_in_grid.x);
-if (i >= TOTAL) {
+if (i >= static_cast<long>(gate_shape[0])) {
   return;
 }
 float gv = static_cast<float>(gate[i]);

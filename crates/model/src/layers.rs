@@ -830,7 +830,7 @@ impl QsaAttention {
             }
         }
 
-        // Decode (`S == 1`) or fallback: flat gather over selected key rows + MLX SDPA.
+        // Decode (`S == 1`) or multi-query fallback: flat gather over selected key rows + MLX SDPA.
         let k_buf = kv_cache.keys_buffer().unwrap_or(k_view);
         let v_buf = kv_cache.values_buffer().unwrap_or(v_view);
         let t_cap = *k_buf.shape().get(2).unwrap_or(&1);
@@ -839,19 +839,47 @@ impl QsaAttention {
             self.n_kv_heads,
             1,
         ])?;
-        let tok_1 = tok.try_index((.., ..1, ..))?;
-        let rows = first.add(&tok_1)?;
-        let k_sel = k_buf.reshape(&[-1, d])?.take_axis(&rows, 0)?;
-        let v_sel = v_buf.reshape(&[-1, d])?.take_axis(&rows, 0)?;
-        let valid_4d = valid.reshape(&[b, 1, s, -1])?;
-        Ok(scaled_dot_product_attention(
-            q,
-            &k_sel,
-            &v_sel,
-            self.scale,
-            ScaledDotProductAttentionMask::Array(&valid_4d),
-            None,
-        )?)
+        let k_flat = k_buf.reshape(&[-1, d])?;
+        let v_flat = v_buf.reshape(&[-1, d])?;
+        if s == 1 {
+            let tok_1 = tok.try_index((.., ..1, ..))?;
+            let rows = first.add(&tok_1)?;
+            let k_sel = k_flat.take_axis(&rows, 0)?;
+            let v_sel = v_flat.take_axis(&rows, 0)?;
+            let valid_4d = valid.reshape(&[b, 1, 1, -1])?;
+            return Ok(scaled_dot_product_attention(
+                q,
+                &k_sel,
+                &v_sel,
+                self.scale,
+                ScaledDotProductAttentionMask::Array(&valid_4d),
+                None,
+            )?);
+        }
+
+        // Exact per-query fallback when `s > 1` (e.g. non-bf16 or b > 1 where the fused QSA
+        // kernel is unavailable): each query `qi` attends strictly to its own `tok[:, qi, :]`.
+        let mut per_q = Vec::with_capacity(usize::try_from(s).unwrap_or(0));
+        for qi in 0..s {
+            let q_i = q.try_index((.., .., qi..(qi + 1), ..))?;
+            let tok_i = tok.try_index((.., qi..(qi + 1), ..))?;
+            let rows_i = first.add(&tok_i)?;
+            let k_sel = k_flat.take_axis(&rows_i, 0)?;
+            let v_sel = v_flat.take_axis(&rows_i, 0)?;
+            let valid_i = valid
+                .try_index((.., qi..(qi + 1), ..))?
+                .reshape(&[b, 1, 1, -1])?;
+            per_q.push(scaled_dot_product_attention(
+                &q_i,
+                &k_sel,
+                &v_sel,
+                self.scale,
+                ScaledDotProductAttentionMask::Array(&valid_i),
+                None,
+            )?);
+        }
+        let refs: Vec<&Array> = per_q.iter().collect();
+        Ok(ops::concatenate(&refs, 2)?)
     }
 }
 
@@ -1185,9 +1213,9 @@ impl SparseMoeBlock {
         cfg: &TextConfig,
         quant_cfg: Option<&QuantizationConfig>,
     ) -> Result<Self> {
-        // Keep MoE switch_gate / switch_up backed by their original mmap'd safetensors buffers:
-        // concatenating 12+ GB of routed experts forces writable anonymous Metal copies that push
-        // unified memory into swap on 64 GB Macs.
+        // Keep MoE switch_gate / switch_up separate rather than concatenating 12+ GB of routed
+        // experts into a duplicated buffer during load, which would peak above 48 GiB wired RAM
+        // on 64 GB Macs.
         Ok(Self {
             top_k: cfg.num_experts_per_tok,
             gate: LinearLayer::load(weights, &format!("{prefix}.gate"), quant_cfg)?,
@@ -1219,6 +1247,19 @@ impl SparseMoeBlock {
         let g = self.switch_gate.forward(x, indices, sorted)?;
         let u = self.switch_up.forward(x, indices, sorted)?;
         Ok(swiglu_fused(&g, &u)?)
+    }
+
+    /// Eagerly materializes routed expert weights (`switch_gate`, `switch_up`, `switch_down`)
+    /// from lazy safetensors `pread` handles (`clade:REV-57` P2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn eval_weights(&self) -> Result<()> {
+        self.switch_gate.eval_weights()?;
+        self.switch_up.eval_weights()?;
+        self.switch_down.eval_weights()?;
+        Ok(())
     }
 
     /// Runs MoE routing + sorted/unsorted SwitchGLU + gated shared expert.
@@ -1382,6 +1423,22 @@ impl DecoderLayer {
             attn_hc,
             mlp_hc,
         })
+    }
+
+    /// Eagerly materializes heavy layer weights (routed MoE experts + PLE tables) from lazy
+    /// safetensors `pread` handles so the first HTTP request sees zero cold disk-read latency.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn eval_weights(&self) -> Result<()> {
+        self.mlp.eval_weights()?;
+        if let Some(ref ple) = self.ple {
+            for table in &ple.ple_embedding.tables {
+                table.eval_weights()?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs one Qwen4 decoder layer over the 4-stream residual state `h` with a deferred residual

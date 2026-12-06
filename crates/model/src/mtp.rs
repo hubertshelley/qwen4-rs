@@ -85,6 +85,15 @@ impl MtpDraftHead {
         }))
     }
 
+    /// Eagerly materializes this MTP head's routed MoE weights (`clade:REV-57` P2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn eval_weights(&self) -> Result<()> {
+        self.layer.eval_weights()
+    }
+
     /// Allocates a fresh QSA cache slot for this 1-layer MTP draft head.
     #[must_use]
     pub fn new_cache() -> LayerCache {

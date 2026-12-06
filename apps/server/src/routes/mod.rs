@@ -16,7 +16,7 @@ use axum::{
     response::IntoResponse,
 };
 use qwen4_rs_core::{ChatMessage, ReasoningEffort, ResponseConstraint, ToolDefinition, VERSION};
-use qwen4_rs_tokenizer::{GuidanceFactory, GuidanceMatcher, Qwen4Tokenizer};
+use qwen4_rs_tokenizer::{EncodedChatPrompt, GuidanceFactory, GuidanceMatcher, Qwen4Tokenizer};
 use serde_json::json;
 use tokio::{sync::OwnedSemaphorePermit, task};
 
@@ -38,6 +38,11 @@ fn estimate_chat_bytes(messages: &[ChatMessage], tools: &[ToolDefinition]) -> us
 /// Tokenizes a chat conversation and optionally compiles an `llguidance` matcher, running
 /// inline for tiny low-latency prompts (`<= 2 KiB` without grammar) and offloading heavier work
 /// to `tokio::task::spawn_blocking` so Tokio workers never stall active SSE streams.
+///
+/// When `is_continuation == true` (`state_id` is present), renders only the incremental messages
+/// without duplicating the leading system/tools header (`clade:REV-57` C3). Otherwise computes
+/// mid-prefill prefix-cache checkpoint offsets (`clade:REV-57` C2).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_prompt_and_guidance(
     tokenizer: &Qwen4Tokenizer,
     guidance: Option<&GuidanceFactory>,
@@ -45,14 +50,31 @@ pub(crate) async fn prepare_prompt_and_guidance(
     tools: Vec<ToolDefinition>,
     effort: ReasoningEffort,
     add_generation_prompt: bool,
+    is_continuation: bool,
     constraint: Option<ResponseConstraint>,
-) -> Result<(Vec<u32>, Option<GuidanceMatcher>), ApiError> {
+) -> Result<(EncodedChatPrompt, Option<GuidanceMatcher>), ApiError> {
+    let encode_sync = move |tok: &Qwen4Tokenizer,
+                            msgs: &[ChatMessage],
+                            ts: &[ToolDefinition]|
+          -> Result<EncodedChatPrompt, ApiError> {
+        if is_continuation {
+            let token_ids = tok
+                .encode_chat_continuation(msgs, effort, add_generation_prompt)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            Ok(EncodedChatPrompt {
+                token_ids,
+                checkpoint_offsets: Vec::new(),
+            })
+        } else {
+            tok.encode_chat_with_checkpoints(msgs, ts, effort, add_generation_prompt)
+                .map_err(|e| ApiError::bad_request(e.to_string()))
+        }
+    };
+
     if constraint.is_none() && estimate_chat_bytes(&messages, &tools) <= INLINE_TOKENIZE_BYTE_LIMIT
     {
-        let ids = tokenizer
-            .encode_chat(&messages, &tools, effort, add_generation_prompt)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        return Ok((ids, None));
+        let encoded = encode_sync(tokenizer, &messages, &tools)?;
+        return Ok((encoded, None));
     }
 
     let tok = tokenizer.clone();
@@ -71,10 +93,8 @@ pub(crate) async fn prepare_prompt_and_guidance(
             }
             None => None,
         };
-        let ids = tok
-            .encode_chat(&messages, &tools, effort, add_generation_prompt)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        Ok((ids, matcher))
+        let encoded = encode_sync(&tok, &messages, &tools)?;
+        Ok((encoded, matcher))
     })
     .await
     .map_err(|e| ApiError::internal(format!("prompt preparation task failed: {e}")))?

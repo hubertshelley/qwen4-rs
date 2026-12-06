@@ -139,12 +139,17 @@ async fn main() -> Result<()> {
     .await
     .context("tokenizer initialization task panicked")??;
 
+    let message_end_tokens = tokenizer
+        .message_end_tokens()
+        .context("failed to encode <|im_end|> message boundary tokens")?;
     let metrics = Arc::new(ServerMetrics::new());
     let actor_cfg = cfg.clone();
     let actor_metrics = Arc::clone(&metrics);
-    let actor = task::spawn_blocking(move || MetalActor::spawn(actor_cfg, actor_metrics))
-        .await
-        .context("Metal actor startup task panicked")??;
+    let actor = task::spawn_blocking(move || {
+        MetalActor::spawn(actor_cfg, actor_metrics, message_end_tokens)
+    })
+    .await
+    .context("Metal actor startup task panicked")??;
 
     let info = actor.handle().info().clone();
     let listen_addr = cfg.listen_addr;

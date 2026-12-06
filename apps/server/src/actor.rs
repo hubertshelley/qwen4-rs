@@ -91,6 +91,10 @@ pub struct ForkResult {
 pub struct GenerateCommand {
     /// Complete prompt token IDs (or incremental suffix tokens when `base_state_id` is `Some`).
     pub prompt_ids: Vec<u32>,
+    /// Absolute token offsets inside `prompt_ids` where mid-prefill prefix-cache checkpoints
+    /// should be forked (e.g., `system+tools` and pre-generation message boundaries, per
+    /// `clade:REV-57` C2). Ignored when `base_state_id` is `Some`.
+    pub checkpoint_offsets: Vec<usize>,
     /// Optional explicit `/v1/state/*` handle to fork and continue from with zero re-prefill.
     pub base_state_id: Option<StateId>,
     /// When `true`, saves the post-generation `HybridModelCache` into the state pool.
@@ -209,12 +213,19 @@ pub struct MetalActor {
 
 impl MetalActor {
     /// Spawns the dedicated OS Metal thread (`qwen4-metal`), initializes MLX + NAX startup gate,
-    /// loads `Qwen4Model`, and waits until the engine is ready to serve requests.
+    /// loads and warms up `Qwen4Model`, and waits until the engine is ready to serve requests.
+    ///
+    /// `message_end_tokens` holds the tokenized `<|im_end|>\n` delimiter used to finalize saved
+    /// `/v1/state/*` states cleanly to a message boundary (`clade:REV-57` Decision 1).
     ///
     /// # Errors
     ///
-    /// Returns an error if MLX initialization, NAX verification, or model loading fails.
-    pub fn spawn(cfg: ServerConfig, metrics: Arc<ServerMetrics>) -> anyhow::Result<Self> {
+    /// Returns an error if MLX initialization, NAX verification, model loading, or warmup fails.
+    pub fn spawn(
+        cfg: ServerConfig,
+        metrics: Arc<ServerMetrics>,
+        message_end_tokens: Vec<u32>,
+    ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = flume::bounded::<ActorCommand>(cfg.max_concurrency.max(8) * 2);
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<EngineInfo>>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -223,7 +234,14 @@ impl MetalActor {
         let join = thread::Builder::new()
             .name("qwen4-metal".to_owned())
             .spawn(move || {
-                run_metal_thread(cfg, metrics, cmd_rx, shutdown_thread, ready_tx);
+                run_metal_thread(
+                    cfg,
+                    metrics,
+                    message_end_tokens,
+                    cmd_rx,
+                    shutdown_thread,
+                    ready_tx,
+                );
             })?;
 
         let info = ready_rx.blocking_recv().map_err(|_| {
@@ -345,23 +363,28 @@ impl PrefixCache {
     }
 
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
-    /// `MIN_AUTO_PREFIX_HIT` tokens).
-    fn match_longest(&self, prompt_ids: &[u32]) -> Option<(HybridModelCache, usize)> {
+    /// `MIN_AUTO_PREFIX_HIT` tokens) and promotes the matched entry to MRU position (`clade:REV-57`
+    /// C2: true LRU eviction instead of FIFO).
+    fn match_longest(&mut self, prompt_ids: &[u32]) -> Option<(HybridModelCache, usize)> {
         if self.max_entries == 0 || prompt_ids.len() <= MIN_AUTO_PREFIX_HIT {
             return None;
         }
-        let mut best: Option<(&PrefixEntry, usize)> = None;
-        for entry in &self.entries {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
             let n = entry.token_ids.len();
             if n >= MIN_AUTO_PREFIX_HIT
                 && n < prompt_ids.len()
                 && prompt_ids.get(..n) == Some(entry.token_ids.as_slice())
                 && best.is_none_or(|(_, b_len)| n > b_len)
             {
-                best = Some((entry, n));
+                best = Some((idx, n));
             }
         }
-        best.map(|(e, n)| (e.cache.fork(), n))
+        let (best_idx, best_len) = best?;
+        let entry = self.entries.remove(best_idx)?;
+        let forked = entry.cache.fork();
+        self.entries.push_back(entry);
+        Some((forked, best_len))
     }
 
     /// Proactively evicts oldest automatic prefix-cache entries BEFORE a large incoming prefill
@@ -424,6 +447,7 @@ impl PrefixCache {
 fn run_metal_thread(
     cfg: ServerConfig,
     metrics: Arc<ServerMetrics>,
+    message_end_tokens: Vec<u32>,
     rx: flume::Receiver<ActorCommand>,
     shutdown: Arc<AtomicBool>,
     ready_tx: oneshot::Sender<anyhow::Result<EngineInfo>>,
@@ -458,12 +482,24 @@ fn run_metal_thread(
             return;
         }
     };
+    let load_secs = load_start.elapsed().as_secs_f64();
+
+    // P2 (`clade:REV-57`): force lazy safetensors `pread` of all 40 layers' weights into RAM and
+    // compile Metal pipelines before advertising readiness so Request #1 hits warm TTFT.
+    let warmup_start = Instant::now();
+    if let Err(e) = model.warmup() {
+        let _ = ready_tx.send(Err(anyhow::Error::from(e)));
+        return;
+    }
+    let warmup_secs = warmup_start.elapsed().as_secs_f64();
+
     tracing::info!(
-        load_secs = format_args!("{:.2}", load_start.elapsed().as_secs_f64()),
+        load_secs = format_args!("{load_secs:.2}"),
+        warmup_secs = format_args!("{warmup_secs:.2}"),
         has_mtp = model.has_mtp(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
-        "qwen4-metal actor loaded model"
+        "qwen4-metal actor loaded and warmed up model"
     );
 
     if let Ok(mem) = MemorySnapshot::capture() {
@@ -497,6 +533,7 @@ fn run_metal_thread(
                     &model,
                     &cfg,
                     &eos_ids,
+                    &message_end_tokens,
                     &metrics,
                     &mut state_pool,
                     &mut prefix_cache,
@@ -513,11 +550,14 @@ fn run_metal_thread(
                 let start = Instant::now();
                 let res = (|| {
                     let mut cache = model.new_cache().map_err(|e| e.to_string())?;
-                    model
+                    let completed = model
                         .prefill_only(&token_ids, &mut cache, &cancel)
                         .map_err(|e| e.to_string())?;
+                    if !completed {
+                        return Err("snapshot cancelled".to_owned());
+                    }
                     let id = requested_id.unwrap_or_else(StateId::generate);
-                    let tokens = token_ids.len();
+                    let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
                     state_pool.insert(id.clone(), cache, tokens);
                     metrics.set_active_states(state_pool.len());
                     Ok(SnapshotResult {
@@ -583,10 +623,12 @@ fn run_metal_thread(
     tracing::info!("qwen4-metal actor shut down cleanly");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_generate(
     model: &Qwen4Model,
     cfg: &ServerConfig,
     eos_ids: &[u32],
+    message_end_tokens: &[u32],
     metrics: &ServerMetrics,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
@@ -627,6 +669,15 @@ fn handle_generate(
         }
     });
 
+    // Only emit mid-prefill prefix-cache checkpoints for normal full-prompt requests (not
+    // `/v1/state/*` continuations, which hold only incremental turn tokens).
+    let checkpoints: &[usize] = if req.base_state_id.is_none() {
+        &req.checkpoint_offsets
+    } else {
+        &[]
+    };
+    let prompt_for_cp = &req.prompt_ids;
+
     let tx = &req.tx;
     let cancel = &req.cancel;
     let res = model.generate_streaming(
@@ -638,6 +689,15 @@ fn handle_generate(
         cfg.mtp_enabled,
         cfg.mtp_draft_depth,
         cancel,
+        checkpoints,
+        |cp_cache, cp_len| {
+            if cp_len >= MIN_AUTO_PREFIX_HIT
+                && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
+                && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
+            {
+                prefix_cache.insert(prefix_slice.to_vec(), cp_cache.fork());
+            }
+        },
         mask_provider,
         |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
     );
@@ -646,34 +706,80 @@ fn handle_generate(
         Ok(stats) => {
             metrics.record_generation(&stats);
 
-            // Populate automatic prefix cache for multi-turn reuse when generation wasn't
-            // cancelled. Truncate `full_ids` to exact `cache.processed_tokens` (the last sampled
-            // token was not yet fed through the 40-layer decoder, so turn N+1 starts cleanly at it
-            // with exact RoPE / DeltaNet / MTP alignment).
+            // C1 (`clade:REV-57`): construct the exact token vector fed into `cache` using
+            // `stats.cached_generated_ids` (never blindly truncating `prompt + generated_ids`,
+            // which could drop or misalign EOS tokens in the double-buffered non-MTP path).
             let cached_len = usize::try_from(cache.processed_tokens).unwrap_or(0);
+            let exact_prefix_len = req
+                .prompt_ids
+                .len()
+                .saturating_add(stats.cached_generated_ids.len());
             let should_prefix_cache = req.base_state_id.is_none()
                 && stats.finish_reason != qwen4_rs_core::FinishReason::Cancelled
-                && cached_len >= MIN_AUTO_PREFIX_HIT;
-            let saved_state_id = if req.save_state {
-                if should_prefix_cache {
-                    let mut full_ids = Vec::with_capacity(cached_len);
-                    full_ids.extend_from_slice(&req.prompt_ids);
-                    full_ids.extend_from_slice(&stats.generated_ids);
-                    full_ids.truncate(cached_len);
+                && cached_len >= MIN_AUTO_PREFIX_HIT
+                && exact_prefix_len == cached_len;
+
+            if should_prefix_cache {
+                let mut full_ids = Vec::with_capacity(exact_prefix_len);
+                full_ids.extend_from_slice(&req.prompt_ids);
+                full_ids.extend_from_slice(&stats.cached_generated_ids);
+                if req.save_state {
                     prefix_cache.insert(full_ids, cache.fork());
-                }
-                let id = StateId::generate();
-                state_pool.insert(id.clone(), cache, cached_len);
-                metrics.set_active_states(state_pool.len());
-                Some(id)
-            } else {
-                if should_prefix_cache {
-                    let mut full_ids = Vec::with_capacity(cached_len);
-                    full_ids.extend_from_slice(&req.prompt_ids);
-                    full_ids.extend_from_slice(&stats.generated_ids);
-                    full_ids.truncate(cached_len);
+                } else {
                     prefix_cache.insert(full_ids, cache);
+                    let _ = req.tx.send(TokenEvent::Done {
+                        stats,
+                        saved_state_id: None,
+                    });
+                    return;
                 }
+            }
+
+            let saved_state_id = if req.save_state
+                && stats.finish_reason != qwen4_rs_core::FinishReason::Cancelled
+            {
+                // C3 / Owner Decision 1 (`clade:REV-57`): finalize saved state to an exact
+                // assistant message boundary (`...<|im_end|>\n`) by feeding any unfed trailing
+                // generated token(s) plus the remaining message-end delimiter so subsequent
+                // `state_id` continuations can append `<|im_start|>user\n...` directly.
+                let mut tail_to_feed = Vec::new();
+                let last_cached_is_im_end = message_end_tokens
+                    .first()
+                    .is_some_and(|im_end| stats.cached_generated_ids.last() == Some(im_end));
+                if last_cached_is_im_end {
+                    if let Some(rest) = message_end_tokens.get(1..) {
+                        tail_to_feed.extend_from_slice(rest);
+                    }
+                } else {
+                    if let Some(unfed) = stats.generated_ids.get(stats.cached_generated_ids.len()..)
+                    {
+                        tail_to_feed.extend_from_slice(unfed);
+                    }
+                    tail_to_feed.extend_from_slice(message_end_tokens);
+                }
+
+                let finalized_ok = if tail_to_feed.is_empty() {
+                    true
+                } else {
+                    match model.prefill_only(&tail_to_feed, &mut cache, &req.cancel) {
+                        Ok(completed) => completed,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to finalize saved state tail");
+                            false
+                        }
+                    }
+                };
+
+                if finalized_ok {
+                    let final_tokens = usize::try_from(cache.processed_tokens).unwrap_or(0);
+                    let id = StateId::generate();
+                    state_pool.insert(id.clone(), cache, final_tokens);
+                    metrics.set_active_states(state_pool.len());
+                    Some(id)
+                } else {
+                    None
+                }
+            } else {
                 None
             };
 

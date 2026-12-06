@@ -24,6 +24,17 @@ const FALLBACK_QWEN4_TEMPLATE: &str = r#"{%- set effort = reasoning_effort | def
     {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
 {%- endif -%}"#;
 
+/// Encoded chat prompt together with exact message-boundary prefix-cache checkpoint offsets.
+#[derive(Debug, Clone)]
+pub struct EncodedChatPrompt {
+    /// Complete prompt token IDs ready for prefill.
+    pub token_ids: Vec<u32>,
+    /// Strictly ascending token offsets inside `token_ids` where reusable prefix checkpoints
+    /// should be forked (e.g., `system+tools` boundary and pre-generation message boundary
+    /// right before `<|im_start|>assistant\n<think>`).
+    pub checkpoint_offsets: Vec<usize>,
+}
+
 /// Thread-safe Qwen4 tokenizer + compiled Jinja chat template engine.
 #[derive(Clone)]
 pub struct Qwen4Tokenizer {
@@ -128,6 +139,24 @@ impl Qwen4Tokenizer {
         Ok(rendered)
     }
 
+    /// Renders a chat continuation (`state_id` follow-up) containing ONLY the new messages (and
+    /// optional assistant generation prompt), stripping the duplicate leading system/tools header
+    /// emitted by `chat_template.jinja` (`clade:REV-57` C3 / Decision 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Template`] on template evaluation failure.
+    pub fn render_chat_continuation(
+        &self,
+        new_messages: &[ChatMessage],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> Result<String> {
+        let header = self.render_chat(&[], &[], effort, false)?;
+        let full = self.render_chat(new_messages, &[], effort, add_generation_prompt)?;
+        Ok(full.strip_prefix(&header).unwrap_or(&full).to_owned())
+    }
+
     /// Encodes `text` into token IDs (`add_special_tokens = false` since chat templates emit
     /// explicit `<|im_start|>` / `<|im_end|>` control tokens).
     ///
@@ -156,6 +185,100 @@ impl Qwen4Tokenizer {
     ) -> Result<Vec<u32>> {
         let rendered = self.render_chat(messages, tools, effort, add_generation_prompt)?;
         self.encode(&rendered)
+    }
+
+    /// Renders and encodes a full chat prompt along with exact prefix-cache checkpoint offsets
+    /// at the `system+tools` boundary and the pre-generation message boundary (before
+    /// `<|im_start|>assistant\n<think>`), enabling high-hit-rate multi-turn prefix caching
+    /// even in thinking modes (`clade:REV-57` C2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates template or encoding errors.
+    pub fn encode_chat_with_checkpoints(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> Result<EncodedChatPrompt> {
+        let header_msgs = if messages.first().is_some_and(|m| m.role == "system") {
+            &messages[..1]
+        } else {
+            &[]
+        };
+        let header_str = self.render_chat(header_msgs, tools, effort, false)?;
+        let pre_gen_str = self.render_chat(messages, tools, effort, false)?;
+        let full_str = if add_generation_prompt {
+            self.render_chat(messages, tools, effort, true)?
+        } else {
+            pre_gen_str.clone()
+        };
+
+        let header_ids = self.encode(&header_str)?;
+        let pre_gen_ids = self.encode(&pre_gen_str)?;
+        let token_ids = if add_generation_prompt {
+            self.encode(&full_str)?
+        } else {
+            pre_gen_ids.clone()
+        };
+
+        let mut checkpoint_offsets = Vec::with_capacity(2);
+        if !header_ids.is_empty()
+            && header_ids.len() < token_ids.len()
+            && token_ids.get(..header_ids.len()) == Some(header_ids.as_slice())
+        {
+            checkpoint_offsets.push(header_ids.len());
+        }
+        if !pre_gen_ids.is_empty()
+            && pre_gen_ids.len() < token_ids.len()
+            && token_ids.get(..pre_gen_ids.len()) == Some(pre_gen_ids.as_slice())
+            && checkpoint_offsets.last().copied() != Some(pre_gen_ids.len())
+        {
+            checkpoint_offsets.push(pre_gen_ids.len());
+        }
+
+        Ok(EncodedChatPrompt {
+            token_ids,
+            checkpoint_offsets,
+        })
+    }
+
+    /// Renders and encodes ONLY the incremental messages for a `/v1/state/*` continuation
+    /// without duplicating the leading system/tools header (`clade:REV-57` C3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates template or encoding errors.
+    pub fn encode_chat_continuation(
+        &self,
+        new_messages: &[ChatMessage],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> Result<Vec<u32>> {
+        let rendered =
+            self.render_chat_continuation(new_messages, effort, add_generation_prompt)?;
+        self.encode(&rendered)
+    }
+
+    /// Looks up a single vocabulary / special token ID by exact text (e.g. `</think>` or
+    /// `<|im_end|>`).
+    #[must_use]
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
+
+    /// Encodes the assistant message-end delimiter (`<|im_end|>\n`) used to finalize saved
+    /// `/v1/state/*` snapshots cleanly to a message boundary (`clade:REV-57` Decision 1).
+    ///
+    /// # Errors
+    ///
+    /// Propagates tokenizer encoding errors.
+    pub fn message_end_tokens(&self) -> Result<Vec<u32>> {
+        if self.token_id("<|im_end|>").is_none() {
+            return Ok(Vec::new());
+        }
+        self.encode("<|im_end|>\n")
     }
 
     /// Decodes a sequence of token IDs into UTF-8 text.
