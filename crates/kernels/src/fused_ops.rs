@@ -25,6 +25,7 @@ const HC_SCALE_SILU_SRC: &str = include_str!("../metal/hc_scale_silu.metal");
 const RMS_NORM_GATED_SRC: &str = include_str!("../metal/rms_norm_gated.metal");
 const COMPUTE_G_BETA_SRC: &str = include_str!("../metal/compute_g_beta.metal");
 const SWIGLU_SRC: &str = include_str!("../metal/swiglu_fused.metal");
+const SWIGLU_SPLIT_SRC: &str = include_str!("../metal/swiglu_split_last.metal");
 const MUL_SIGMOID_SRC: &str = include_str!("../metal/mul_sigmoid.metal");
 
 thread_local! {
@@ -36,6 +37,7 @@ thread_local! {
     static RMS_NORM_GATED_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static COMPUTE_G_BETA_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static SWIGLU_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    static SWIGLU_SPLIT_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static MUL_SIGMOID_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
 }
 
@@ -687,6 +689,79 @@ pub fn swiglu_fused(gate: &Array, up: &Array) -> Result<Array> {
     )
 }
 
+/// Fused SwiGLU directly over a concatenated `[..., 2 * INTER]` tensor (`silu(x[..INTER]) *
+/// x[INTER..]`) without intermediate slice copies.
+///
+/// # Errors
+///
+/// Returns [`KernelError`] when the last dimension is not even and positive, or on GPU error.
+pub fn swiglu_split_last(gate_up: &Array) -> Result<Array> {
+    const NAME: &str = "swiglu_split_last";
+    let mut out_shape = gate_up.shape().to_vec();
+    let two_inter = *out_shape.last().unwrap_or(&0);
+    if two_inter <= 0 || two_inter % 2 != 0 {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("expected positive even last dim, got {out_shape:?}"),
+        });
+    }
+    let inter = two_inter / 2;
+    if let Some(last) = out_shape.last_mut() {
+        *last = inter;
+    }
+    let total = i32::try_from(gate_up.size()).map_err(|_| KernelError::InvalidArgs {
+        kernel: NAME,
+        reason: "tensor exceeds i32 element count".to_owned(),
+    })?;
+    if total == 0 {
+        return Ok(mlx_rs::ops::zeros_dtype(&out_shape, gate_up.dtype())?);
+    }
+    let n_rows = total / two_inter;
+    let dtype = gate_up.dtype();
+    let gu_2d = gate_up.reshape(&[n_rows, two_inter])?;
+    let outputs = [MetalKernelOutput {
+        shape: vec![n_rows, inter],
+        dtype,
+    }];
+    let options = MetalKernelApplyOptions {
+        template_args: vec![
+            ("T".to_owned(), TemplateArg::Dtype(dtype)),
+            ("INTER".to_owned(), TemplateArg::Int(inter)),
+        ],
+        init_value: None,
+        verbose: false,
+    };
+    let tg_x = inter.min(256);
+
+    get_or_init(
+        &SWIGLU_SPLIT_KERNEL,
+        || {
+            Ok(MetalKernel::new(
+                NAME,
+                &["gate_up"],
+                &["out"],
+                SWIGLU_SPLIT_SRC,
+                default_opts(),
+            )?)
+        },
+        |kernel| {
+            let inputs = [&gu_2d];
+            // SAFETY:
+            // - Row-contiguous `[n_rows, 2 * INTER]` input.
+            // - Each thread `(j, row)` with `j < INTER` writes disjoint `out[row, j]`.
+            #[allow(unsafe_code)]
+            let mut res = unsafe {
+                kernel.apply(&inputs, &outputs, (inter, n_rows, 1), (tg_x, 1, 1), options)?
+            };
+            let out = res.pop().ok_or_else(|| KernelError::InvalidArgs {
+                kernel: NAME,
+                reason: "missing output".to_owned(),
+            })?;
+            Ok(out.reshape(&out_shape)?)
+        },
+    )
+}
+
 /// Fused elementwise output gate (`x * sigmoid(gate)`) in a single Metal launch.
 ///
 /// # Errors
@@ -764,7 +839,7 @@ mod tests {
 
     use super::{
         compute_g_beta, hc_grouped_rms_norm, hc_inject_add, hc_inject_and_norm, hc_post_mix,
-        hc_scale_silu, mul_sigmoid, rms_norm_gated, swiglu_fused,
+        hc_scale_silu, mul_sigmoid, rms_norm_gated, swiglu_fused, swiglu_split_last,
     };
 
     #[test]
@@ -972,9 +1047,22 @@ mod tests {
                 .subtract(&ms_r.as_dtype(Dtype::Float32)?)?,
         )?
         .max(false)?;
-        transforms::eval([&diff_ss, &diff_ms])?;
+        let gu_cat = ops::concatenate(&[&sg, &su], -1)?;
+        let sw_split = swiglu_split_last(&gu_cat)?;
+        let diff_sw_split = ops::abs(
+            &sw_split
+                .as_dtype(Dtype::Float32)?
+                .subtract(&sw_k.as_dtype(Dtype::Float32)?)?,
+        )?
+        .max(false)?;
+        transforms::eval([&diff_ss, &diff_ms, &diff_sw_split])?;
         assert!(diff_ss.item_exact::<f32>() < 2e-2, "hc_scale_silu diff");
         assert!(diff_ms.item_exact::<f32>() < 1e-1, "mul_sigmoid diff");
+        assert_eq!(
+            diff_sw_split.item_exact::<f32>(),
+            0.0,
+            "swiglu_split_last must be bit-identical to swiglu_fused"
+        );
 
         let _ = Array::from_int(0);
         Ok(())
