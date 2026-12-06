@@ -15,7 +15,7 @@ use mlx_rs::Array;
 use qwen4_rs_loader::{QuantizationConfig, TextConfig};
 
 use crate::{
-    cache::{ChunkedKvCache, LayerCache},
+    cache::{ChunkedKvCache, IndexerCache, LayerCache},
     error::Result,
     layers::{DecoderLayer, GatedResidual},
     linear::{EmbeddingLayer, LinearLayer, RmsNorm},
@@ -90,7 +90,7 @@ impl MtpDraftHead {
     pub fn new_cache() -> LayerCache {
         LayerCache::Qsa {
             kv: ChunkedKvCache::new(),
-            indexer: ChunkedKvCache::new(),
+            indexer: IndexerCache::new(),
         }
     }
 

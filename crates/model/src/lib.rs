@@ -9,7 +9,9 @@ pub mod mtp;
 pub mod qwen4;
 pub mod sampler;
 
-pub use cache::{ChunkedKvCache, DeltaNetLayerCache, HybridModelCache, LayerCache, VerifyTrace};
+pub use cache::{
+    ChunkedKvCache, DeltaNetLayerCache, HybridModelCache, IndexerCache, LayerCache, VerifyTrace,
+};
 pub use error::{ModelError, Result};
 pub use mtp::MtpDraftHead;
 pub use qwen4::{GenerationReport, MtpGenerationReport, Qwen4Model, StreamGenerationStats};

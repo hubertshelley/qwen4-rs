@@ -28,6 +28,10 @@ use crate::metrics::ServerMetrics;
 /// preserve full MTP acceleration even on short multi-turn chats.
 const MIN_AUTO_PREFIX_HIT: usize = 16;
 
+/// Maximum total cached tokens held across all automatic `PrefixCache` entries (~3.1 GB KV
+/// ceiling at 128K on 64 GB M5 Pro, preventing stale long-context caches from starving new runs).
+const MAX_PREFIX_CACHE_TOKENS: usize = 131_072;
+
 /// Streaming event pushed from the Metal actor back to a Tokio HTTP/SSE handler.
 #[derive(Debug)]
 pub enum TokenEvent {
@@ -328,6 +332,7 @@ struct PrefixEntry {
 struct PrefixCache {
     max_entries: usize,
     entries: VecDeque<PrefixEntry>,
+    total_tokens: usize,
 }
 
 impl PrefixCache {
@@ -335,11 +340,12 @@ impl PrefixCache {
         Self {
             max_entries,
             entries: VecDeque::new(),
+            total_tokens: 0,
         }
     }
 
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
-    /// `MIN_AUTO_PREFIX_HIT` tokens so short prompts keep Lightning MTP active).
+    /// `MIN_AUTO_PREFIX_HIT` tokens).
     fn match_longest(&self, prompt_ids: &[u32]) -> Option<(HybridModelCache, usize)> {
         if self.max_entries == 0 || prompt_ids.len() <= MIN_AUTO_PREFIX_HIT {
             return None;
@@ -358,15 +364,60 @@ impl PrefixCache {
         best.map(|(e, n)| (e.cache.fork(), n))
     }
 
-    fn insert(&mut self, token_ids: Vec<u32>, cache: HybridModelCache) {
-        if self.max_entries == 0 || token_ids.len() < MIN_AUTO_PREFIX_HIT {
+    /// Proactively evicts oldest automatic prefix-cache entries BEFORE a large incoming prefill
+    /// starts so stale 32K/64K caches never co-exist in RAM with a new 128K prefill.
+    fn make_room_for(&mut self, incoming_tokens: usize) {
+        if self.max_entries == 0 || incoming_tokens < 16_384 {
             return;
         }
-        self.entries.retain(|e| e.token_ids != token_ids);
-        while self.entries.len() >= self.max_entries {
-            self.entries.pop_front();
+        let mut evicted_large = false;
+        while !self.entries.is_empty()
+            && self.total_tokens.saturating_add(incoming_tokens) > MAX_PREFIX_CACHE_TOKENS
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                if old.token_ids.len() >= 16_384 {
+                    evicted_large = true;
+                }
+            }
         }
-        self.entries.push_back(PrefixEntry { token_ids, cache });
+        if evicted_large {
+            let _ = qwen4_rs_mlx_bridge::clear_and_reset_peak();
+        }
+    }
+
+    fn insert(&mut self, token_ids: Vec<u32>, cache: HybridModelCache) {
+        let new_len = token_ids.len();
+        if self.max_entries == 0 || new_len < MIN_AUTO_PREFIX_HIT {
+            return;
+        }
+        let mut evicted_large = false;
+        self.entries.retain(|e| {
+            if e.token_ids == token_ids {
+                self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
+                false
+            } else {
+                true
+            }
+        });
+        while self.entries.len() >= self.max_entries
+            || (self.total_tokens.saturating_add(new_len) > MAX_PREFIX_CACHE_TOKENS
+                && !self.entries.is_empty())
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                if old.token_ids.len() >= 16_384 {
+                    evicted_large = true;
+                }
+            }
+        }
+        if new_len <= MAX_PREFIX_CACHE_TOKENS {
+            self.total_tokens = self.total_tokens.saturating_add(new_len);
+            self.entries.push_back(PrefixEntry { token_ids, cache });
+        }
+        if evicted_large {
+            let _ = qwen4_rs_mlx_bridge::clear_and_reset_peak();
+        }
     }
 }
 
@@ -382,6 +433,9 @@ fn run_metal_thread(
     if cfg.wired_limit_gib > 0 {
         rt_cfg.wired_limit_bytes = Some(cfg.wired_limit_gib << 30);
     }
+    // Cap MLX's idle Metal buffer pool at 2 GiB so long-context (64K-128K) prefill intermediates
+    // are returned promptly to macOS instead of hoarding 15+ GB and triggering swap.
+    rt_cfg.cache_limit_bytes = Some(2 << 30);
 
     let runtime = match init_runtime(&rt_cfg) {
         Ok(rt) => rt,
@@ -553,6 +607,7 @@ fn handle_generate(
         } else if let Some((forked, hit_len)) = prefix_cache.match_longest(&req.prompt_ids) {
             (forked, hit_len, &req.prompt_ids[hit_len..])
         } else {
+            prefix_cache.make_room_for(req.prompt_ids.len());
             match model.new_cache() {
                 Ok(c) => (c, 0, &req.prompt_ids),
                 Err(e) => {

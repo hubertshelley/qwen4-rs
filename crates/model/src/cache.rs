@@ -20,12 +20,24 @@ use crate::error::Result;
 /// Pre-allocation block step for chunked KV buffers (matches `clade:DES-364` & `mlx-lm`).
 const KV_CHUNK_STEP: i32 = 256;
 
-/// Chunk-allocated KV cache (`[B, H, capacity, D]`) with active length `offset`.
+/// Pre-allocation block step for compact [`IndexerCache`] pooled block keys (`256 / 4 = 64`
+/// blocks).
+const INDEXER_BLOCK_STEP: i32 = 64;
+
+/// Maximum trailing `raw_k` tokens retained by [`IndexerCache`] to support both incomplete
+/// `compress_ratio`-token blocks (`< 4` tokens) and O(1) Lightning MTP speculative rollback
+/// (`<= 16` tokens) without storing full 128K `raw_k` history.
+const INDEXER_RECENT_RAW_KEEP: i32 = 32;
+
+/// Chunk-allocated KV cache (`[B, H, capacity, D]`) with active length `offset` and optional
+/// one-shot pre-allocation via [`ChunkedKvCache::reserve`] to eliminate O(S^2) reallocations
+/// during 128K prefill.
 #[derive(Debug, Clone)]
 pub struct ChunkedKvCache {
     keys: Option<Array>,
     values: Option<Array>,
     offset: i32,
+    reserved_capacity: i32,
 }
 
 impl Default for ChunkedKvCache {
@@ -42,6 +54,16 @@ impl ChunkedKvCache {
             keys: None,
             values: None,
             offset: 0,
+            reserved_capacity: 0,
+        }
+    }
+
+    /// Hints the minimum token capacity to allocate on the next grow, avoiding repeated
+    /// `concatenate` reallocations during long-context (32K–128K) chunked prefill.
+    pub fn reserve(&mut self, min_capacity: i32) {
+        let aligned = ((min_capacity.max(0) + KV_CHUNK_STEP - 1) / KV_CHUNK_STEP) * KV_CHUNK_STEP;
+        if aligned > self.reserved_capacity {
+            self.reserved_capacity = aligned;
         }
     }
 
@@ -78,22 +100,37 @@ impl ChunkedKvCache {
         );
         let dv = *new_values.shape().get(3).unwrap_or(&dk);
 
-        let needs_grow = match &self.keys {
-            None => true,
-            Some(k_buf) => prev + s > *k_buf.shape().get(2).unwrap_or(&0),
-        };
+        let cur_cap = self
+            .keys
+            .as_ref()
+            .map_or(0, |k_buf| *k_buf.shape().get(2).unwrap_or(&0));
+        let required = prev + s;
 
-        if needs_grow {
-            let n_steps = (KV_CHUNK_STEP + s - 1) / KV_CHUNK_STEP;
-            let grow = n_steps * KV_CHUNK_STEP;
-            let k_pad = ops::zeros_dtype(&[b, h, grow, dk], new_keys.dtype())?;
-            let v_pad = ops::zeros_dtype(&[b, h, grow, dv], new_values.dtype())?;
+        if required > cur_cap {
+            // Grow either to the pre-reserved prefill capacity in ONE allocation, or double
+            // smoothly (capped at +4096 step) during long decoding to keep O(S) total copy cost.
+            let min_needed = required.max(self.reserved_capacity);
+            let aligned_needed = ((min_needed + KV_CHUNK_STEP - 1) / KV_CHUNK_STEP) * KV_CHUNK_STEP;
+            let target_cap = if cur_cap == 0 || aligned_needed > cur_cap {
+                let exp_cap = if cur_cap > 0 {
+                    cur_cap + cur_cap.clamp(KV_CHUNK_STEP, 4096)
+                } else {
+                    0
+                };
+                aligned_needed.max(exp_cap)
+            } else {
+                aligned_needed
+            };
 
             if let (Some(old_k), Some(old_v)) = (&self.keys, &self.values) {
-                let (k_base, v_base) = if prev % KV_CHUNK_STEP != 0 {
+                let base_len = prev.min(cur_cap);
+                let pad_len = (target_cap - base_len).max(KV_CHUNK_STEP);
+                let k_pad = ops::zeros_dtype(&[b, h, pad_len, dk], new_keys.dtype())?;
+                let v_pad = ops::zeros_dtype(&[b, h, pad_len, dv], new_values.dtype())?;
+                let (k_base, v_base) = if base_len < cur_cap {
                     (
-                        old_k.try_index((.., .., ..prev, ..))?,
-                        old_v.try_index((.., .., ..prev, ..))?,
+                        old_k.try_index((.., .., ..base_len, ..))?,
+                        old_v.try_index((.., .., ..base_len, ..))?,
                     )
                 } else {
                     (old_k.clone(), old_v.clone())
@@ -101,6 +138,8 @@ impl ChunkedKvCache {
                 self.keys = Some(ops::concatenate(&[&k_base, &k_pad], 2)?);
                 self.values = Some(ops::concatenate(&[&v_base, &v_pad], 2)?);
             } else {
+                let k_pad = ops::zeros_dtype(&[b, h, target_cap, dk], new_keys.dtype())?;
+                let v_pad = ops::zeros_dtype(&[b, h, target_cap, dv], new_values.dtype())?;
                 self.keys = Some(k_pad);
                 self.values = Some(v_pad);
             }
@@ -115,14 +154,6 @@ impl ChunkedKvCache {
             Ok((k_view, v_view))
         } else {
             Ok((new_keys.clone(), new_values.clone()))
-        }
-    }
-
-    /// Overwrites the `values` buffer slice `start..end` along the sequence axis (used by
-    /// `QsaIndexer` to store pooled block keys in `idx_cache.values`).
-    pub fn write_values_range(&mut self, start: i32, end: i32, data: &Array) {
-        if let Some(ref mut v_buf) = self.values {
-            v_buf.index_mut((.., .., start..end, ..), data);
         }
     }
 
@@ -147,6 +178,236 @@ impl ChunkedKvCache {
             keys: self.keys.clone(),
             values: self.values.clone(),
             offset: self.offset,
+            reserved_capacity: self.reserved_capacity,
+        }
+    }
+}
+
+/// Compact QSA block-key indexer cache storing ONLY packed completed block keys
+/// (`[B, block_cap, D]`, `n_blocks = offset / r`) plus a tiny `<= 32`-token raw-key tail buffer.
+///
+/// Compared to storing full-resolution raw + pooled keys per token:
+/// - Cuts 128K indexer memory by **87.5%** (`738 MB -> 92 MB` across 10+1 QSA/MTP layers)
+/// - Eliminates per-step CPU `block_idx` creation and GPU `take_axis` 8.4 MB/layer copies
+/// - Supports exact O(1) rollback via [`IndexerCache::trim_to`] for Lightning MTP rejection.
+#[derive(Debug, Clone)]
+pub struct IndexerCache {
+    /// Packed pooled+normed+RoPE'd block keys `[B, block_cap, D]` (`bf16`).
+    block_keys: Option<Array>,
+    /// Sliding ring tail of up to `INDEXER_RECENT_RAW_KEEP` recent raw keys `[B, len, D]`.
+    recent_raw_k: Option<Array>,
+    /// Token index corresponding to row 0 of `recent_raw_k`.
+    recent_start: i32,
+    /// Total token offset seen by this indexer (`== kv.offset()`).
+    offset: i32,
+    /// Number of completed `compress_ratio`-token blocks stored in `block_keys`.
+    n_blocks: i32,
+    /// Compression ratio `r` (4 for Qwen4-35B-A3B).
+    compress_ratio: i32,
+    /// Pre-reserved block capacity for zero-reallocation long prefill.
+    reserved_blocks: i32,
+}
+
+impl Default for IndexerCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IndexerCache {
+    /// Creates an empty compact indexer cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            block_keys: None,
+            recent_raw_k: None,
+            recent_start: 0,
+            offset: 0,
+            n_blocks: 0,
+            compress_ratio: 4,
+            reserved_blocks: 0,
+        }
+    }
+
+    /// Hints the minimum token capacity to pre-reserve (`min_tokens / compress_ratio` blocks).
+    pub fn reserve_tokens(&mut self, min_tokens: i32, compress_ratio: i32) {
+        let r = compress_ratio.max(1);
+        self.compress_ratio = r;
+        let blocks = (min_tokens.max(0) + r - 1) / r;
+        let aligned = ((blocks + INDEXER_BLOCK_STEP - 1) / INDEXER_BLOCK_STEP) * INDEXER_BLOCK_STEP;
+        if aligned > self.reserved_blocks {
+            self.reserved_blocks = aligned;
+        }
+    }
+
+    /// Number of tokens processed so far.
+    #[must_use]
+    pub const fn offset(&self) -> i32 {
+        self.offset
+    }
+
+    /// Number of completed compressed key blocks stored in `block_keys`.
+    #[must_use]
+    pub const fn n_blocks(&self) -> i32 {
+        self.n_blocks
+    }
+
+    /// Rewinds the indexer cache to `new_offset` in O(1) (for Lightning MTP rollback).
+    pub fn trim_to(&mut self, new_offset: i32) {
+        let target = new_offset.clamp(0, self.offset);
+        self.offset = target;
+        self.n_blocks = target / self.compress_ratio.max(1);
+        if let Some(ref raw) = self.recent_raw_k {
+            let keep = (target - self.recent_start).max(0);
+            let cur_len = *raw.shape().get(1).unwrap_or(&0);
+            if keep == 0 {
+                self.recent_raw_k = None;
+                self.recent_start = target;
+            } else if keep < cur_len
+                && let Ok(sliced) = raw.try_index((.., ..keep, ..))
+            {
+                self.recent_raw_k = Some(sliced);
+            }
+        }
+    }
+
+    /// Appends `raw_k` (`[B, S, D]`), computes pooled block keys ONLY for newly completed
+    /// `r`-token blocks via `build_blocks(pooled_raw: [B, new_blocks, D], prev_n_blocks)`,
+    /// stores them contiguously in `block_keys`, and returns the contiguous active view
+    /// `Some([B, n_blocks, D])` (or `None` if `n_blocks == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX allocation, indexing, or `build_blocks` errors.
+    pub fn update_and_fetch_blocks<F>(
+        &mut self,
+        raw_k: &Array,
+        compress_ratio: i32,
+        build_blocks: F,
+    ) -> Result<Option<Array>>
+    where
+        F: FnOnce(&Array, i32) -> Result<Array>,
+    {
+        let r = compress_ratio.max(1);
+        self.compress_ratio = r;
+        let shape = raw_k.shape();
+        let (b, s, d) = (
+            *shape.first().unwrap_or(&1),
+            *shape.get(1).unwrap_or(&1),
+            *shape.get(2).unwrap_or(&1),
+        );
+
+        let prev_offset = self.offset;
+        let prev_n_blocks = prev_offset / r;
+        let rem_start = prev_n_blocks * r;
+        let rem_len = prev_offset - rem_start;
+
+        // Gather the 0..(r-1) incomplete raw keys from `recent_raw_k` and prepend to `raw_k`.
+        let combined = if rem_len > 0
+            && let Some(ref recent) = self.recent_raw_k
+        {
+            let slice_start = (rem_start - self.recent_start).max(0);
+            let slice_end = slice_start + rem_len;
+            let tail = recent.try_index((.., slice_start..slice_end, ..))?;
+            ops::concatenate(&[&tail, raw_k], 1)?
+        } else {
+            raw_k.clone()
+        };
+
+        let comb_len = rem_len + s;
+        let new_blocks = comb_len / r;
+
+        if new_blocks > 0 {
+            let complete_tokens = new_blocks * r;
+            let complete_raw = if complete_tokens < comb_len {
+                combined.try_index((.., ..complete_tokens, ..))?
+            } else {
+                combined.clone()
+            };
+            let pooled = complete_raw
+                .reshape(&[b, new_blocks, r, d])?
+                .as_dtype(mlx_rs::Dtype::Float32)?
+                .mean_axis(2, false)?
+                .as_dtype(raw_k.dtype())?;
+            let block_out = build_blocks(&pooled, prev_n_blocks)?;
+
+            let required_blocks = prev_n_blocks + new_blocks;
+            let cur_cap = self
+                .block_keys
+                .as_ref()
+                .map_or(0, |bk| *bk.shape().get(1).unwrap_or(&0));
+
+            if required_blocks > cur_cap {
+                let min_needed = required_blocks.max(self.reserved_blocks);
+                let aligned_needed = ((min_needed + INDEXER_BLOCK_STEP - 1) / INDEXER_BLOCK_STEP)
+                    * INDEXER_BLOCK_STEP;
+                let target_cap = if cur_cap > 0 {
+                    let exp_cap = cur_cap + cur_cap.clamp(INDEXER_BLOCK_STEP, 1024);
+                    aligned_needed.max(exp_cap)
+                } else {
+                    aligned_needed
+                };
+
+                if let Some(ref old_bk) = self.block_keys {
+                    let base_len = prev_n_blocks.min(cur_cap);
+                    let pad_len = (target_cap - base_len).max(INDEXER_BLOCK_STEP);
+                    let pad = ops::zeros_dtype(&[b, pad_len, d], block_out.dtype())?;
+                    let base = if base_len < cur_cap {
+                        old_bk.try_index((.., ..base_len, ..))?
+                    } else {
+                        old_bk.clone()
+                    };
+                    self.block_keys = Some(ops::concatenate(&[&base, &pad], 1)?);
+                } else {
+                    self.block_keys =
+                        Some(ops::zeros_dtype(&[b, target_cap, d], block_out.dtype())?);
+                }
+            }
+
+            if let Some(ref mut bk) = self.block_keys {
+                bk.index_mut((.., prev_n_blocks..required_blocks, ..), &block_out);
+            }
+            self.n_blocks = required_blocks;
+        }
+
+        // Maintain tiny recent raw-key ring buffer (<= 32 tokens) for next incomplete tail & MTP
+        // rollback. When `s >= INDEXER_RECENT_RAW_KEEP`, slice directly from `raw_k` (never
+        // chaining `prev_r`) so multi-chunk prefill never pins a 128K lazy graph chain!
+        let new_offset = prev_offset + s;
+        if s >= INDEXER_RECENT_RAW_KEEP {
+            let tail_slice = raw_k
+                .try_index((.., (s - INDEXER_RECENT_RAW_KEEP)..s, ..))?
+                .contiguous()?;
+            mlx_rs::transforms::async_eval([&tail_slice])?;
+            self.recent_raw_k = Some(tail_slice);
+            self.recent_start = new_offset - INDEXER_RECENT_RAW_KEEP;
+        } else {
+            let full_recent = match &self.recent_raw_k {
+                Some(prev_r) => ops::concatenate(&[prev_r, raw_k], 1)?,
+                None => raw_k.clone(),
+            };
+            let full_len = *full_recent.shape().get(1).unwrap_or(&s);
+            if full_len > INDEXER_RECENT_RAW_KEEP {
+                let drop_n = full_len - INDEXER_RECENT_RAW_KEEP;
+                let tail_slice = full_recent
+                    .try_index((.., drop_n..full_len, ..))?
+                    .contiguous()?;
+                mlx_rs::transforms::async_eval([&tail_slice])?;
+                self.recent_raw_k = Some(tail_slice);
+                self.recent_start = new_offset - INDEXER_RECENT_RAW_KEEP;
+            } else {
+                self.recent_raw_k = Some(full_recent);
+                self.recent_start = new_offset - full_len;
+            }
+        }
+        self.offset = new_offset;
+
+        if self.n_blocks > 0
+            && let Some(ref bk) = self.block_keys
+        {
+            Ok(Some(bk.try_index((.., ..self.n_blocks, ..))?))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -192,8 +453,8 @@ pub enum LayerCache {
     Qsa {
         /// Attention K/V cache.
         kv: ChunkedKvCache,
-        /// Indexer raw keys (`keys`) and pooled block keys (`values`).
-        indexer: ChunkedKvCache,
+        /// Compact packed block-key indexer cache (87.5% smaller than raw token cache).
+        indexer: IndexerCache,
     },
 }
 
@@ -373,7 +634,7 @@ impl HybridModelCache {
                 LayerKind::FullAttention => {
                     layers.push(LayerCache::Qsa {
                         kv: ChunkedKvCache::new(),
-                        indexer: ChunkedKvCache::new(),
+                        indexer: IndexerCache::new(),
                     });
                 }
             }
@@ -384,6 +645,23 @@ impl HybridModelCache {
             mtp_cache: None,
             mtp_pending_h: None,
         })
+    }
+
+    /// Pre-reserves QSA KV and compact indexer capacities across all full-attention layers (and
+    /// the synchronized MTP cache if present) so long-context (32K–128K) chunked prefill performs
+    /// a single allocation instead of O(S^2) repeated `concatenate` copies.
+    pub fn reserve(&mut self, total_tokens: usize, compress_ratio: i32) {
+        let cap = i32::try_from(total_tokens).unwrap_or(i32::MAX);
+        for layer in &mut self.layers {
+            if let LayerCache::Qsa { kv, indexer } = layer {
+                kv.reserve(cap);
+                indexer.reserve_tokens(cap, compress_ratio);
+            }
+        }
+        if let Some(LayerCache::Qsa { kv, indexer }) = self.mtp_cache.as_mut() {
+            kv.reserve(cap);
+            indexer.reserve_tokens(cap, compress_ratio);
+        }
     }
 
     /// Returns `true` when this cache can seamlessly enter or resume Lightning MTP without
@@ -429,8 +707,8 @@ mod tests {
     use mlx_rs::{Array, Dtype, ops, random, transforms};
 
     use super::{
-        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, HybridModelCache, LayerCache,
-        LayerVerifyTrace, PleVerifyTrace, VerifyTrace,
+        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, HybridModelCache, IndexerCache,
+        LayerCache, LayerVerifyTrace, PleVerifyTrace, VerifyTrace,
     };
 
     #[test]
@@ -441,7 +719,7 @@ mod tests {
                 LayerCache::DeltaNet(DeltaNetLayerCache::new()),
                 LayerCache::Qsa {
                     kv: ChunkedKvCache::new(),
-                    indexer: ChunkedKvCache::new(),
+                    indexer: IndexerCache::new(),
                 },
             ],
             processed_tokens: 4,
@@ -452,11 +730,13 @@ mod tests {
         // Populate pre-verify QSA offset = 4, then advance by verify_len = 5 -> offset 9.
         let k_pre = ops::zeros_dtype(&[1, 2, 4, 8], Dtype::Float32)?;
         let k_ver = ops::ones::<f32>(&[1, 2, 5, 8])?;
+        let raw_pre = ops::zeros_dtype(&[1, 4, 8], Dtype::Float32)?;
+        let raw_ver = ops::ones::<f32>(&[1, 5, 8])?;
         if let Some(LayerCache::Qsa { kv, indexer }) = cache.layers.get_mut(1) {
             kv.update_and_fetch(&k_pre, &k_pre)?;
-            indexer.update_and_fetch(&k_pre, &k_pre)?;
+            indexer.update_and_fetch_blocks(&raw_pre, 4, |p, _| Ok(p.clone()))?;
             kv.update_and_fetch(&k_ver, &k_ver)?;
-            indexer.update_and_fetch(&k_ver, &k_ver)?;
+            indexer.update_and_fetch_blocks(&raw_ver, 4, |p, _| Ok(p.clone()))?;
         }
 
         // Synthetic DeltaNet inputs for verify_len = 5 (`Dk=128, Dv=128, Hk=2, Hv=4`).
@@ -572,6 +852,144 @@ mod tests {
         } else {
             anyhow::bail!("expected DeltaNet layer at index 0");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_reference_sliding_window_rope_in_compact_indexer_cache() -> Result<()> {
+        use mlx_rs::{fast, ops::indexing::TryIndexOp};
+
+        let r = 4_i32;
+        let total = 30_i32;
+        let d = 64_i32;
+        let rotary_dim = 32_i32;
+        let rope_theta = 10_000_000.0_f32;
+
+        let raw_full =
+            random::normal::<f32>(&[1, total, d], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+
+        // Ground truth: sliding window of size 4 over `raw_full`, evaluated at positions
+        // 3, 7, 11, ..., 4*b + 3 with RoPE offset `4*b`.
+        let n_blocks = total / r;
+        let ref_pooled = raw_full
+            .try_index((.., ..(n_blocks * r), ..))?
+            .reshape(&[1, n_blocks, r, d])?
+            .as_dtype(Dtype::Float32)?
+            .mean_axis(2, false)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let mut ref_rows = Vec::with_capacity(usize::try_from(n_blocks).unwrap_or(0));
+        for b in 0..n_blocks {
+            let row = ref_pooled.try_index((.., b..(b + 1), ..))?;
+            let roped = fast::rope(&row, rotary_dim, false, rope_theta, 1.0, b * r, None)?;
+            ref_rows.push(roped);
+        }
+        let ref_refs: Vec<&Array> = ref_rows.iter().collect();
+        let ref_blocks = ops::concatenate(&ref_refs, 1)?;
+
+        // Compact IndexerCache fed via irregular chunks [7, 13, 5, 1, 1, 3] + MTP rollback test!
+        let mut idx_cache = IndexerCache::new();
+        idx_cache.reserve_tokens(total, r);
+        let chunks = [7_i32, 13, 5, 1, 1, 3];
+        let mut pos = 0_i32;
+        let mut out_blocks = None;
+        for c in chunks {
+            let slice = raw_full.try_index((.., pos..(pos + c), ..))?;
+            out_blocks = idx_cache.update_and_fetch_blocks(&slice, r, |pooled, prev_b| {
+                Ok(fast::rope(
+                    pooled, rotary_dim, false, rope_theta, r as f32, prev_b, None,
+                )?)
+            })?;
+            pos += c;
+        }
+        let actual_blocks = out_blocks.ok_or_else(|| anyhow::anyhow!("missing block keys"))?;
+        assert_eq!(idx_cache.offset(), total);
+        assert_eq!(idx_cache.n_blocks(), n_blocks);
+
+        let max_err = ops::abs(
+            &actual_blocks
+                .as_dtype(Dtype::Float32)?
+                .subtract(&ref_blocks.as_dtype(Dtype::Float32)?)?,
+        )?
+        .max(false)?;
+        transforms::eval([&max_err])?;
+        assert!(
+            max_err.item_exact::<f32>() < 1e-3,
+            "compact IndexerCache RoPE mismatch: {}",
+            max_err.item_exact::<f32>()
+        );
+
+        // Verify MTP rollback + replay from offset 26 back to 30 stays identical!
+        idx_cache.trim_to(26);
+        assert_eq!(idx_cache.offset(), 26);
+        assert_eq!(idx_cache.n_blocks(), 6);
+        let replay = raw_full.try_index((.., 26..30, ..))?;
+        let replayed = idx_cache
+            .update_and_fetch_blocks(&replay, r, |pooled, prev_b| {
+                Ok(fast::rope(
+                    pooled, rotary_dim, false, rope_theta, r as f32, prev_b, None,
+                )?)
+            })?
+            .ok_or_else(|| anyhow::anyhow!("missing replayed block keys"))?;
+        let replay_err = ops::abs(
+            &replayed
+                .as_dtype(Dtype::Float32)?
+                .subtract(&ref_blocks.as_dtype(Dtype::Float32)?)?,
+        )?
+        .max(false)?;
+        transforms::eval([&replay_err])?;
+        assert!(
+            replay_err.item_exact::<f32>() < 1e-3,
+            "replayed IndexerCache RoPE mismatch: {}",
+            replay_err.item_exact::<f32>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_keep_chunked_kv_prefill_memory_bounded() -> Result<()> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+
+        let _ = mlx_rs::memory::set_cache_limit(256 << 20);
+        let _ = mlx_rs::memory::clear_cache();
+        let _ = mlx_rs::memory::reset_peak_memory();
+
+        let total = 32_768_i32;
+        let chunk = 512_i32;
+        let n_layers = 10_usize;
+        let mut caches: Vec<ChunkedKvCache> = (0..n_layers)
+            .map(|_| {
+                let mut c = ChunkedKvCache::new();
+                c.reserve(total);
+                c
+            })
+            .collect();
+
+        let k_new = ops::zeros_dtype(&[1, 2, chunk, 256], Dtype::Bfloat16)?;
+        let v_new = ops::zeros_dtype(&[1, 2, chunk, 256], Dtype::Bfloat16)?;
+        transforms::eval([&k_new, &v_new])?;
+
+        for step in 0..(total / chunk) {
+            let mut outs = Vec::with_capacity(n_layers);
+            for c in &mut caches {
+                let (kv_k, kv_v) = c.update_and_fetch(&k_new, &v_new)?;
+                outs.push(kv_k.try_index((0, 0, step * chunk, 0))?);
+                outs.push(kv_v.try_index((0, 0, step * chunk, 0))?);
+            }
+            let refs: Vec<&Array> = outs.iter().collect();
+            transforms::eval(refs)?;
+        }
+
+        let active_mb = mlx_rs::memory::active_memory()? as f64 / (1024.0 * 1024.0);
+        let peak_mb = mlx_rs::memory::peak_memory()? as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "10-layer 32K ChunkedKvCache prefill: active={active_mb:.1} MB, peak={peak_mb:.1} MB \
+             (expected ~640 MB)"
+        );
+        // 10 layers * 2 (K+V) * 2 heads * 32768 * 256 * 2 B = 640 MB exact!
+        assert!(
+            peak_mb < 1600.0,
+            "unexpected KV memory blowup: active={active_mb:.1} MB peak={peak_mb:.1} MB"
+        );
         Ok(())
     }
 }

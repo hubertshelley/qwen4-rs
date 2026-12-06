@@ -13,6 +13,7 @@ use mlx_rs::{
     fast::{ScaledDotProductAttentionMask, scaled_dot_product_attention},
     nn, ops,
     ops::indexing::{TryIndexOp, take_along_axis},
+    transforms,
 };
 use qwen4_rs_kernels::{
     SparseAttnVariant, compute_g_beta, gated_delta_step, hc_inject_add, hc_inject_and_norm,
@@ -23,8 +24,8 @@ use qwen4_rs_loader::{LayerKind, NgramLayout, QuantizationConfig, TextConfig};
 
 use crate::{
     cache::{
-        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, LayerCache, LayerVerifyTrace,
-        PleVerifyTrace,
+        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, IndexerCache, LayerCache,
+        LayerVerifyTrace, PleVerifyTrace,
     },
     error::{ModelError, Result},
     linear::{EmbeddingLayer, LinearLayer, RmsNorm, RmsNormGated, SwitchLinear, take_weight},
@@ -414,57 +415,12 @@ impl QsaIndexer {
         self.index_qk_proj.take()
     }
 
-    fn update_cache(&self, raw_k: &Array, cache: &mut ChunkedKvCache) -> Result<Array> {
-        let shape = raw_k.shape();
-        let (b, s, d) = (
-            *shape.first().unwrap_or(&1),
-            *shape.get(1).unwrap_or(&1),
-            *shape.get(2).unwrap_or(&self.head_dim),
-        );
-        let r = self.compress_ratio;
-
-        let raw_k_4d = raw_k.reshape(&[b, 1, s, d])?;
-        let (keys_4d, _) = cache.update_and_fetch(&raw_k_4d, &raw_k_4d)?;
-        let keys = keys_4d.try_index((.., 0, .., ..))?;
-        let n = *keys.shape().get(1).unwrap_or(&s);
-
-        let start = n - s - (r - 1);
-        let mut rows = keys.try_index((.., start.max(0).., ..))?;
-        if start < 0 {
-            let pad_left = -start;
-            let zero_pad = ops::zeros_dtype(&[b, pad_left, d], keys.dtype())?;
-            rows = ops::concatenate(&[&zero_pad, &rows], 1)?;
-        }
-        let rows = rows.contiguous()?;
-        let m = *rows.shape().get(1).unwrap_or(&s);
-        let strides = [
-            i64::from(m) * i64::from(d),
-            i64::from(d),
-            i64::from(d),
-            1_i64,
-        ];
-        let windows = ops::as_strided(&rows, &[b, s, r, d], strides.as_slice(), None)?;
-        let pooled = windows
-            .as_dtype(Dtype::Float32)?
-            .mean_axis(2, false)?
-            .as_dtype(keys.dtype())?;
-        let normed = self.k_layernorm.forward(&pooled)?;
-        let block_keys = fast::rope(
-            &normed,
-            self.rotary_dim,
-            false,
-            self.rope_theta,
-            1.0,
-            start,
-            None,
-        )?;
-        let block_keys_4d = block_keys.reshape(&[b, 1, s, d])?;
-        cache.write_values_range(n - s, n, &block_keys_4d);
-        Ok(keys)
-    }
-
-    /// Updates `idx_cache` using pre-projected `qk` (`[B, S, (n_heads + 1) * head_dim]`) and
-    /// returns `Some((tok_indices, valid_mask))` when `kv_len > token_budget`.
+    /// Updates the compact [`IndexerCache`] using pre-projected `qk`
+    /// (`[B, S, (n_heads + 1) * head_dim]`) and returns `Some((tok_indices, valid_mask))` when
+    /// `kv_len > token_budget`.
+    ///
+    /// Uses packed contiguous `block_keys` (zero `take_axis` copy, 87.5% less RAM) and native
+    /// `bf16` M5 NAX matmul with a single-pass decode fast path when `S <= 16`.
     ///
     /// # Errors
     ///
@@ -472,7 +428,7 @@ impl QsaIndexer {
     pub fn forward_from_qk(
         &self,
         qk: &Array,
-        cache: &mut ChunkedKvCache,
+        cache: &mut IndexerCache,
     ) -> Result<Option<(Array, Array)>> {
         let shape = qk.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
@@ -487,27 +443,37 @@ impl QsaIndexer {
             .try_index((.., .., split..))?
             .reshape(&[b, s, self.head_dim])?;
 
-        let keys = self.update_cache(&raw_k, cache)?;
-        let kv_len = *keys.shape().get(1).unwrap_or(&s);
+        #[allow(clippy::cast_precision_loss)]
+        let r_scale = r as f32;
+        let block_keys_opt =
+            cache.update_and_fetch_blocks(&raw_k, r, |pooled, prev_n_blocks| {
+                let normed = self.k_layernorm.forward(pooled)?;
+                Ok(fast::rope(
+                    &normed,
+                    self.rotary_dim,
+                    false,
+                    self.rope_theta,
+                    r_scale,
+                    prev_n_blocks,
+                    None,
+                )?)
+            })?;
+        let kv_len = cache.offset();
 
         if kv_len <= self.token_budget {
             return Ok(None);
         }
 
-        let n_blocks = kv_len / r;
-        let Some(v_buf) = cache.values_buffer() else {
+        let Some(block_keys) = block_keys_opt else {
             return Ok(None);
         };
-        // Read pooled block keys at rows r-1, 2r-1, ..., n_blocks*r - 1.
-        let mut block_idx = Vec::with_capacity(usize::try_from(n_blocks).unwrap_or(0));
-        for blk in 0..n_blocks {
-            block_idx.push((blk + 1) * r - 1);
-        }
-        let block_idx_arr = Array::from_slice(&block_idx, &[n_blocks]);
-        let block_keys = v_buf
-            .try_index((.., 0, .., ..))?
-            .take_axis(&block_idx_arr, 1)?;
+        let n_blocks = cache.n_blocks();
 
+        // Fold `inv_sqrt_d` once into `q` (in native bf16 for M5 NAX tensor cores) instead of
+        // scaling the full `[B, S, n_blocks]` score matrix on every window.
+        let q_dtype = q.dtype();
+        let inv_sqrt_d =
+            Array::from_f32((self.head_dim as f32).sqrt().recip()).as_dtype(q_dtype)?;
         let q = self
             .q_layernorm
             .forward(&q)?
@@ -521,7 +487,7 @@ impl QsaIndexer {
             offset,
             None,
         )?
-        .as_dtype(Dtype::Float32)?;
+        .multiply(&inv_sqrt_d)?;
 
         let q_arange = ops::arange::<i32, i32>(offset + 1, offset + 1 + s, 1)?;
         let n_complete = q_arange
@@ -531,59 +497,80 @@ impl QsaIndexer {
         let all_visible = offset + 1 >= n_blocks * r;
 
         let k = self.block_topk.min(n_blocks);
-        let step = if s <= 16 {
-            n_blocks
-        } else {
-            TOPK_KEY_BLOCK.max(k)
-        };
-        let inv_sqrt_d = Array::from_f32((self.head_dim as f32).sqrt().recip());
-        let zero_f32 = Array::from_f32(0.0);
+        let zero_in = Array::from_f32(0.0).as_dtype(q_dtype)?;
         let neg_inf = Array::from_f32(f32::NEG_INFINITY);
 
-        let mut best: Option<Array> = None;
-        let mut ids: Option<Array> = None;
-
-        let mut s0 = 0_i32;
-        while s0 < n_blocks {
-            let s1 = (s0 + step).min(n_blocks);
+        // Single-pass decode / MTP fast path (`S <= 16` and all completed blocks visible):
+        // Native bf16 NAX matmul directly over contiguous `block_keys` + single argpartition
+        // without `cols_1d`, `broadcast_to`, or `take_along_axis`.
+        let (picked_ids, picked_ok_opt) = if s <= 16 && all_visible {
             let kb = block_keys
-                .try_index((.., s0..s1, ..))?
-                .as_dtype(Dtype::Float32)?
-                .reshape(&[b, 1, s1 - s0, self.head_dim])?
+                .reshape(&[b, 1, n_blocks, self.head_dim])?
                 .swap_axes(-1, -2)?;
-            let mut scores = ops::matmul(&q, &kb)?;
-            scores = ops::maximum(&scores, &zero_f32)?
+            let scores = ops::maximum(&ops::matmul(&q, &kb)?, &zero_in)?
                 .sum_axis(1, false)?
-                .multiply(&inv_sqrt_d)?;
-
-            let cols_1d = ops::arange::<i32, i32>(s0, s1, 1)?;
-            if !all_visible {
-                let nc_exp = n_complete.reshape(&[b, s, 1])?;
-                let visible = cols_1d.lt(&nc_exp)?;
-                scores = ops::select(&visible, &scores, &neg_inf)?;
-            }
-            let cols = ops::broadcast_to(&cols_1d, scores.shape())?;
-
-            let (cat_scores, cat_cols) = match (&best, &ids) {
-                (Some(prev_b), Some(prev_i)) => (
-                    ops::concatenate(&[prev_b, &scores], -1)?,
-                    ops::concatenate(&[prev_i, &cols], -1)?,
-                ),
-                _ => (scores, cols),
+                .as_dtype(Dtype::Float32)?;
+            let top =
+                ops::argpartition_axis(&scores.negative()?, k - 1, -1)?.try_index((.., .., ..k))?;
+            (top, None)
+        } else {
+            let step = if s <= 16 {
+                n_blocks
+            } else {
+                TOPK_KEY_BLOCK.max(k)
             };
-            let top = ops::argpartition_axis(&cat_scores.negative()?, k - 1, -1)?.try_index((
-                ..,
-                ..,
-                ..k,
-            ))?;
-            best = Some(take_along_axis(&cat_scores, &top, -1)?);
-            ids = Some(take_along_axis(&cat_cols, &top, -1)?);
-            s0 = s1;
-        }
+            let materialize_windows = s > 16 && n_blocks > step;
+            let mut best: Option<Array> = None;
+            let mut ids: Option<Array> = None;
 
-        let (Some(best_scores), Some(picked_ids)) = (best, ids) else {
-            return Ok(None);
+            let mut s0 = 0_i32;
+            while s0 < n_blocks {
+                let s1 = (s0 + step).min(n_blocks);
+                let kb = block_keys
+                    .try_index((.., s0..s1, ..))?
+                    .reshape(&[b, 1, s1 - s0, self.head_dim])?
+                    .swap_axes(-1, -2)?;
+                let mut scores = ops::maximum(&ops::matmul(&q, &kb)?, &zero_in)?
+                    .sum_axis(1, false)?
+                    .as_dtype(Dtype::Float32)?;
+
+                let cols_1d = ops::arange::<i32, i32>(s0, s1, 1)?;
+                if !all_visible {
+                    let nc_exp = n_complete.reshape(&[b, s, 1])?;
+                    let visible = cols_1d.lt(&nc_exp)?;
+                    scores = ops::select(&visible, &scores, &neg_inf)?;
+                }
+                let cols = ops::broadcast_to(&cols_1d, scores.shape())?;
+
+                let (cat_scores, cat_cols) = match (&best, &ids) {
+                    (Some(prev_b), Some(prev_i)) => (
+                        ops::concatenate(&[prev_b, &scores], -1)?,
+                        ops::concatenate(&[prev_i, &cols], -1)?,
+                    ),
+                    _ => (scores, cols),
+                };
+                let top = ops::argpartition_axis(&cat_scores.negative()?, k - 1, -1)?
+                    .try_index((.., .., ..k))?;
+                let next_b = take_along_axis(&cat_scores, &top, -1)?;
+                let next_i = take_along_axis(&cat_cols, &top, -1)?;
+                // Materialize each window's compact `[1, S, 512]` top-k state during long prefill
+                // so MLX immediately frees the `[1, 4, S, 4096]` score matrices instead of
+                // accumulating 13-26 GB across all 11 QSA+MTP layers until end-of-chunk eval.
+                if materialize_windows {
+                    transforms::eval([&next_b, &next_i])?;
+                }
+                best = Some(next_b);
+                ids = Some(next_i);
+                s0 = s1;
+            }
+
+            let (Some(best_scores), Some(p_ids)) = (best, ids) else {
+                return Ok(None);
+            };
+            let picked_ok = best_scores.gt(&neg_inf)?;
+            (p_ids, Some(picked_ok))
         };
+
         let tail_id = n_complete.reshape(&[b, s, 1])?;
         let all_ids = ops::concatenate(&[&picked_ids, &tail_id], -1)?;
         let r_range = ops::arange::<i32, i32>(0, r, 1)?;
@@ -593,12 +580,15 @@ impl QsaIndexer {
             .add(&r_range)?
             .reshape(&[b, s, (k + 1) * r])?;
 
-        let picked_ok = best_scores.gt(&neg_inf)?;
-        let tail_ok = ops::ones::<bool>(&[b, s, 1])?;
-        let all_picked = ops::concatenate(&[&picked_ok, &tail_ok], -1)?;
-        let repeated = ops::repeat_axis::<i32>(&all_picked, r, -1)?;
         let q_pos = ops::arange::<i32, i32>(kv_len - s, kv_len, 1)?.reshape(&[1, s, 1])?;
-        let valid = repeated.logical_and(&tok.le(&q_pos)?)?;
+        let valid = if let Some(picked_ok) = picked_ok_opt {
+            let tail_ok = ops::ones::<bool>(&[b, s, 1])?;
+            let all_picked = ops::concatenate(&[&picked_ok, &tail_ok], -1)?;
+            let repeated = ops::repeat_axis::<i32>(&all_picked, r, -1)?;
+            repeated.logical_and(&tok.le(&q_pos)?)?
+        } else {
+            tok.le(&q_pos)?
+        };
         let clamped_tok = ops::minimum(&tok, Array::from_int(kv_len - 1))?;
 
         Ok(Some((clamped_tok, valid)))
@@ -704,7 +694,7 @@ impl QsaAttention {
         &self,
         x: &Array,
         kv_cache: &mut ChunkedKvCache,
-        idx_cache: &mut ChunkedKvCache,
+        idx_cache: &mut IndexerCache,
         trace_out: Option<&mut Option<LayerVerifyTrace>>,
     ) -> Result<Array> {
         let shape = x.shape();
