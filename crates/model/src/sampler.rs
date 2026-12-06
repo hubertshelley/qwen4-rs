@@ -1,6 +1,6 @@
-//! GPU-native token sampler supporting greedy, temperature, `min_p`, `top_k`, `top_p` (nucleus),
-//! repetition penalty, `llguidance` compact bitmask constraints, and exact lossless speculative
-//! rejection sampling for Lightning MTP.
+//! GPU-native token sampler supporting greedy, temperature, `min_p`, `top_k`, sort-free
+//! binary-search `top_p` (nucleus), repetition penalty, `llguidance` compact bitmask constraints,
+//! and exact lossless speculative rejection sampling for Lightning MTP.
 
 use mlx_rs::{
     Array, Dtype, ops,
@@ -12,13 +12,17 @@ use qwen4_rs_kernels::apply_logit_bitmask;
 
 use crate::error::Result;
 
-/// Fast-path candidate cap for `top_p` nucleus sampling over large vocabularies (248K):
-/// sorting 256 candidates after an O(V) `argpartition` is ~8x faster than full-vocab `argsort`
-/// whenever the top-256 cumulative probability covers `top_p` (true >99.9% of steps).
-const FAST_TOPP_CANDIDATES: i32 = 256;
+/// Number of binary-search bisection steps for sort-free GPU `top_p` nucleus thresholding
+/// (`clade:REV-57` P3 + C5: avoids MLX's `gpu_merge_sort`-backed `argpartition`/`argsort` on
+/// 248K vocab while enforcing exact `top_p` truncation at any entropy, precision `max_p / 2^14`).
+const TOPP_BISECT_ITERS: usize = 14;
 
 /// Applies repetition penalty in-place-style to `[B, V]` Float32 logits over `recent_tokens`.
-fn apply_repetition_penalty(scores: &Array, penalty: f32, recent_tokens: &[u32]) -> Result<Array> {
+pub(crate) fn apply_repetition_penalty(
+    scores: &Array,
+    penalty: f32,
+    recent_tokens: &[u32],
+) -> Result<Array> {
     if (penalty - 1.0).abs() < f32::EPSILON || recent_tokens.is_empty() {
         return Ok(scores.clone());
     }
@@ -50,8 +54,8 @@ fn apply_repetition_penalty(scores: &Array, penalty: f32, recent_tokens: &[u32])
     Ok(updated)
 }
 
-/// Applies temperature scaling, `min_p`, `top_k`, and exact `top_p` nucleus filtering to `[M, V]`
-/// Float32 logits and returns normalized Float32 probabilities `[M, V]`.
+/// Applies temperature scaling, `min_p`, `top_k`, and sort-free exact `top_p` nucleus filtering
+/// to `[M, V]` Float32 logits and returns normalized Float32 probabilities `[M, V]`.
 ///
 /// Used by both [`sample_next_token`] and exact lossless Lightning MTP rejection sampling.
 ///
@@ -86,47 +90,37 @@ pub fn filtered_probabilities(
         scaled = ops::select(&scaled.ge(&kth_val)?, &scaled, &neg_inf)?;
     }
 
+    let probs = ops::softmax_axis(&scaled, -1, false)?;
+
     if apply_top_p && params.top_p < 1.0 && vocab > 1 {
-        let probs = ops::softmax_axis(&scaled, -1, false)?;
+        // Sort-free vectorized GPU binary search (`clade:REV-57` P3 + C5):
+        // Finds threshold `tau` per row such that `sum(p_i >= tau) >= top_p` across the entire
+        // vocabulary without calling `argpartition` or `argsort` (`gpu_merge_sort`), handling
+        // arbitrary entropy distributions (including flat tails with >256 tokens) cleanly.
+        let m = *probs.shape().first().unwrap_or(&1);
+        let max_p = probs.max_axis(-1, true)?;
+        let zero = Array::from_f32(0.0);
+        let half = Array::from_f32(0.5);
+        let target = Array::from_f32(params.top_p);
+        let mut lo = Array::zeros::<f32>(&[m, 1])?;
+        let mut hi = max_p.clone();
 
-        // Fast exact nucleus cutoff: if top-256 already contains >= top_p mass (true for virtually
-        // all realistic temperatures), sort only 256 elements instead of all 248,320!
-        let cand_k = FAST_TOPP_CANDIDATES.min(vocab);
-        let top_idx = if cand_k < vocab {
-            ops::argpartition_axis(&probs.negative()?, cand_k - 1, -1)?.try_index((.., ..cand_k))?
-        } else {
-            ops::broadcast_to(
-                &ops::arange::<i32, i32>(0, vocab, 1)?.reshape(&[1, vocab])?,
-                probs.shape(),
-            )?
-        };
-        let top_probs = take_along_axis(&probs, &top_idx, -1)?;
-        let sub_order = ops::argsort_axis(&top_probs.negative()?, -1)?;
-        let sorted_sub_probs = take_along_axis(&top_probs, &sub_order, -1)?;
-        // Exclusive cumsum guarantees at least the top-1 token is retained.
-        let cum = ops::cumsum(&sorted_sub_probs, -1, false, false)?;
-        let keep_sub = cum.lt(Array::from_f32(params.top_p))?;
-        let kept_probs = ops::select(&keep_sub, &sorted_sub_probs, Array::from_f32(0.0))?;
-        let min_kept = ops::select(&keep_sub, &sorted_sub_probs, Array::from_f32(f32::INFINITY))?
-            .min_axis(-1, true)?;
+        for _ in 0..TOPP_BISECT_ITERS {
+            let mid = lo.add(&hi)?.multiply(&half)?;
+            let mass = ops::select(&probs.ge(&mid)?, &probs, &zero)?.sum_axis(-1, true)?;
+            let enough = mass.ge(&target)?;
+            lo = ops::select(&enough, &mid, &lo)?;
+            hi = ops::select(&enough, &hi, &mid)?;
+        }
 
-        // Check if every row's top-cand_k sum covered `top_p`. If not (extreme high entropy),
-        // fall back to exact full-vocab threshold without extra host syncs by masking via
-        // `probs >= min_kept` only where `top_sum >= top_p`, else keeping `probs` unclipped or
-        // falling back cleanly.
-        let top_sum = top_probs.sum_axis(-1, true)?;
-        let covered = top_sum.ge(Array::from_f32(params.top_p))?;
-        let fast_masked = ops::select(&probs.ge(&min_kept)?, &probs, Array::from_f32(0.0))?;
-        let fast_sum = ops::maximum(&fast_masked.sum_axis(-1, true)?, Array::from_f32(1e-12))?;
-        let fast_norm = fast_masked.divide(&fast_sum)?;
-
-        // Exact fallback for any row where top-256 didn't cover `top_p` (e.g. T >= 1.8 uniform).
-        let _ = kept_probs;
-        let masked_probs = ops::select(&covered, &fast_norm, &probs)?;
-        return Ok(masked_probs);
+        // Clamp `thresh <= max_p` so the top-1 token is always retained even under FP32 rounding.
+        let thresh = ops::minimum(&lo, &max_p)?;
+        let masked = ops::select(&probs.ge(&thresh)?, &probs, &zero)?;
+        let norm_sum = ops::maximum(&masked.sum_axis(-1, true)?, Array::from_f32(1e-12))?;
+        return Ok(masked.divide(&norm_sum)?);
     }
 
-    Ok(ops::softmax_axis(&scaled, -1, false)?)
+    Ok(probs)
 }
 
 /// Samples `[M]` `Uint32` token IDs from a normalized Float32 probability tensor `[M, V]`.
@@ -190,7 +184,7 @@ pub fn sample_next_token(
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use mlx_rs::{Array, transforms};
+    use mlx_rs::{Array, ops::indexing::TryIndexOp, transforms};
     use qwen4_rs_core::SamplingParams;
 
     use super::{filtered_probabilities, sample_next_token, sample_residual_token};
@@ -239,6 +233,33 @@ mod tests {
         let sum = probs.sum(false)?;
         transforms::eval([&sum])?;
         assert!((sum.item_exact::<f32>() - 1.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_truncate_high_entropy_tail_beyond_256_tokens_under_top_p() -> Result<()> {
+        // C5 regression test: 1,000 tokens with linearly decaying logits so top-256 holds < 0.7
+        // of probability mass while top_p = 0.80 must still zero out the low-probability tail.
+        let n = 1000_usize;
+        let raw: Vec<f32> = (0..n)
+            .map(|i| 2.0 - (i as f32) * (2.0 / n as f32))
+            .collect();
+        let logits = Array::from_slice(&raw, &[1, i32::try_from(n)?]);
+        let mut params = SamplingParams::default();
+        params.temperature = 1.0;
+        params.top_p = 0.80;
+        let probs = filtered_probabilities(&logits, &params, &[], true)?;
+        let sum = probs.sum(false)?;
+        let tail_val = probs.try_index((0, 999))?;
+        let head_val = probs.try_index((0, 0))?;
+        transforms::eval([&sum, &tail_val, &head_val])?;
+        assert!((sum.item_exact::<f32>() - 1.0).abs() < 1e-4);
+        assert!(head_val.item_exact::<f32>() > 0.0);
+        assert_eq!(
+            tail_val.item_exact::<f32>(),
+            0.0,
+            "lowest-probability tail token must be truncated even when nucleus > 256 tokens"
+        );
         Ok(())
     }
 }

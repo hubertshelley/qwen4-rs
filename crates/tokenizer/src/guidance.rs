@@ -146,4 +146,20 @@ impl GuidanceMatcher {
         })?;
         Ok(())
     }
+
+    /// Rolls back the last `num_tokens` speculatively committed tokens (`clade:REV-57` P4:
+    /// enables grammar-aware Lightning MTP verification).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::Guidance`] if the underlying parser cannot roll back `num_tokens`.
+    pub fn rollback(&mut self, num_tokens: usize) -> Result<()> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        self.matcher
+            .rollback(num_tokens)
+            .map_err(|e| TokenizerError::Guidance(format!("rollback({num_tokens}) failed: {e}")))?;
+        Ok(())
+    }
 }

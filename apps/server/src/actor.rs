@@ -16,7 +16,9 @@ use std::{
 
 use qwen4_rs_core::{SamplingParams, ServerConfig, StateId};
 use qwen4_rs_mlx_bridge::{MemorySnapshot, RuntimeConfig, init_runtime};
-use qwen4_rs_model::{HybridModelCache, MaskAction, Qwen4Model, StreamGenerationStats};
+use qwen4_rs_model::{
+    GrammarDriver, HybridModelCache, MaskAction, Qwen4Model, StreamGenerationStats,
+};
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -654,6 +656,84 @@ fn run_metal_thread(
     tracing::info!("qwen4-metal actor shut down cleanly");
 }
 
+/// Stateful `llguidance` driver implementing [`GrammarDriver`] with optional delayed activation
+/// (e.g. unconstrained `<think>...</think>` until `</think>`, then constrained JSON) AND exact
+/// speculative rollback across Lightning MTP draft verification (`clade:REV-57` P4 + H2).
+struct ServerGrammarDriver<'a> {
+    matcher: &'a mut GuidanceMatcher,
+    activate_after: Option<u32>,
+    active: bool,
+    activated_at_depth: Option<usize>,
+    /// Per-committed-token flag: `true` if forwarded to `llguidance::Matcher`, `false` if
+    /// unconstrained (including the `</think>` trigger token itself).
+    committed_to_matcher: Vec<bool>,
+}
+
+impl<'a> ServerGrammarDriver<'a> {
+    fn new(matcher: &'a mut GuidanceMatcher, activate_after: Option<u32>) -> Self {
+        Self {
+            matcher,
+            activate_after,
+            active: activate_after.is_none(),
+            activated_at_depth: None,
+            committed_to_matcher: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl GrammarDriver for ServerGrammarDriver<'_> {
+    fn next_mask(&mut self) -> std::result::Result<MaskAction, String> {
+        if !self.active {
+            return Ok(MaskAction::Unconstrained);
+        }
+        match self
+            .matcher
+            .compute_mask_words()
+            .map_err(|e| e.to_string())?
+        {
+            Some(words) => Ok(MaskAction::Bitmask(words)),
+            None => Ok(MaskAction::Stop),
+        }
+    }
+
+    fn commit_token(&mut self, tok: u32) -> std::result::Result<(), String> {
+        if !self.active {
+            self.committed_to_matcher.push(false);
+            if Some(tok) == self.activate_after {
+                self.active = true;
+                self.activated_at_depth = Some(self.committed_to_matcher.len());
+            }
+            return Ok(());
+        }
+        self.matcher.commit_token(tok).map_err(|e| e.to_string())?;
+        self.committed_to_matcher.push(true);
+        Ok(())
+    }
+
+    fn rollback(&mut self, count: usize) -> std::result::Result<(), String> {
+        let mut matcher_rollbacks = 0_usize;
+        for _ in 0..count {
+            if let Some(was_constrained) = self.committed_to_matcher.pop()
+                && was_constrained
+            {
+                matcher_rollbacks += 1;
+            }
+        }
+        if let Some(at_depth) = self.activated_at_depth
+            && self.committed_to_matcher.len() < at_depth
+        {
+            self.active = false;
+            self.activated_at_depth = None;
+        }
+        if matcher_rollbacks > 0 {
+            self.matcher
+                .rollback(matcher_rollbacks)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_generate(
     model: &Qwen4Model,
@@ -704,27 +784,10 @@ fn handle_generate(
             }
         };
 
-    let activate_after = req.matcher_activate_after;
-    let mut grammar_active = activate_after.is_none();
-    let mask_provider = req.matcher.as_mut().map(|matcher| {
-        move |prev: Option<u32>| -> std::result::Result<MaskAction, String> {
-            if !grammar_active {
-                if let Some(tok) = prev
-                    && Some(tok) == activate_after
-                {
-                    grammar_active = true;
-                } else {
-                    return Ok(MaskAction::Unconstrained);
-                }
-            } else if let Some(tok) = prev {
-                matcher.commit_token(tok).map_err(|e| e.to_string())?;
-            }
-            match matcher.compute_mask_words().map_err(|e| e.to_string())? {
-                Some(words) => Ok(MaskAction::Bitmask(words)),
-                None => Ok(MaskAction::Stop),
-            }
-        }
-    });
+    let mut grammar_driver = req
+        .matcher
+        .as_mut()
+        .map(|matcher| ServerGrammarDriver::new(matcher, req.matcher_activate_after));
 
     // Only emit mid-prefill prefix-cache checkpoints for normal full-prompt requests (not
     // `/v1/state/*` continuations, which hold only incremental turn tokens).
@@ -755,7 +818,7 @@ fn handle_generate(
                 prefix_cache.insert(prefix_slice.to_vec(), cp_cache.fork());
             }
         },
-        mask_provider,
+        grammar_driver.as_mut(),
         |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
     );
 
