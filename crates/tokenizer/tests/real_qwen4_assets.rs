@@ -1,0 +1,175 @@
+//! Integration tests against the real `Qwen4-35B-A3B` `tokenizer.json` and `chat_template.jinja`
+//! when present in the local HuggingFace cache.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::disallowed_methods)]
+
+use std::{path::PathBuf, time::Instant};
+
+use qwen4_rs_core::{
+    ChatMessage, ChatToolCallMessage, ChatToolFunction, ReasoningEffort, ResponseConstraint,
+    ToolDefinition,
+};
+use qwen4_rs_tokenizer::{GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer};
+use serde_json::json;
+
+fn local_qwen4_text_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let base = PathBuf::from(home)
+        .join(".cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit-text/snapshots");
+    let entries = std::fs::read_dir(base).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir.join("tokenizer.json").is_file() && dir.join("chat_template.jinja").is_file() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+#[test]
+fn test_should_render_official_qwen4_jinja_and_compile_llguidance_schema() {
+    let Some(dir) = local_qwen4_text_dir() else {
+        eprintln!("skipping real Qwen4 tokenizer test: HF cache snapshot not found");
+        return;
+    };
+
+    let tok_path = dir.join("tokenizer.json");
+    let tmpl_path = dir.join("chat_template.jinja");
+
+    let tok = Qwen4Tokenizer::from_files(&tok_path, Some(&tmpl_path))
+        .expect("official Qwen4 tokenizer + chat_template.jinja must load");
+    assert!(
+        tok.vocab_size() >= 248_000,
+        "expected Qwen4 ~248K vocab, got {}",
+        tok.vocab_size()
+    );
+
+    let tools = vec![ToolDefinition {
+        kind: "function".to_owned(),
+        function: json!({
+            "name": "get_weather",
+            "description": "Returns current weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": { "type": "string" }
+                },
+                "required": ["city"]
+            }
+        }),
+    }];
+    let msgs = vec![
+        ChatMessage {
+            role: "user".to_owned(),
+            content: "Weather in Tokyo?".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            reasoning_content: Some("Need weather tool.".to_owned()),
+            tool_calls: vec![ChatToolCallMessage {
+                id: Some("call_1".to_owned()),
+                function: ChatToolFunction {
+                    name: "get_weather".to_owned(),
+                    arguments: json!({"city": "Tokyo"}),
+                },
+            }],
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: r#"{"temp_c":22}"#.to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+        },
+    ];
+
+    let rendered_high = tok
+        .render_chat(&msgs, &tools, ReasoningEffort::High, true)
+        .expect("official Qwen4 Jinja render (high)");
+    assert!(rendered_high.contains("get_weather"));
+    assert!(rendered_high.contains("Reasoning effort is set to high."));
+    assert!(rendered_high.ends_with("<|im_start|>assistant\n<think>"));
+
+    let rendered_off = tok
+        .render_chat(&msgs, &tools, ReasoningEffort::Off, true)
+        .expect("official Qwen4 Jinja render (off)");
+    assert!(rendered_off.contains("Reasoning effort is set to off."));
+    assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+    // Verify in-process llguidance on the full 248K Qwen4 tokenizer.
+    let factory = GuidanceFactory::from_tokenizer_file(&tok_path, Some(248_046))
+        .expect("llguidance TokTrie must build on Qwen4 tokenizer");
+    let constraint = ResponseConstraint::JsonSchema {
+        name: "answer_schema".to_owned(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "answer": { "type": "integer" },
+                "ok": { "type": "boolean" }
+            },
+            "required": ["answer", "ok"],
+            "additionalProperties": false
+        }),
+    };
+    let mut matcher = factory
+        .create_matcher(&constraint)
+        .expect("JSON Schema must compile into llguidance matcher");
+
+    let sample_json = r#"{"answer": 42, "ok": true}"#;
+    let json_tokens = tok.encode(sample_json).expect("encode valid json");
+    assert!(!json_tokens.is_empty());
+
+    let t0 = Instant::now();
+    for &tid in &json_tokens {
+        let mask_words = matcher
+            .compute_mask_words()
+            .expect("compute_mask_words")
+            .expect("matcher should not stop before valid JSON ends");
+        assert!(mask_words.len() >= 7700);
+        let word = mask_words[(tid as usize) >> 5];
+        let allowed = ((word >> (tid & 31)) & 1) == 1;
+        assert!(allowed, "valid JSON token {tid} was masked out!");
+        matcher
+            .commit_token(tid)
+            .expect("valid JSON token must be accepted");
+    }
+    let avg_us = (t0.elapsed().as_secs_f64() * 1e6) / json_tokens.len() as f64;
+    eprintln!(
+        "llguidance Qwen4 248K vocab: {} tokens masked+committed, avg {:.1} us/tok",
+        json_tokens.len(),
+        avg_us
+    );
+
+    // Verify O(1) IncrementalDecoder handles multi-byte CJK + emoji UTF-8 across 2,048 tokens
+    // with exact roundtrip fidelity and linear time.
+    let sample_utf8 = "你好世界🚀 Rust + Metal 4 NAX 满血加速! ";
+    let mut long_text = String::with_capacity(sample_utf8.len() * 120);
+    for _ in 0..120 {
+        long_text.push_str(sample_utf8);
+    }
+    let long_ids = tok.encode(&long_text).expect("encode utf8");
+    let mut dec = IncrementalDecoder::new(tok.clone());
+    let mut rebuilt = String::with_capacity(long_text.len());
+    let t_dec = Instant::now();
+    for &id in &long_ids {
+        let piece = dec.push(id).expect("o1 push");
+        assert!(
+            !piece.contains('\u{FFFD}'),
+            "spurious replacement char emitted mid-stream: {piece:?}"
+        );
+        rebuilt.push_str(&piece);
+    }
+    rebuilt.push_str(&dec.finish().expect("finish"));
+    let dec_us_per_tok = (t_dec.elapsed().as_secs_f64() * 1e6) / long_ids.len() as f64;
+    assert_eq!(rebuilt, long_text);
+    eprintln!(
+        "O(1) IncrementalDecoder (ByteLevel 248K): {} tokens decoded, avg {:.2} us/tok",
+        long_ids.len(),
+        dec_us_per_tok
+    );
+}

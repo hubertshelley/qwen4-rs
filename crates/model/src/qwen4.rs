@@ -1,12 +1,17 @@
 //! Complete 40-layer `Qwen4Model` and zero-sync double-buffered `async_eval` decode engine.
 
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 use mlx_rs::{
     Array, Dtype, ops,
     ops::indexing::{TryIndexOp, argmax_axis},
     transforms,
 };
+use qwen4_rs_core::{FinishReason, SamplingParams};
 use qwen4_rs_loader::{LoadedCheckpoint, Qwen4Config, SanitizeOptions, load_checkpoint};
 
 use crate::{
@@ -15,6 +20,7 @@ use crate::{
     layers::{DecoderLayer, GatedResidual},
     linear::{EmbeddingLayer, LinearLayer},
     mtp::MtpDraftHead,
+    sampler::sample_next_token,
 };
 
 /// Telemetry and output produced by [`Qwen4Model::generate_greedy`].
@@ -128,6 +134,52 @@ impl MtpGenerationReport {
         #[allow(clippy::cast_precision_loss)]
         let steps = self.verify_steps as f64;
         n / steps
+    }
+}
+
+/// Telemetry returned by [`Qwen4Model::generate_streaming`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StreamGenerationStats {
+    /// Total prompt tokens (including cached prefix).
+    pub prompt_tokens: usize,
+    /// Prompt tokens skipped via `/v1/state/fork` or prefix cache reuse.
+    pub cached_prefix_tokens: usize,
+    /// Number of newly generated tokens emitted.
+    pub generated_tokens: usize,
+    /// Generated token IDs (used to populate the prefix cache / state snapshot).
+    pub generated_ids: Vec<u32>,
+    /// Time to first token in seconds.
+    pub ttft_secs: f64,
+    /// Decode duration after the first token in seconds.
+    pub decode_secs: f64,
+    /// Terminal stop reason.
+    pub finish_reason: FinishReason,
+    /// Whether Lightning MTP speculative decoding was active.
+    pub mtp_used: bool,
+    /// Total speculative draft tokens proposed (0 if MTP inactive).
+    pub mtp_total_drafts: usize,
+    /// Total speculative draft tokens accepted (0 if MTP inactive).
+    pub mtp_accepted_drafts: usize,
+    /// Total main-model verify steps executed (0 if MTP inactive).
+    pub mtp_verify_steps: usize,
+}
+
+impl Default for StreamGenerationStats {
+    fn default() -> Self {
+        Self {
+            prompt_tokens: 0,
+            cached_prefix_tokens: 0,
+            generated_tokens: 0,
+            generated_ids: Vec::new(),
+            ttft_secs: 0.0,
+            decode_secs: 0.0,
+            finish_reason: FinishReason::Stop,
+            mtp_used: false,
+            mtp_total_drafts: 0,
+            mtp_accepted_drafts: 0,
+            mtp_verify_steps: 0,
+        }
     }
 }
 
@@ -784,6 +836,638 @@ impl Qwen4Model {
             verify_steps,
             total_drafts,
             accepted_drafts,
+        })
+    }
+
+    /// Prefills `token_ids` into `cache` in bounded 512-token chunks without projecting `lm_head`
+    /// or generating a token (used by `/v1/state/snapshot`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on empty `token_ids`, cancellation, or MLX errors.
+    pub fn prefill_only(
+        &self,
+        token_ids: &[u32],
+        cache: &mut HybridModelCache,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        if token_ids.is_empty() {
+            return Err(ModelError::InvalidInput(
+                "token_ids must be non-empty".to_owned(),
+            ));
+        }
+        const PREFILL_CHUNK: usize = 512;
+        for chunk in token_ids.chunks(PREFILL_CHUNK) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let s = i32::try_from(chunk.len()).unwrap_or(1);
+            let ids_i32: Vec<i32> = chunk
+                .iter()
+                .map(|&id| i32::try_from(id).unwrap_or(0))
+                .collect();
+            let ids_arr = Array::from_slice(&ids_i32, &[1, s]);
+            let h = self.forward_hidden_only(&ids_arr, cache, None)?;
+            transforms::eval([&h])?;
+        }
+        Ok(())
+    }
+
+    /// Unified streaming generation entry point for the HTTP server actor.
+    ///
+    /// Supports:
+    /// - Resuming from a pre-populated `cache` (`/v1/state/fork` or prefix-cache hit)
+    /// - Automatic Lightning MTP acceleration when `use_mtp && self.has_mtp() &&
+    ///   params.is_greedy()` and no grammar constraint is active
+    /// - GPU-native stochastic sampling (`temperature`, `top_p`, `top_k`, `min_p`,
+    ///   `repetition_penalty`) and `llguidance` compact GPU bitmask constraints
+    /// - Sub-20ms cooperative cancellation via `cancel` (`AtomicBool`)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on invalid inputs, grammar mask failures, or MLX errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming<F, M>(
+        &self,
+        new_prompt_ids: &[u32],
+        cached_prefix_tokens: usize,
+        cache: &mut HybridModelCache,
+        params: &SamplingParams,
+        eos_ids: &[u32],
+        use_mtp: bool,
+        mtp_draft_depth: usize,
+        cancel: &AtomicBool,
+        mut mask_provider: Option<M>,
+        mut on_token: F,
+    ) -> Result<StreamGenerationStats>
+    where
+        F: FnMut(u32) -> bool,
+        M: FnMut(Option<u32>) -> std::result::Result<Option<Vec<u32>>, String>,
+    {
+        if new_prompt_ids.is_empty() {
+            return Err(ModelError::InvalidInput(
+                "new_prompt_ids must contain at least 1 uncached token".to_owned(),
+            ));
+        }
+
+        if let Some(seed) = params.seed {
+            let _ = mlx_rs::random::seed(seed);
+        }
+
+        // Fast path: Lightning MTP when fresh greedy unconstrained generation is requested.
+        if use_mtp
+            && self.has_mtp()
+            && mtp_draft_depth >= 1
+            && params.is_greedy()
+            && mask_provider.is_none()
+            && cached_prefix_tokens == 0
+        {
+            return self.generate_streaming_mtp(
+                new_prompt_ids,
+                cache,
+                params.max_tokens,
+                eos_ids,
+                mtp_draft_depth,
+                cancel,
+                on_token,
+            );
+        }
+
+        let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
+        let prefill_start = Instant::now();
+        const PREFILL_CHUNK: usize = 512;
+
+        let mut last_logits: Option<Array> = None;
+        for chunk in new_prompt_ids.chunks(PREFILL_CHUNK) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(StreamGenerationStats {
+                    prompt_tokens: total_prompt,
+                    cached_prefix_tokens,
+                    generated_tokens: 0,
+                    generated_ids: Vec::new(),
+                    ttft_secs: prefill_start.elapsed().as_secs_f64(),
+                    decode_secs: 0.0,
+                    finish_reason: FinishReason::Cancelled,
+                    mtp_used: false,
+                    mtp_total_drafts: 0,
+                    mtp_accepted_drafts: 0,
+                    mtp_verify_steps: 0,
+                });
+            }
+            let logits = self.forward_last_logits(chunk, cache)?;
+            if chunk.len() == PREFILL_CHUNK {
+                transforms::eval([&logits])?;
+            }
+            last_logits = Some(logits);
+        }
+
+        let Some(first_logits) = last_logits else {
+            return Err(ModelError::InvalidInput("empty prompt".to_owned()));
+        };
+
+        let mut generated = Vec::with_capacity(params.max_tokens.min(1024));
+        let first_mask = match mask_provider.as_mut() {
+            Some(prov) => match prov(None).map_err(ModelError::InvalidInput)? {
+                Some(words) => Some(words),
+                None => {
+                    return Ok(StreamGenerationStats {
+                        prompt_tokens: total_prompt,
+                        cached_prefix_tokens,
+                        generated_tokens: 0,
+                        generated_ids: generated,
+                        ttft_secs: prefill_start.elapsed().as_secs_f64(),
+                        decode_secs: 0.0,
+                        finish_reason: FinishReason::Stop,
+                        mtp_used: false,
+                        mtp_total_drafts: 0,
+                        mtp_accepted_drafts: 0,
+                        mtp_verify_steps: 0,
+                    });
+                }
+            },
+            None => None,
+        };
+
+        let mut cur_tok_arr = sample_next_token(&first_logits, params, first_mask.as_deref(), &[])?;
+        transforms::eval([&cur_tok_arr])?;
+        let ttft_secs = prefill_start.elapsed().as_secs_f64();
+
+        let first_tok = cur_tok_arr.item_exact::<u32>();
+        if eos_ids.contains(&first_tok) {
+            return Ok(StreamGenerationStats {
+                prompt_tokens: total_prompt,
+                cached_prefix_tokens,
+                generated_tokens: 0,
+                generated_ids: generated,
+                ttft_secs,
+                decode_secs: 0.0,
+                finish_reason: FinishReason::Stop,
+                mtp_used: false,
+                mtp_total_drafts: 0,
+                mtp_accepted_drafts: 0,
+                mtp_verify_steps: 0,
+            });
+        }
+        generated.push(first_tok);
+        if !on_token(first_tok) {
+            return Ok(StreamGenerationStats {
+                prompt_tokens: total_prompt,
+                cached_prefix_tokens,
+                generated_tokens: generated.len(),
+                generated_ids: generated,
+                ttft_secs,
+                decode_secs: 0.0,
+                finish_reason: if cancel.load(Ordering::Relaxed) {
+                    FinishReason::Cancelled
+                } else {
+                    FinishReason::Stop
+                },
+                mtp_used: false,
+                mtp_total_drafts: 0,
+                mtp_accepted_drafts: 0,
+                mtp_verify_steps: 0,
+            });
+        }
+        if params.max_tokens <= 1 {
+            return Ok(StreamGenerationStats {
+                prompt_tokens: total_prompt,
+                cached_prefix_tokens,
+                generated_tokens: generated.len(),
+                generated_ids: generated,
+                ttft_secs,
+                decode_secs: 0.0,
+                finish_reason: FinishReason::Length,
+                mtp_used: false,
+                mtp_total_drafts: 0,
+                mtp_accepted_drafts: 0,
+                mtp_verify_steps: 0,
+            });
+        }
+
+        let decode_start = Instant::now();
+        let mut finish_reason = FinishReason::Length;
+
+        if let Some(ref mut prov) = mask_provider {
+            // Grammar-constrained loop: advance llguidance on CPU (~50 us) and apply compact
+            // 31 KB bitmask on Metal GPU (<15 us) each step.
+            let mut prev_tok = first_tok;
+            for _step in 1..params.max_tokens {
+                if cancel.load(Ordering::Relaxed) {
+                    finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                let Some(mask_words) = prov(Some(prev_tok)).map_err(ModelError::InvalidInput)?
+                else {
+                    finish_reason = FinishReason::Stop;
+                    break;
+                };
+                let step_logits =
+                    self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+                cur_tok_arr =
+                    sample_next_token(&step_logits, params, Some(&mask_words), &generated)?;
+                transforms::eval([&cur_tok_arr])?;
+                let emitted = cur_tok_arr.item_exact::<u32>();
+                if eos_ids.contains(&emitted) {
+                    finish_reason = FinishReason::Stop;
+                    break;
+                }
+                generated.push(emitted);
+                prev_tok = emitted;
+                if !on_token(emitted) {
+                    finish_reason = if cancel.load(Ordering::Relaxed) {
+                        FinishReason::Cancelled
+                    } else {
+                        FinishReason::Stop
+                    };
+                    break;
+                }
+            }
+        } else {
+            // Unconstrained single-stream: true double-buffered async_eval overlap.
+            let mut step_logits =
+                self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+            cur_tok_arr = sample_next_token(&step_logits, params, None, &generated)?;
+            transforms::async_eval([&cur_tok_arr])?;
+
+            for step in 1..params.max_tokens {
+                if cancel.load(Ordering::Relaxed) {
+                    finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                let has_next = step + 1 < params.max_tokens;
+                let use_rep_pen = (params.repetition_penalty - 1.0).abs() >= f32::EPSILON;
+
+                if use_rep_pen {
+                    transforms::eval([&cur_tok_arr])?;
+                    let emitted = cur_tok_arr.item_exact::<u32>();
+                    if eos_ids.contains(&emitted) {
+                        finish_reason = FinishReason::Stop;
+                        break;
+                    }
+                    generated.push(emitted);
+                    if !on_token(emitted) {
+                        finish_reason = if cancel.load(Ordering::Relaxed) {
+                            FinishReason::Cancelled
+                        } else {
+                            FinishReason::Stop
+                        };
+                        break;
+                    }
+                    if has_next {
+                        step_logits =
+                            self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+                        cur_tok_arr = sample_next_token(&step_logits, params, None, &generated)?;
+                        transforms::async_eval([&cur_tok_arr])?;
+                    }
+                } else {
+                    let next_tok_arr = if has_next {
+                        step_logits =
+                            self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+                        let next = sample_next_token(&step_logits, params, None, &[])?;
+                        transforms::async_eval([&next])?;
+                        Some(next)
+                    } else {
+                        None
+                    };
+
+                    transforms::eval([&cur_tok_arr])?;
+                    let emitted = cur_tok_arr.item_exact::<u32>();
+                    if eos_ids.contains(&emitted) {
+                        finish_reason = FinishReason::Stop;
+                        break;
+                    }
+                    generated.push(emitted);
+                    if !on_token(emitted) {
+                        finish_reason = if cancel.load(Ordering::Relaxed) {
+                            FinishReason::Cancelled
+                        } else {
+                            FinishReason::Stop
+                        };
+                        break;
+                    }
+                    if let Some(next) = next_tok_arr {
+                        cur_tok_arr = next;
+                    }
+                }
+            }
+        }
+
+        let decode_secs = decode_start.elapsed().as_secs_f64();
+        Ok(StreamGenerationStats {
+            prompt_tokens: total_prompt,
+            cached_prefix_tokens,
+            generated_tokens: generated.len(),
+            generated_ids: generated,
+            ttft_secs,
+            decode_secs,
+            finish_reason,
+            mtp_used: false,
+            mtp_total_drafts: 0,
+            mtp_accepted_drafts: 0,
+            mtp_verify_steps: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_mtp<F>(
+        &self,
+        prompt_ids: &[u32],
+        cache: &mut HybridModelCache,
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        draft_depth: usize,
+        cancel: &AtomicBool,
+        mut on_token: F,
+    ) -> Result<StreamGenerationStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let Some(ref mtp) = self.mtp else {
+            return Err(ModelError::InvalidInput(
+                "missing MTP draft head".to_owned(),
+            ));
+        };
+
+        let mut mtp_cache = MtpDraftHead::new_cache();
+        let prefill_start = Instant::now();
+
+        let prompt_i32: Vec<i32> = prompt_ids
+            .iter()
+            .map(|&id| i32::try_from(id).unwrap_or(0))
+            .collect();
+        let p_len = prompt_i32.len();
+
+        const PREFILL_CHUNK: usize = 512;
+        let mut last_h: Option<Array> = None;
+        let mut mtp_prime_tail: Option<Array> = None;
+        let mut start = 0_usize;
+        while start < p_len {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(StreamGenerationStats {
+                    prompt_tokens: p_len,
+                    cached_prefix_tokens: 0,
+                    generated_tokens: 0,
+                    generated_ids: Vec::new(),
+                    ttft_secs: prefill_start.elapsed().as_secs_f64(),
+                    decode_secs: 0.0,
+                    finish_reason: FinishReason::Cancelled,
+                    mtp_used: true,
+                    mtp_total_drafts: 0,
+                    mtp_accepted_drafts: 0,
+                    mtp_verify_steps: 0,
+                });
+            }
+            let end = (start + PREFILL_CHUNK).min(p_len);
+            let c_len = end - start;
+            let c_i32 = i32::try_from(c_len).unwrap_or(1);
+            let Some(chunk_slice) = prompt_i32.get(start..end) else {
+                return Err(ModelError::InvalidInput(
+                    "prompt chunk out of bounds".to_owned(),
+                ));
+            };
+            let chunk_arr = Array::from_slice(chunk_slice, &[1, c_i32]);
+            let h_chunk = self.forward_hidden_only(&chunk_arr, cache, None)?;
+
+            if end < p_len {
+                let Some(next_slice) = prompt_i32.get((start + 1)..(end + 1)) else {
+                    return Err(ModelError::InvalidInput(
+                        "prompt next out of bounds".to_owned(),
+                    ));
+                };
+                let next_arr = Array::from_slice(next_slice, &[1, c_i32]);
+                let primed = mtp.prime(&h_chunk, &next_arr, &self.embed_tokens, &mut mtp_cache)?;
+                transforms::eval([&primed])?;
+            } else {
+                if c_len > 1 {
+                    let prefix_i32 = c_i32 - 1;
+                    let h_prefix = h_chunk.try_index((.., ..prefix_i32, ..))?;
+                    let Some(next_slice) = prompt_i32.get((start + 1)..p_len) else {
+                        return Err(ModelError::InvalidInput(
+                            "prompt final next out of bounds".to_owned(),
+                        ));
+                    };
+                    let next_arr = Array::from_slice(next_slice, &[1, prefix_i32]);
+                    let primed =
+                        mtp.prime(&h_prefix, &next_arr, &self.embed_tokens, &mut mtp_cache)?;
+                    mtp_prime_tail = Some(primed);
+                }
+                last_h = Some(h_chunk.try_index((.., (c_i32 - 1)..c_i32, ..))?);
+            }
+            start = end;
+        }
+
+        let Some(last_h) = last_h else {
+            return Err(ModelError::InvalidInput("empty prompt".to_owned()));
+        };
+
+        let (mixed_first, _) = self.hyper_connection_mixer.forward(&last_h)?;
+        let first_logits = self
+            .project_lm_head(&mixed_first)?
+            .reshape(&[1, self.config.text_config.vocab_size])?;
+        let mut cur_tok_arr = argmax_axis(&first_logits, -1, false)?
+            .as_dtype(Dtype::Int32)?
+            .reshape(&[1, 1])?;
+
+        if let Some(ref primed) = mtp_prime_tail {
+            transforms::eval([&cur_tok_arr, &last_h, primed])?;
+        } else {
+            transforms::eval([&cur_tok_arr, &last_h])?;
+        }
+        let ttft_secs = prefill_start.elapsed().as_secs_f64();
+
+        let mut generated = Vec::with_capacity(max_new_tokens.min(1024));
+        let first_tok =
+            u32::try_from(cur_tok_arr.try_index((0, 0))?.item_exact::<i32>()).unwrap_or(0);
+        if eos_ids.contains(&first_tok) {
+            return Ok(StreamGenerationStats {
+                prompt_tokens: p_len,
+                cached_prefix_tokens: 0,
+                generated_tokens: 0,
+                generated_ids: generated,
+                ttft_secs,
+                decode_secs: 0.0,
+                finish_reason: FinishReason::Stop,
+                mtp_used: true,
+                mtp_total_drafts: 0,
+                mtp_accepted_drafts: 0,
+                mtp_verify_steps: 0,
+            });
+        }
+        generated.push(first_tok);
+        if !on_token(first_tok) || max_new_tokens <= 1 {
+            return Ok(StreamGenerationStats {
+                prompt_tokens: p_len,
+                cached_prefix_tokens: 0,
+                generated_tokens: generated.len(),
+                generated_ids: generated,
+                ttft_secs,
+                decode_secs: 0.0,
+                finish_reason: if cancel.load(Ordering::Relaxed) {
+                    FinishReason::Cancelled
+                } else if max_new_tokens <= 1 {
+                    FinishReason::Length
+                } else {
+                    FinishReason::Stop
+                },
+                mtp_used: true,
+                mtp_total_drafts: 0,
+                mtp_accepted_drafts: 0,
+                mtp_verify_steps: 0,
+            });
+        }
+
+        let decode_start = Instant::now();
+        let mut mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
+        let mut sync_h = last_h;
+        let mut sync_toks = cur_tok_arr.clone();
+        let mut verify_steps = 0_usize;
+        let mut total_drafts = 0_usize;
+        let mut accepted_drafts = 0_usize;
+        let mut finish_reason = FinishReason::Length;
+
+        while generated.len() < max_new_tokens {
+            if cancel.load(Ordering::Relaxed) {
+                finish_reason = FinishReason::Cancelled;
+                break;
+            }
+            let remaining = max_new_tokens - generated.len();
+            let k = draft_depth.min(remaining.saturating_sub(1));
+            if k == 0 {
+                let logits = self.forward_last_logits_array(&cur_tok_arr, cache)?;
+                let tok_arr = argmax_axis(&logits, -1, false)?;
+                transforms::eval([&tok_arr])?;
+                let tok = tok_arr.item_exact::<u32>();
+                verify_steps += 1;
+                if eos_ids.contains(&tok) {
+                    finish_reason = FinishReason::Stop;
+                } else {
+                    generated.push(tok);
+                    if !on_token(tok) {
+                        finish_reason = if cancel.load(Ordering::Relaxed) {
+                            FinishReason::Cancelled
+                        } else {
+                            FinishReason::Stop
+                        };
+                    }
+                }
+                break;
+            }
+
+            MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
+            let (mixed_last, mut draft_h) =
+                mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
+            mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
+
+            let d0_logits = self.project_draft_lm_head(&mixed_last)?;
+            let mut draft_tok = argmax_axis(&d0_logits, -1, false)?
+                .as_dtype(Dtype::Int32)?
+                .reshape(&[1, 1])?;
+            transforms::async_eval([&draft_tok, &draft_h])?;
+
+            let mut draft_toks = Vec::with_capacity(k);
+            draft_toks.push(draft_tok.clone());
+
+            for _ in 1..k {
+                let (mixed_d, h_d) =
+                    mtp.forward_last(&draft_h, &draft_tok, &self.embed_tokens, &mut mtp_cache)?;
+                let d_logits = self.project_draft_lm_head(&mixed_d)?;
+                draft_tok = argmax_axis(&d_logits, -1, false)?
+                    .as_dtype(Dtype::Int32)?
+                    .reshape(&[1, 1])?;
+                transforms::async_eval([&draft_tok, &h_d])?;
+                draft_toks.push(draft_tok.clone());
+                draft_h = h_d;
+            }
+
+            let mut verify_parts: Vec<&Array> = Vec::with_capacity(k + 1);
+            verify_parts.push(&cur_tok_arr);
+            for dt in &draft_toks {
+                verify_parts.push(dt);
+            }
+            let verify_ids = ops::concatenate(&verify_parts, 1)?;
+            let verify_len = i32::try_from(k + 1).unwrap_or(1);
+            let mut trace = VerifyTrace::new(self.layers.len(), cache.processed_tokens, verify_len);
+
+            let (verify_logits, verify_h) =
+                self.forward_all_with_hidden(&verify_ids, cache, Some(&mut trace))?;
+            let verify_targets = argmax_axis(&verify_logits, -1, false)?.as_dtype(Dtype::Int32)?;
+            transforms::eval([&verify_ids, &verify_targets])?;
+
+            verify_steps += 1;
+            total_drafts += k;
+
+            let mut target_host = Vec::with_capacity(k + 1);
+            for i in 0..=k {
+                let idx = i32::try_from(i).unwrap_or(0);
+                let t = verify_targets.try_index((0, idx))?.item_exact::<i32>();
+                target_host.push(u32::try_from(t).unwrap_or(0));
+            }
+            let mut matched = 0_usize;
+            for i in 0..k {
+                let idx = i32::try_from(i + 1).unwrap_or(1);
+                let d = verify_ids.try_index((0, idx))?.item_exact::<i32>();
+                if Some(&u32::try_from(d).unwrap_or(0)) == target_host.get(i) {
+                    matched += 1;
+                } else {
+                    break;
+                }
+            }
+            accepted_drafts += matched;
+
+            let emit_count = matched + 1;
+            let mut emitted_this_round = 0_usize;
+            let mut hit_stop = false;
+            for &tok in target_host.iter().take(emit_count) {
+                if eos_ids.contains(&tok) {
+                    finish_reason = FinishReason::Stop;
+                    hit_stop = true;
+                    break;
+                }
+                generated.push(tok);
+                emitted_this_round += 1;
+                if !on_token(tok) {
+                    finish_reason = if cancel.load(Ordering::Relaxed) {
+                        FinishReason::Cancelled
+                    } else {
+                        FinishReason::Stop
+                    };
+                    hit_stop = true;
+                    break;
+                }
+                if generated.len() >= max_new_tokens {
+                    finish_reason = FinishReason::Length;
+                    hit_stop = true;
+                    break;
+                }
+            }
+
+            // Always commit exact hybrid state for accepted tokens so post-generation cache
+            // snapshots / prefix caching stay 100% exact.
+            let accepted_i32 = i32::try_from(emitted_this_round.max(1)).unwrap_or(1);
+            trace.commit_accepted(cache, accepted_i32)?;
+
+            if hit_stop {
+                break;
+            }
+
+            cur_tok_arr = verify_targets.try_index((.., (accepted_i32 - 1)..accepted_i32))?;
+            sync_h = verify_h.try_index((.., ..accepted_i32, ..))?;
+            sync_toks = verify_targets.try_index((.., ..accepted_i32))?;
+        }
+
+        let decode_secs = decode_start.elapsed().as_secs_f64();
+        Ok(StreamGenerationStats {
+            prompt_tokens: p_len,
+            cached_prefix_tokens: 0,
+            generated_tokens: generated.len(),
+            generated_ids: generated,
+            ttft_secs,
+            decode_secs,
+            finish_reason,
+            mtp_used: true,
+            mtp_total_drafts: total_drafts,
+            mtp_accepted_drafts: accepted_drafts,
+            mtp_verify_steps: verify_steps,
         })
     }
 }

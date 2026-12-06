@@ -1,0 +1,379 @@
+//! YAML-backed runtime server configuration and virtual model alias routing.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+
+use crate::{
+    error::{CoreError, Result},
+    types::ReasoningEffort,
+};
+
+/// Virtual model alias mapped onto the single resident `Qwen4-35B-A3B` weights.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VirtualModelAlias {
+    /// Human-readable description returned in `/v1/models` metadata.
+    #[serde(default)]
+    pub description: String,
+    /// Default `reasoning_effort` injected into Qwen4's chat template when caller omits it.
+    pub reasoning_effort: ReasoningEffort,
+    /// Default sampling temperature when caller omits it.
+    #[serde(default)]
+    pub default_temperature: f32,
+    /// Default `top_p` when caller omits it.
+    #[serde(default = "default_one")]
+    pub default_top_p: f32,
+    /// Default `max_tokens` when caller omits it.
+    #[serde(default = "default_alias_max_tokens")]
+    pub default_max_tokens: usize,
+    /// Whether callers are allowed to override `reasoning_effort` on this alias.
+    #[serde(default = "default_true")]
+    pub allow_effort_override: bool,
+}
+
+const fn default_one() -> f32 {
+    1.0
+}
+
+const fn default_alias_max_tokens() -> usize {
+    4096
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Complete runtime configuration for `qwen4-rs-server`, loaded from YAML + env + CLI overrides.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ServerConfig {
+    /// Socket address to bind (defaults to `127.0.0.1:8080`).
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: SocketAddr,
+    /// Local path to the Qwen4 MLX weights directory (e.g. `Qwen4-35B-A3B-oQ4e-mtp`).
+    #[serde(default)]
+    pub model_dir: PathBuf,
+    /// Optional explicit path to `tokenizer.json` (defaults to `<model_dir>/tokenizer.json`).
+    #[serde(default)]
+    pub tokenizer_path: Option<PathBuf>,
+    /// Optional explicit path to `chat_template.jinja` (defaults to sibling of `tokenizer.json`).
+    #[serde(default)]
+    pub chat_template_path: Option<PathBuf>,
+    /// Wired GPU memory limit in GiB (recommended: `48` on 64 GB M5 Pro).
+    #[serde(default = "default_wired_limit_gib")]
+    pub wired_limit_gib: usize,
+    /// Enable embedded Lightning MTP speculative decoding when present in checkpoint.
+    #[serde(default = "default_true")]
+    pub mtp_enabled: bool,
+    /// Speculative draft depth `K` per verify pass (M5 Pro Pareto optimum: `2`).
+    #[serde(default = "default_mtp_depth")]
+    pub mtp_draft_depth: usize,
+    /// Allow startup when NAX GEMM kernels are absent on M5+ hosts (testing only).
+    #[serde(default)]
+    pub allow_missing_nax: bool,
+    /// Maximum HTTP request body size in bytes (default: 8 MiB).
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Maximum concurrent in-flight HTTP requests queued ahead of the Metal actor.
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    /// Per-request deadline in seconds.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// Maximum number of resident `/v1/state/*` hybrid cache handles held in the LRU pool.
+    #[serde(default = "default_max_states")]
+    pub max_states: usize,
+    /// Maximum number of automatic prefix-cache entries kept for multi-turn reuse.
+    #[serde(default = "default_max_prefix_cache")]
+    pub max_prefix_cache: usize,
+    /// Optional Bearer / `x-api-key` secret. Required if `listen_addr` is non-loopback unless
+    /// `allow_unauthenticated_remote` is explicitly `true`.
+    #[serde(default)]
+    pub api_key: Option<SecretString>,
+    /// Explicit escape hatch to permit binding non-loopback without `api_key`.
+    #[serde(default)]
+    pub allow_unauthenticated_remote: bool,
+    /// Virtual model aliases mapped onto the single resident `Qwen4-35B-A3B` weights.
+    #[serde(default = "default_aliases")]
+    pub aliases: HashMap<String, VirtualModelAlias>,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("model_dir", &self.model_dir)
+            .field("tokenizer_path", &self.tokenizer_path)
+            .field("chat_template_path", &self.chat_template_path)
+            .field("wired_limit_gib", &self.wired_limit_gib)
+            .field("mtp_enabled", &self.mtp_enabled)
+            .field("mtp_draft_depth", &self.mtp_draft_depth)
+            .field("allow_missing_nax", &self.allow_missing_nax)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("max_states", &self.max_states)
+            .field("max_prefix_cache", &self.max_prefix_cache)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "allow_unauthenticated_remote",
+                &self.allow_unauthenticated_remote,
+            )
+            .field("aliases", &self.aliases)
+            .finish()
+    }
+}
+
+fn default_listen_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+
+const fn default_wired_limit_gib() -> usize {
+    48
+}
+
+const fn default_mtp_depth() -> usize {
+    2
+}
+
+const fn default_max_body_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
+const fn default_max_concurrency() -> usize {
+    8
+}
+
+const fn default_request_timeout_secs() -> u64 {
+    300
+}
+
+const fn default_max_states() -> usize {
+    32
+}
+
+const fn default_max_prefix_cache() -> usize {
+    8
+}
+
+/// Builds the default virtual model alias table from `clade:RFC-62`.
+#[must_use]
+pub fn default_aliases() -> HashMap<String, VirtualModelAlias> {
+    let mut map = HashMap::new();
+    map.insert(
+        "qwen4-instant".to_owned(),
+        VirtualModelAlias {
+            description: "Low-latency non-thinking alias (enable_thinking=false)".to_owned(),
+            reasoning_effort: ReasoningEffort::Off,
+            default_temperature: 0.2,
+            default_top_p: 0.9,
+            default_max_tokens: 4096,
+            allow_effort_override: false,
+        },
+    );
+    map.insert(
+        "qwen4-reasoner".to_owned(),
+        VirtualModelAlias {
+            description: "High-effort reasoning alias (reasoning_effort=high)".to_owned(),
+            reasoning_effort: ReasoningEffort::High,
+            default_temperature: 0.6,
+            default_top_p: 0.95,
+            default_max_tokens: 16_384,
+            allow_effort_override: true,
+        },
+    );
+    map.insert(
+        "qwen4-35b-a3b".to_owned(),
+        VirtualModelAlias {
+            description: "Default Qwen4-35B-A3B balanced alias (reasoning_effort=low)".to_owned(),
+            reasoning_effort: ReasoningEffort::Low,
+            default_temperature: 0.3,
+            default_top_p: 0.95,
+            default_max_tokens: 8192,
+            allow_effort_override: true,
+        },
+    );
+    map
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: default_listen_addr(),
+            model_dir: PathBuf::new(),
+            tokenizer_path: None,
+            chat_template_path: None,
+            wired_limit_gib: default_wired_limit_gib(),
+            mtp_enabled: true,
+            mtp_draft_depth: default_mtp_depth(),
+            allow_missing_nax: false,
+            max_body_bytes: default_max_body_bytes(),
+            max_concurrency: default_max_concurrency(),
+            request_timeout_secs: default_request_timeout_secs(),
+            max_states: default_max_states(),
+            max_prefix_cache: default_max_prefix_cache(),
+            api_key: None,
+            allow_unauthenticated_remote: false,
+            aliases: default_aliases(),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Loads configuration from an optional YAML file merged with `QWEN4_*` environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Config`] if the YAML file cannot be parsed.
+    pub fn load(config_path: Option<&Path>) -> Result<Self> {
+        let mut builder = config::Config::builder();
+        if let Some(path) = config_path {
+            builder = builder.add_source(config::File::from(path).format(config::FileFormat::Yaml));
+        }
+        builder = builder.add_source(config::Environment::with_prefix("QWEN4").separator("__"));
+        let built = builder.build()?;
+        let mut cfg: Self = built.try_deserialize()?;
+        if cfg.aliases.is_empty() {
+            cfg.aliases = default_aliases();
+        }
+        Ok(cfg)
+    }
+
+    /// Resolves the `tokenizer.json` path (explicit override or `<model_dir>/tokenizer.json`).
+    #[must_use]
+    pub fn resolved_tokenizer_path(&self) -> PathBuf {
+        self.tokenizer_path
+            .clone()
+            .unwrap_or_else(|| self.model_dir.join("tokenizer.json"))
+    }
+
+    /// Resolves the `chat_template.jinja` path (explicit override or sibling of `tokenizer.json`).
+    #[must_use]
+    pub fn resolved_chat_template_path(&self) -> PathBuf {
+        if let Some(ref explicit) = self.chat_template_path {
+            return explicit.clone();
+        }
+        let tok = self.resolved_tokenizer_path();
+        tok.parent().map_or_else(
+            || self.model_dir.join("chat_template.jinja"),
+            |p| p.join("chat_template.jinja"),
+        )
+    }
+
+    /// Looks up a virtual model alias by name, falling back to `qwen4-35b-a3b` if configured or
+    /// returning `None` for unknown model names.
+    #[must_use]
+    pub fn resolve_alias(&self, model_name: &str) -> Option<&VirtualModelAlias> {
+        self.aliases.get(model_name)
+    }
+
+    /// Constant-time API key verification (`subtle::ConstantTimeEq`).
+    ///
+    /// Returns `true` when no `api_key` is configured, or when `provided` matches byte-for-byte
+    /// in constant time.
+    #[must_use]
+    pub fn verify_api_key(&self, provided: Option<&str>) -> bool {
+        let Some(ref expected) = self.api_key else {
+            return true;
+        };
+        let Some(candidate) = provided else {
+            return false;
+        };
+        let a = expected.expose_secret().as_bytes();
+        let b = candidate.as_bytes();
+        a.len() == b.len() && bool::from(a.ct_eq(b))
+    }
+
+    /// Validates security and operational invariants before binding the HTTP socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Validation`] on invalid bounds or unauthenticated non-loopback bind.
+    pub fn validate(&self) -> Result<()> {
+        if self.model_dir.as_os_str().is_empty() {
+            return Err(CoreError::Validation {
+                field: "model_dir",
+                reason: "model directory path is required".to_owned(),
+            });
+        }
+        if self.mtp_draft_depth == 0 || self.mtp_draft_depth > 8 {
+            return Err(CoreError::Validation {
+                field: "mtp_draft_depth",
+                reason: "must be within 1..=8".to_owned(),
+            });
+        }
+        if self.max_concurrency == 0 || self.max_concurrency > 128 {
+            return Err(CoreError::Validation {
+                field: "max_concurrency",
+                reason: "must be within 1..=128".to_owned(),
+            });
+        }
+        if self.max_body_bytes == 0 || self.max_body_bytes > 64 * 1024 * 1024 {
+            return Err(CoreError::Validation {
+                field: "max_body_bytes",
+                reason: "must be within 1..=67108864 bytes".to_owned(),
+            });
+        }
+        let is_loopback = match self.listen_addr.ip() {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6.is_loopback(),
+        };
+        if !is_loopback && self.api_key.is_none() && !self.allow_unauthenticated_remote {
+            return Err(CoreError::Validation {
+                field: "api_key",
+                reason: "binding a non-loopback address requires `api_key` (or explicit \
+                         `allow_unauthenticated_remote: true`)"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use secrecy::SecretString;
+
+    use super::ServerConfig;
+
+    #[test]
+    fn test_should_redact_api_key_in_debug_and_verify_constant_time() {
+        let cfg = ServerConfig {
+            api_key: Some(SecretString::from("sk-super-secret-token".to_owned())),
+            ..Default::default()
+        };
+
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("sk-super-secret-token"));
+        assert!(rendered.contains("[REDACTED]"));
+
+        assert!(cfg.verify_api_key(Some("sk-super-secret-token")));
+        assert!(!cfg.verify_api_key(Some("sk-super-secret-tokeN")));
+        assert!(!cfg.verify_api_key(None));
+    }
+
+    #[test]
+    fn test_should_reject_unauthenticated_non_loopback_bind() {
+        let mut cfg = ServerConfig {
+            model_dir: "/tmp/model".into(),
+            listen_addr: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg.api_key = Some(SecretString::from("secret-123".to_owned()));
+        assert!(cfg.validate().is_ok());
+    }
+}

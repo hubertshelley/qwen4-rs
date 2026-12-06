@@ -7,8 +7,10 @@ pub mod layers;
 pub mod linear;
 pub mod mtp;
 pub mod qwen4;
+pub mod sampler;
 
 pub use cache::{ChunkedKvCache, DeltaNetLayerCache, HybridModelCache, LayerCache, VerifyTrace};
 pub use error::{ModelError, Result};
 pub use mtp::MtpDraftHead;
-pub use qwen4::{GenerationReport, MtpGenerationReport, Qwen4Model};
+pub use qwen4::{GenerationReport, MtpGenerationReport, Qwen4Model, StreamGenerationStats};
+pub use sampler::sample_next_token;

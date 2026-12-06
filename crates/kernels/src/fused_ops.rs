@@ -27,6 +27,7 @@ const COMPUTE_G_BETA_SRC: &str = include_str!("../metal/compute_g_beta.metal");
 const SWIGLU_SRC: &str = include_str!("../metal/swiglu_fused.metal");
 const SWIGLU_SPLIT_SRC: &str = include_str!("../metal/swiglu_split_last.metal");
 const MUL_SIGMOID_SRC: &str = include_str!("../metal/mul_sigmoid.metal");
+const APPLY_BITMASK_SRC: &str = include_str!("../metal/apply_bitmask.metal");
 
 thread_local! {
     static HC_NORM_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
@@ -39,6 +40,7 @@ thread_local! {
     static SWIGLU_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static SWIGLU_SPLIT_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static MUL_SIGMOID_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    static APPLY_BITMASK_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
 }
 
 fn get_or_init<R>(
@@ -832,14 +834,84 @@ pub fn mul_sigmoid(x: &Array, gate: &Array) -> Result<Array> {
     )
 }
 
+/// Applies a compact `u32` token bitmask (e.g. from `llguidance` `SimpleVob`) directly to
+/// `[1, VOCAB]` or `[VOCAB]` logits on Metal GPU, setting disallowed tokens to `-inf` and
+/// returning `Float32` logits with the original shape.
+///
+/// # Errors
+///
+/// Returns [`KernelError`] on empty inputs or GPU error.
+pub fn apply_logit_bitmask(logits: &Array, mask_words: &[u32]) -> Result<Array> {
+    const NAME: &str = "apply_logit_bitmask";
+    let orig_shape = logits.shape().to_vec();
+    let vocab = i32::try_from(logits.size()).map_err(|_| KernelError::InvalidArgs {
+        kernel: NAME,
+        reason: "vocab exceeds i32".to_owned(),
+    })?;
+    let n_words = i32::try_from(mask_words.len()).map_err(|_| KernelError::InvalidArgs {
+        kernel: NAME,
+        reason: "mask_words exceeds i32".to_owned(),
+    })?;
+    if vocab <= 0 || n_words <= 0 {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("invalid vocab={vocab} or mask_words={n_words}"),
+        });
+    }
+    let logits_1d = logits.reshape(&[vocab])?;
+    let mask_arr = Array::from_slice(mask_words, &[n_words]);
+    let outputs = [MetalKernelOutput {
+        shape: vec![vocab],
+        dtype: Dtype::Float32,
+    }];
+    let options = MetalKernelApplyOptions {
+        template_args: vec![
+            ("VOCAB".to_owned(), TemplateArg::Int(vocab)),
+            ("MASK_WORDS".to_owned(), TemplateArg::Int(n_words)),
+        ],
+        init_value: None,
+        verbose: false,
+    };
+    let tg_x = vocab.min(256);
+
+    get_or_init(
+        &APPLY_BITMASK_KERNEL,
+        || {
+            Ok(MetalKernel::new(
+                NAME,
+                &["logits", "mask"],
+                &["out"],
+                APPLY_BITMASK_SRC,
+                default_opts(),
+            )?)
+        },
+        |kernel| {
+            let inputs = [&logits_1d, &mask_arr];
+            // SAFETY:
+            // - `logits_1d` `[VOCAB]` and `mask_arr` `[MASK_WORDS]` (`Uint32`) are row-contiguous.
+            // - Each thread `i < VOCAB` reads `mask[i >> 5]` (bounds-checked against `MASK_WORDS`)
+            //   and writes disjoint `out[i]`.
+            #[allow(unsafe_code)]
+            let mut res =
+                unsafe { kernel.apply(&inputs, &outputs, (vocab, 1, 1), (tg_x, 1, 1), options)? };
+            let out = res.pop().ok_or_else(|| KernelError::InvalidArgs {
+                kernel: NAME,
+                reason: "missing output".to_owned(),
+            })?;
+            Ok(out.reshape(&orig_shape)?)
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
     use mlx_rs::{Array, Dtype, fast, nn, ops, random, transforms};
 
     use super::{
-        compute_g_beta, hc_grouped_rms_norm, hc_inject_add, hc_inject_and_norm, hc_post_mix,
-        hc_scale_silu, mul_sigmoid, rms_norm_gated, swiglu_fused, swiglu_split_last,
+        apply_logit_bitmask, compute_g_beta, hc_grouped_rms_norm, hc_inject_add,
+        hc_inject_and_norm, hc_post_mix, hc_scale_silu, mul_sigmoid, rms_norm_gated, swiglu_fused,
+        swiglu_split_last,
     };
 
     #[test]
@@ -1063,6 +1135,14 @@ mod tests {
             0.0,
             "swiglu_split_last must be bit-identical to swiglu_fused"
         );
+
+        // 8. apply_logit_bitmask (llguidance GPU bitmasking)
+        let raw_logits = Array::from_slice(&[1.0_f32, 5.0, 3.0, 9.0, 2.0], &[1, 5]);
+        // Allow only token 0 and token 2 (bits 0 and 2 => 0b00101 = 5).
+        let masked = apply_logit_bitmask(&raw_logits, &[0b00101_u32])?;
+        let best = mlx_rs::ops::indexing::argmax_axis(&masked, -1, false)?;
+        transforms::eval([&best])?;
+        assert_eq!(best.item_exact::<u32>(), 2);
 
         let _ = Array::from_int(0);
         Ok(())
