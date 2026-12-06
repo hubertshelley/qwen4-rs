@@ -145,6 +145,36 @@ fn test_should_render_official_qwen4_jinja_and_compile_llguidance_schema() {
         avg_us
     );
 
+    // Verify P4 speculative rollback: commit a speculative branch, roll back 2 tokens, then
+    // commit a different valid JSON value (`99` instead of `42`).
+    let mut rb_matcher = factory
+        .create_matcher(&constraint)
+        .expect("rollback matcher");
+    let branch_a = tok.encode(r#"{"answer": 42, "ok": true}"#).expect("a");
+    let branch_b = tok.encode(r#"{"answer": 99, "ok": false}"#).expect("b");
+    let common_prefix = branch_a
+        .iter()
+        .zip(&branch_b)
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(common_prefix >= 2 && branch_a.len() > common_prefix + 2);
+    for &tid in &branch_a[..common_prefix + 2] {
+        let _ = rb_matcher.compute_mask_words().expect("mask");
+        rb_matcher.commit_token(tid).expect("commit branch_a");
+    }
+    rb_matcher
+        .rollback(2)
+        .expect("rollback 2 speculative tokens");
+    for &tid in &branch_b[common_prefix..] {
+        let words = rb_matcher
+            .compute_mask_words()
+            .expect("mask after rollback")
+            .expect("matcher active after rollback");
+        let allowed = ((words[(tid as usize) >> 5] >> (tid & 31)) & 1) == 1;
+        assert!(allowed, "branch_b token {tid} disallowed after rollback!");
+        rb_matcher.commit_token(tid).expect("commit branch_b");
+    }
+
     // Verify O(1) IncrementalDecoder handles multi-byte CJK + emoji UTF-8 across 2,048 tokens
     // with exact roundtrip fidelity and linear time.
     let sample_utf8 = "你好世界🚀 Rust + Metal 4 NAX 满血加速! ";

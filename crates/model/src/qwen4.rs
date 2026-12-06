@@ -12,6 +12,7 @@ use mlx_rs::{
     random, transforms,
 };
 use qwen4_rs_core::{FinishReason, SamplingParams};
+use qwen4_rs_kernels::apply_logit_bitmask;
 use qwen4_rs_loader::{LoadedCheckpoint, Qwen4Config, SanitizeOptions, load_checkpoint};
 
 use crate::{
@@ -21,9 +22,14 @@ use crate::{
     linear::{EmbeddingLayer, LinearLayer},
     mtp::MtpDraftHead,
     sampler::{
-        filtered_probabilities, sample_from_probs, sample_next_token, sample_residual_token,
+        apply_repetition_penalty, filtered_probabilities, sample_from_probs, sample_next_token,
+        sample_residual_token,
     },
 };
+
+/// Unified trailing token window for `repetition_penalty` across both MTP and non-MTP decode
+/// paths (`clade:REV-57` C6).
+const REP_PENALTY_WINDOW: usize = 64;
 
 /// Telemetry and output produced by [`Qwen4Model::generate_greedy`].
 #[derive(Debug, Clone)]
@@ -139,7 +145,7 @@ impl MtpGenerationReport {
     }
 }
 
-/// Result returned by a structured-output mask provider on each decode step (`clade:REV-57` H2).
+/// Result returned by [`GrammarDriver::next_mask`] on each decode step (`clade:REV-57` H2 + P4).
 #[derive(Debug)]
 pub enum MaskAction {
     /// Allow all vocabulary tokens unconstrained (e.g., inside `<think>...</think>` before
@@ -149,6 +155,49 @@ pub enum MaskAction {
     Bitmask(Vec<u32>),
     /// Grammar reached a mandatory stop state; terminate generation cleanly.
     Stop,
+}
+
+/// Stateful grammar controller driving constrained decoding across both single-token and
+/// speculative Lightning MTP decode loops (`clade:REV-57` P4 + H2).
+pub trait GrammarDriver {
+    /// Returns the allowed-token mask for the next decode position.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if mask computation fails.
+    fn next_mask(&mut self) -> std::result::Result<MaskAction, String>;
+
+    /// Commits one accepted or speculatively drafted token into the grammar state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if `tok` violates the active grammar.
+    fn commit_token(&mut self, tok: u32) -> std::result::Result<(), String>;
+
+    /// Rolls back the last `count` speculatively committed draft tokens when MTP rejects them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if rollback fails.
+    fn rollback(&mut self, count: usize) -> std::result::Result<(), String>;
+}
+
+/// Zero-sized no-op [`GrammarDriver`] for unconstrained generation calls.
+#[derive(Debug, Default)]
+pub struct NoopGrammar;
+
+impl GrammarDriver for NoopGrammar {
+    fn next_mask(&mut self) -> std::result::Result<MaskAction, String> {
+        Ok(MaskAction::Unconstrained)
+    }
+
+    fn commit_token(&mut self, _tok: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn rollback(&mut self, _count: usize) -> std::result::Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Telemetry returned by [`Qwen4Model::generate_streaming`].
@@ -902,7 +951,7 @@ impl Qwen4Model {
             &cancel,
             &[],
             |_, _| {},
-            None::<fn(Option<u32>) -> std::result::Result<MaskAction, String>>,
+            None::<&mut NoopGrammar>,
             |_| true,
         )?;
         let _ = mlx_rs::memory::clear_cache();
@@ -1029,7 +1078,7 @@ impl Qwen4Model {
     ///
     /// Returns [`ModelError`] on invalid inputs, grammar mask failures, or MLX errors.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn generate_streaming<F, M, C>(
+    pub fn generate_streaming<F, G, C>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
@@ -1041,12 +1090,12 @@ impl Qwen4Model {
         cancel: &AtomicBool,
         checkpoint_offsets: &[usize],
         mut on_checkpoint: C,
-        mut mask_provider: Option<M>,
+        mut grammar: Option<&mut G>,
         mut on_token: F,
     ) -> Result<StreamGenerationStats>
     where
         F: FnMut(u32) -> bool,
-        M: FnMut(Option<u32>) -> std::result::Result<MaskAction, String>,
+        G: GrammarDriver,
         C: FnMut(&HybridModelCache, usize),
     {
         if new_prompt_ids.is_empty() {
@@ -1059,14 +1108,10 @@ impl Qwen4Model {
             let _ = mlx_rs::random::seed(seed);
         }
 
-        // Universal Lightning MTP fast path: greedy OR stochastic rejection sampling, fresh OR
-        // resumed from an MTP-aligned /v1/state/fork / PrefixCache state!
-        if use_mtp
-            && self.has_mtp()
-            && mtp_draft_depth >= 1
-            && mask_provider.is_none()
-            && cache.is_mtp_aligned()
-        {
+        // Universal Lightning MTP fast path (`clade:REV-57` P4): greedy, stochastic rejection
+        // sampling, AND grammar-constrained structured output (with speculative rollback), fresh
+        // OR resumed from an MTP-aligned /v1/state/fork / PrefixCache state!
+        if use_mtp && self.has_mtp() && mtp_draft_depth >= 1 && cache.is_mtp_aligned() {
             return self.generate_streaming_mtp(
                 new_prompt_ids,
                 cached_prefix_tokens,
@@ -1077,6 +1122,7 @@ impl Qwen4Model {
                 cancel,
                 checkpoint_offsets,
                 on_checkpoint,
+                grammar,
                 on_token,
             );
         }
@@ -1150,8 +1196,17 @@ impl Qwen4Model {
 
         let mut generated = Vec::with_capacity(params.max_tokens.min(1024));
         let mut fed_generated = Vec::with_capacity(params.max_tokens.min(1024));
-        let first_mask = match mask_provider.as_mut() {
-            Some(prov) => match prov(None).map_err(ModelError::InvalidInput)? {
+        // C6 (`clade:REV-57`): unified 64-token trailing window (prompt + generated).
+        let mut recent: Vec<u32> = new_prompt_ids
+            .iter()
+            .rev()
+            .take(REP_PENALTY_WINDOW)
+            .copied()
+            .collect();
+        recent.reverse();
+
+        let first_mask = match grammar.as_deref_mut() {
+            Some(drv) => match drv.next_mask().map_err(ModelError::InvalidInput)? {
                 MaskAction::Unconstrained => None,
                 MaskAction::Bitmask(words) => Some(words),
                 MaskAction::Stop => {
@@ -1174,7 +1229,8 @@ impl Qwen4Model {
             None => None,
         };
 
-        let mut cur_tok_arr = sample_next_token(&first_logits, params, first_mask.as_deref(), &[])?;
+        let mut cur_tok_arr =
+            sample_next_token(&first_logits, params, first_mask.as_deref(), &recent)?;
         transforms::eval([&cur_tok_arr])?;
         if p_len >= 8_192 {
             let _ = mlx_rs::memory::clear_cache();
@@ -1199,6 +1255,11 @@ impl Qwen4Model {
             });
         }
         generated.push(first_tok);
+        recent.push(first_tok);
+        if let Some(drv) = grammar.as_deref_mut() {
+            drv.commit_token(first_tok)
+                .map_err(ModelError::InvalidInput)?;
+        }
         if !on_token(first_tok) {
             return Ok(StreamGenerationStats {
                 prompt_tokens: total_prompt,
@@ -1239,7 +1300,7 @@ impl Qwen4Model {
         let decode_start = Instant::now();
         let mut finish_reason = FinishReason::Length;
 
-        if let Some(ref mut prov) = mask_provider {
+        if let Some(drv) = grammar {
             // Grammar-constrained loop with CPU/GPU overlap (`clade:REV-57` P4):
             // enqueue forward + async_eval logits FIRST so GPU runs the 40 layers while CPU
             // computes the next llguidance mask (~80 us).
@@ -1254,7 +1315,7 @@ impl Qwen4Model {
                 transforms::async_eval([&step_logits])?;
                 fed_generated.push(prev_tok);
 
-                let step_mask = match prov(Some(prev_tok)).map_err(ModelError::InvalidInput)? {
+                let step_mask = match drv.next_mask().map_err(ModelError::InvalidInput)? {
                     MaskAction::Unconstrained => None,
                     MaskAction::Bitmask(words) => Some(words),
                     MaskAction::Stop => {
@@ -1263,8 +1324,9 @@ impl Qwen4Model {
                         break;
                     }
                 };
+                let recent_slice = &recent[recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
                 cur_tok_arr =
-                    sample_next_token(&step_logits, params, step_mask.as_deref(), &generated)?;
+                    sample_next_token(&step_logits, params, step_mask.as_deref(), recent_slice)?;
                 transforms::eval([&cur_tok_arr])?;
                 let emitted = cur_tok_arr.item_exact::<u32>();
                 if eos_ids.contains(&emitted) {
@@ -1272,6 +1334,9 @@ impl Qwen4Model {
                     break;
                 }
                 generated.push(emitted);
+                recent.push(emitted);
+                drv.commit_token(emitted)
+                    .map_err(ModelError::InvalidInput)?;
                 prev_tok = emitted;
                 if !on_token(emitted) {
                     finish_reason = if cancel.load(Ordering::Relaxed) {
@@ -1287,7 +1352,8 @@ impl Qwen4Model {
             let mut step_logits =
                 self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
             fed_generated.push(first_tok);
-            cur_tok_arr = sample_next_token(&step_logits, params, None, &generated)?;
+            let recent_slice = &recent[recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
+            cur_tok_arr = sample_next_token(&step_logits, params, None, recent_slice)?;
             transforms::async_eval([&cur_tok_arr])?;
 
             for step in 1..params.max_tokens {
@@ -1306,6 +1372,7 @@ impl Qwen4Model {
                         break;
                     }
                     generated.push(emitted);
+                    recent.push(emitted);
                     if !on_token(emitted) {
                         finish_reason = if cancel.load(Ordering::Relaxed) {
                             FinishReason::Cancelled
@@ -1318,7 +1385,9 @@ impl Qwen4Model {
                         step_logits =
                             self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
                         fed_generated.push(emitted);
-                        cur_tok_arr = sample_next_token(&step_logits, params, None, &generated)?;
+                        let recent_slice =
+                            &recent[recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
+                        cur_tok_arr = sample_next_token(&step_logits, params, None, recent_slice)?;
                         transforms::async_eval([&cur_tok_arr])?;
                     }
                 } else {
@@ -1377,7 +1446,7 @@ impl Qwen4Model {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn generate_streaming_mtp<F, C>(
+    fn generate_streaming_mtp<F, G, C>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
@@ -1388,10 +1457,12 @@ impl Qwen4Model {
         cancel: &AtomicBool,
         checkpoint_offsets: &[usize],
         mut on_checkpoint: C,
+        mut grammar: Option<&mut G>,
         mut on_token: F,
     ) -> Result<StreamGenerationStats>
     where
         F: FnMut(u32) -> bool,
+        G: GrammarDriver,
         C: FnMut(&HybridModelCache, usize),
     {
         let Some(ref mtp) = self.mtp else {
@@ -1400,7 +1471,9 @@ impl Qwen4Model {
             ));
         };
 
-        let is_greedy = params.is_greedy();
+        let is_deterministic = params.temperature <= 0.0;
+        let use_rep_pen = (params.repetition_penalty - 1.0).abs() >= f32::EPSILON;
+        let is_pure_greedy = params.is_greedy() && grammar.is_none();
         let max_new_tokens = params.max_tokens;
         let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
         let reserve_total = total_prompt.saturating_add(max_new_tokens.min(512));
@@ -1524,13 +1597,54 @@ impl Qwen4Model {
             .project_lm_head(&mixed_first)?
             .reshape(&[1, self.config.text_config.vocab_size])?;
 
-        let mut recent: Vec<u32> = new_prompt_ids.iter().rev().take(64).copied().collect();
+        // C6 (`clade:REV-57`): unified 64-token trailing window (prompt + generated).
+        let mut recent: Vec<u32> = new_prompt_ids
+            .iter()
+            .rev()
+            .take(REP_PENALTY_WINDOW)
+            .copied()
+            .collect();
         recent.reverse();
 
-        let first_tok_u32 = if is_greedy {
+        let first_mask = match grammar.as_deref_mut() {
+            Some(drv) => {
+                // Overlap CPU mask computation with GPU prefill tail (`clade:REV-57` P4).
+                transforms::async_eval([&first_logits, &last_h])?;
+                match drv.next_mask().map_err(ModelError::InvalidInput)? {
+                    MaskAction::Unconstrained => None,
+                    MaskAction::Bitmask(words) => Some(words),
+                    MaskAction::Stop => {
+                        if let Some(ref primed) = mtp_prime_tail {
+                            transforms::eval([&last_h, primed])?;
+                        } else {
+                            transforms::eval([&last_h])?;
+                        }
+                        cache.mtp_cache = Some(mtp_cache);
+                        cache.mtp_pending_h = Some(last_h);
+                        return Ok(StreamGenerationStats {
+                            prompt_tokens: total_prompt,
+                            cached_prefix_tokens,
+                            generated_tokens: 0,
+                            generated_ids: Vec::new(),
+                            cached_generated_ids: Vec::new(),
+                            ttft_secs: prefill_start.elapsed().as_secs_f64(),
+                            decode_secs: 0.0,
+                            finish_reason: FinishReason::Stop,
+                            mtp_used: true,
+                            mtp_total_drafts: 0,
+                            mtp_accepted_drafts: 0,
+                            mtp_verify_steps: 0,
+                        });
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let first_tok_u32 = if is_pure_greedy {
             argmax_axis(&first_logits, -1, false)?
         } else {
-            sample_next_token(&first_logits, params, None, &recent)?
+            sample_next_token(&first_logits, params, first_mask.as_deref(), &recent)?
         };
         let mut cur_tok_arr = first_tok_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
 
@@ -1567,6 +1681,10 @@ impl Qwen4Model {
         }
         generated.push(first_tok);
         recent.push(first_tok);
+        if let Some(drv) = grammar.as_deref_mut() {
+            drv.commit_token(first_tok)
+                .map_err(ModelError::InvalidInput)?;
+        }
         if !on_token(first_tok) || max_new_tokens <= 1 {
             cache.mtp_cache = Some(mtp_cache);
             cache.mtp_pending_h = Some(last_h);
@@ -1602,8 +1720,8 @@ impl Qwen4Model {
         let mut finish_reason = FinishReason::Length;
 
         // Adaptive draft depth controller centered on `base_draft_depth`:
-        // - Expands up to `(base_draft_depth + 1).min(4)` when code/JSON/templates hit >=85% acc
-        // - Shrinks down to 1 when high-entropy prose drops below 45% acc
+        // - Expands up to `(base_draft_depth + 1).min(4)` when code/JSON/templates hit >=92% acc
+        // - Shrinks down to 1 when high-entropy prose drops below 40% acc
         let max_adaptive_k = (base_draft_depth + 1).min(4);
         let mut adaptive_k = base_draft_depth;
         let mut ema_acc = 0.75_f64;
@@ -1617,8 +1735,8 @@ impl Qwen4Model {
                 break;
             }
             let remaining = max_new_tokens - generated.len();
-            let k = adaptive_k.min(remaining.saturating_sub(1));
-            if k == 0 {
+            let target_k = adaptive_k.min(remaining.saturating_sub(1));
+            if target_k == 0 {
                 // Final single token: prime pending sync pairs and advance main cache by 1 so
                 // the saved HybridModelCache remains 100% MTP-aligned.
                 MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
@@ -1628,11 +1746,27 @@ impl Qwen4Model {
                 let logits = self
                     .project_lm_head(&mixed_final)?
                     .reshape(&[1, vocab_size])?;
-                let recent_slice = &recent[recent.len().saturating_sub(64)..];
-                let tok_arr = if is_greedy {
+                let final_mask = match grammar.as_deref_mut() {
+                    Some(drv) => {
+                        transforms::async_eval([&logits, &primed, &h_final])?;
+                        match drv.next_mask().map_err(ModelError::InvalidInput)? {
+                            MaskAction::Unconstrained => None,
+                            MaskAction::Bitmask(words) => Some(words),
+                            MaskAction::Stop => {
+                                transforms::eval([&primed, &h_final])?;
+                                exit_pending_h = Some(h_final);
+                                finish_reason = FinishReason::Stop;
+                                break;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let recent_slice = &recent[recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
+                let tok_arr = if is_pure_greedy {
                     argmax_axis(&logits, -1, false)?
                 } else {
-                    sample_next_token(&logits, params, None, recent_slice)?
+                    sample_next_token(&logits, params, final_mask.as_deref(), recent_slice)?
                 };
                 transforms::eval([&tok_arr, &primed, &h_final])?;
                 exit_pending_h = Some(h_final);
@@ -1643,6 +1777,9 @@ impl Qwen4Model {
                     finish_reason = FinishReason::Stop;
                 } else {
                     generated.push(tok);
+                    if let Some(drv) = grammar.as_deref_mut() {
+                        drv.commit_token(tok).map_err(ModelError::InvalidInput)?;
+                    }
                     if !on_token(tok) {
                         finish_reason = if cancel.load(Ordering::Relaxed) {
                             FinishReason::Cancelled
@@ -1654,75 +1791,145 @@ impl Qwen4Model {
                 break;
             }
 
-            let recent_slice = &recent[recent.len().saturating_sub(64)..];
+            let recent_base = &recent[recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
+            let mut draft_recent = if use_rep_pen {
+                recent_base.to_vec()
+            } else {
+                Vec::new()
+            };
 
             MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
             let (mixed_last, mut draft_h) =
                 mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
             mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
 
-            let mut draft_toks = Vec::with_capacity(k);
-            let mut draft_probs_full: Vec<Array> = if is_greedy {
+            let mut draft_toks = Vec::with_capacity(target_k);
+            let mut draft_host_ids = Vec::with_capacity(target_k);
+            let mut draft_probs_full: Vec<Array> = if is_deterministic {
                 Vec::new()
             } else {
-                Vec::with_capacity(k)
+                Vec::with_capacity(target_k)
             };
-            let mut draft_probs_scalar: Vec<Array> = if is_greedy {
+            let mut draft_probs_scalar: Vec<Array> = if is_deterministic {
                 Vec::new()
             } else {
-                Vec::with_capacity(k)
+                Vec::with_capacity(target_k)
             };
-
-            let d0_logits = self
-                .project_draft_lm_head(&mixed_last)?
-                .reshape(&[1, vocab_size])?;
-            let mut draft_tok = if is_greedy {
-                let dt = argmax_axis(&d0_logits, -1, false)?
-                    .as_dtype(Dtype::Int32)?
-                    .reshape(&[1, 1])?;
-                transforms::async_eval([&dt, &draft_h])?;
-                dt
+            let mut verify_masks: Vec<MaskAction> = if grammar.is_some() {
+                Vec::with_capacity(target_k + 1)
             } else {
-                // Fast O(V) draft distribution (no top_p sort on draft head; target verify applies
-                // exact top_p so Speculative Rejection Sampling remains 100% mathematically
-                // lossless).
-                let q0 = filtered_probabilities(&d0_logits, params, recent_slice, false)?;
-                let dt_u32 = sample_from_probs(&q0)?;
-                let dt = dt_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
-                let q0_s = take_along_axis(&q0, &dt, -1)?.reshape(&[1])?;
-                transforms::async_eval([&dt, &draft_h, &q0_s])?;
-                draft_probs_full.push(q0);
-                draft_probs_scalar.push(q0_s);
-                dt
+                Vec::new()
             };
-            draft_toks.push(draft_tok.clone());
+            let mut spec_committed = 0_usize;
+            let mut early_grammar_stop_before_draft = false;
+            let mut draft_hit_eos = false;
 
-            for _ in 1..k {
-                let (mixed_d, h_d) =
-                    mtp.forward_last(&draft_h, &draft_tok, &self.embed_tokens, &mut mtp_cache)?;
+            let mut cur_mixed = mixed_last;
+            for step_i in 0..target_k {
                 let d_logits = self
-                    .project_draft_lm_head(&mixed_d)?
+                    .project_draft_lm_head(&cur_mixed)?
                     .reshape(&[1, vocab_size])?;
-                draft_tok = if is_greedy {
-                    let dt = argmax_axis(&d_logits, -1, false)?
+
+                // P4 (`clade:REV-57`): overlap CPU `llguidance::compute_mask()` behind the GPU
+                // 1-layer MTP forward + draft_lm_head!
+                let mask_words_opt = if let Some(drv) = grammar.as_deref_mut() {
+                    transforms::async_eval([&d_logits, &draft_h])?;
+                    let action = drv.next_mask().map_err(ModelError::InvalidInput)?;
+                    if matches!(action, MaskAction::Stop) {
+                        if step_i == 0 {
+                            early_grammar_stop_before_draft = true;
+                        } else {
+                            verify_masks.push(MaskAction::Stop);
+                        }
+                        break;
+                    }
+                    verify_masks.push(action);
+                    match verify_masks.last() {
+                        Some(MaskAction::Bitmask(w)) => Some(w.as_slice()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let masked_d = if let Some(words) = mask_words_opt {
+                    apply_logit_bitmask(&d_logits, words)?
+                } else {
+                    d_logits
+                };
+
+                let step_recent: &[u32] = if use_rep_pen {
+                    &draft_recent[draft_recent.len().saturating_sub(REP_PENALTY_WINDOW)..]
+                } else {
+                    &[]
+                };
+
+                let dt = if is_deterministic {
+                    let scored = if use_rep_pen {
+                        apply_repetition_penalty(
+                            &masked_d.as_dtype(Dtype::Float32)?,
+                            params.repetition_penalty,
+                            step_recent,
+                        )?
+                    } else {
+                        masked_d
+                    };
+                    let dt = argmax_axis(&scored, -1, false)?
                         .as_dtype(Dtype::Int32)?
                         .reshape(&[1, 1])?;
-                    transforms::async_eval([&dt, &h_d])?;
+                    if grammar.is_none() && !use_rep_pen {
+                        transforms::async_eval([&dt, &draft_h])?;
+                    }
                     dt
                 } else {
-                    let qi = filtered_probabilities(&d_logits, params, recent_slice, false)?;
+                    // Fast O(V) draft distribution (no top_p bisect on draft head; target verify
+                    // applies exact sort-free top_p so Speculative Rejection Sampling remains
+                    // 100% mathematically lossless).
+                    let qi = filtered_probabilities(&masked_d, params, step_recent, false)?;
                     let dt_u32 = sample_from_probs(&qi)?;
                     let dt = dt_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
                     let qi_s = take_along_axis(&qi, &dt, -1)?.reshape(&[1])?;
-                    transforms::async_eval([&dt, &h_d, &qi_s])?;
+                    if grammar.is_none() && !use_rep_pen {
+                        transforms::async_eval([&dt, &draft_h, &qi_s])?;
+                    }
                     draft_probs_full.push(qi);
                     draft_probs_scalar.push(qi_s);
                     dt
                 };
-                draft_toks.push(draft_tok.clone());
-                draft_h = h_d;
+
+                draft_toks.push(dt.clone());
+                if grammar.is_some() || use_rep_pen {
+                    transforms::eval([&dt])?;
+                    let d_u32 =
+                        u32::try_from(dt.try_index((0, 0))?.item_exact::<i32>()).unwrap_or(0);
+                    draft_host_ids.push(d_u32);
+                    if use_rep_pen {
+                        draft_recent.push(d_u32);
+                    }
+                    if eos_ids.contains(&d_u32) {
+                        draft_hit_eos = true;
+                        break;
+                    }
+                    if let Some(drv) = grammar.as_deref_mut() {
+                        drv.commit_token(d_u32).map_err(ModelError::InvalidInput)?;
+                        spec_committed += 1;
+                    }
+                }
+
+                if step_i + 1 < target_k {
+                    let (mixed_next, h_next) =
+                        mtp.forward_last(&draft_h, &dt, &self.embed_tokens, &mut mtp_cache)?;
+                    cur_mixed = mixed_next;
+                    draft_h = h_next;
+                }
             }
 
+            if early_grammar_stop_before_draft || draft_toks.is_empty() {
+                finish_reason = FinishReason::Stop;
+                break;
+            }
+
+            let k = draft_toks.len();
             let mut verify_parts: Vec<&Array> = Vec::with_capacity(k + 1);
             verify_parts.push(&cur_tok_arr);
             for dt in &draft_toks {
@@ -1735,9 +1942,64 @@ impl Qwen4Model {
             let (verify_logits, verify_h) =
                 self.forward_all_with_hidden(&verify_ids, cache, Some(&mut trace))?;
 
-            let (matched, emitted_candidates): (usize, Vec<u32>) = if is_greedy {
-                let verify_targets =
-                    argmax_axis(&verify_logits, -1, false)?.as_dtype(Dtype::Int32)?;
+            // Compute final bonus-position grammar mask (`row k`) overlapped behind the 40-layer
+            // GPU verify pass (`clade:REV-57` P4)!
+            if let Some(drv) = grammar.as_deref_mut()
+                && verify_masks.len() == k
+            {
+                if draft_hit_eos {
+                    verify_masks.push(MaskAction::Unconstrained);
+                } else {
+                    transforms::async_eval([&verify_logits, &verify_h])?;
+                    let bonus_action = drv.next_mask().map_err(ModelError::InvalidInput)?;
+                    verify_masks.push(bonus_action);
+                }
+            }
+
+            // Apply per-row grammar bitmasks (`P4`) and per-row 64-token repetition penalty (`C6`)
+            // only when active; keep the zero-copy fast path untouched otherwise.
+            let prepared_verify_2d = if grammar.is_some() || use_rep_pen {
+                let v_logits_2d = verify_logits.reshape(&[verify_len, vocab_size])?;
+                let mut rows = Vec::with_capacity(k + 1);
+                let mut row_recent = if use_rep_pen {
+                    recent_base.to_vec()
+                } else {
+                    Vec::new()
+                };
+                for i in 0..=k {
+                    if use_rep_pen
+                        && i > 0
+                        && let Some(&prev_d) = draft_host_ids.get(i - 1)
+                    {
+                        row_recent.push(prev_d);
+                    }
+                    let idx = i32::try_from(i).unwrap_or(0);
+                    let row = v_logits_2d.try_index((idx..(idx + 1), ..))?;
+                    let mut masked = match verify_masks.get(i) {
+                        Some(MaskAction::Bitmask(words)) => apply_logit_bitmask(&row, words)?,
+                        _ => row.as_dtype(Dtype::Float32)?,
+                    };
+                    if use_rep_pen {
+                        let win =
+                            &row_recent[row_recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
+                        masked = apply_repetition_penalty(&masked, params.repetition_penalty, win)?;
+                    }
+                    rows.push(masked);
+                }
+                let row_refs: Vec<&Array> = rows.iter().collect();
+                Some(ops::concatenate(&row_refs, 0)?)
+            } else {
+                None
+            };
+
+            let (matched, emitted_candidates): (usize, Vec<u32>) = if is_deterministic {
+                let verify_targets = if let Some(ref v2d) = prepared_verify_2d {
+                    argmax_axis(v2d, -1, false)?
+                        .as_dtype(Dtype::Int32)?
+                        .reshape(&[1, verify_len])?
+                } else {
+                    argmax_axis(&verify_logits, -1, false)?.as_dtype(Dtype::Int32)?
+                };
                 transforms::eval([&verify_ids, &verify_targets])?;
 
                 let mut target_host = Vec::with_capacity(k + 1);
@@ -1763,8 +2025,12 @@ impl Qwen4Model {
                 // on first reject at `m`, sample exact residual `norm(max(p_m - q_m, 0))`;
                 // on full accept (`m == k`), emit pre-sampled `bonus ~ p_k`.
                 let k_i32 = i32::try_from(k).unwrap_or(1);
-                let v_logits_2d = verify_logits.reshape(&[verify_len, vocab_size])?;
-                let p_all = filtered_probabilities(&v_logits_2d, params, recent_slice, true)?;
+                let v_logits_2d = match prepared_verify_2d {
+                    Some(v2d) => v2d,
+                    None => verify_logits.reshape(&[verify_len, vocab_size])?,
+                };
+                // Repetition penalty was already applied per-row above when `use_rep_pen` is true.
+                let p_all = filtered_probabilities(&v_logits_2d, params, &[], true)?;
                 let draft_col = verify_ids
                     .try_index((0, 1..verify_len))?
                     .reshape(&[k_i32, 1])?;
@@ -1809,6 +2075,17 @@ impl Qwen4Model {
                 (m, accepted_ids)
             };
 
+            // Roll back any speculatively committed draft tokens beyond `matched` (`clade:REV-57`
+            // P4).
+            let rollback_count = spec_committed.saturating_sub(matched);
+            if rollback_count > 0
+                && let Some(drv) = grammar.as_deref_mut()
+            {
+                drv.rollback(rollback_count)
+                    .map_err(ModelError::InvalidInput)?;
+            }
+            let bonus_is_grammar_stop = matches!(verify_masks.get(matched), Some(MaskAction::Stop));
+
             verify_steps += 1;
             total_drafts += k;
             accepted_drafts += matched;
@@ -1837,7 +2114,12 @@ impl Qwen4Model {
             let emit_count = matched + 1;
             let mut emitted_this_round = 0_usize;
             let mut hit_stop = false;
-            for &tok in emitted_candidates.iter().take(emit_count) {
+            for (pos, &tok) in emitted_candidates.iter().take(emit_count).enumerate() {
+                if pos == matched && bonus_is_grammar_stop {
+                    finish_reason = FinishReason::Stop;
+                    hit_stop = true;
+                    break;
+                }
                 if eos_ids.contains(&tok) {
                     finish_reason = FinishReason::Stop;
                     hit_stop = true;
@@ -1846,6 +2128,13 @@ impl Qwen4Model {
                 generated.push(tok);
                 recent.push(tok);
                 emitted_this_round += 1;
+                // Accepted drafts (`pos < matched`) were already committed to `grammar`; only
+                // commit the final correction/bonus token (`pos == matched`)!
+                if pos == matched
+                    && let Some(drv) = grammar.as_deref_mut()
+                {
+                    drv.commit_token(tok).map_err(ModelError::InvalidInput)?;
+                }
                 if !on_token(tok) {
                     finish_reason = if cancel.load(Ordering::Relaxed) {
                         FinishReason::Cancelled
