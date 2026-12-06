@@ -1,0 +1,38 @@
+[package]
+name = "qwen4-rs-kernels"
+description = "Custom Metal 4 and MSL compute kernels for Qwen4-35B-A3B (Gated DeltaNet recurrence, QSA Metal 4 tensor_ops sparse attention)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+mlx-rs.workspace = true
+qwen4-rs-mlx-bridge.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+
+# This crate is the sole isolated safe wrapper around `mlx_rs::fast::MetalKernel::apply`
+# (which is `unsafe` because GPU shaders write raw buffers). All other workspace crates
+# keep `[workspace.lints.rust] unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

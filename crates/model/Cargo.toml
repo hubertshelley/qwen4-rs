@@ -1,0 +1,27 @@
+[package]
+name = "qwen4-rs-model"
+description = "Qwen4-35B-A3B (qwen4_moe) 40-layer hybrid forward graph, HybridModelCache, and zero-sync async decode loop"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+mlx-rs.workspace = true
+qwen4-rs-kernels.workspace = true
+qwen4-rs-loader.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+qwen4-rs-mlx-bridge.workspace = true
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
