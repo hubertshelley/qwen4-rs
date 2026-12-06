@@ -211,13 +211,14 @@ pub(crate) async fn chat_completions(
 
     let constraint = parse_response_format(req.response_format)?;
     let chat_messages = convert_messages(req.messages)?;
-    let (prompt_ids, matcher) = prepare_prompt_and_guidance(
+    let (encoded, matcher) = prepare_prompt_and_guidance(
         &state.tokenizer,
         state.guidance.as_ref(),
         chat_messages,
         req.tools,
         effort,
         true,
+        req.state_id.is_some(),
         constraint,
     )
     .await?;
@@ -234,7 +235,8 @@ pub(crate) async fn chat_completions(
     state
         .actor
         .send(ActorCommand::Generate(Box::new(GenerateCommand {
-            prompt_ids,
+            prompt_ids: encoded.token_ids,
+            checkpoint_offsets: encoded.checkpoint_offsets,
             base_state_id: req.state_id,
             save_state: req.save_state,
             params,

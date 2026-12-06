@@ -172,4 +172,87 @@ fn test_should_render_official_qwen4_jinja_and_compile_llguidance_schema() {
         long_ids.len(),
         dec_us_per_tok
     );
+
+    // Verify C2 mid-prefill checkpoints & C3 continuation rendering on official Qwen4 template.
+    let turn1 = vec![
+        ChatMessage {
+            role: "system".to_owned(),
+            content: "You are a helpful coding assistant.".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: "user".to_owned(),
+            content: "Write a hello world in Rust.".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+    ];
+    let enc1 = tok
+        .encode_chat_with_checkpoints(&turn1, &tools, ReasoningEffort::High, true)
+        .expect("turn1 checkpoints");
+    assert_eq!(
+        enc1.checkpoint_offsets.len(),
+        2,
+        "expected system+tools and pre-gen checkpoints, got {:?}",
+        enc1.checkpoint_offsets
+    );
+
+    let mut turn2 = turn1.clone();
+    turn2.push(ChatMessage {
+        role: "assistant".to_owned(),
+        content: "fn main() { println!(\"hello\"); }".to_owned(),
+        reasoning_content: Some("Think step by step.".to_owned()),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+    turn2.push(ChatMessage {
+        role: "user".to_owned(),
+        content: "Now add error handling.".to_owned(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+    let enc2 = tok
+        .encode_chat_with_checkpoints(&turn2, &tools, ReasoningEffort::High, true)
+        .expect("turn2 checkpoints");
+    // Both Turn 1 checkpoints (system+tools and [system, user1]) must be exact prefixes of Turn 2
+    // even in thinking mode where the template strips/trims assistant reasoning!
+    for &cp in &enc1.checkpoint_offsets {
+        assert_eq!(
+            &enc1.token_ids[..cp],
+            &enc2.token_ids[..cp],
+            "Turn 1 checkpoint at {cp} must be an exact prefix of Turn 2 in thinking mode"
+        );
+    }
+
+    // Verify C3 continuation omits the duplicate system header.
+    let cont_rendered = tok
+        .render_chat_continuation(
+            &[ChatMessage {
+                role: "user".to_owned(),
+                content: "Follow-up question.".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            ReasoningEffort::High,
+            true,
+        )
+        .expect("render continuation");
+    assert!(
+        !cont_rendered.contains("<|im_start|>system"),
+        "continuation must not repeat system header: {cont_rendered:?}"
+    );
+    assert!(cont_rendered.starts_with("<|im_start|>user\nFollow-up question."));
+    assert!(cont_rendered.ends_with("<|im_start|>assistant\n<think>"));
+
+    let end_toks = tok.message_end_tokens().expect("message_end_tokens");
+    assert!(!end_toks.is_empty());
+    assert_eq!(
+        end_toks[0],
+        tok.token_id("<|im_end|>").expect("<|im_end|> id")
+    );
 }

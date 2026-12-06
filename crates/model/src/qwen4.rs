@@ -149,8 +149,12 @@ pub struct StreamGenerationStats {
     pub cached_prefix_tokens: usize,
     /// Number of newly generated tokens emitted.
     pub generated_tokens: usize,
-    /// Generated token IDs (used to populate the prefix cache / state snapshot).
+    /// Generated token IDs emitted to the caller.
     pub generated_ids: Vec<u32>,
+    /// Exact generated token IDs actually fed into `HybridModelCache` (guaranteed invariant:
+    /// `prompt_tokens + cached_generated_ids.len() == cache.processed_tokens as usize`, fixing
+    /// `clade:REV-57` C1 across both MTP and non-MTP double-buffered EOS paths).
+    pub cached_generated_ids: Vec<u32>,
     /// Time to first token in seconds.
     pub ttft_secs: f64,
     /// Decode duration after the first token in seconds.
@@ -174,6 +178,7 @@ impl Default for StreamGenerationStats {
             cached_prefix_tokens: 0,
             generated_tokens: 0,
             generated_ids: Vec::new(),
+            cached_generated_ids: Vec::new(),
             ttft_secs: 0.0,
             decode_secs: 0.0,
             finish_reason: FinishReason::Stop,
@@ -846,8 +851,58 @@ impl Qwen4Model {
         })
     }
 
-    /// Prefills `token_ids` into `cache` in bounded 512-token chunks without projecting `lm_head`
-    /// or generating a token (used by `/v1/state/snapshot`).
+    /// Eagerly materializes all lazy safetensors `pread` weights and JIT-compiles common Metal
+    /// kernels (prefill + MTP/decode) so the very first HTTP request experiences zero cold-load
+    /// TTFT spike (`clade:REV-57` P2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation or kernel errors.
+    pub fn warmup(&self) -> Result<()> {
+        self.embed_tokens.eval_weights()?;
+        for layer in &self.layers {
+            layer.eval_weights()?;
+        }
+        if let Some(ref head) = self.lm_head {
+            head.eval_weights()?;
+        }
+        if let Some(ref draft_head) = self.draft_lm_head {
+            draft_head.eval_weights()?;
+        }
+        if let Some(ref mtp) = self.mtp {
+            mtp.eval_weights()?;
+        }
+
+        // Run a tiny 4-token prefill + 2-step MTP (or greedy) decode on a throwaway cache to
+        // compile all Metal kernels ahead of serving traffic.
+        let mut scratch = self.new_cache()?;
+        let cancel = AtomicBool::new(false);
+        let mut params = SamplingParams::default();
+        params.max_tokens = 3;
+        let _ = self.generate_streaming(
+            &[1, 2, 3, 4],
+            0,
+            &mut scratch,
+            &params,
+            &[],
+            self.has_mtp(),
+            2,
+            &cancel,
+            &[],
+            |_, _| {},
+            None::<fn(Option<u32>) -> std::result::Result<Option<Vec<u32>>, String>>,
+            |_| true,
+        )?;
+        let _ = mlx_rs::memory::clear_cache();
+        Ok(())
+    }
+
+    /// Prefills `token_ids` into `cache` in bounded 1024-token chunks without projecting `lm_head`
+    /// or generating a token (used by `/v1/state/snapshot` and `save_state` message-boundary
+    /// finalization).
+    ///
+    /// Returns `Ok(true)` if all tokens were prefilled, or `Ok(false)` if cancelled mid-prefill
+    /// (`clade:REV-57` C4 — callers MUST NOT store cancelled partial states).
     ///
     /// Also primes the synchronized 1-layer Lightning MTP cache (`cache.mtp_cache` +
     /// `cache.mtp_pending_h`) when an MTP draft head is loaded, so subsequent `/v1/state/fork`
@@ -855,13 +910,13 @@ impl Qwen4Model {
     ///
     /// # Errors
     ///
-    /// Returns [`ModelError`] on empty `token_ids`, cancellation, or MLX errors.
+    /// Returns [`ModelError`] on empty `token_ids` or MLX errors.
     pub fn prefill_only(
         &self,
         token_ids: &[u32],
         cache: &mut HybridModelCache,
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if token_ids.is_empty() {
             return Err(ModelError::InvalidInput(
                 "token_ids must be non-empty".to_owned(),
@@ -902,7 +957,7 @@ impl Qwen4Model {
         for chunk in token_ids.chunks(PREFILL_CHUNK) {
             if cancel.load(Ordering::Relaxed) {
                 cache.clear_mtp_state();
-                return Ok(());
+                return Ok(false);
             }
             let s = i32::try_from(chunk.len()).unwrap_or(1);
             let ids_i32: Vec<i32> = chunk
@@ -941,13 +996,16 @@ impl Qwen4Model {
             cache.mtp_cache = Some(mc);
             cache.mtp_pending_h = Some(ph);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Unified streaming generation entry point for the HTTP server actor.
     ///
     /// Supports:
     /// - Resuming from a pre-populated `cache` (`/v1/state/fork` or automatic prefix-cache hit)
+    /// - Mid-prefill prefix-cache checkpointing at `checkpoint_offsets` (`system+tools` and
+    ///   pre-generation boundaries, enabling high-hit-rate caching in thinking modes per
+    ///   `clade:REV-57` C2)
     /// - Universal Lightning MTP acceleration (greedy AND exact lossless stochastic rejection
     ///   sampling across `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, with
     ///   adaptive draft depth `K` and synchronized MTP state across `/v1/state/fork` & multi-turn
@@ -958,8 +1016,8 @@ impl Qwen4Model {
     /// # Errors
     ///
     /// Returns [`ModelError`] on invalid inputs, grammar mask failures, or MLX errors.
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_streaming<F, M>(
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn generate_streaming<F, M, C>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
@@ -969,12 +1027,15 @@ impl Qwen4Model {
         use_mtp: bool,
         mtp_draft_depth: usize,
         cancel: &AtomicBool,
+        checkpoint_offsets: &[usize],
+        mut on_checkpoint: C,
         mut mask_provider: Option<M>,
         mut on_token: F,
     ) -> Result<StreamGenerationStats>
     where
         F: FnMut(u32) -> bool,
         M: FnMut(Option<u32>) -> std::result::Result<Option<Vec<u32>>, String>,
+        C: FnMut(&HybridModelCache, usize),
     {
         if new_prompt_ids.is_empty() {
             return Err(ModelError::InvalidInput(
@@ -1002,6 +1063,8 @@ impl Qwen4Model {
                 eos_ids,
                 mtp_draft_depth,
                 cancel,
+                checkpoint_offsets,
+                on_checkpoint,
                 on_token,
             );
         }
@@ -1016,15 +1079,25 @@ impl Qwen4Model {
         );
         let prefill_start = Instant::now();
         const PREFILL_CHUNK: usize = 1024;
+        let p_len = new_prompt_ids.len();
+
+        let rel_checkpoints: Vec<usize> = checkpoint_offsets
+            .iter()
+            .filter_map(|&abs| abs.checked_sub(cached_prefix_tokens))
+            .filter(|&rel| rel > 0 && rel < p_len)
+            .collect();
+        let mut cp_idx = 0_usize;
 
         let mut last_logits: Option<Array> = None;
-        for chunk in new_prompt_ids.chunks(PREFILL_CHUNK) {
+        let mut start = 0_usize;
+        while start < p_len {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(StreamGenerationStats {
                     prompt_tokens: total_prompt,
                     cached_prefix_tokens,
                     generated_tokens: 0,
                     generated_ids: Vec::new(),
+                    cached_generated_ids: Vec::new(),
                     ttft_secs: prefill_start.elapsed().as_secs_f64(),
                     decode_secs: 0.0,
                     finish_reason: FinishReason::Cancelled,
@@ -1034,11 +1107,29 @@ impl Qwen4Model {
                     mtp_verify_steps: 0,
                 });
             }
+            let mut end = (start + PREFILL_CHUNK).min(p_len);
+            let mut hit_cp = false;
+            if let Some(&cp_rel) = rel_checkpoints.get(cp_idx)
+                && cp_rel <= end
+            {
+                end = cp_rel;
+                hit_cp = true;
+            }
+            let Some(chunk) = new_prompt_ids.get(start..end) else {
+                return Err(ModelError::InvalidInput(
+                    "prefill slice out of bounds".to_owned(),
+                ));
+            };
             let logits = self.forward_last_logits(chunk, cache)?;
-            if chunk.len() == PREFILL_CHUNK {
+            if end < p_len || hit_cp {
                 transforms::eval([&logits])?;
             }
+            if hit_cp {
+                on_checkpoint(cache, cached_prefix_tokens + end);
+                cp_idx += 1;
+            }
             last_logits = Some(logits);
+            start = end;
         }
 
         let Some(first_logits) = last_logits else {
@@ -1046,6 +1137,7 @@ impl Qwen4Model {
         };
 
         let mut generated = Vec::with_capacity(params.max_tokens.min(1024));
+        let mut fed_generated = Vec::with_capacity(params.max_tokens.min(1024));
         let first_mask = match mask_provider.as_mut() {
             Some(prov) => match prov(None).map_err(ModelError::InvalidInput)? {
                 Some(words) => Some(words),
@@ -1055,6 +1147,7 @@ impl Qwen4Model {
                         cached_prefix_tokens,
                         generated_tokens: 0,
                         generated_ids: generated,
+                        cached_generated_ids: fed_generated,
                         ttft_secs: prefill_start.elapsed().as_secs_f64(),
                         decode_secs: 0.0,
                         finish_reason: FinishReason::Stop,
@@ -1070,6 +1163,9 @@ impl Qwen4Model {
 
         let mut cur_tok_arr = sample_next_token(&first_logits, params, first_mask.as_deref(), &[])?;
         transforms::eval([&cur_tok_arr])?;
+        if p_len >= 8_192 {
+            let _ = mlx_rs::memory::clear_cache();
+        }
         let ttft_secs = prefill_start.elapsed().as_secs_f64();
 
         let first_tok = cur_tok_arr.item_exact::<u32>();
@@ -1079,6 +1175,7 @@ impl Qwen4Model {
                 cached_prefix_tokens,
                 generated_tokens: 0,
                 generated_ids: generated,
+                cached_generated_ids: fed_generated,
                 ttft_secs,
                 decode_secs: 0.0,
                 finish_reason: FinishReason::Stop,
@@ -1095,6 +1192,7 @@ impl Qwen4Model {
                 cached_prefix_tokens,
                 generated_tokens: generated.len(),
                 generated_ids: generated,
+                cached_generated_ids: fed_generated,
                 ttft_secs,
                 decode_secs: 0.0,
                 finish_reason: if cancel.load(Ordering::Relaxed) {
@@ -1114,6 +1212,7 @@ impl Qwen4Model {
                 cached_prefix_tokens,
                 generated_tokens: generated.len(),
                 generated_ids: generated,
+                cached_generated_ids: fed_generated,
                 ttft_secs,
                 decode_secs: 0.0,
                 finish_reason: FinishReason::Length,
@@ -1128,21 +1227,26 @@ impl Qwen4Model {
         let mut finish_reason = FinishReason::Length;
 
         if let Some(ref mut prov) = mask_provider {
-            // Grammar-constrained loop: advance llguidance on CPU (~50 us) and apply compact
-            // 31 KB bitmask on Metal GPU (<15 us) each step.
+            // Grammar-constrained loop with CPU/GPU overlap (`clade:REV-57` P4):
+            // enqueue forward + async_eval logits FIRST so GPU runs the 40 layers while CPU
+            // computes the next llguidance mask (~80 us).
             let mut prev_tok = first_tok;
             for _step in 1..params.max_tokens {
                 if cancel.load(Ordering::Relaxed) {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
+                let step_logits =
+                    self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+                transforms::async_eval([&step_logits])?;
+                fed_generated.push(prev_tok);
+
                 let Some(mask_words) = prov(Some(prev_tok)).map_err(ModelError::InvalidInput)?
                 else {
+                    transforms::eval([&step_logits])?;
                     finish_reason = FinishReason::Stop;
                     break;
                 };
-                let step_logits =
-                    self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
                 cur_tok_arr =
                     sample_next_token(&step_logits, params, Some(&mask_words), &generated)?;
                 transforms::eval([&cur_tok_arr])?;
@@ -1166,6 +1270,7 @@ impl Qwen4Model {
             // Unconstrained single-stream: true double-buffered async_eval overlap.
             let mut step_logits =
                 self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+            fed_generated.push(first_tok);
             cur_tok_arr = sample_next_token(&step_logits, params, None, &generated)?;
             transforms::async_eval([&cur_tok_arr])?;
 
@@ -1196,6 +1301,7 @@ impl Qwen4Model {
                     if has_next {
                         step_logits =
                             self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
+                        fed_generated.push(emitted);
                         cur_tok_arr = sample_next_token(&step_logits, params, None, &generated)?;
                         transforms::async_eval([&cur_tok_arr])?;
                     }
@@ -1212,6 +1318,11 @@ impl Qwen4Model {
 
                     transforms::eval([&cur_tok_arr])?;
                     let emitted = cur_tok_arr.item_exact::<u32>();
+                    if has_next {
+                        // Exact C1 tracking: `cur_tok_arr` (`emitted`) was already fed into `cache`
+                        // above before we inspected whether it was EOS!
+                        fed_generated.push(emitted);
+                    }
                     if eos_ids.contains(&emitted) {
                         finish_reason = FinishReason::Stop;
                         break;
@@ -1238,6 +1349,7 @@ impl Qwen4Model {
             cached_prefix_tokens,
             generated_tokens: generated.len(),
             generated_ids: generated,
+            cached_generated_ids: fed_generated,
             ttft_secs,
             decode_secs,
             finish_reason,
@@ -1249,7 +1361,7 @@ impl Qwen4Model {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn generate_streaming_mtp<F>(
+    fn generate_streaming_mtp<F, C>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
@@ -1258,10 +1370,13 @@ impl Qwen4Model {
         eos_ids: &[u32],
         base_draft_depth: usize,
         cancel: &AtomicBool,
+        checkpoint_offsets: &[usize],
+        mut on_checkpoint: C,
         mut on_token: F,
     ) -> Result<StreamGenerationStats>
     where
         F: FnMut(u32) -> bool,
+        C: FnMut(&HybridModelCache, usize),
     {
         let Some(ref mtp) = self.mtp else {
             return Err(ModelError::InvalidInput(
@@ -1298,6 +1413,13 @@ impl Qwen4Model {
 
         // Use 1024-token chunks across all context lengths for peak M5 NAX GEMM throughput.
         let prefill_chunk: usize = 1024;
+        let rel_checkpoints: Vec<usize> = checkpoint_offsets
+            .iter()
+            .filter_map(|&abs| abs.checked_sub(cached_prefix_tokens))
+            .filter(|&rel| rel > 0 && rel < p_len)
+            .collect();
+        let mut cp_idx = 0_usize;
+
         let mut mtp_prime_tail: Option<Array> = None;
         let mut start = 0_usize;
         while start < p_len {
@@ -1308,6 +1430,7 @@ impl Qwen4Model {
                     cached_prefix_tokens,
                     generated_tokens: 0,
                     generated_ids: Vec::new(),
+                    cached_generated_ids: Vec::new(),
                     ttft_secs: prefill_start.elapsed().as_secs_f64(),
                     decode_secs: 0.0,
                     finish_reason: FinishReason::Cancelled,
@@ -1317,7 +1440,14 @@ impl Qwen4Model {
                     mtp_verify_steps: 0,
                 });
             }
-            let end = (start + prefill_chunk).min(p_len);
+            let mut end = (start + prefill_chunk).min(p_len);
+            let mut hit_cp = false;
+            if let Some(&cp_rel) = rel_checkpoints.get(cp_idx)
+                && cp_rel <= end
+            {
+                end = cp_rel;
+                hit_cp = true;
+            }
             let c_len = end - start;
             let c_i32 = i32::try_from(c_len).unwrap_or(1);
             let Some(chunk_slice) = prompt_i32.get(start..end) else {
@@ -1345,7 +1475,7 @@ impl Qwen4Model {
                 None
             };
 
-            if end < p_len {
+            if end < p_len || hit_cp {
                 if let Some(ref primed) = primed_opt {
                     transforms::eval([primed, &next_pending])?;
                 } else {
@@ -1353,6 +1483,17 @@ impl Qwen4Model {
                 }
             } else {
                 mtp_prime_tail = primed_opt;
+            }
+            if hit_cp {
+                cache.mtp_cache = Some(mtp_cache);
+                cache.mtp_pending_h = Some(next_pending.clone());
+                on_checkpoint(cache, cached_prefix_tokens + end);
+                mtp_cache = cache
+                    .mtp_cache
+                    .take()
+                    .unwrap_or_else(MtpDraftHead::new_cache);
+                let _ = cache.mtp_pending_h.take();
+                cp_idx += 1;
             }
             pending_h = Some(next_pending);
             start = end;
@@ -1398,6 +1539,7 @@ impl Qwen4Model {
                 cached_prefix_tokens,
                 generated_tokens: 0,
                 generated_ids: generated,
+                cached_generated_ids: Vec::new(),
                 ttft_secs,
                 decode_secs: 0.0,
                 finish_reason: FinishReason::Stop,
@@ -1417,6 +1559,7 @@ impl Qwen4Model {
                 cached_prefix_tokens,
                 generated_tokens: generated.len(),
                 generated_ids: generated,
+                cached_generated_ids: Vec::new(),
                 ttft_secs,
                 decode_secs: 0.0,
                 finish_reason: if cancel.load(Ordering::Relaxed) {
@@ -1744,11 +1887,17 @@ impl Qwen4Model {
         }
 
         let decode_secs = decode_start.elapsed().as_secs_f64();
+        let fed_count = usize::try_from(cache.processed_tokens)
+            .unwrap_or(total_prompt)
+            .saturating_sub(total_prompt)
+            .min(generated.len());
+        let cached_generated_ids = generated.get(..fed_count).unwrap_or_default().to_vec();
         Ok(StreamGenerationStats {
             prompt_tokens: total_prompt,
             cached_prefix_tokens,
             generated_tokens: generated.len(),
             generated_ids: generated,
+            cached_generated_ids,
             ttft_secs,
             decode_secs,
             finish_reason,

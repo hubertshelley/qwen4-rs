@@ -11,7 +11,7 @@ use mlx_rs::{
     transforms,
 };
 use qwen4_rs_kernels::{hc_grouped_rms_norm, rms_norm_gated};
-use qwen4_rs_loader::{ModuleQuantSpec, QuantizationConfig};
+use qwen4_rs_loader::{ModuleQuantSpec, QuantModeName, QuantizationConfig};
 
 use crate::error::{ModelError, Result};
 
@@ -214,9 +214,34 @@ impl LinearLayer {
             spec: ModuleQuantSpec {
                 bits: target_bits,
                 group_size,
-                mode: spec.mode,
+                mode: QuantModeName::Affine,
             },
         }))
+    }
+
+    /// Forces eager materialization of this layer's weight tensors from lazy safetensors `pread`
+    /// handles (`clade:REV-57` P2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn eval_weights(&self) -> Result<()> {
+        match self {
+            Self::Dense { weight } => transforms::eval([weight])?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases: Some(b),
+                ..
+            } => transforms::eval([weight, scales, b])?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases: None,
+                ..
+            } => transforms::eval([weight, scales])?,
+        }
+        Ok(())
     }
 
     /// Computes `x @ W^T` for arbitrary leading batch dimensions.
@@ -301,6 +326,31 @@ impl EmbeddingLayer {
         } else {
             Ok(Self::Dense { weight })
         }
+    }
+
+    /// Forces eager materialization of this embedding table's tensors from lazy safetensors `pread`
+    /// handles (`clade:REV-57` P2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn eval_weights(&self) -> Result<()> {
+        match self {
+            Self::Dense { weight } => transforms::eval([weight])?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases: Some(b),
+                ..
+            } => transforms::eval([weight, scales, b])?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases: None,
+                ..
+            } => transforms::eval([weight, scales])?,
+        }
+        Ok(())
     }
 
     /// Looks up rows by integer index tensor `indices` (`[...]`) -> `[..., dim]`.
@@ -418,6 +468,31 @@ impl SwitchLinear {
         } else {
             Ok(Self::Dense { weight })
         }
+    }
+
+    /// Forces eager materialization of all routed expert weight tensors from lazy safetensors
+    /// `pread` handles (`clade:REV-57` P2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn eval_weights(&self) -> Result<()> {
+        match self {
+            Self::Dense { weight } => transforms::eval([weight])?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases: Some(b),
+                ..
+            } => transforms::eval([weight, scales, b])?,
+            Self::Quantized {
+                weight,
+                scales,
+                biases: None,
+                ..
+            } => transforms::eval([weight, scales])?,
+        }
+        Ok(())
     }
 
     /// Runs gathered matrix multiplication `x @ W[indices]^T`.

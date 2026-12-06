@@ -80,10 +80,18 @@ pub fn hc_grouped_rms_norm(x: &Array, weight: &Array, hc: i32, d: i32, eps: f32)
     const NAME: &str = "hc_grouped_rms_norm";
     let orig_shape = x.shape().to_vec();
     let total_elems = i32::try_from(x.size()).unwrap_or(0);
-    if d <= 0 || hc <= 0 || total_elems == 0 || total_elems % (hc * d) != 0 {
+    if d <= 0
+        || hc <= 0
+        || total_elems == 0
+        || total_elems % (hc * d) != 0
+        || weight.size() != usize::try_from(hc * d).unwrap_or(0)
+    {
         return Err(KernelError::InvalidArgs {
             kernel: NAME,
-            reason: format!("invalid shape {orig_shape:?} for hc={hc}, d={d}"),
+            reason: format!(
+                "invalid shape {orig_shape:?} or weight len {} for hc={hc}, d={d}",
+                weight.size()
+            ),
         });
     }
     let n_groups = total_elems / d;
@@ -320,10 +328,13 @@ pub fn hc_inject_and_norm(
     let shape = x.shape();
     let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
     let n = b * s;
-    if n <= 0 || hc <= 0 || d <= 0 {
+    if n <= 0 || hc <= 0 || d <= 0 || weight.size() != usize::try_from(hc * d).unwrap_or(0) {
         return Err(KernelError::InvalidArgs {
             kernel: NAME,
-            reason: format!("invalid dims: n={n}, hc={hc}, d={d}"),
+            reason: format!(
+                "invalid dims: n={n}, hc={hc}, d={d}, weight_len={}",
+                weight.size()
+            ),
         });
     }
     let n_groups = n * hc;
@@ -475,12 +486,19 @@ pub fn rms_norm_gated(
     let orig_shape = x.shape().to_vec();
     let d = *orig_shape.last().unwrap_or(&0);
     let total = i32::try_from(x.size()).unwrap_or(0);
-    if d <= 0 || d % 32 != 0 || total == 0 || x.shape() != gate.shape() {
+    if d <= 0
+        || d % 32 != 0
+        || total == 0
+        || x.shape() != gate.shape()
+        || weight.size() != usize::try_from(d).unwrap_or(0)
+    {
         return Err(KernelError::InvalidArgs {
             kernel: NAME,
             reason: format!(
-                "require matching shapes and D % 32 == 0, got x={orig_shape:?} gate={:?}",
-                gate.shape()
+                "require matching shapes, D % 32 == 0, and weight len == D; got x={orig_shape:?} \
+                 gate={:?} weight_len={}",
+                gate.shape(),
+                weight.size()
             ),
         });
     }
@@ -566,6 +584,17 @@ pub fn compute_g_beta(
         *shape.get(2).unwrap_or(&1),
     );
     let n = batch * seq;
+    let hv_usize = usize::try_from(hv).unwrap_or(0);
+    if hv <= 0 || a_log.size() != hv_usize || dt_bias.size() != hv_usize {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!(
+                "expected a_log/dt_bias len == hv ({hv}), got a_log={} dt_bias={}",
+                a_log.size(),
+                dt_bias.size()
+            ),
+        });
+    }
     let a_2d = a.reshape(&[n, hv])?;
     let b_2d = b.reshape(&[n, hv])?;
 
@@ -654,10 +683,7 @@ pub fn swiglu_fused(gate: &Array, up: &Array) -> Result<Array> {
         dtype,
     }];
     let options = MetalKernelApplyOptions {
-        template_args: vec![
-            ("T".to_owned(), TemplateArg::Dtype(dtype)),
-            ("TOTAL".to_owned(), TemplateArg::Int(total)),
-        ],
+        template_args: vec![("T".to_owned(), TemplateArg::Dtype(dtype))],
         init_value: None,
         verbose: false,
     };
@@ -797,10 +823,7 @@ pub fn mul_sigmoid(x: &Array, gate: &Array) -> Result<Array> {
         dtype,
     }];
     let options = MetalKernelApplyOptions {
-        template_args: vec![
-            ("T".to_owned(), TemplateArg::Dtype(dtype)),
-            ("TOTAL".to_owned(), TemplateArg::Int(total)),
-        ],
+        template_args: vec![("T".to_owned(), TemplateArg::Dtype(dtype))],
         init_value: None,
         verbose: false,
     };
@@ -1143,6 +1166,45 @@ mod tests {
         let best = mlx_rs::ops::indexing::argmax_axis(&masked, -1, false)?;
         transforms::eval([&best])?;
         assert_eq!(best.item_exact::<u32>(), 2);
+
+        // 9. P1: shape-invariant swiglu_fused & mul_sigmoid across varying total element counts
+        for len in [17_i32, 255, 1025] {
+            let a =
+                random::normal::<f32>(&[1, len], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+            let b =
+                random::normal::<f32>(&[1, len], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
+            let sw = swiglu_fused(&a, &b)?;
+            let sw_ref = nn::silu(&a)?.multiply(&b)?;
+            let ms = mul_sigmoid(&a, &b)?;
+            let ms_ref = a.multiply(&ops::sigmoid(&b)?)?;
+            let d1 = ops::abs(
+                &sw.as_dtype(Dtype::Float32)?
+                    .subtract(&sw_ref.as_dtype(Dtype::Float32)?)?,
+            )?
+            .max(false)?;
+            let d2 = ops::abs(
+                &ms.as_dtype(Dtype::Float32)?
+                    .subtract(&ms_ref.as_dtype(Dtype::Float32)?)?,
+            )?
+            .max(false)?;
+            transforms::eval([&d1, &d2])?;
+            assert!(
+                d1.item_exact::<f32>() < 5e-2,
+                "swiglu_fused mismatch at len={len}"
+            );
+            assert!(
+                d2.item_exact::<f32>() < 5e-2,
+                "mul_sigmoid mismatch at len={len}"
+            );
+        }
+
+        // 10. C9: auxiliary weight length validation rejects out-of-bounds Metal reads safely
+        let bad_w = Array::zeros::<f32>(&[8])?;
+        assert!(hc_grouped_rms_norm(&x, &bad_w, hc, d, 1e-6).is_err());
+        assert!(hc_inject_and_norm(&x, &mixed_k, &inj_k, &bad_w, hc, d, 1e-6).is_err());
+        assert!(rms_norm_gated(&xr, &gr, &bad_w, false, 1e-6).is_err());
+        assert!(compute_g_beta(&a, &bv, &bad_w, &dt_bias).is_err());
+        assert!(compute_g_beta(&a, &bv, &a_log, &bad_w).is_err());
 
         let _ = Array::from_int(0);
         Ok(())

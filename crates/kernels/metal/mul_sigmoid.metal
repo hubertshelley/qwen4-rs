@@ -1,15 +1,15 @@
 // Fused elementwise output gate (`x * sigmoid(gate)`) for QSA attention output gating.
 //
 // Inputs:
-//   x:    [TOTAL] (T)
-//   gate: [TOTAL] (T)
+//   x:    [N] (T)
+//   gate: [N] (T)
 // Output:
-//   out:  [TOTAL] (T)
+//   out:  [N] (T)
 //
-// Grid: (TOTAL, 1, 1), Threadgroup: (min(TOTAL, 256), 1, 1)
+// Grid: (N, 1, 1), Threadgroup: (min(N, 256), 1, 1)
 
-int i = static_cast<int>(thread_position_in_grid.x);
-if (i >= TOTAL) return;
+long i = static_cast<long>(thread_position_in_grid.x);
+if (i >= static_cast<long>(x_shape[0])) return;
 
 float xv = static_cast<float>(x[i]);
 float gv = static_cast<float>(gate[i]);

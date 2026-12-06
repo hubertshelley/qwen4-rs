@@ -193,17 +193,18 @@ pub(crate) async fn create_message(
         })
         .collect();
 
-    let (prompt_ids, _) = prepare_prompt_and_guidance(
+    let (encoded, _) = prepare_prompt_and_guidance(
         &state.tokenizer,
         None,
         chat_messages,
         tools,
         effort,
         true,
+        req.state_id.is_some(),
         None,
     )
     .await?;
-    let input_tokens_est = prompt_ids.len();
+    let input_tokens_est = encoded.token_ids.len();
 
     let permit = state
         .concurrency
@@ -217,7 +218,8 @@ pub(crate) async fn create_message(
     state
         .actor
         .send(ActorCommand::Generate(Box::new(GenerateCommand {
-            prompt_ids,
+            prompt_ids: encoded.token_ids,
+            checkpoint_offsets: encoded.checkpoint_offsets,
             base_state_id: req.state_id,
             save_state: req.save_state,
             params,
