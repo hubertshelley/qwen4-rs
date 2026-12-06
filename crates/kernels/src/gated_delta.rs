@@ -17,10 +17,39 @@ use crate::error::{KernelError, Result};
 
 const GATED_DELTA_SRC: &str = include_str!("../metal/gated_delta_step.metal");
 const GATED_DELTA_MASK_SRC: &str = include_str!("../metal/gated_delta_step_mask.metal");
+const GATED_DELTA_PACKED_SRC: &str = include_str!("../metal/gated_delta_packed.metal");
 
 thread_local! {
     static UNMASKED_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static MASKED_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    static PACKED_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+}
+
+fn with_packed_kernel<R>(f: impl FnOnce(&MetalKernel) -> Result<R>) -> Result<R> {
+    PACKED_KERNEL.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            let kernel = MetalKernel::new(
+                "gated_delta_step_packed",
+                &["q", "k", "v", "g", "beta", "state_in", "T"],
+                &["y", "state_out"],
+                GATED_DELTA_PACKED_SRC,
+                MetalKernelOptions {
+                    header: String::new(),
+                    ensure_row_contiguous: true,
+                    atomic_outputs: false,
+                },
+            )?;
+            *guard = Some(kernel);
+        }
+        let Some(ref kernel) = *guard else {
+            return Err(KernelError::InvalidArgs {
+                kernel: "gated_delta_step_packed",
+                reason: "kernel cache unexpectedly empty".to_owned(),
+            });
+        };
+        f(kernel)
+    })
 }
 
 fn with_kernel<R>(masked: bool, f: impl FnOnce(&MetalKernel) -> Result<R>) -> Result<R> {
@@ -210,6 +239,43 @@ pub fn gated_delta_step(
         init_value: None,
         verbose: false,
     };
+
+    // Fast packed specialization: 8 value rows per simdgroup (8x fewer threadgroups) when
+    // unmasked and Dk == 128, Dv % 8 == 0 (matches Qwen4-35B-A3B exactly).
+    if mask.is_none() && dk == 128 && dv % 8 == 0 {
+        let packed_y = dv / 8;
+        let packed_tg_y = packed_y.min(4);
+        return with_packed_kernel(|kernel| {
+            let inputs = [q, k, v, g, beta, state_in, &t_arr];
+            // SAFETY:
+            // - All inputs are row-contiguous with validated shapes, Dk == 128, Dv % 8 == 0.
+            // - Each simdgroup processes 8 distinct dv rows (4 lanes/row * 32 state regs/lane),
+            //   grid `(32, Dv / 8, B * Hv)` covers all `Dv` rows without overlap.
+            #[allow(unsafe_code)]
+            let mut results = unsafe {
+                kernel.apply(
+                    &inputs,
+                    &outputs,
+                    (32, packed_y, grid_z),
+                    (32, packed_tg_y, 1),
+                    options,
+                )?
+            };
+            let Some(state_out) = results.pop() else {
+                return Err(KernelError::InvalidArgs {
+                    kernel: NAME,
+                    reason: "packed kernel did not return state_out".to_owned(),
+                });
+            };
+            let Some(y) = results.pop() else {
+                return Err(KernelError::InvalidArgs {
+                    kernel: NAME,
+                    reason: "packed kernel did not return y".to_owned(),
+                });
+            };
+            Ok((y, state_out))
+        });
+    }
 
     with_kernel(mask.is_some(), |kernel| {
         let mut results = if let Some(m) = mask {

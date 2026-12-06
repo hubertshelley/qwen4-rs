@@ -5,11 +5,16 @@
 //! memory and shape invariants.
 
 pub mod error;
+pub mod fused_ops;
 pub mod gated_delta;
 pub mod ple_hash;
 pub mod sparse_attention;
 
 pub use error::{KernelError, Result};
+pub use fused_ops::{
+    compute_g_beta, hc_grouped_rms_norm, hc_inject_add, hc_inject_and_norm, hc_post_mix,
+    hc_scale_silu, mul_sigmoid, rms_norm_gated, swiglu_fused,
+};
 pub use gated_delta::{gated_delta_reference, gated_delta_step};
 pub use ple_hash::ple_ngram_hash;
 pub use sparse_attention::{SparseAttnVariant, qsa_indexed_attention, supports_qsa_indexed};

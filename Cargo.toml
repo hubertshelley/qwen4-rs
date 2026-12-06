@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*", "apps/*"]
+exclude = ["vendors"]
 resolver = "3"
 
 [workspace.package]
@@ -32,6 +33,9 @@ qwen4-rs-mlx-bridge = { path = "crates/mlx-bridge" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+mlx-rs = { path = "vendors/mlx-rs/mlx-rs" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

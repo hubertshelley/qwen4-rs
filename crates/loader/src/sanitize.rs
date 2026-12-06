@@ -21,7 +21,7 @@ use crate::{
 
 /// Norms stored as `w` representing `1 + w` in HF / `mlx-vlm` raw checkpoints.
 /// Note: `linear_attn.norm.weight` (`RMSNormGated`) is intentionally NOT in this list.
-const FOLD_ONE_SUFFIXES: [&str; 8] = [
+const FOLD_ONE_SUFFIXES: [&str; 10] = [
     "q_layernorm.weight",
     "k_layernorm.weight",
     "q_norm.weight",
@@ -30,6 +30,8 @@ const FOLD_ONE_SUFFIXES: [&str; 8] = [
     "norm_key.weight",
     "norm_query.weight",
     "norm_conv.weight",
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
 ];
 
 const NGRAM_CONSTANT_SUFFIXES: [&str; 3] = [
@@ -82,16 +84,21 @@ pub fn sanitize_weights(
             format!("model.{rest}")
         } else if let Some(rest) = raw_key.strip_prefix("language_model.") {
             rest.to_owned()
+        } else if let Some(rest) = raw_key.strip_prefix("model.mtp.") {
+            format!("mtp.{rest}")
         } else {
             raw_key
         };
 
-        // Validate and drop embedded PLE n-gram hash constants.
+        // Validate and drop embedded PLE n-gram hash constants and unity weight_scale metadata.
         if NGRAM_CONSTANT_SUFFIXES
             .iter()
             .any(|suffix| key.ends_with(suffix))
+            || key.ends_with(".ngram_embedding.weight_scale")
         {
-            verify_ngram_constant(config, &key, &value)?;
+            if !key.ends_with(".ngram_embedding.weight_scale") {
+                verify_ngram_constant(config, &key, &value)?;
+            }
             continue;
         }
 

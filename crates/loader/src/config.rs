@@ -113,7 +113,7 @@ impl QuantizationConfig {
     #[must_use]
     pub fn spec_for_module(&self, module_path: &str) -> ModuleQuantSpec {
         let base = self.default_spec();
-        let candidates = [
+        let mut candidates = vec![
             module_path.to_owned(),
             module_path
                 .strip_prefix("model.")
@@ -121,17 +121,24 @@ impl QuantizationConfig {
                 .to_owned(),
             format!("language_model.{module_path}"),
         ];
+        // Community checkpoints (e.g. oQ4e-mtp) store PLE overrides under
+        // `.ngram_embedding.shards.0` before sanitization re-slices shards into per-head
+        // `.ngram_embedding.{h}` tables.
+        if let Some((prefix, tail)) = module_path.rsplit_once(".ngram_embedding.")
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            candidates.push(format!("{prefix}.ngram_embedding.shards.0"));
+            candidates.push(format!("language_model.{prefix}.ngram_embedding.shards.0"));
+        }
         for key in &candidates {
-            if let Some(val) = self.overrides.get(key) {
-                // `false` explicitly marks a non-quantized module; caller checks for `.scales`
-                // anyway.
-                if let Ok(entry) = serde_json::from_value::<OverrideEntry>(val.clone()) {
-                    return ModuleQuantSpec {
-                        mode: entry.mode.unwrap_or(base.mode),
-                        group_size: entry.group_size.unwrap_or(base.group_size),
-                        bits: entry.bits.unwrap_or(base.bits),
-                    };
-                }
+            if let Some(val) = self.overrides.get(key)
+                && let Ok(entry) = serde_json::from_value::<OverrideEntry>(val.clone())
+            {
+                return ModuleQuantSpec {
+                    mode: entry.mode.unwrap_or(base.mode),
+                    group_size: entry.group_size.unwrap_or(base.group_size),
+                    bits: entry.bits.unwrap_or(base.bits),
+                };
             }
         }
         base

@@ -1,0 +1,44 @@
+diff --git a/mlx-rs/src/fast.rs b/mlx-rs/src/fast.rs
+index 8b9f7e8..5c0c877 100644
+--- a/mlx-rs/src/fast.rs
++++ b/mlx-rs/src/fast.rs
+@@ -209,6 +209,7 @@ pub fn scaled_dot_product_attention<'a>(
+             keys.as_ref().as_ptr(),
+             values.as_ref().as_ptr(),
+             scale,
++            -1,
+             mask_mode.as_ptr(),
+             mask_arr,
+             sinks
+diff --git a/mlx-rs/src/metal.rs b/mlx-rs/src/metal.rs
+index 2b1a8a5..8df332a 100644
+--- a/mlx-rs/src/metal.rs
++++ b/mlx-rs/src/metal.rs
+@@ -48,6 +48,15 @@ fn status_result(status: i32, operation: &str) -> Result<()> {
+     }
+ }
+ 
++/// Returns `true` when the loaded Metal backend supports Apple M5+ GPU Neural Accelerators (NAX).
++pub fn is_nax_available() -> Result<bool> {
++    install_error_handler();
++    let mut available = false;
++    let status = unsafe { mlx_sys::mlx_metal_is_nax_available(&mut available) };
++    status_result(status, "querying Metal NAX availability")?;
++    Ok(available)
++}
++
+ /// Returns the path used to load the default Metal library.
+ pub fn metallib_path() -> Result<String> {
+     install_error_handler();
+diff --git a/mlx-sys/build.rs b/mlx-sys/build.rs
+index fbe937c..07b6344 100644
+--- a/mlx-sys/build.rs
++++ b/mlx-sys/build.rs
+@@ -319,6 +319,7 @@ fn build_and_link_mlx_c() {
+     #[cfg(feature = "metal")]
+     {
+         println!("cargo:rustc-link-lib=framework=Metal");
++        println!("cargo:rustc-link-lib=framework=IOKit");
+         let directory = fs::read_to_string(dst.join("build/mlx-metal-path.txt"))
+             .expect("Unable to read the configured metallib directory");
+         let metallib = Path::new(&directory).join("mlx.metallib");

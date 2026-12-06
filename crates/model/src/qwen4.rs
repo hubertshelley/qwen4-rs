@@ -2,14 +2,19 @@
 
 use std::{path::Path, time::Instant};
 
-use mlx_rs::{Array, ops, ops::indexing::argmax_axis, transforms};
+use mlx_rs::{
+    Array, Dtype, ops,
+    ops::indexing::{TryIndexOp, argmax_axis},
+    transforms,
+};
 use qwen4_rs_loader::{LoadedCheckpoint, Qwen4Config, SanitizeOptions, load_checkpoint};
 
 use crate::{
-    cache::HybridModelCache,
+    cache::{HybridModelCache, VerifyTrace},
     error::{ModelError, Result},
     layers::{DecoderLayer, GatedResidual},
     linear::{EmbeddingLayer, LinearLayer},
+    mtp::MtpDraftHead,
 };
 
 /// Telemetry and output produced by [`Qwen4Model::generate_greedy`].
@@ -51,6 +56,81 @@ impl GenerationReport {
     }
 }
 
+/// Telemetry and output produced by [`Qwen4Model::generate_greedy_mtp`] (Lightning MTP
+/// speculative decoding).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MtpGenerationReport {
+    /// Generated token IDs (excluding the prompt).
+    pub token_ids: Vec<u32>,
+    /// Number of prompt tokens processed in prefill.
+    pub prompt_tokens: usize,
+    /// Prompt prefill latency (time to first token, including MTP cache priming) in seconds.
+    pub ttft_secs: f64,
+    /// Total decode latency for all generated tokens after the first token, in seconds.
+    pub decode_secs: f64,
+    /// Configured speculative draft depth `K` per verify round.
+    pub draft_depth: usize,
+    /// Total main-model verify forward passes executed during decode.
+    pub verify_steps: usize,
+    /// Total speculative draft tokens proposed.
+    pub total_drafts: usize,
+    /// Total speculative draft tokens accepted verbatim by the main model.
+    pub accepted_drafts: usize,
+}
+
+impl MtpGenerationReport {
+    /// Prompt prefill throughput in tokens/sec.
+    #[must_use]
+    pub fn prefill_tok_per_sec(&self) -> f64 {
+        if self.ttft_secs <= 0.0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let n = self.prompt_tokens as f64;
+        n / self.ttft_secs
+    }
+
+    /// Steady-state decode throughput in tokens/sec (excluding first token prefill).
+    #[must_use]
+    pub fn decode_tok_per_sec(&self) -> f64 {
+        let decode_tokens = self.token_ids.len().saturating_sub(1);
+        if decode_tokens == 0 || self.decode_secs <= 0.0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let n = decode_tokens as f64;
+        n / self.decode_secs
+    }
+
+    /// Fraction of drafted tokens accepted by the main model (`0.0..=1.0`).
+    #[must_use]
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.total_drafts == 0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let acc = self.accepted_drafts as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let tot = self.total_drafts as f64;
+        acc / tot
+    }
+
+    /// Average number of decoded tokens emitted per main-model verify pass.
+    #[must_use]
+    pub fn avg_tokens_per_step(&self) -> f64 {
+        let decode_tokens = self.token_ids.len().saturating_sub(1);
+        if self.verify_steps == 0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let n = decode_tokens as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let steps = self.verify_steps as f64;
+        n / steps
+    }
+}
+
 /// Complete `Qwen4-35B-A3B` (`qwen4_moe`) text decoder on Apple Metal GPU.
 #[derive(Debug)]
 pub struct Qwen4Model {
@@ -60,16 +140,29 @@ pub struct Qwen4Model {
     layers: Vec<DecoderLayer>,
     hyper_connection_mixer: GatedResidual,
     lm_head: Option<LinearLayer>,
+    mtp: Option<MtpDraftHead>,
 }
 
 impl Qwen4Model {
-    /// Loads a `Qwen4Model` directly from a local HuggingFace/MLX model directory.
+    /// Loads a text-only `Qwen4Model` directly from a local HuggingFace/MLX model directory
+    /// (skips embedded MTP head tensors if present).
     ///
     /// # Errors
     ///
     /// Propagates [`ModelError::Loader`] or missing weight errors.
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
         let ckpt = load_checkpoint(model_dir, SanitizeOptions::default())?;
+        Self::from_checkpoint(ckpt)
+    }
+
+    /// Loads a `Qwen4Model` from a local directory including its embedded Lightning MTP draft
+    /// head (`mtp.*`) when present in the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ModelError::Loader`] or missing weight errors.
+    pub fn from_dir_with_mtp(model_dir: &Path) -> Result<Self> {
+        let ckpt = load_checkpoint(model_dir, SanitizeOptions { include_mtp: true })?;
         Self::from_checkpoint(ckpt)
     }
 
@@ -104,6 +197,8 @@ impl Qwen4Model {
             Some(LinearLayer::load(&mut ckpt.weights, "lm_head", quant_cfg)?)
         };
 
+        let mtp = MtpDraftHead::try_load(&mut ckpt.weights, cfg, quant_cfg)?;
+
         if !ckpt.weights.is_empty() {
             tracing::warn!(
                 unused_tensors = ckpt.weights.len(),
@@ -120,6 +215,7 @@ impl Qwen4Model {
             layers,
             hyper_connection_mixer,
             lm_head,
+            mtp,
         })
     }
 
@@ -127,6 +223,12 @@ impl Qwen4Model {
     #[must_use]
     pub const fn config(&self) -> &Qwen4Config {
         &self.config
+    }
+
+    /// Returns `true` if this loaded model includes an embedded Lightning MTP draft head.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// Allocates a fresh [`HybridModelCache`] sized for this model.
@@ -138,18 +240,19 @@ impl Qwen4Model {
         HybridModelCache::new(&self.config.text_config)
     }
 
-    /// Runs one forward pass (`ids_arr` of shape `[1, S]`) through all 40 layers with **zero
-    /// CPU-GPU syncs**, updating `cache` lazily and returning final-position logits `[1, vocab]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ModelError::InvalidInput`] on empty input or mismatched cache length, or
-    /// propagates MLX/kernel errors.
-    pub fn forward_last_logits_array(
+    fn project_lm_head(&self, hidden: &Array) -> Result<Array> {
+        match &self.lm_head {
+            Some(head) => head.forward(hidden),
+            None => self.embed_tokens.as_linear(hidden),
+        }
+    }
+
+    fn forward_hidden_deferred(
         &self,
         ids_arr: &Array,
         cache: &mut HybridModelCache,
-    ) -> Result<Array> {
+        mut trace: Option<&mut VerifyTrace>,
+    ) -> Result<(Array, Option<(Array, Array)>)> {
         if cache.layers.len() != self.layers.len() {
             return Err(ModelError::InvalidInput(format!(
                 "cache has {} layers, model has {}",
@@ -166,25 +269,111 @@ impl Qwen4Model {
 
         let h0 = self.embed_tokens.forward(ids_arr)?;
         let mut h = ops::tile(&h0, &[1, 1, self.hc])?;
+        let mut pending: Option<(Array, Array)> = None;
 
-        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            h = layer.forward(h, ids_arr, layer_cache)?;
+        for (idx, (layer, layer_cache)) in
+            self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
+        {
+            let layer_trace = trace.as_deref_mut().and_then(|t| t.layers.get_mut(idx));
+            (h, pending) = layer.forward_deferred(h, pending, ids_arr, layer_cache, layer_trace)?;
+            // Pipeline Metal command submission midway through speculative verify so the GPU
+            // starts executing layers 0..20 while the host encodes layers 20..40.
+            if idx == 19 && trace.is_some() {
+                if let Some((ref px, ref pinj)) = pending {
+                    transforms::async_eval([&h, px, pinj])?;
+                } else {
+                    transforms::async_eval([&h])?;
+                }
+            }
         }
         cache.processed_tokens += s;
+        Ok((h, pending))
+    }
 
-        // Only project the last sequence position through the final HC mixer and lm_head.
-        let h_last = if s > 1 {
-            use mlx_rs::ops::indexing::TryIndexOp;
-            h.try_index((.., (s - 1)..s, ..))?
+    fn forward_hidden_only(
+        &self,
+        ids_arr: &Array,
+        cache: &mut HybridModelCache,
+        trace: Option<&mut VerifyTrace>,
+    ) -> Result<Array> {
+        let (h, pending) = self.forward_hidden_deferred(ids_arr, cache, trace)?;
+        if let Some((ref px, ref pinj)) = pending {
+            let d = self.config.text_config.hidden_size;
+            Ok(qwen4_rs_kernels::hc_inject_add(&h, px, pinj, self.hc, d)?)
         } else {
-            h
+            Ok(h)
+        }
+    }
+
+    /// Runs one forward pass (`ids_arr` of shape `[1, S]`) through all 40 layers with **zero
+    /// CPU-GPU syncs**, updating `cache` lazily and returning final-position logits `[1, vocab]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] on empty input or mismatched cache length, or
+    /// propagates MLX/kernel errors.
+    pub fn forward_last_logits_array(
+        &self,
+        ids_arr: &Array,
+        cache: &mut HybridModelCache,
+    ) -> Result<Array> {
+        let s = *ids_arr.shape().get(1).unwrap_or(&0);
+        let (h, pending) = self.forward_hidden_deferred(ids_arr, cache, None)?;
+
+        // Only project the last sequence position through the final HC mixer and lm_head,
+        // fusing the last layer's deferred MLP write directly into `hyper_connection_mixer`.
+        let out = if s > 1 {
+            let h_last = h.try_index((.., (s - 1)..s, ..))?;
+            if let Some((ref px, ref pinj)) = pending {
+                let px_last = px.try_index((.., (s - 1)..s, ..))?;
+                let pinj_last = pinj.try_index((.., (s - 1)..s, ..))?;
+                let (_, mixed, _) = self
+                    .hyper_connection_mixer
+                    .forward_with_inject(&h_last, &px_last, &pinj_last)?;
+                mixed
+            } else {
+                let (mixed, _) = self.hyper_connection_mixer.forward(&h_last)?;
+                mixed
+            }
+        } else if let Some((ref px, ref pinj)) = pending {
+            let (_, mixed, _) = self
+                .hyper_connection_mixer
+                .forward_with_inject(&h, px, pinj)?;
+            mixed
+        } else {
+            let (mixed, _) = self.hyper_connection_mixer.forward(&h)?;
+            mixed
         };
-        let (out, _) = self.hyper_connection_mixer.forward(&h_last)?;
-        let logits = match &self.lm_head {
-            Some(head) => head.forward(&out)?,
-            None => self.embed_tokens.as_linear(&out)?,
-        };
+        let logits = self.project_lm_head(&out)?;
         Ok(logits.reshape(&[1, self.config.text_config.vocab_size])?)
+    }
+
+    /// Runs one forward pass (`ids_arr` of shape `[1, S]`) returning both full-sequence logits
+    /// `[1, S, vocab]` and pre-mixer 4-stream hidden states `[1, S, hc * d]` (for Lightning MTP
+    /// verification and draft-head conditioning).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] on empty input or mismatched cache length, or
+    /// propagates MLX/kernel errors.
+    pub fn forward_all_with_hidden(
+        &self,
+        ids_arr: &Array,
+        cache: &mut HybridModelCache,
+        trace: Option<&mut VerifyTrace>,
+    ) -> Result<(Array, Array)> {
+        let (h, pending) = self.forward_hidden_deferred(ids_arr, cache, trace)?;
+        let (h_final, out) = if let Some((ref px, ref pinj)) = pending {
+            let (h_new, mixed, _) = self
+                .hyper_connection_mixer
+                .forward_with_inject(&h, px, pinj)?;
+            (h_new, mixed)
+        } else {
+            let (mixed, _) = self.hyper_connection_mixer.forward(&h)?;
+            (h, mixed)
+        };
+        let logits = self.project_lm_head(&out)?;
+        Ok((logits, h_final))
     }
 
     /// Convenience wrapper accepting CPU `&[u32]` token IDs.
@@ -311,6 +500,267 @@ impl Qwen4Model {
             prompt_tokens: prompt_ids.len(),
             ttft_secs,
             decode_secs,
+        })
+    }
+
+    /// Runs greedy decoding accelerated by the embedded 1-layer **Lightning MTP** speculative
+    /// draft head (`draft_depth` speculative tokens verified per main-model forward pass).
+    ///
+    /// Guarantees **100% lossless greedy token parity** with [`Self::generate_greedy`]: every
+    /// rejected draft rolls back QSA/PLE/Conv1d states in O(1) and replays only the accepted
+    /// steps of the tiny Gated DeltaNet recurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidInput`] if the model has no MTP head, `prompt_ids` is empty,
+    /// or `draft_depth == 0`, or propagates MLX/kernel errors.
+    pub fn generate_greedy_mtp(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        draft_depth: usize,
+    ) -> Result<MtpGenerationReport> {
+        let Some(ref mtp) = self.mtp else {
+            return Err(ModelError::InvalidInput(
+                "model was loaded without an embedded Lightning MTP draft head".to_owned(),
+            ));
+        };
+        if prompt_ids.is_empty() {
+            return Err(ModelError::InvalidInput(
+                "prompt_ids must be non-empty".to_owned(),
+            ));
+        }
+        if draft_depth == 0 {
+            return Err(ModelError::InvalidInput(
+                "draft_depth must be >= 1".to_owned(),
+            ));
+        }
+
+        let mut cache = self.new_cache()?;
+        let mut mtp_cache = MtpDraftHead::new_cache();
+        let prefill_start = Instant::now();
+
+        let prompt_i32: Vec<i32> = prompt_ids
+            .iter()
+            .map(|&id| i32::try_from(id).unwrap_or(0))
+            .collect();
+        let p_len = prompt_i32.len();
+
+        const PREFILL_CHUNK: usize = 512;
+        let mut last_h: Option<Array> = None;
+        let mut mtp_prime_tail: Option<Array> = None;
+        let mut start = 0_usize;
+        while start < p_len {
+            let end = (start + PREFILL_CHUNK).min(p_len);
+            let c_len = end - start;
+            let c_i32 = i32::try_from(c_len).unwrap_or(1);
+            let Some(chunk_slice) = prompt_i32.get(start..end) else {
+                return Err(ModelError::InvalidInput(
+                    "prompt chunk out of bounds".to_owned(),
+                ));
+            };
+            let chunk_arr = Array::from_slice(chunk_slice, &[1, c_i32]);
+            let h_chunk = self.forward_hidden_only(&chunk_arr, &mut cache, None)?;
+
+            if end < p_len {
+                let Some(next_slice) = prompt_i32.get((start + 1)..(end + 1)) else {
+                    return Err(ModelError::InvalidInput(
+                        "prompt next slice out of bounds".to_owned(),
+                    ));
+                };
+                let next_arr = Array::from_slice(next_slice, &[1, c_i32]);
+                let primed = mtp.prime(&h_chunk, &next_arr, &self.embed_tokens, &mut mtp_cache)?;
+                transforms::eval([&primed])?;
+            } else {
+                if c_len > 1 {
+                    let prefix_i32 = c_i32 - 1;
+                    let h_prefix = h_chunk.try_index((.., ..prefix_i32, ..))?;
+                    let Some(next_slice) = prompt_i32.get((start + 1)..p_len) else {
+                        return Err(ModelError::InvalidInput(
+                            "prompt final next slice out of bounds".to_owned(),
+                        ));
+                    };
+                    let next_arr = Array::from_slice(next_slice, &[1, prefix_i32]);
+                    let primed =
+                        mtp.prime(&h_prefix, &next_arr, &self.embed_tokens, &mut mtp_cache)?;
+                    mtp_prime_tail = Some(primed);
+                }
+                last_h = Some(h_chunk.try_index((.., (c_i32 - 1)..c_i32, ..))?);
+            }
+            start = end;
+        }
+
+        let Some(last_h) = last_h else {
+            return Err(ModelError::InvalidInput("empty prompt".to_owned()));
+        };
+
+        let (mixed_first, _) = self.hyper_connection_mixer.forward(&last_h)?;
+        let first_logits = self
+            .project_lm_head(&mixed_first)?
+            .reshape(&[1, self.config.text_config.vocab_size])?;
+        let mut cur_tok_arr = argmax_axis(&first_logits, -1, false)?
+            .as_dtype(Dtype::Int32)?
+            .reshape(&[1, 1])?;
+
+        if let Some(ref primed) = mtp_prime_tail {
+            transforms::eval([&cur_tok_arr, &last_h, primed])?;
+        } else {
+            transforms::eval([&cur_tok_arr, &last_h])?;
+        }
+        let ttft_secs = prefill_start.elapsed().as_secs_f64();
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        if max_new_tokens == 0 {
+            return Ok(MtpGenerationReport {
+                token_ids: generated,
+                prompt_tokens: p_len,
+                ttft_secs,
+                decode_secs: 0.0,
+                draft_depth,
+                verify_steps: 0,
+                total_drafts: 0,
+                accepted_drafts: 0,
+            });
+        }
+
+        let first_tok =
+            u32::try_from(cur_tok_arr.try_index((0, 0))?.item_exact::<i32>()).unwrap_or(0);
+        generated.push(first_tok);
+        if eos_ids.contains(&first_tok) || max_new_tokens == 1 {
+            return Ok(MtpGenerationReport {
+                token_ids: generated,
+                prompt_tokens: p_len,
+                ttft_secs,
+                decode_secs: 0.0,
+                draft_depth,
+                verify_steps: 0,
+                total_drafts: 0,
+                accepted_drafts: 0,
+            });
+        }
+
+        let decode_start = Instant::now();
+        let mut mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
+        let mut sync_h = last_h;
+        let mut sync_toks = cur_tok_arr.clone();
+        let mut verify_steps = 0_usize;
+        let mut total_drafts = 0_usize;
+        let mut accepted_drafts = 0_usize;
+
+        while generated.len() < max_new_tokens {
+            let remaining = max_new_tokens - generated.len();
+            let k = draft_depth.min(remaining.saturating_sub(1));
+            if k == 0 {
+                let logits = self.forward_last_logits_array(&cur_tok_arr, &mut cache)?;
+                let tok_arr = argmax_axis(&logits, -1, false)?;
+                transforms::eval([&tok_arr])?;
+                generated.push(tok_arr.item_exact::<u32>());
+                verify_steps += 1;
+                break;
+            }
+
+            // 1. Fuse exact MTP KV cache sync (from prior round's accepted main-model hidden
+            //    states) + draft step 0 into a single batched MTP forward pass.
+            MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
+            let (mixed_last, mut draft_h) =
+                mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
+            mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
+
+            let d0_logits = self.project_lm_head(&mixed_last)?;
+            let mut draft_tok = argmax_axis(&d0_logits, -1, false)?
+                .as_dtype(Dtype::Int32)?
+                .reshape(&[1, 1])?;
+            // Submit draft 0 to Metal GPU immediately while host encodes subsequent drafts /
+            // verify.
+            transforms::async_eval([&draft_tok, &draft_h])?;
+
+            let mut draft_toks = Vec::with_capacity(k);
+            draft_toks.push(draft_tok.clone());
+
+            for _ in 1..k {
+                let (mixed_d, h_d) =
+                    mtp.forward_last(&draft_h, &draft_tok, &self.embed_tokens, &mut mtp_cache)?;
+                let d_logits = self.project_lm_head(&mixed_d)?;
+                draft_tok = argmax_axis(&d_logits, -1, false)?
+                    .as_dtype(Dtype::Int32)?
+                    .reshape(&[1, 1])?;
+                transforms::async_eval([&draft_tok, &h_d])?;
+                draft_toks.push(draft_tok.clone());
+                draft_h = h_d;
+            }
+
+            // 2. Verify [cur_tok, draft_1..draft_k] in a single NAX-accelerated main forward pass.
+            let mut verify_parts: Vec<&Array> = Vec::with_capacity(k + 1);
+            verify_parts.push(&cur_tok_arr);
+            for dt in &draft_toks {
+                verify_parts.push(dt);
+            }
+            let verify_ids = ops::concatenate(&verify_parts, 1)?;
+            let verify_len = i32::try_from(k + 1).unwrap_or(1);
+            let mut trace = VerifyTrace::new(self.layers.len(), cache.processed_tokens, verify_len);
+
+            let (verify_logits, verify_h) =
+                self.forward_all_with_hidden(&verify_ids, &mut cache, Some(&mut trace))?;
+            let verify_targets = argmax_axis(&verify_logits, -1, false)?.as_dtype(Dtype::Int32)?;
+
+            // Single CPU-GPU sync for the entire round (drafts + main verify)!
+            transforms::eval([&verify_ids, &verify_targets])?;
+
+            verify_steps += 1;
+            total_drafts += k;
+
+            let mut target_host = Vec::with_capacity(k + 1);
+            for i in 0..=k {
+                let idx = i32::try_from(i).unwrap_or(0);
+                let t = verify_targets.try_index((0, idx))?.item_exact::<i32>();
+                target_host.push(u32::try_from(t).unwrap_or(0));
+            }
+            let mut matched = 0_usize;
+            for i in 0..k {
+                let idx = i32::try_from(i + 1).unwrap_or(1);
+                let d = verify_ids.try_index((0, idx))?.item_exact::<i32>();
+                if Some(&u32::try_from(d).unwrap_or(0)) == target_host.get(i) {
+                    matched += 1;
+                } else {
+                    break;
+                }
+            }
+            accepted_drafts += matched;
+
+            let emit_count = matched + 1;
+            let mut hit_stop = false;
+            for &tok in target_host.iter().take(emit_count) {
+                generated.push(tok);
+                if eos_ids.contains(&tok) || generated.len() >= max_new_tokens {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if hit_stop {
+                break;
+            }
+
+            // 3. Commit exact hybrid state for `accepted = matched + 1` input tokens.
+            let accepted_i32 = i32::try_from(emit_count).unwrap_or(1);
+            trace.commit_accepted(&mut cache, accepted_i32)?;
+
+            // 4. Advance GPU-resident cur_tok and exact (sync_h, sync_toks) for next round.
+            cur_tok_arr = verify_targets.try_index((.., (accepted_i32 - 1)..accepted_i32))?;
+            sync_h = verify_h.try_index((.., ..accepted_i32, ..))?;
+            sync_toks = verify_targets.try_index((.., ..accepted_i32))?;
+        }
+
+        let decode_secs = decode_start.elapsed().as_secs_f64();
+        Ok(MtpGenerationReport {
+            token_ids: generated,
+            prompt_tokens: p_len,
+            ttft_secs,
+            decode_secs,
+            draft_depth,
+            verify_steps,
+            total_drafts,
+            accepted_drafts,
         })
     }
 }

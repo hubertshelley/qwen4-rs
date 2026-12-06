@@ -5,8 +5,10 @@ pub mod cache;
 pub mod error;
 pub mod layers;
 pub mod linear;
+pub mod mtp;
 pub mod qwen4;
 
-pub use cache::{ChunkedKvCache, DeltaNetLayerCache, HybridModelCache, LayerCache};
+pub use cache::{ChunkedKvCache, DeltaNetLayerCache, HybridModelCache, LayerCache, VerifyTrace};
 pub use error::{ModelError, Result};
-pub use qwen4::{GenerationReport, Qwen4Model};
+pub use mtp::MtpDraftHead;
+pub use qwen4::{GenerationReport, MtpGenerationReport, Qwen4Model};
