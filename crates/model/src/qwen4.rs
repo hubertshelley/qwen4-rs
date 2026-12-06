@@ -140,6 +140,7 @@ pub struct Qwen4Model {
     layers: Vec<DecoderLayer>,
     hyper_connection_mixer: GatedResidual,
     lm_head: Option<LinearLayer>,
+    draft_lm_head: Option<LinearLayer>,
     mtp: Option<MtpDraftHead>,
 }
 
@@ -199,6 +200,17 @@ impl Qwen4Model {
 
         let mtp = MtpDraftHead::try_load(&mut ckpt.weights, cfg, quant_cfg)?;
 
+        // When an embedded MTP head is loaded alongside a high-bit lm_head (e.g. oQ4e-mtp's
+        // 6-bit 0.41 GB lm_head), build a 3-bit g64 coarse draft copy (~0.21 GB) used strictly
+        // for draft proposals; main-model verification stays on the exact original lm_head.
+        let draft_lm_head = if mtp.is_some()
+            && let Some(ref head) = lm_head
+        {
+            head.to_coarse_draft_copy(3, 64)?
+        } else {
+            None
+        };
+
         if !ckpt.weights.is_empty() {
             tracing::warn!(
                 unused_tensors = ckpt.weights.len(),
@@ -208,6 +220,8 @@ impl Qwen4Model {
         }
 
         let hc = cfg.hc_count;
+        // Release any temporary concatenation / requantization buffers before inference.
+        let _ = mlx_rs::memory::clear_cache();
         Ok(Self {
             config: ckpt.config,
             hc,
@@ -215,6 +229,7 @@ impl Qwen4Model {
             layers,
             hyper_connection_mixer,
             lm_head,
+            draft_lm_head,
             mtp,
         })
     }
@@ -244,6 +259,14 @@ impl Qwen4Model {
         match &self.lm_head {
             Some(head) => head.forward(hidden),
             None => self.embed_tokens.as_linear(hidden),
+        }
+    }
+
+    fn project_draft_lm_head(&self, hidden: &Array) -> Result<Array> {
+        if let Some(ref draft_head) = self.draft_lm_head {
+            draft_head.forward(hidden)
+        } else {
+            self.project_lm_head(hidden)
         }
     }
 
@@ -667,7 +690,7 @@ impl Qwen4Model {
                 mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
             mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
 
-            let d0_logits = self.project_lm_head(&mixed_last)?;
+            let d0_logits = self.project_draft_lm_head(&mixed_last)?;
             let mut draft_tok = argmax_axis(&d0_logits, -1, false)?
                 .as_dtype(Dtype::Int32)?
                 .reshape(&[1, 1])?;
@@ -681,7 +704,7 @@ impl Qwen4Model {
             for _ in 1..k {
                 let (mixed_d, h_d) =
                     mtp.forward_last(&draft_h, &draft_tok, &self.embed_tokens, &mut mtp_cache)?;
-                let d_logits = self.project_lm_head(&mixed_d)?;
+                let d_logits = self.project_draft_lm_head(&mixed_d)?;
                 draft_tok = argmax_axis(&d_logits, -1, false)?
                     .as_dtype(Dtype::Int32)?
                     .reshape(&[1, 1])?;

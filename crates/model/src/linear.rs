@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use mlx_rs::{
     Array, fast, ops,
     ops::{
-        DequantizeOptions, GatherQmmOptions, QuantizedMatmulOptions, dequantize, gather_qmm,
-        matmul, quantized_matmul,
+        DequantizeOptions, GatherQmmOptions, QuantizationMode, QuantizeOptions,
+        QuantizedMatmulOptions, dequantize, gather_qmm, matmul, quantize, quantized_matmul,
     },
+    transforms,
 };
 use qwen4_rs_kernels::{hc_grouped_rms_norm, rms_norm_gated};
 use qwen4_rs_loader::{ModuleQuantSpec, QuantizationConfig};
@@ -74,6 +75,148 @@ impl LinearLayer {
         } else {
             Ok(Self::Dense { weight })
         }
+    }
+
+    /// Returns the output feature dimension (`weight.shape()[0]`).
+    #[must_use]
+    pub fn out_dim(&self) -> i32 {
+        match self {
+            Self::Dense { weight } | Self::Quantized { weight, .. } => {
+                *weight.shape().first().unwrap_or(&0)
+            }
+        }
+    }
+
+    /// Concatenates multiple same-input projections along their output-row axis (`axis = 0`)
+    /// when all layers share identical quantization parameters, materializing immediately so the
+    /// caller can drop the source layers without holding duplicate weights in memory.
+    ///
+    /// Returns `Ok(None)` if layers have heterogeneous dense/quantized forms or differing specs.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX concatenation or evaluation errors.
+    pub fn try_concat_rows(layers: &[&Self]) -> Result<Option<Self>> {
+        let Some(&first) = layers.first() else {
+            return Ok(None);
+        };
+        if layers.len() < 2 {
+            return Ok(None);
+        }
+        match first {
+            Self::Dense { .. } => {
+                let mut ws = Vec::with_capacity(layers.len());
+                for layer in layers {
+                    let Self::Dense { weight } = layer else {
+                        return Ok(None);
+                    };
+                    ws.push(weight);
+                }
+                let weight = ops::concatenate(&ws, 0)?;
+                transforms::eval([&weight])?;
+                Ok(Some(Self::Dense { weight }))
+            }
+            Self::Quantized {
+                spec,
+                biases: first_biases,
+                ..
+            } => {
+                let has_bias = first_biases.is_some();
+                let mut ws = Vec::with_capacity(layers.len());
+                let mut ss = Vec::with_capacity(layers.len());
+                let mut bs = Vec::with_capacity(layers.len());
+                for layer in layers {
+                    let Self::Quantized {
+                        weight,
+                        scales,
+                        biases,
+                        spec: s,
+                    } = layer
+                    else {
+                        return Ok(None);
+                    };
+                    if s != spec || biases.is_some() != has_bias {
+                        return Ok(None);
+                    }
+                    ws.push(weight);
+                    ss.push(scales);
+                    if let Some(b) = biases {
+                        bs.push(b);
+                    }
+                }
+                let weight = ops::concatenate(&ws, 0)?;
+                let scales = ops::concatenate(&ss, 0)?;
+                let biases = if has_bias {
+                    let b = ops::concatenate(&bs, 0)?;
+                    transforms::eval([&weight, &scales, &b])?;
+                    Some(b)
+                } else {
+                    transforms::eval([&weight, &scales])?;
+                    None
+                };
+                Ok(Some(Self::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                    spec: *spec,
+                }))
+            }
+        }
+    }
+
+    /// Builds a lower-bit affine quantized draft copy (e.g. 3-bit g64) when `self` is quantized
+    /// at strictly higher precision (`spec.bits > target_bits`), cutting MTP draft `lm_head`
+    /// bandwidth in half while leaving main-model verification on the original weights.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX dequantize/quantize/eval errors.
+    pub fn to_coarse_draft_copy(&self, target_bits: i32, group_size: i32) -> Result<Option<Self>> {
+        let Self::Quantized {
+            weight,
+            scales,
+            biases,
+            spec,
+        } = self
+        else {
+            return Ok(None);
+        };
+        if spec.bits <= target_bits {
+            return Ok(None);
+        }
+        let dense = dequantize(
+            weight,
+            scales,
+            biases.as_ref(),
+            DequantizeOptions {
+                mode: spec.mlx_mode(),
+                group_size: Some(spec.group_size),
+                bits: Some(spec.bits),
+            },
+        )?;
+        let (wq, sc, bi) = quantize(
+            &dense,
+            QuantizeOptions {
+                group_size: Some(group_size),
+                bits: Some(target_bits),
+                mode: QuantizationMode::Affine,
+            },
+        )?;
+        if let Some(ref b) = bi {
+            transforms::eval([&wq, &sc, b])?;
+        } else {
+            transforms::eval([&wq, &sc])?;
+        }
+        Ok(Some(Self::Quantized {
+            weight: wq,
+            scales: sc,
+            biases: bi,
+            spec: ModuleQuantSpec {
+                bits: target_bits,
+                group_size,
+                mode: spec.mode,
+            },
+        }))
     }
 
     /// Computes `x @ W^T` for arbitrary leading batch dimensions.

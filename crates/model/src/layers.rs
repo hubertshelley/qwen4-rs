@@ -17,6 +17,7 @@ use mlx_rs::{
 use qwen4_rs_kernels::{
     SparseAttnVariant, compute_g_beta, gated_delta_step, hc_inject_add, hc_inject_and_norm,
     hc_post_mix, hc_scale_silu, mul_sigmoid, ple_ngram_hash, qsa_indexed_attention, swiglu_fused,
+    swiglu_split_last,
 };
 use qwen4_rs_loader::{LayerKind, NgramLayout, QuantizationConfig, TextConfig};
 
@@ -141,6 +142,23 @@ fn inject_residual(hyper: &Array, x: &Array, inject: &Array) -> Result<Array> {
     Ok(hc_inject_add(hyper, x, inject, hc, d)?)
 }
 
+/// Fused 4-way input projection for `GatedDeltaNet` (`in_proj_qkv + in_proj_z + in_proj_b +
+/// in_proj_a`) when all four share identical quantization parameters, eliminating 90 matmul
+/// launches per forward pass.
+#[derive(Debug)]
+enum GdnInProj {
+    Fused {
+        proj: LinearLayer,
+        splits: [i32; 3],
+    },
+    Separate {
+        qkv: LinearLayer,
+        z: LinearLayer,
+        b: LinearLayer,
+        a: LinearLayer,
+    },
+}
+
 /// Gated DeltaNet recurrent linear attention layer (30 of 40 layers).
 #[derive(Debug)]
 pub struct GatedDeltaNet {
@@ -152,10 +170,7 @@ pub struct GatedDeltaNet {
     conv_kernel_size: i32,
     conv_dim: i32,
     conv1d_weight: Array,
-    in_proj_qkv: LinearLayer,
-    in_proj_z: LinearLayer,
-    in_proj_b: LinearLayer,
-    in_proj_a: LinearLayer,
+    in_proj: GdnInProj,
     dt_bias: Array,
     a_log: Array,
     norm: RmsNormGated,
@@ -179,10 +194,21 @@ impl GatedDeltaNet {
         let conv_dim = key_dim * 2 + value_dim;
 
         let conv1d_weight = take_weight(weights, &format!("{prefix}.conv1d.weight"))?;
-        let in_proj_qkv = LinearLayer::load(weights, &format!("{prefix}.in_proj_qkv"), quant_cfg)?;
-        let in_proj_z = LinearLayer::load(weights, &format!("{prefix}.in_proj_z"), quant_cfg)?;
-        let in_proj_b = LinearLayer::load(weights, &format!("{prefix}.in_proj_b"), quant_cfg)?;
-        let in_proj_a = LinearLayer::load(weights, &format!("{prefix}.in_proj_a"), quant_cfg)?;
+        let qkv = LinearLayer::load(weights, &format!("{prefix}.in_proj_qkv"), quant_cfg)?;
+        let z = LinearLayer::load(weights, &format!("{prefix}.in_proj_z"), quant_cfg)?;
+        let b = LinearLayer::load(weights, &format!("{prefix}.in_proj_b"), quant_cfg)?;
+        let a = LinearLayer::load(weights, &format!("{prefix}.in_proj_a"), quant_cfg)?;
+        let in_proj = if let Some(proj) = LinearLayer::try_concat_rows(&[&qkv, &z, &b, &a])? {
+            let d0 = qkv.out_dim();
+            let d1 = d0 + z.out_dim();
+            let d2 = d1 + b.out_dim();
+            GdnInProj::Fused {
+                proj,
+                splits: [d0, d1, d2],
+            }
+        } else {
+            GdnInProj::Separate { qkv, z, b, a }
+        };
         let dt_bias = take_weight(weights, &format!("{prefix}.dt_bias"))?;
         let a_log = take_weight(weights, &format!("{prefix}.A_log"))?;
         let norm = RmsNormGated::load(
@@ -202,10 +228,7 @@ impl GatedDeltaNet {
             conv_kernel_size: cfg.linear_conv_kernel_dim,
             conv_dim,
             conv1d_weight,
-            in_proj_qkv,
-            in_proj_z,
-            in_proj_b,
-            in_proj_a,
+            in_proj,
             dt_bias,
             a_log,
             norm,
@@ -229,13 +252,36 @@ impl GatedDeltaNet {
         let shape = x.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
 
-        let mixed_qkv = self.in_proj_qkv.forward(x)?;
-        let z = self
-            .in_proj_z
-            .forward(x)?
-            .reshape(&[b, s, self.n_v, self.dv])?;
-        let b_proj = self.in_proj_b.forward(x)?;
-        let a_proj = self.in_proj_a.forward(x)?;
+        let (mixed_qkv, z, b_proj, a_proj) = match &self.in_proj {
+            GdnInProj::Fused { proj, splits } => {
+                let all = proj.forward(x)?;
+                let parts = all.split_at_indices(splits, -1)?;
+                let (Some(qkv), Some(z_flat), Some(bp), Some(ap)) =
+                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+                else {
+                    return Err(ModelError::InvalidInput(
+                        "fused GDN in_proj split failed".to_owned(),
+                    ));
+                };
+                (
+                    qkv.clone(),
+                    z_flat.reshape(&[b, s, self.n_v, self.dv])?,
+                    bp.clone(),
+                    ap.clone(),
+                )
+            }
+            GdnInProj::Separate {
+                qkv,
+                z: zp,
+                b: bp,
+                a: ap,
+            } => (
+                qkv.forward(x)?,
+                zp.forward(x)?.reshape(&[b, s, self.n_v, self.dv])?,
+                bp.forward(x)?,
+                ap.forward(x)?,
+            ),
+        };
 
         let keep = self.conv_kernel_size - 1;
         let conv_state = match &cache.conv_state {
@@ -319,7 +365,7 @@ pub struct QsaIndexer {
     block_topk: i32,
     rotary_dim: i32,
     rope_theta: f32,
-    index_qk_proj: LinearLayer,
+    index_qk_proj: Option<LinearLayer>,
     q_layernorm: RmsNorm,
     k_layernorm: RmsNorm,
 }
@@ -358,10 +404,14 @@ impl QsaIndexer {
             block_topk: cfg.indexer_budget / cfg.indexer_compress_ratio,
             rotary_dim: cfg.rotary_dim(),
             rope_theta: cfg.rope_parameters.rope_theta,
-            index_qk_proj,
+            index_qk_proj: Some(index_qk_proj),
             q_layernorm,
             k_layernorm,
         })
+    }
+
+    fn take_qk_proj(&mut self) -> Option<LinearLayer> {
+        self.index_qk_proj.take()
     }
 
     fn update_cache(&self, raw_k: &Array, cache: &mut ChunkedKvCache) -> Result<Array> {
@@ -413,19 +463,22 @@ impl QsaIndexer {
         Ok(keys)
     }
 
-    /// Updates `idx_cache` and returns `Some((tok_indices, valid_mask))` (`[B, S, (k+1)*r]`)
-    /// when `kv_len > token_budget`, or `None` when full causal attention fits inside budget.
+    /// Updates `idx_cache` using pre-projected `qk` (`[B, S, (n_heads + 1) * head_dim]`) and
+    /// returns `Some((tok_indices, valid_mask))` when `kv_len > token_budget`.
     ///
     /// # Errors
     ///
     /// Propagates MLX errors.
-    pub fn forward(&self, x: &Array, cache: &mut ChunkedKvCache) -> Result<Option<(Array, Array)>> {
-        let shape = x.shape();
+    pub fn forward_from_qk(
+        &self,
+        qk: &Array,
+        cache: &mut ChunkedKvCache,
+    ) -> Result<Option<(Array, Array)>> {
+        let shape = qk.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
         let r = self.compress_ratio;
         let offset = cache.offset();
 
-        let qk = self.index_qk_proj.forward(x)?;
         let split = self.n_heads * self.head_dim;
         let q = qk
             .try_index((.., .., ..split))?
@@ -552,6 +605,21 @@ impl QsaIndexer {
     }
 }
 
+/// Fused 4-way input projection for `QsaAttention` (`q_proj + k_proj + v_proj + index_qk_proj`)
+/// eliminating 33 matmul launches per forward pass across 10 QSA + 1 MTP layers.
+#[derive(Debug)]
+enum QsaInProj {
+    Fused {
+        proj: LinearLayer,
+        splits: [i32; 3],
+    },
+    Separate {
+        q_proj: LinearLayer,
+        k_proj: LinearLayer,
+        v_proj: LinearLayer,
+    },
+}
+
 /// QSA (Qwen Sparse Attention) layer (10 of 40 layers) with Metal 4 `tensor_ops` sparse prefill.
 #[derive(Debug)]
 pub struct QsaAttention {
@@ -562,9 +630,7 @@ pub struct QsaAttention {
     rope_theta: f32,
     scale: f32,
     sparse_variant: SparseAttnVariant,
-    q_proj: LinearLayer,
-    k_proj: LinearLayer,
-    v_proj: LinearLayer,
+    in_proj: QsaInProj,
     o_proj: LinearLayer,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
@@ -589,7 +655,27 @@ impl QsaAttention {
         let o_proj = LinearLayer::load(weights, &format!("{prefix}.o_proj"), quant_cfg)?;
         let q_norm = RmsNorm::load(weights, &format!("{prefix}.q_norm"), None, cfg.rms_norm_eps)?;
         let k_norm = RmsNorm::load(weights, &format!("{prefix}.k_norm"), None, cfg.rms_norm_eps)?;
-        let indexer = QsaIndexer::load(weights, &format!("{prefix}.indexer"), cfg, quant_cfg)?;
+        let mut indexer = QsaIndexer::load(weights, &format!("{prefix}.indexer"), cfg, quant_cfg)?;
+
+        let in_proj = if let Some(idx_proj) = indexer.index_qk_proj.as_ref()
+            && let Some(proj) =
+                LinearLayer::try_concat_rows(&[&q_proj, &k_proj, &v_proj, idx_proj])?
+        {
+            let d0 = q_proj.out_dim();
+            let d1 = d0 + k_proj.out_dim();
+            let d2 = d1 + v_proj.out_dim();
+            let _ = indexer.take_qk_proj();
+            QsaInProj::Fused {
+                proj,
+                splits: [d0, d1, d2],
+            }
+        } else {
+            QsaInProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            }
+        };
 
         Ok(Self {
             n_heads: cfg.num_attention_heads,
@@ -599,9 +685,7 @@ impl QsaAttention {
             rope_theta: cfg.rope_parameters.rope_theta,
             scale: (cfg.head_dim as f32).sqrt().recip(),
             sparse_variant: SparseAttnVariant::default_for_host(),
-            q_proj,
-            k_proj,
-            v_proj,
+            in_proj,
             o_proj,
             q_norm,
             k_norm,
@@ -632,10 +716,39 @@ impl QsaAttention {
             });
         }
 
-        let q_and_gate =
-            self.q_proj
-                .forward(x)?
-                .reshape(&[b, s, self.n_heads, 2 * self.head_dim])?;
+        let (q_and_gate_flat, k_raw, v_raw, idx_qk) = match &self.in_proj {
+            QsaInProj::Fused { proj, splits } => {
+                let all = proj.forward(x)?;
+                let parts = all.split_at_indices(splits, -1)?;
+                let (Some(qf), Some(kf), Some(vf), Some(iqk)) =
+                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+                else {
+                    return Err(ModelError::InvalidInput(
+                        "fused QSA qkv_idx split failed".to_owned(),
+                    ));
+                };
+                (qf.clone(), kf.clone(), vf.clone(), iqk.clone())
+            }
+            QsaInProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => {
+                let Some(ref idx_proj) = self.indexer.index_qk_proj else {
+                    return Err(ModelError::InvalidInput(
+                        "missing QSA indexer projection".to_owned(),
+                    ));
+                };
+                (
+                    q_proj.forward(x)?,
+                    k_proj.forward(x)?,
+                    v_proj.forward(x)?,
+                    idx_proj.forward(x)?,
+                )
+            }
+        };
+
+        let q_and_gate = q_and_gate_flat.reshape(&[b, s, self.n_heads, 2 * self.head_dim])?;
         let parts = q_and_gate.split_equal(2, -1)?;
         let (Some(q_raw), Some(gate_raw)) = (parts.first(), parts.get(1)) else {
             return Err(ModelError::InvalidInput("q_proj split failed".to_owned()));
@@ -645,16 +758,9 @@ impl QsaAttention {
         let q = self.q_norm.forward(q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
         let k = self
             .k_norm
-            .forward(
-                &self
-                    .k_proj
-                    .forward(x)?
-                    .reshape(&[b, s, self.n_kv_heads, self.head_dim])?,
-            )?
+            .forward(&k_raw.reshape(&[b, s, self.n_kv_heads, self.head_dim])?)?
             .transpose_axes(&[0, 2, 1, 3])?;
-        let v = self
-            .v_proj
-            .forward(x)?
+        let v = v_raw
             .reshape(&[b, s, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
 
@@ -678,7 +784,7 @@ impl QsaAttention {
         )?;
 
         let (k_full, v_full) = kv_cache.update_and_fetch(&k, &v)?;
-        let selection = self.indexer.forward(x, idx_cache)?;
+        let selection = self.indexer.forward_from_qk(&idx_qk, idx_cache)?;
 
         let out = if let Some((tok, valid)) = selection {
             self.sparse_attention(&q, kv_cache, &k_full, &v_full, &tok, &valid)?
@@ -1017,11 +1123,19 @@ impl PleLayer {
     }
 }
 
+#[derive(Debug)]
+enum SharedGateUp {
+    Fused(LinearLayer),
+    Separate {
+        gate_proj: LinearLayer,
+        up_proj: LinearLayer,
+    },
+}
+
 /// Shared SwiGLU MLP block (`down_proj(silu(gate_proj(x)) * up_proj(x))`).
 #[derive(Debug)]
 struct SharedMlp {
-    gate_proj: LinearLayer,
-    up_proj: LinearLayer,
+    gate_up: SharedGateUp,
     down_proj: LinearLayer,
 }
 
@@ -1031,17 +1145,29 @@ impl SharedMlp {
         prefix: &str,
         quant_cfg: Option<&QuantizationConfig>,
     ) -> Result<Self> {
+        let gate_proj = LinearLayer::load(weights, &format!("{prefix}.gate_proj"), quant_cfg)?;
+        let up_proj = LinearLayer::load(weights, &format!("{prefix}.up_proj"), quant_cfg)?;
+        let gate_up = if let Some(fused) = LinearLayer::try_concat_rows(&[&gate_proj, &up_proj])? {
+            SharedGateUp::Fused(fused)
+        } else {
+            SharedGateUp::Separate { gate_proj, up_proj }
+        };
         Ok(Self {
-            gate_proj: LinearLayer::load(weights, &format!("{prefix}.gate_proj"), quant_cfg)?,
-            up_proj: LinearLayer::load(weights, &format!("{prefix}.up_proj"), quant_cfg)?,
+            gate_up,
             down_proj: LinearLayer::load(weights, &format!("{prefix}.down_proj"), quant_cfg)?,
         })
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let g = self.gate_proj.forward(x)?;
-        let u = self.up_proj.forward(x)?;
-        self.down_proj.forward(&swiglu_fused(&g, &u)?)
+        let act = match &self.gate_up {
+            SharedGateUp::Fused(gu) => swiglu_split_last(&gu.forward(x)?)?,
+            SharedGateUp::Separate { gate_proj, up_proj } => {
+                let g = gate_proj.forward(x)?;
+                let u = up_proj.forward(x)?;
+                swiglu_fused(&g, &u)?
+            }
+        };
+        self.down_proj.forward(&act)
     }
 }
 
@@ -1069,6 +1195,9 @@ impl SparseMoeBlock {
         cfg: &TextConfig,
         quant_cfg: Option<&QuantizationConfig>,
     ) -> Result<Self> {
+        // Keep MoE switch_gate / switch_up backed by their original mmap'd safetensors buffers:
+        // concatenating 12+ GB of routed experts forces writable anonymous Metal copies that push
+        // unified memory into swap on 64 GB Macs.
         Ok(Self {
             top_k: cfg.num_experts_per_tok,
             gate: LinearLayer::load(weights, &format!("{prefix}.gate"), quant_cfg)?,
@@ -1094,6 +1223,12 @@ impl SparseMoeBlock {
                 quant_cfg,
             )?,
         })
+    }
+
+    fn switch_swiglu(&self, x: &Array, indices: &Array, sorted: bool) -> Result<Array> {
+        let g = self.switch_gate.forward(x, indices, sorted)?;
+        let u = self.switch_up.forward(x, indices, sorted)?;
+        Ok(swiglu_fused(&g, &u)?)
     }
 
     /// Runs MoE routing + sorted/unsorted SwitchGLU + gated shared expert.
@@ -1135,21 +1270,19 @@ impl SparseMoeBlock {
                 .take_axis(&order, 0)?
                 .reshape(&[num_tokens * self.top_k, 1])?;
 
-            let g = self.switch_gate.forward(&x_sorted, &idx_sorted, true)?;
-            let u = self.switch_up.forward(&x_sorted, &idx_sorted, true)?;
+            let act = self.switch_swiglu(&x_sorted, &idx_sorted, true)?;
             let down = self
                 .switch_down
-                .forward(&swiglu_fused(&g, &u)?, &idx_sorted, true)?
+                .forward(&act, &idx_sorted, true)?
                 .reshape(&[num_tokens * self.top_k, d])?;
             down.take_axis(&inv_order, 0)?
                 .reshape(&[b, s, self.top_k, d])?
         } else {
             // Decode path: direct unsorted gather_qmm.
             let x_exp = x.reshape(&[b, s, 1, 1, d])?;
-            let g = self.switch_gate.forward(&x_exp, &idx, false)?;
-            let u = self.switch_up.forward(&x_exp, &idx, false)?;
+            let act = self.switch_swiglu(&x_exp, &idx, false)?;
             self.switch_down
-                .forward(&swiglu_fused(&g, &u)?, &idx, false)?
+                .forward(&act, &idx, false)?
                 .reshape(&[b, s, self.top_k, d])?
         };
 
