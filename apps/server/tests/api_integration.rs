@@ -19,7 +19,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use qwen4_rs_core::{FinishReason, ServerConfig, StateId};
-use qwen4_rs_model::StreamGenerationStats;
+use qwen4_rs_model_metal::StreamGenerationStats;
 use qwen4_rs_server::{
     AppState,
     actor::{

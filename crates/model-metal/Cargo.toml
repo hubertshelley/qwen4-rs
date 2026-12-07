@@ -1,0 +1,31 @@
+[package]
+name = "qwen4-rs-model-metal"
+description = "Zero-MLX, forbid(unsafe_code) native Apple Metal 4 40-layer Qwen4-35B-A3B inference engine"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+half.workspace = true
+qwen4-rs-core.workspace = true
+qwen4-rs-metal-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+mlx-rs.workspace = true
+qwen4-rs-mlx-bridge.workspace = true
+qwen4-rs-model.workspace = true
+tokenizers.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

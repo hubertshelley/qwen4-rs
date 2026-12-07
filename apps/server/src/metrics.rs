@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use qwen4_rs_model::StreamGenerationStats;
+use qwen4_rs_model_metal::StreamGenerationStats;
 
 /// Atomic counters and gauges rendered on `GET /metrics` in Prometheus text format.
 #[derive(Debug, Default)]
@@ -90,7 +90,7 @@ impl ServerMetrics {
         self.active_states.store(count, Ordering::Relaxed);
     }
 
-    /// Updates the latest MLX GPU memory snapshot gauges.
+    /// Updates the latest Metal 4 GPU memory snapshot gauges.
     pub fn set_gpu_memory(&self, active_bytes: usize, peak_bytes: usize) {
         self.last_active_gpu_bytes
             .store(active_bytes as u64, Ordering::Relaxed);
