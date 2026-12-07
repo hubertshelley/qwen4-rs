@@ -23,10 +23,11 @@ use qwen4_rs_metal_runtime::{
     encode_gdn_step_only, encode_hc_inject_add, encode_hc_inject_and_norm, encode_hc_norm,
     encode_hc_post_mix, encode_hc_scale_silu, encode_hc_up_post_mix_fused,
     encode_logits_apply_penalties, encode_logits_bf16_to_f32_mask, encode_moe_down_combine_4b,
-    encode_moe_gate_up_swiglu_4b, encode_moe_router_mv, encode_moe_shared_fused, encode_moe_topk8,
-    encode_mtp_pack_token, encode_ple_gate_and_conv, encode_ple_hash_lookup, encode_ple_rollback,
-    encode_qmv_or_qmm, encode_qsa_dense_gated, encode_qsa_indexed_gated, encode_qsa_indexer_update,
-    encode_sample_top_p, encode_swiglu_split_last, encode_target_prob_of_token,
+    encode_moe_gate_up_swiglu_4b, encode_moe_grouped_prefill_4b, encode_moe_router_mv,
+    encode_moe_shared_fused, encode_moe_topk8, encode_mtp_pack_token, encode_ple_gate_and_conv,
+    encode_ple_hash_lookup, encode_ple_rollback, encode_qmv_or_qmm, encode_qsa_dense_gated,
+    encode_qsa_indexed_gated, encode_qsa_indexer_update, encode_sample_top_p,
+    encode_swiglu_split_last, encode_target_prob_of_token,
 };
 
 use crate::{
@@ -541,7 +542,7 @@ impl MetalQwen4Model {
             )?);
         }
 
-        const PREFILL_CHUNK: usize = 256;
+        const PREFILL_CHUNK: usize = 512;
         let max_s = u32::try_from(token_ids.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
         let scratch = self.new_scratch_for_ctx(max_s, cache.max_ctx)?;
         let tok_out = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
@@ -1241,7 +1242,7 @@ impl MetalQwen4Model {
             self.ctx.alloc_buffer(4, StorageMode::Shared)?,
         ];
 
-        const PREFILL_CHUNK: usize = 256;
+        const PREFILL_CHUNK: usize = 512;
         let prefill_scratch =
             self.new_scratch(u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1))?;
         for chunk in prompt_i32.chunks(PREFILL_CHUNK) {
@@ -1478,7 +1479,7 @@ impl MetalQwen4Model {
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
 
-        const PREFILL_CHUNK: usize = 256;
+        const PREFILL_CHUNK: usize = 512;
         let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
         let tok_out_buf = self
@@ -2365,7 +2366,7 @@ impl MetalQwen4Model {
         };
 
         // Split prefill into <= 256-token chunks aligned to any requested `checkpoints`.
-        const PREFILL_CHUNK: usize = 256;
+        const PREFILL_CHUNK: usize = 512;
         let mut chunk_bounds: Vec<(usize, usize, bool)> = Vec::new();
         let mut sorted_cps: Vec<usize> = checkpoints
             .iter()
@@ -4026,34 +4027,64 @@ pub(crate) fn encode_moe_block(
         sh_out_v,
         s,
     )?;
-    encode_moe_gate_up_swiglu_4b(
-        batch,
-        pipes,
-        mixed_v,
-        moe_idx_v,
-        mlp.switch_gate_w.view(),
-        mlp.switch_gate_s.view(),
-        mlp.switch_gate_b.view(),
-        mlp.switch_up_w.view(),
-        mlp.switch_up_s.view(),
-        mlp.switch_up_b.view(),
-        moe_inter_v,
-        moe_p,
-    )?;
-    encode_moe_down_combine_4b(
-        batch,
-        pipes,
-        moe_inter_v,
-        moe_idx_v,
-        moe_w_v,
-        mlp.switch_down_w.view(),
-        mlp.switch_down_s.view(),
-        mlp.switch_down_b.view(),
-        sh_out_v,
-        sh_gate_v,
-        block_out_v,
-        moe_p,
-    )?;
+    if s >= 8 && scratch.max_s >= 8 {
+        let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
+        let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
+        let expert_out_v = a.view(scratch.moe_expert_out)?;
+        encode_moe_grouped_prefill_4b(
+            batch,
+            pipes,
+            mixed_v,
+            moe_idx_v,
+            moe_w_v,
+            mlp.switch_gate_w.view(),
+            mlp.switch_gate_s.view(),
+            mlp.switch_gate_b.view(),
+            mlp.switch_up_w.view(),
+            mlp.switch_up_s.view(),
+            mlp.switch_up_b.view(),
+            mlp.switch_down_w.view(),
+            mlp.switch_down_s.view(),
+            mlp.switch_down_b.view(),
+            sh_out_v,
+            sh_gate_v,
+            expert_offsets_v,
+            sorted_slots_v,
+            moe_inter_v,
+            expert_out_v,
+            block_out_v,
+            moe_p,
+        )?;
+    } else {
+        encode_moe_gate_up_swiglu_4b(
+            batch,
+            pipes,
+            mixed_v,
+            moe_idx_v,
+            mlp.switch_gate_w.view(),
+            mlp.switch_gate_s.view(),
+            mlp.switch_gate_b.view(),
+            mlp.switch_up_w.view(),
+            mlp.switch_up_s.view(),
+            mlp.switch_up_b.view(),
+            moe_inter_v,
+            moe_p,
+        )?;
+        encode_moe_down_combine_4b(
+            batch,
+            pipes,
+            moe_inter_v,
+            moe_idx_v,
+            moe_w_v,
+            mlp.switch_down_w.view(),
+            mlp.switch_down_s.view(),
+            mlp.switch_down_b.view(),
+            sh_out_v,
+            sh_gate_v,
+            block_out_v,
+            moe_p,
+        )?;
+    }
     Ok(())
 }
 

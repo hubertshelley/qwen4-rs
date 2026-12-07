@@ -172,8 +172,10 @@ kernel void qsa_indexer_prep_q_native(
 
 // ---------------------------------------------------------------------------
 // 2b. Score All Visible Blocks (`score[s, b] = sum_{h=0..3} relu(dot(q_idx[s,h], block_keys[b]))`)
-//     Vectorized `bfloat4` dot products over precomputed `q_idx` (zero `sincos` / `rsqrt`!).
-//     Grid: (32, n_blocks, S), Threadgroup: (32, 4, 1).
+//     Register-resident `q_idx`: each simdgroup loads `q_idx[s, 0..4, lane*4..lane*4+4]` ONCE
+//     into 16 FP32 registers and sweeps `BLOCKS_PER_SG = 16` consecutive `block_keys`, cutting
+//     `q_idx` DRAM traffic and threadgroup launches by 16x at 64K-128K contexts!
+//     Grid: (32, ceil(n_blocks / 16), S), Threadgroup: (32, 4, 1).
 // ---------------------------------------------------------------------------
 
 kernel void qsa_indexer_score_blocks_native(
@@ -184,41 +186,52 @@ kernel void qsa_indexer_score_blocks_native(
     uint lane [[thread_index_in_simdgroup]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    uint b = gid.y;
+    constexpr uint BLOCKS_PER_SG = 16;
+    uint b_start = gid.y * BLOCKS_PER_SG;
     uint s = gid.z;
-    if (b >= p.n_blocks || s >= p.S) {
+    if (b_start >= p.n_blocks || s >= p.S) {
         return;
     }
+    uint b_end = min(b_start + BLOCKS_PER_SG, p.n_blocks);
 
     uint q_pos = p.prev_offset + s;
     uint n_complete = (q_pos + 1) / p.r;
-    if (b >= n_complete) {
+    device float* score_row = block_scores + size_t(s) * size_t(p.n_blocks);
+
+    if (b_start >= n_complete) {
         if (lane == 0) {
-            block_scores[size_t(s) * size_t(p.n_blocks) + b] = -INFINITY;
+            for (uint b = b_start; b < b_end; ++b) {
+                score_row[b] = -INFINITY;
+            }
         }
         return;
     }
 
-    const device bfloat4* kb4 =
-        reinterpret_cast<const device bfloat4*>(block_keys + size_t(b) * size_t(p.head_dim));
-    bfloat4 kv = kb4[lane];
-    float k0 = float(kv.x), k1 = float(kv.y), k2 = float(kv.z), k3 = float(kv.w);
-
-    float total_score = 0.0f;
+    // Load all 4 indexer query heads for `(s, lane)` ONCE into registers (16 FP32 regs!).
     const device bfloat* q_base =
         q_idx + size_t(s) * size_t(p.n_heads) * size_t(p.head_dim);
-    for (uint h = 0; h < p.n_heads; ++h) {
-        const device bfloat4* qh4 =
-            reinterpret_cast<const device bfloat4*>(q_base + size_t(h) * size_t(p.head_dim));
-        bfloat4 qv = qh4[lane];
-        float dot = simd_sum(
-            fma(float(qv.x), k0, fma(float(qv.y), k1, fma(float(qv.z), k2, float(qv.w) * k3)))
-        );
-        total_score += max(dot, 0.0f);
-    }
+    float4 q0 = float4(reinterpret_cast<const device bfloat4*>(q_base)[lane]);
+    float4 q1 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(p.head_dim))[lane]);
+    float4 q2 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(2 * p.head_dim))[lane]);
+    float4 q3 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(3 * p.head_dim))[lane]);
 
+    uint valid_end = min(b_end, n_complete);
+    for (uint b = b_start; b < valid_end; ++b) {
+        const device bfloat4* kb4 =
+            reinterpret_cast<const device bfloat4*>(block_keys + size_t(b) * size_t(p.head_dim));
+        float4 kv = float4(kb4[lane]);
+        float d0 = simd_sum(fma(q0.x, kv.x, fma(q0.y, kv.y, fma(q0.z, kv.z, q0.w * kv.w))));
+        float d1 = simd_sum(fma(q1.x, kv.x, fma(q1.y, kv.y, fma(q1.z, kv.z, q1.w * kv.w))));
+        float d2 = simd_sum(fma(q2.x, kv.x, fma(q2.y, kv.y, fma(q2.z, kv.z, q2.w * kv.w))));
+        float d3 = simd_sum(fma(q3.x, kv.x, fma(q3.y, kv.y, fma(q3.z, kv.z, q3.w * kv.w))));
+        if (lane == 0) {
+            score_row[b] = max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f);
+        }
+    }
     if (lane == 0) {
-        block_scores[size_t(s) * size_t(p.n_blocks) + b] = total_score;
+        for (uint b = valid_end; b < b_end; ++b) {
+            score_row[b] = -INFINITY;
+        }
     }
 }
 
@@ -310,7 +323,7 @@ kernel void qsa_indexer_select_topk_native(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup uint cut_bin;
+    threadgroup uint cut_bin[1];
     threadgroup atomic_uint write_pos;
     if (tid == 0) {
         uint cum = 0u;
@@ -322,11 +335,11 @@ kernel void qsa_indexer_select_topk_native(
                 break;
             }
         }
-        cut_bin = cb;
+        cut_bin[0] = cb;
         atomic_store_explicit(&write_pos, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint cb = cut_bin;
+    uint cb = cut_bin[0];
 
     // Pass A: emit strictly-above-threshold blocks (`bin < cb`).
     for (uint b = tid; b < n_complete; b += 256) {

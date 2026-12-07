@@ -11,13 +11,14 @@
 
 **专为 Apple Silicon（原生 Metal 4 AOT）打造的纯 Rust、零 MLX、零 Python `Qwen4-35B-A3B` 本地推理引擎、HTTP/SSE 服务、统一 CLI 与内嵌 Anthropic 风格 Web UI。**
 
-`qwen4-rs` 打包为仅 **`8.6 MB`** 的单个自包含原生发行压缩包（内嵌 **466 KB AOT Metal 4 着色器库**，仅链接 Apple 系统框架——**零 MLX、零 `mlx.metallib`、零 Python**）。首次启动自动从 Hugging Face Hub 下载 `Qwen4-35B-A3B` 权重，**7.0 秒**冷启动就绪，同时提供完整的 **OpenAI** 与 **Anthropic** 协议接口、**6.5 ms GPU 混合状态分叉（`/v1/state/fork`）**，并在二进制内部直接嵌入 **Anthropic 风格 React 聊天前端**——在 64 GB Apple M5 Pro 上实测端到端 HTTP/SSE 达 **132.2 tok/s**（Anthropic `<think>` 达 **122.2 tok/s**、随机采样 `top_p` 达 **117.8 tok/s**、代码重构达 **130.9 tok/s**）。
+`qwen4-rs` 打包为仅 **`~8.6 MB`** 的单个自包含原生发行压缩包（内嵌 **521 KB AOT Metal 4 着色器库**，仅链接 Apple 系统框架——**零 MLX、零 `mlx.metallib`、零 Python**）。首次启动自动从 Hugging Face Hub 下载 `Qwen4-35B-A3B` 权重，**7.0 秒**冷启动就绪，长上下文 Prefill 达 **`1,058–1,135 tok/s`**（67K 上下文提速 **2.6–2.8×**，省下 106–113 秒），同时提供完整的 **OpenAI** 与 **Anthropic** 协议接口、**6.5 ms GPU 混合状态分叉（`/v1/state/fork`）**，并在二进制内部直接嵌入 **Anthropic 风格 React 聊天前端**——在 64 GB Apple M5 Pro 上实测端到端 HTTP/SSE 达 **132.2 tok/s**（Anthropic `<think>` 达 **122.2 tok/s**、随机采样 `top_p` 达 **117.8 tok/s**、**67.4K 超长上下文解码仍达 `119.9 tok/s`**）。
 
 ---
 
 ## 核心特性
 
-- **零 MLX 原生 Apple Metal 4 静态重放引擎（内嵌 `466 KB` AOT Metallib）**：自研 Metal 4.0 计算着色器全套（含 M5 NAX `mpp::tensor_ops::matmul2d` 与 Metal 3.2 便携回退的 `qmv_affine.metal`、超融合 `hc_ops.metal` 与 `moe_ops.metal`、4 核 `gdn_ops.metal`、单遍 Flash-Decoding `qsa_ops.metal`、`qsa_indexer.metal`、`ple_and_sample.metal`、`sampler.metal`），全 40 层编入单一 `MTLCommandBuffer`（CPU 编码仅 `~265 µs/周期`），配合 `MTLResidencySet` 权重常驻与并行直读 `pread` 加载（35B 冷加载仅 **5.1–5.7 秒**）。
+- **零 MLX 原生 Apple Metal 4 静态重放引擎（内嵌 `521 KB` AOT Metallib）**：自研 Metal 4.0 计算着色器全套（含 M5 NAX `mpp::tensor_ops::matmul2d` 与 Metal 3.2 便携回退的 `qmv_affine.metal`、超融合 `hc_ops.metal`、M5 NAX 分组排序 MoE prefill 内核 `moe_ops.metal` 带来 **7.97× 加速**、4 核 `gdn_ops.metal`、GQA-8 共享 KV prefill 与单遍 Flash-Decoding `qsa_ops.metal`、16-block 寄存器驻留 `qsa_indexer.metal`、`ple_and_sample.metal`、`sampler.metal`），全 40 层编入单一 `MTLCommandBuffer`（CPU 编码仅 `~265 µs/周期`），配合 `MTLResidencySet` 权重常驻与并行直读 `pread` 加载（35B 冷加载仅 **5.1–5.7 秒**）。
+- **`1,058–1,135 tok/s` 超长上下文 Prefill 与 O(1) 67K 解码（`clade:RES-165`）**：Apple M5 NAX `TM=32, BN=64, BK=64` 分组排序 MoE + GQA-8 Shared-KV 注意力将 **6.4K TTFT 压至 `5.66 秒`**（`1,135 tok/s`，**2.55× 提速**）、**67.4K TTFT 从 `~177 秒` 压至 `63.68 秒`**（`1,058 tok/s`，**2.79× 提速**）；配合 16-block 寄存器驻留 QSA 稀疏索引器，在 **67,390 tokens 上下文下仍保持 `119.9 tok/s`** 解码与 100% 大海捞针召回。
 - **单 CommandBuffer 无损 Lightning MTP + 6-gram Prompt Lookup**：保留 1 层原生精度 MTP 草稿头（`K=2` 为 M5 Pro 最优）+ 3-bit `151,680` 短表 `draft_lm_head` + `~0.35 ms` GPU 局部回滚，实测 `--dense-bits 4` 达 **116.0–132.2 tok/s**、`native` 达 **96.6–111.7 tok/s**，支持贪婪精确一致与无损 Leviathan 随机采样校验。
 - **8.6 MB 纯净单文件分发 + 自动 Hugging Face 下载**：彻底告别 215 MB `mlx.metallib`、C++ 运行时与 Python。执行 `qwen4 serve --dense-bits 4 --open` 即可开箱使用，自动拉取缺失权重与 companion tokenizer 至 `~/.cache/huggingface/hub`（支持 Range 断点续传、完整性校验与 `HF_ENDPOINT` 国内镜像）。
 - **内嵌 Anthropic 风格 Web 工作室 + 本地 SQLite 持久化**：React 19 + Tailwind CSS v4 前端通过 `rust-embed` 直接打入单文件，支持原生切换 Anthropic `/v1/messages`、OpenAI Chat 与 Responses，内置可折叠 `<think>`、Claude Artifacts HTML/React/Mermaid 实时预览与沙箱 Python/Rust 运行器、最高 128K 输出与自动续写、实时 TTFT/tok/s 遥测与一键 `/v1/state/fork`。
@@ -32,7 +33,7 @@
 
 ## 性能基准测试（Performance Benchmarks）
 
-以下所有 `qwen4-rs` 数据均在 **Apple M5 Pro（64 GB 统一内存，307 GB/s LPDDR5X，macOS 27.0.1，原生 Metal 4 AOT）** 上使用 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` 实测获得（完整报告见 `clade:RES-164`）。
+以下所有 `qwen4-rs` 数据均在 **Apple M5 Pro（64 GB 统一内存，307 GB/s LPDDR5X，macOS 27.0.1，原生 Metal 4 AOT）** 上使用 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` 实测获得（完整报告见 `clade:RES-164`、`clade:RES-165`）。
 
 ### 1. 原生 Metal 4 对比原 MLX 及主流 Apple Silicon 推理引擎
 
@@ -68,6 +69,17 @@
 
 > 通过 `qwen4 serve --dense-bits 6`（近无损）或 `--dense-bits 4`（极限速度），可在加载时于 GPU 原地压缩 8-bit 稠密线性层，同时完整保留 4-bit 路由 MoE、6-bit `lm_head` 与 1 层原生精度 MTP 草稿头。
 
+### 4. 超长上下文 Prefill 与 QSA 稀疏解码实测（`v0.3.0`, `clade:RES-165`, Apple M5 Pro 64 GB）
+
+| 上下文长度与精度 | `v0.2.0` Prefill TTFT | `v0.3.0` Prefill TTFT（速度） | Prefill 提速 | `v0.3.0` Decode（`K=2`） | 大海捞针召回（`TITAN-M5-4096`） |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **6,420 tokens (`--dense-bits 6`)** | `14.45 s` (`444 tok/s`) | **`5.77 s` (`1,114 tok/s`)** | **2.51×** | **`109.4 tok/s`** | **100% 通过** |
+| **6,420 tokens (`--dense-bits 4`)** | `14.45 s` (`444 tok/s`) | **`5.66 s` (`1,135 tok/s`)** | **2.55×** | **`124.0 tok/s`** | **100% 通过** |
+| **67,390 tokens (`--dense-bits 6`)** | `~177.5 s` (`380 tok/s`) | **`67.88 s` (`993 tok/s`)** | **2.62×** | **`90.7 tok/s`** | **100% 通过** |
+| **67,390 tokens (`--dense-bits 4`)** | `~177.5 s` (`380 tok/s`) | **`63.68 s` (`1,058 tok/s`)** | **2.79×** | **`119.9 tok/s`** | **100% 通过** |
+
+> 40 层 256 专家 MoE Prefill（`S=512`）借助 M5 NAX `TM=32, BN=64, BK=64` 分组内核从 **`1,167 ms` 降至 `146 ms`（7.97× 加速）**；10 层 QSA 稀疏 Prefill 借助 GQA-8 共享 KV SRAM 分块从 **`124 ms` 降至 `86 ms`（1.44× 加速）**。
+
 ---
 
 ## 快速开始
@@ -77,9 +89,9 @@
 从 [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases) 下载最新版本自包含压缩包：
 
 ```bash
-# 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 466 KB Metal 4 metallib 与 Web UI）
-tar -xzf qwen4-v0.2.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.2.0-aarch64-apple-darwin
+# 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 521 KB Metal 4 metallib 与 Web UI）
+tar -xzf qwen4-v0.3.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.3.0-aarch64-apple-darwin
 
 # 2. 检查芯片、原生 Metal 4 AOT 引擎、内嵌前端与本地缓存
 ./qwen4 doctor

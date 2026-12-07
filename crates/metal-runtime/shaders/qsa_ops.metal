@@ -395,3 +395,255 @@ kernel void qsa_indexed_sdpa_gated_native(
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// 4. Prefill GQA-8 Shared-KV Dense & Sparse SDPA + FUSED `mul_sigmoid` Gate (`S >= 8`)
+//    In Qwen4 QSA (`HQ = 16, HK = 2, group = 8, D = 256`), all 8 query heads in a GQA group
+//    attend to the EXACT same K/V vectors (and exact same `tok_indices[s, :]`).
+//    1 threadgroup = 1 KV head `hk` x 1 query token `s`, with 8 simdgroups (`sg_id = 0..7`),
+//    where simdgroup `sg_id` owns query head `hq = hk * 8 + sg_id`.
+//    All 8 simdgroups cooperatively load 8 K+V vectors into `8 KiB` threadgroup SRAM ONCE
+//    and reuse them across all 8 query heads -> 8x DRAM bandwidth reduction on `k_cache`/`v_cache`
+//    and zero cross-simdgroup output reduction!
+//    Grid (threadgroups): (1, HK, S), Threadgroup: (256, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void qsa_dense_sdpa_prefill_gqa8_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    const device bfloat* proj_all [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant QsaParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint hk = tgid.y;
+    uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S) {
+        return;
+    }
+
+    uint hq = hk * 8u + sg_id;
+    uint d_off = lane * 8u; // D == 256
+
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * p.scale, qv1 = float(qa.y) * p.scale;
+    float qv2 = float(qa.z) * p.scale, qv3 = float(qa.w) * p.scale;
+    float qv4 = float(qb.x) * p.scale, qv5 = float(qb.y) * p.scale;
+    float qv6 = float(qb.z) * p.scale, qv7 = float(qb.w) * p.scale;
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    uint kv_len = p.offset + s + 1u;
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * 256u;
+
+    threadgroup bfloat K_tile[8 * 256];
+    threadgroup bfloat V_tile[8 * 256];
+
+    for (uint t0 = 0u; t0 < kv_len; t0 += 8u) {
+        uint t_load = t0 + sg_id;
+        threadgroup bfloat4* kd4 =
+            reinterpret_cast<threadgroup bfloat4*>(K_tile + sg_id * 256u + d_off);
+        threadgroup bfloat4* vd4 =
+            reinterpret_cast<threadgroup bfloat4*>(V_tile + sg_id * 256u + d_off);
+        if (t_load < kv_len) {
+            const device bfloat4* ks4 = reinterpret_cast<const device bfloat4*>(
+                k_cache + kv_head_base + size_t(t_load) * 256u + d_off
+            );
+            const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(
+                v_cache + kv_head_base + size_t(t_load) * 256u + d_off
+            );
+            kd4[0] = ks4[0]; kd4[1] = ks4[1];
+            vd4[0] = vs4[0]; vd4[1] = vs4[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tile_cnt = min(8u, kv_len - t0);
+        for (uint j = 0u; j < tile_cnt; ++j) {
+            const threadgroup bfloat4* k4 =
+                reinterpret_cast<const threadgroup bfloat4*>(K_tile + j * 256u + d_off);
+            bfloat4 ka = k4[0];
+            bfloat4 kb = k4[1];
+            float dot = fma(qv0, float(ka.x), fma(qv1, float(ka.y), fma(qv2, float(ka.z),
+                        fma(qv3, float(ka.w), fma(qv4, float(kb.x), fma(qv5, float(kb.y),
+                        fma(qv6, float(kb.z), qv7 * float(kb.w))))))));
+            float score = simd_sum(dot);
+
+            float new_m = max(m_max, score);
+            float alpha = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float w = exp(score - new_m);
+            l_sum = fma(l_sum, alpha, w);
+            m_max = new_m;
+
+            const threadgroup bfloat4* v4 =
+                reinterpret_cast<const threadgroup bfloat4*>(V_tile + j * 256u + d_off);
+            bfloat4 va = v4[0];
+            bfloat4 vb = v4[1];
+            o0 = fma(o0, alpha, w * float(va.x));
+            o1 = fma(o1, alpha, w * float(va.y));
+            o2 = fma(o2, alpha, w * float(va.z));
+            o3 = fma(o3, alpha, w * float(va.w));
+            o4 = fma(o4, alpha, w * float(vb.x));
+            o5 = fma(o5, alpha, w * float(vb.y));
+            o6 = fma(o6, alpha, w * float(vb.z));
+            o7 = fma(o7, alpha, w * float(vb.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const device bfloat4* g4 = reinterpret_cast<const device bfloat4*>(
+        proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off
+    );
+    bfloat4 ga = g4[0];
+    bfloat4 gb = g4[1];
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(
+        out + size_t(s) * size_t(p.HQ) * 256u + size_t(hq) * 256u + d_off
+    );
+    out4[0] = bfloat4(
+        bfloat((o0 * inv_l) / (1.0f + exp(-float(ga.x)))),
+        bfloat((o1 * inv_l) / (1.0f + exp(-float(ga.y)))),
+        bfloat((o2 * inv_l) / (1.0f + exp(-float(ga.z)))),
+        bfloat((o3 * inv_l) / (1.0f + exp(-float(ga.w))))
+    );
+    out4[1] = bfloat4(
+        bfloat((o4 * inv_l) / (1.0f + exp(-float(gb.x)))),
+        bfloat((o5 * inv_l) / (1.0f + exp(-float(gb.y)))),
+        bfloat((o6 * inv_l) / (1.0f + exp(-float(gb.z)))),
+        bfloat((o7 * inv_l) / (1.0f + exp(-float(gb.w))))
+    );
+}
+
+kernel void qsa_indexed_sdpa_prefill_gqa8_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    const device bfloat* proj_all [[buffer(3)]],
+    const device int* tok_indices [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant QsaSparseParams& sp [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constant QsaParams& p = sp.base;
+    uint hk = tgid.y;
+    uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S) {
+        return;
+    }
+
+    uint hq = hk * 8u + sg_id;
+    uint d_off = lane * 8u; // D == 256
+
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * p.scale, qv1 = float(qa.y) * p.scale;
+    float qv2 = float(qa.z) * p.scale, qv3 = float(qa.w) * p.scale;
+    float qv4 = float(qb.x) * p.scale, qv5 = float(qb.y) * p.scale;
+    float qv6 = float(qb.z) * p.scale, qv7 = float(qb.w) * p.scale;
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * 256u;
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+
+    threadgroup bfloat K_tile[8 * 256];
+    threadgroup bfloat V_tile[8 * 256];
+    threadgroup int T_tile[8];
+
+    for (uint j0 = 0u; j0 < sp.sel_k; j0 += 8u) {
+        int t = ((j0 + sg_id) < sp.sel_k) ? idx_row[j0 + sg_id] : -1;
+        if (lane == 0) {
+            T_tile[sg_id] = t;
+        }
+        if (t >= 0) {
+            threadgroup bfloat4* kd4 =
+                reinterpret_cast<threadgroup bfloat4*>(K_tile + sg_id * 256u + d_off);
+            threadgroup bfloat4* vd4 =
+                reinterpret_cast<threadgroup bfloat4*>(V_tile + sg_id * 256u + d_off);
+            const device bfloat4* ks4 = reinterpret_cast<const device bfloat4*>(
+                k_cache + kv_head_base + size_t(t) * 256u + d_off
+            );
+            const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(
+                v_cache + kv_head_base + size_t(t) * 256u + d_off
+            );
+            kd4[0] = ks4[0]; kd4[1] = ks4[1];
+            vd4[0] = vs4[0]; vd4[1] = vs4[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            if (T_tile[j] < 0) {
+                continue;
+            }
+            const threadgroup bfloat4* k4 =
+                reinterpret_cast<const threadgroup bfloat4*>(K_tile + j * 256u + d_off);
+            bfloat4 ka = k4[0];
+            bfloat4 kb = k4[1];
+            float dot = fma(qv0, float(ka.x), fma(qv1, float(ka.y), fma(qv2, float(ka.z),
+                        fma(qv3, float(ka.w), fma(qv4, float(kb.x), fma(qv5, float(kb.y),
+                        fma(qv6, float(kb.z), qv7 * float(kb.w))))))));
+            float score = simd_sum(dot);
+
+            float new_m = max(m_max, score);
+            float alpha = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+            float w = exp(score - new_m);
+            l_sum = fma(l_sum, alpha, w);
+            m_max = new_m;
+
+            const threadgroup bfloat4* v4 =
+                reinterpret_cast<const threadgroup bfloat4*>(V_tile + j * 256u + d_off);
+            bfloat4 va = v4[0];
+            bfloat4 vb = v4[1];
+            o0 = fma(o0, alpha, w * float(va.x));
+            o1 = fma(o1, alpha, w * float(va.y));
+            o2 = fma(o2, alpha, w * float(va.z));
+            o3 = fma(o3, alpha, w * float(va.w));
+            o4 = fma(o4, alpha, w * float(vb.x));
+            o5 = fma(o5, alpha, w * float(vb.y));
+            o6 = fma(o6, alpha, w * float(vb.z));
+            o7 = fma(o7, alpha, w * float(vb.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const device bfloat4* g4 = reinterpret_cast<const device bfloat4*>(
+        proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off
+    );
+    bfloat4 ga = g4[0];
+    bfloat4 gb = g4[1];
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(
+        out + size_t(s) * size_t(p.HQ) * 256u + size_t(hq) * 256u + d_off
+    );
+    out4[0] = bfloat4(
+        bfloat((o0 * inv_l) / (1.0f + exp(-float(ga.x)))),
+        bfloat((o1 * inv_l) / (1.0f + exp(-float(ga.y)))),
+        bfloat((o2 * inv_l) / (1.0f + exp(-float(ga.z)))),
+        bfloat((o3 * inv_l) / (1.0f + exp(-float(ga.w))))
+    );
+    out4[1] = bfloat4(
+        bfloat((o4 * inv_l) / (1.0f + exp(-float(gb.x)))),
+        bfloat((o5 * inv_l) / (1.0f + exp(-float(gb.y)))),
+        bfloat((o6 * inv_l) / (1.0f + exp(-float(gb.z)))),
+        bfloat((o7 * inv_l) / (1.0f + exp(-float(gb.w))))
+    );
+}

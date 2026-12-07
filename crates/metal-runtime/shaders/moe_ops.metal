@@ -8,6 +8,9 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#if __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 
 using namespace metal;
 
@@ -510,3 +513,541 @@ inline void moe_shared_fused_qmv_impl(
 DEFINE_MOE_SHARED_FUSED(8)
 DEFINE_MOE_SHARED_FUSED(6)
 DEFINE_MOE_SHARED_FUSED(4)
+
+// ---------------------------------------------------------------------------
+// 5. Expert-Grouped Sorted Apple M5 NAX MoE Prefill Kernels (`S >= 8`, up to `S = 512`!)
+//    Grid (threadgroups):
+//      - `moe_grouped_gate_up_swiglu_4b`: (ceil(I / 64), 1, E), TG: (32, 4, 1)
+//      - `moe_grouped_down_4b`:           (ceil(D / 64), 1, E), TG: (32, 4, 1)
+//    Tile: TM = 32 (up to 32 tokens/expert in ONE weight pass!), BN = 64, BK = 64 (= G = 64!).
+//    - 2 threads/row read 32 contiguous bytes = 1 full 64-weight group (1 scale/bias load/group!)
+//    - 2x2 simdgroups each own 16x32 NAX tile (`13.8 KiB` SRAM -> 2 TGs/core occupancy)
+//    - 4x NAX `matmul2d<16, 32, 16>` ops per barrier + fused in-register SwiGLU & direct scatter!
+//    - Portable Metal 3.2 fallback (`#else`) loops 16 rows per simdgroup over `As[32][72]`.
+// ---------------------------------------------------------------------------
+
+constant constexpr uint MOE_NAX_TM = 32;
+constant constexpr uint MOE_NAX_BN = 64;
+constant constexpr uint MOE_NAX_BK = 64;
+constant constexpr uint MOE_NAX_STRIDE = MOE_NAX_BK + 8; // 72 bf16 (bank-conflict free)
+
+kernel void moe_bucket_sort_native(
+    const device int* top_idx [[buffer(0)]],       // [S * top_k]
+    device uint* expert_offsets [[buffer(1)]],     // [E + 1]
+    device uint* sorted_slots [[buffer(2)]],       // [S * top_k]
+    constant MoeParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint counts[256];
+    threadgroup uint offsets[256];
+    threadgroup atomic_uint cursors[256];
+
+    if (tid < 256) {
+        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint total = p.S * p.top_k;
+    for (uint i = tid; i < total; i += 256) {
+        uint e = uint(top_idx[i]);
+        if (e < p.E) {
+            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        uint acc = 0u;
+        for (uint e = 0; e < p.E; ++e) {
+            offsets[e] = acc;
+            expert_offsets[e] = acc;
+            atomic_store_explicit(&cursors[e], acc, memory_order_relaxed);
+            acc += atomic_load_explicit(&counts[e], memory_order_relaxed);
+        }
+        expert_offsets[p.E] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total; i += 256) {
+        uint e = uint(top_idx[i]);
+        if (e < p.E) {
+            uint pos = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
+            sorted_slots[pos] = i;
+        }
+    }
+}
+
+// Helper: cooperatively dequantize `B[64, 64]` (4-bit g64) into `Bs[64 * 72]` using 128 threads.
+// 2 threads per row (`b_row = tid >> 1`, `b_half = tid & 1`): each thread reads 16 contiguous bytes
+// (`uint4` = 32 weights) -> 32 contiguous bytes/row = 1 full quantization group, 1 scale/bias load!
+inline void load_b_tile_64x64_4b(
+    const device uchar* w_base,
+    const device bfloat* s_base,
+    const device bfloat* b_base,
+    uint n_block,
+    uint n_limit,
+    uint k_base,
+    uint k_limit,
+    uint n_groups,
+    uint g_size,
+    size_t row_bytes,
+    uint tid,
+    threadgroup bfloat* Bs
+) {
+    uint b_row = tid >> 1;           // 0..63
+    uint b_col0 = (tid & 1) * 32;    // 0 or 32
+    uint gn = n_block + b_row;
+    threadgroup bfloat4* dst4 =
+        reinterpret_cast<threadgroup bfloat4*>(Bs + b_row * MOE_NAX_STRIDE + b_col0);
+    if (gn < n_limit && (k_base + b_col0) < k_limit) {
+        const device uchar* wr = w_base + size_t(gn) * row_bytes + ((k_base + b_col0) >> 1);
+        uint g_idx = (k_base + b_col0) / g_size;
+        float sc = float(s_base[size_t(gn) * size_t(n_groups) + g_idx]);
+        float bi = float(b_base[size_t(gn) * size_t(n_groups) + g_idx]);
+        uint4 packed4 = *reinterpret_cast<const device uint4*>(wr);
+        uint words[4] = {packed4.x, packed4.y, packed4.z, packed4.w};
+        #pragma clang loop unroll(full)
+        for (uint ch = 0; ch < 4; ++ch) {
+            float q[8];
+            unpack_8_u4(words[ch], q);
+            dst4[ch * 2] = bfloat4(
+                bfloat(fma(q[0], sc, bi)),
+                bfloat(fma(q[1], sc, bi)),
+                bfloat(fma(q[2], sc, bi)),
+                bfloat(fma(q[3], sc, bi))
+            );
+            dst4[ch * 2 + 1] = bfloat4(
+                bfloat(fma(q[4], sc, bi)),
+                bfloat(fma(q[5], sc, bi)),
+                bfloat(fma(q[6], sc, bi)),
+                bfloat(fma(q[7], sc, bi))
+            );
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint ch = 0; ch < 8; ++ch) {
+            dst4[ch] = bfloat4(bfloat(0.0f));
+        }
+    }
+}
+
+kernel void moe_grouped_gate_up_swiglu_4b(
+    const device bfloat* x [[buffer(0)]],              // [S, D]
+    const device uint* expert_offsets [[buffer(1)]],   // [E + 1]
+    const device uint* sorted_slots [[buffer(2)]],     // [S * top_k]
+    const device uchar* gate_w [[buffer(3)]],
+    const device bfloat* gate_s [[buffer(4)]],
+    const device bfloat* gate_b [[buffer(5)]],
+    const device uchar* up_w [[buffer(6)]],
+    const device bfloat* up_s [[buffer(7)]],
+    const device bfloat* up_b [[buffer(8)]],
+    device bfloat* inter_out [[buffer(9)]],            // [S * top_k, I]
+    constant MoeParams& p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint expert = tgid.z;
+    if (expert >= p.E) {
+        return;
+    }
+    uint start = expert_offsets[expert];
+    uint end = expert_offsets[expert + 1];
+    if (start >= end) {
+        return;
+    }
+
+    uint n_block = tgid.x * MOE_NAX_BN;
+    uint tid = sg_idx * 32 + lane; // 0..127
+    uint sg_m = (sg_idx >> 1) * 16; // 0 or 16
+    uint sg_n = (sg_idx & 1) * 32;  // 0 or 32
+    uint K = p.D;
+    uint G = p.G;
+    uint n_groups = K / G;
+    size_t row_bytes = size_t(K) >> 1;
+    size_t expert_w_off = size_t(expert) * size_t(p.I) * row_bytes;
+    size_t expert_sb_off = size_t(expert) * size_t(p.I) * size_t(n_groups);
+
+    const device uchar* gw_base = gate_w + expert_w_off;
+    const device bfloat* gs_base = gate_s + expert_sb_off;
+    const device bfloat* gb_base = gate_b + expert_sb_off;
+    const device uchar* uw_base = up_w + expert_w_off;
+    const device bfloat* us_base = up_s + expert_sb_off;
+    const device bfloat* ub_base = up_b + expert_sb_off;
+
+    threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
+    threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
+    threadgroup uint tok_ids[MOE_NAX_TM];
+    threadgroup uint slot_ids[MOE_NAX_TM];
+
+#if __METAL_VERSION__ >= 400
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16,
+        false, // transpose_left
+        true,  // transpose_right: B is [32, 16] row-major (N x K)
+        true,  // relaxed_precision
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm_op;
+#endif
+
+    for (uint m0 = start; m0 < end; m0 += MOE_NAX_TM) {
+        uint cnt = min(MOE_NAX_TM, end - m0);
+        if (tid < cnt) {
+            uint slot = sorted_slots[m0 + tid];
+            slot_ids[tid] = slot;
+            tok_ids[tid] = slot / p.top_k;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool sg_active = (sg_m < cnt);
+
+#if __METAL_VERSION__ >= 400
+        auto cg = mm_op.get_destination_cooperative_tensor<TgBf16Tensor, TgBf16Tensor, float>();
+        auto cu = mm_op.get_destination_cooperative_tensor<TgBf16Tensor, TgBf16Tensor, float>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cg.get_capacity(); ++i) {
+            if (cg.is_valid_element(i)) {
+                cg[i] = 0.0f;
+                cu[i] = 0.0f;
+            }
+        }
+#else
+        float g_fb[16];
+        float u_fb[16];
+        for (uint t = 0; t < 16; ++t) {
+            g_fb[t] = 0.0f;
+            u_fb[t] = 0.0f;
+        }
+#endif
+
+        for (uint k_base = 0; k_base < K; k_base += MOE_NAX_BK) {
+            // 1. Cooperatively load A[32, 64] (128 threads -> 4 threads/row -> 16 bf16/thread!).
+            {
+                uint a_row = tid >> 2;          // 0..31
+                uint a_col4 = (tid & 3) * 4;    // 0, 4, 8, 12 (in bfloat4 units -> 16 bf16)
+                threadgroup bfloat4* dst4 =
+                    reinterpret_cast<threadgroup bfloat4*>(As + a_row * MOE_NAX_STRIDE);
+                if (a_row < cnt) {
+                    const device bfloat4* src4 = reinterpret_cast<const device bfloat4*>(
+                        x + size_t(tok_ids[a_row]) * size_t(K) + k_base
+                    );
+                    dst4[a_col4 + 0] = src4[a_col4 + 0];
+                    dst4[a_col4 + 1] = src4[a_col4 + 1];
+                    dst4[a_col4 + 2] = src4[a_col4 + 2];
+                    dst4[a_col4 + 3] = src4[a_col4 + 3];
+                } else {
+                    dst4[a_col4 + 0] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 1] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 2] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 3] = bfloat4(bfloat(0.0f));
+                }
+            }
+
+            // 2. Dequantize `gate_w[64, 64]` into `Bs` -> run 4x NAX `cg += As @ Bs^T`.
+            load_b_tile_64x64_4b(
+                gw_base, gs_base, gb_base, n_block, p.I, k_base, K, n_groups, G, row_bytes, tid, Bs
+            );
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg_active) {
+#if __METAL_VERSION__ >= 400
+                #pragma clang loop unroll(full)
+                for (uint kk = 0; kk < MOE_NAX_BK; kk += 16) {
+                    auto a_sub = TgBf16Tensor(
+                        As + sg_m * MOE_NAX_STRIDE + kk,
+                        dextents<int, 2>(16, 16),
+                        array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                    );
+                    auto b_sub = TgBf16Tensor(
+                        Bs + sg_n * MOE_NAX_STRIDE + kk,
+                        dextents<int, 2>(16, 32),
+                        array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                    );
+                    mm_op.run(a_sub, b_sub, cg);
+                }
+#else
+                uint bn_local = sg_n + lane;
+                const threadgroup bfloat* br_g = Bs + bn_local * MOE_NAX_STRIDE;
+                uint m_cnt = min(16u, cnt - sg_m);
+                for (uint t = 0; t < m_cnt; ++t) {
+                    const threadgroup bfloat* ar = As + (sg_m + t) * MOE_NAX_STRIDE;
+                    float s = g_fb[t];
+                    for (uint kk = 0; kk < MOE_NAX_BK; ++kk) {
+                        s = fma(float(ar[kk]), float(br_g[kk]), s);
+                    }
+                    g_fb[t] = s;
+                }
+#endif
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 3. Reuse `Bs` to dequantize `up_w[64, 64]` -> run 4x NAX `cu += As @ Bs^T`.
+            load_b_tile_64x64_4b(
+                uw_base, us_base, ub_base, n_block, p.I, k_base, K, n_groups, G, row_bytes, tid, Bs
+            );
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg_active) {
+#if __METAL_VERSION__ >= 400
+                #pragma clang loop unroll(full)
+                for (uint kk = 0; kk < MOE_NAX_BK; kk += 16) {
+                    auto a_sub = TgBf16Tensor(
+                        As + sg_m * MOE_NAX_STRIDE + kk,
+                        dextents<int, 2>(16, 16),
+                        array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                    );
+                    auto b_sub = TgBf16Tensor(
+                        Bs + sg_n * MOE_NAX_STRIDE + kk,
+                        dextents<int, 2>(16, 32),
+                        array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                    );
+                    mm_op.run(a_sub, b_sub, cu);
+                }
+#else
+                uint bn_local = sg_n + lane;
+                const threadgroup bfloat* br_u = Bs + bn_local * MOE_NAX_STRIDE;
+                uint m_cnt = min(16u, cnt - sg_m);
+                for (uint t = 0; t < m_cnt; ++t) {
+                    const threadgroup bfloat* ar = As + (sg_m + t) * MOE_NAX_STRIDE;
+                    float s = u_fb[t];
+                    for (uint kk = 0; kk < MOE_NAX_BK; ++kk) {
+                        s = fma(float(ar[kk]), float(br_u[kk]), s);
+                    }
+                    u_fb[t] = s;
+                }
+#endif
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 4. Fused in-register SwiGLU + direct scatter to `inter_out[slot_ids[t], col]`!
+        if (sg_active) {
+#if __METAL_VERSION__ >= 400
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cg.get_capacity(); ++i) {
+                if (cg.is_valid_element(i)) {
+                    auto coord = cg.get_multidimensional_index(i);
+                    uint col = n_block + sg_n + uint(coord[0]);
+                    uint t = sg_m + uint(coord[1]);
+                    if (t < cnt && col < p.I) {
+                        float gv = cg[i];
+                        float uv = cu[i];
+                        inter_out[size_t(slot_ids[t]) * size_t(p.I) + col] =
+                            bfloat((gv / (1.0f + exp(-gv))) * uv);
+                    }
+                }
+            }
+#else
+            uint col = n_block + sg_n + lane;
+            uint m_cnt = min(16u, cnt - sg_m);
+            if (col < p.I) {
+                for (uint t = 0; t < m_cnt; ++t) {
+                    float gv = g_fb[t];
+                    inter_out[size_t(slot_ids[sg_m + t]) * size_t(p.I) + col] =
+                        bfloat((gv / (1.0f + exp(-gv))) * u_fb[t]);
+                }
+            }
+#endif
+        }
+    }
+}
+
+kernel void moe_grouped_down_4b(
+    const device bfloat* inter [[buffer(0)]],          // [S * top_k, I]
+    const device uint* expert_offsets [[buffer(1)]],   // [E + 1]
+    const device uint* sorted_slots [[buffer(2)]],     // [S * top_k]
+    const device float* top_weights [[buffer(3)]],     // [S * top_k]
+    const device uchar* down_w [[buffer(4)]],
+    const device bfloat* down_s [[buffer(5)]],
+    const device bfloat* down_b [[buffer(6)]],
+    device bfloat* expert_out [[buffer(7)]],           // [S * top_k, D]
+    constant MoeParams& p [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint expert = tgid.z;
+    if (expert >= p.E) {
+        return;
+    }
+    uint start = expert_offsets[expert];
+    uint end = expert_offsets[expert + 1];
+    if (start >= end) {
+        return;
+    }
+
+    uint n_block = tgid.x * MOE_NAX_BN;
+    uint tid = sg_idx * 32 + lane;
+    uint sg_m = (sg_idx >> 1) * 16; // 0 or 16
+    uint sg_n = (sg_idx & 1) * 32;  // 0 or 32
+    uint K = p.I;
+    uint G = p.G;
+    uint n_groups = K / G;
+    size_t row_bytes = size_t(K) >> 1;
+    size_t expert_w_off = size_t(expert) * size_t(p.D) * row_bytes;
+    size_t expert_sb_off = size_t(expert) * size_t(p.D) * size_t(n_groups);
+
+    const device uchar* dw_base = down_w + expert_w_off;
+    const device bfloat* ds_base = down_s + expert_sb_off;
+    const device bfloat* db_base = down_b + expert_sb_off;
+
+    threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
+    threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
+    threadgroup uint slot_ids[MOE_NAX_TM];
+    threadgroup float slot_w[MOE_NAX_TM];
+
+#if __METAL_VERSION__ >= 400
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16,
+        false,
+        true,
+        true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm_op;
+#endif
+
+    for (uint m0 = start; m0 < end; m0 += MOE_NAX_TM) {
+        uint cnt = min(MOE_NAX_TM, end - m0);
+        if (tid < cnt) {
+            uint slot = sorted_slots[m0 + tid];
+            slot_ids[tid] = slot;
+            slot_w[tid] = top_weights[slot];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool sg_active = (sg_m < cnt);
+
+#if __METAL_VERSION__ >= 400
+        auto cd = mm_op.get_destination_cooperative_tensor<TgBf16Tensor, TgBf16Tensor, float>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cd.get_capacity(); ++i) {
+            if (cd.is_valid_element(i)) {
+                cd[i] = 0.0f;
+            }
+        }
+#else
+        float d_fb[16];
+        for (uint t = 0; t < 16; ++t) {
+            d_fb[t] = 0.0f;
+        }
+#endif
+
+        for (uint k_base = 0; k_base < K; k_base += MOE_NAX_BK) {
+            {
+                uint a_row = tid >> 2;
+                uint a_col4 = (tid & 3) * 4;
+                threadgroup bfloat4* dst4 =
+                    reinterpret_cast<threadgroup bfloat4*>(As + a_row * MOE_NAX_STRIDE);
+                if (a_row < cnt) {
+                    const device bfloat4* src4 = reinterpret_cast<const device bfloat4*>(
+                        inter + size_t(slot_ids[a_row]) * size_t(K) + k_base
+                    );
+                    dst4[a_col4 + 0] = src4[a_col4 + 0];
+                    dst4[a_col4 + 1] = src4[a_col4 + 1];
+                    dst4[a_col4 + 2] = src4[a_col4 + 2];
+                    dst4[a_col4 + 3] = src4[a_col4 + 3];
+                } else {
+                    dst4[a_col4 + 0] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 1] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 2] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 3] = bfloat4(bfloat(0.0f));
+                }
+            }
+            load_b_tile_64x64_4b(
+                dw_base, ds_base, db_base, n_block, p.D, k_base, K, n_groups, G, row_bytes, tid, Bs
+            );
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg_active) {
+#if __METAL_VERSION__ >= 400
+                #pragma clang loop unroll(full)
+                for (uint kk = 0; kk < MOE_NAX_BK; kk += 16) {
+                    auto a_sub = TgBf16Tensor(
+                        As + sg_m * MOE_NAX_STRIDE + kk,
+                        dextents<int, 2>(16, 16),
+                        array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                    );
+                    auto b_sub = TgBf16Tensor(
+                        Bs + sg_n * MOE_NAX_STRIDE + kk,
+                        dextents<int, 2>(16, 32),
+                        array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                    );
+                    mm_op.run(a_sub, b_sub, cd);
+                }
+#else
+                uint bn_local = sg_n + lane;
+                const threadgroup bfloat* br = Bs + bn_local * MOE_NAX_STRIDE;
+                uint m_cnt = min(16u, cnt - sg_m);
+                for (uint t = 0; t < m_cnt; ++t) {
+                    const threadgroup bfloat* ar = As + (sg_m + t) * MOE_NAX_STRIDE;
+                    float s = d_fb[t];
+                    for (uint kk = 0; kk < MOE_NAX_BK; ++kk) {
+                        s = fma(float(ar[kk]), float(br[kk]), s);
+                    }
+                    d_fb[t] = s;
+                }
+#endif
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (sg_active) {
+#if __METAL_VERSION__ >= 400
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cd.get_capacity(); ++i) {
+                if (cd.is_valid_element(i)) {
+                    auto coord = cd.get_multidimensional_index(i);
+                    uint col = n_block + sg_n + uint(coord[0]);
+                    uint t = sg_m + uint(coord[1]);
+                    if (t < cnt && col < p.D) {
+                        expert_out[size_t(slot_ids[t]) * size_t(p.D) + col] =
+                            bfloat(cd[i] * slot_w[t]);
+                    }
+                }
+            }
+#else
+            uint col = n_block + sg_n + lane;
+            uint m_cnt = min(16u, cnt - sg_m);
+            if (col < p.D) {
+                for (uint t = 0; t < m_cnt; ++t) {
+                    expert_out[size_t(slot_ids[sg_m + t]) * size_t(p.D) + col] =
+                        bfloat(d_fb[t] * slot_w[sg_m + t]);
+                }
+            }
+#endif
+        }
+    }
+}
+
+kernel void moe_combine_shared_native(
+    const device bfloat* expert_out [[buffer(0)]],        // [S * top_k, D]
+    const device bfloat* shared_out [[buffer(1)]],        // [S, D]
+    const device bfloat* shared_gate_logit [[buffer(2)]], // [S]
+    device bfloat* out [[buffer(3)]],                     // [S, D]
+    constant MoeParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d4 = p.D >> 2;
+    uint i = gid.x;
+    uint s = gid.y;
+    if (i >= d4 || s >= p.S) {
+        return;
+    }
+
+    float sg = 1.0f / (1.0f + exp(-float(shared_gate_logit[s])));
+    const device bfloat4* sh4 =
+        reinterpret_cast<const device bfloat4*>(shared_out + size_t(s) * size_t(p.D));
+    float4 acc = float4(sh4[i]) * sg;
+
+    size_t base_slot = size_t(s) * size_t(p.top_k);
+    for (uint k = 0; k < p.top_k; ++k) {
+        const device bfloat4* eo4 =
+            reinterpret_cast<const device bfloat4*>(expert_out + (base_slot + k) * size_t(p.D));
+        acc += float4(eo4[i]);
+    }
+
+    device bfloat4* dst4 = reinterpret_cast<device bfloat4*>(out + size_t(s) * size_t(p.D));
+    dst4[i] = bfloat4(bfloat(acc.x), bfloat(acc.y), bfloat(acc.z), bfloat(acc.w));
+}
