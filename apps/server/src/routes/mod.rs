@@ -2,11 +2,15 @@
 
 pub mod anthropic;
 pub mod openai;
+pub mod responses;
 pub mod state;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -21,6 +25,168 @@ use serde_json::json;
 use tokio::{sync::OwnedSemaphorePermit, task};
 
 use crate::{AppState, metrics::ServerMetrics, middleware::ApiError};
+
+/// Stable fingerprint string reported in OpenAI responses for client cache / telemetry parity.
+pub(crate) fn system_fingerprint() -> String {
+    format!("fp_qwen4_rs_{VERSION}")
+}
+
+/// Current UNIX epoch seconds.
+pub(crate) fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Canonical resolved tool-selection policy shared across OpenAI Chat, Responses, and Anthropic
+/// Messages endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedToolChoice {
+    /// Model may choose whether to call any provided tool (default).
+    Auto,
+    /// Suppresses all tool definitions so the model replies in plain text only.
+    None,
+    /// Model must invoke at least one provided tool.
+    Required,
+    /// Model must invoke the specific named tool.
+    Named(String),
+}
+
+/// Maximum tool definitions accepted per request.
+pub(crate) const MAX_TOOLS: usize = 128;
+
+/// Maximum content blocks/parts accepted inside a single message.
+pub(crate) const MAX_CONTENT_PARTS: usize = 128;
+
+/// Validates an OpenAI / Responses message role against the strict allowlist and normalizes
+/// `"developer"` -> `"system"` so Qwen4's chat template and prefix-cache system-header checkpoints
+/// stay injection-proof and consistent.
+pub(crate) fn validate_and_normalize_openai_role(role: &str) -> Result<String, ApiError> {
+    match role {
+        "system" | "developer" => Ok("system".to_owned()),
+        "user" | "assistant" | "tool" => Ok(role.to_owned()),
+        other => Err(ApiError::bad_request(format!(
+            "unsupported message role `{other}` (expected `system`, `developer`, `user`, \
+             `assistant`, or `tool`)"
+        ))),
+    }
+}
+
+/// Validates and applies `choice` against `tools` and `messages`:
+/// - `None`: clears `tools` so the chat template omits `<tools>`.
+/// - `Required`: verifies `tools` is non-empty (unless continuing an already-tooled state) and adds
+///   a concise directive without breaking continuation header stripping.
+/// - `Named(name)`: verifies `name` exists in `tools` (unless continuing an already-tooled state),
+///   narrows `tools` to that tool, and adds a concise directive.
+pub(crate) fn apply_tool_choice(
+    choice: &ResolvedToolChoice,
+    tools: &mut Vec<ToolDefinition>,
+    messages: &mut Vec<ChatMessage>,
+    is_continuation: bool,
+) -> Result<(), ApiError> {
+    match choice {
+        ResolvedToolChoice::Auto => Ok(()),
+        ResolvedToolChoice::None => {
+            tools.clear();
+            if is_continuation {
+                append_continuation_directive(
+                    messages,
+                    "Do not call any tools in this turn; respond in plain text only.",
+                );
+            }
+            Ok(())
+        }
+        ResolvedToolChoice::Required => {
+            if !is_continuation && tools.is_empty() {
+                return Err(ApiError::bad_request(
+                    "tool_choice requires at least one tool in `tools`",
+                ));
+            }
+            let directive = "You must respond by calling one of the provided functions using the \
+                             required tool call format.";
+            if is_continuation {
+                append_continuation_directive(messages, directive);
+            } else {
+                append_system_directive(messages, directive);
+            }
+            Ok(())
+        }
+        ResolvedToolChoice::Named(target) => {
+            if !is_continuation {
+                let matched = tools.iter().position(|t| {
+                    t.function
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|n| n == target)
+                });
+                let Some(idx) = matched else {
+                    return Err(ApiError::bad_request(format!(
+                        "tool_choice specifies unknown tool `{target}`"
+                    )));
+                };
+                let chosen = tools.swap_remove(idx);
+                tools.clear();
+                tools.push(chosen);
+            }
+            let directive = format!(
+                "You must respond by calling the function `{target}` using the required tool call \
+                 format."
+            );
+            if is_continuation {
+                append_continuation_directive(messages, &directive);
+            } else {
+                append_system_directive(messages, &directive);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn append_system_directive(messages: &mut Vec<ChatMessage>, directive: &str) {
+    if let Some(first) = messages
+        .first_mut()
+        .filter(|m| m.role == "system" || m.role == "developer")
+    {
+        if !first.content.is_empty() {
+            first.content.push_str("\n\n");
+        }
+        first.content.push_str(directive);
+    } else {
+        messages.insert(
+            0,
+            ChatMessage {
+                role: "system".to_owned(),
+                content: directive.to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        );
+    }
+}
+
+/// Appends a tool-selection directive onto the trailing user/tool turn on a continuation request
+/// so `render_chat_continuation` never receives a synthetic leading `system` message.
+fn append_continuation_directive(messages: &mut Vec<ChatMessage>, directive: &str) {
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|m| m.role == "user" || m.role == "tool")
+    {
+        if !last.content.is_empty() {
+            last.content.push_str("\n\n");
+        }
+        last.content.push_str(directive);
+    } else {
+        messages.push(ChatMessage {
+            role: "user".to_owned(),
+            content: directive.to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
+}
 
 /// Byte threshold above which chat template rendering + BPE tokenization is offloaded to
 /// Tokio's blocking pool so concurrent SSE streams and `/health` probes stay jitter-free.

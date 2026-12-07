@@ -1,9 +1,10 @@
 //! Pure Rust Apple M5 Pro Qwen4-35B-A3B local inference server (`clade:RFC-62`).
 //!
-//! Exposes dual-protocol OpenAI (`/v1/models`, `/v1/chat/completions`) and Anthropic
-//! (`/v1/messages`) HTTP/SSE endpoints, private zero-copy hybrid state fork endpoints
-//! (`/v1/state/*`), Prometheus metrics (`/metrics`), and health readiness (`/health`)
-//! backed by a dedicated single-thread Metal inference actor (`qwen4-metal`).
+//! Exposes dual-protocol OpenAI (`/v1/models`, `/v1/models/{id}`, `/v1/chat/completions`,
+//! `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`)
+//! HTTP/SSE endpoints, private zero-copy hybrid state fork endpoints (`/v1/state/*`), Prometheus
+//! metrics (`/metrics`), and health readiness (`/health`) backed by a dedicated single-thread
+//! Metal inference actor (`qwen4-metal`).
 
 pub mod actor;
 pub mod metrics;
@@ -29,7 +30,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{actor::ActorHandle, metrics::ServerMetrics};
+use crate::{actor::ActorHandle, metrics::ServerMetrics, middleware::ApiRateLimiter};
 
 /// Shared lock-free state cloned into every Axum route handler.
 #[derive(Debug, Clone)]
@@ -46,6 +47,8 @@ pub struct AppState {
     pub metrics: Arc<ServerMetrics>,
     /// Bounded in-flight concurrency gate protecting the single Metal queue.
     pub concurrency: Arc<Semaphore>,
+    /// Optional hot-reloadable GCRA request rate limiter (`rate_limit_rpm`).
+    pub rate_limiter: Arc<ArcSwap<Option<Arc<ApiRateLimiter>>>>,
 }
 
 /// Builds the complete Axum HTTP router with auth, DNS-rebinding `Host` guard, body size limits,
@@ -61,15 +64,26 @@ pub fn build_router(state: AppState) -> Router {
 
     let api_v1 = Router::new()
         .route("/v1/models", get(routes::openai::list_models))
+        .route("/v1/models/{id}", get(routes::openai::get_model))
         .route(
             "/v1/chat/completions",
             post(routes::openai::chat_completions),
         )
+        .route("/v1/completions", post(routes::openai::completions))
+        .route("/v1/responses", post(routes::responses::create_response))
         .route("/v1/messages", post(routes::anthropic::create_message))
+        .route(
+            "/v1/messages/count_tokens",
+            post(routes::anthropic::count_tokens),
+        )
         .route("/v1/state/snapshot", post(routes::state::snapshot_state))
         .route("/v1/state/fork", post(routes::state::fork_state))
         .route("/v1/state", get(routes::state::list_states))
         .route("/v1/state/{id}", delete(routes::state::delete_state))
+        .route_layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::rate_limit_middleware,
+        ))
         .route_layer(axum_mw::from_fn_with_state(
             state.clone(),
             middleware::auth_middleware,
@@ -107,6 +121,7 @@ pub fn build_router(state: AppState) -> Router {
                 header::AUTHORIZATION,
                 HeaderName::from_static("x-api-key"),
                 HeaderName::from_static("anthropic-version"),
+                HeaderName::from_static("anthropic-beta"),
             ]));
         router = router.layer(cors);
     }

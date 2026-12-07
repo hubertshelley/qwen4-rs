@@ -1,15 +1,16 @@
-//! OpenAI-compatible `/v1/models` and `/v1/chat/completions` handlers (SSE + JSON).
+//! OpenAI-compatible `/v1/models`, `/v1/models/{id}`, `/v1/chat/completions`, and
+//! `/v1/completions` handlers (SSE + JSON).
 
 use std::{
     collections::VecDeque,
     convert::Infallible,
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, State},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -25,14 +26,18 @@ use qwen4_rs_tokenizer::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task};
 use uuid::Uuid;
 
 use crate::{
     AppState,
     actor::{ActorCommand, GenerateCommand, TokenEvent},
     middleware::ApiError,
-    routes::{RequestGuard, prepare_prompt_and_guidance},
+    routes::{
+        MAX_CONTENT_PARTS, MAX_TOOLS, RequestGuard, ResolvedToolChoice, apply_tool_choice,
+        prepare_prompt_and_guidance, system_fingerprint, unix_timestamp,
+        validate_and_normalize_openai_role,
+    },
 };
 
 /// `GET /v1/models` returning all virtual model aliases mapped to the resident Qwen4 weights.
@@ -46,14 +51,7 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
         .into_iter()
         .filter_map(|name| {
             let alias = cfg.aliases.get(name)?;
-            Some(json!({
-                "id": name,
-                "object": "model",
-                "created": created,
-                "owned_by": "qwen4-rs",
-                "description": alias.description,
-                "reasoning_effort": alias.reasoning_effort,
-            }))
+            Some(model_object_json(name, alias, created))
         })
         .collect();
 
@@ -61,6 +59,29 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
         "object": "list",
         "data": data,
     }))
+}
+
+/// `GET /v1/models/{model_id}` retrieving one virtual model alias by ID.
+pub async fn get_model(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cfg = state.config.load();
+    let alias = cfg
+        .resolve_alias(&model_id)
+        .ok_or_else(|| ApiError::not_found(format!("unknown model `{model_id}`")))?;
+    Ok(Json(model_object_json(&model_id, alias, unix_timestamp())))
+}
+
+fn model_object_json(id: &str, alias: &qwen4_rs_core::VirtualModelAlias, created: u64) -> Value {
+    json!({
+        "id": id,
+        "object": "model",
+        "created": created,
+        "owned_by": "qwen4-rs",
+        "description": alias.description,
+        "reasoning_effort": alias.reasoning_effort,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,11 +153,41 @@ struct OpenAiJsonSchemaSpec {
 }
 
 #[derive(Debug, Deserialize)]
+struct OpenAiStreamOptions {
+    #[serde(default)]
+    include_usage: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OpenAiToolChoice {
+    Mode(String),
+    Named(OpenAiNamedToolChoice),
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiNamedToolChoice {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    function: Option<OpenAiNamedToolFunction>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiNamedToolFunction {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct OpenAiChatRequest {
     model: String,
     messages: Vec<OpenAiMessage>,
     #[serde(default)]
     tools: Vec<ToolDefinition>,
+    #[serde(default)]
+    tool_choice: Option<OpenAiToolChoice>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -148,15 +199,23 @@ pub(crate) struct OpenAiChatRequest {
     #[serde(default)]
     repetition_penalty: Option<f32>,
     #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
     max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    n: Option<usize>,
     #[serde(default)]
     stop: Option<StopSpec>,
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stream_options: Option<OpenAiStreamOptions>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -182,12 +241,20 @@ pub(crate) async fn chat_completions(
             "messages length must be 1..={MAX_CHAT_MESSAGES}"
         )));
     }
+    if let Some(n) = req.n
+        && n != 1
+    {
+        return Err(ApiError::bad_request(
+            "only `n = 1` is supported; use `/v1/state/fork` for multi-branch sampling",
+        ));
+    }
 
     let cfg = state.config.load();
     let alias = cfg
         .resolve_alias(&req.model)
         .ok_or_else(|| ApiError::not_found(format!("unknown model `{}`", req.model)))?;
 
+    let tool_choice = parse_openai_tool_choice(req.tool_choice)?;
     let constraint = parse_response_format(req.response_format)?;
     // H2 / Owner Decision 3 (`clade:REV-57`): requests with `response_format` default to
     // `ReasoningEffort::Off` (constraint active from token 0) unless the caller explicitly
@@ -219,6 +286,8 @@ pub(crate) async fn chat_completions(
     params.top_k = req.top_k.unwrap_or(0);
     params.min_p = req.min_p.unwrap_or(0.0);
     params.repetition_penalty = req.repetition_penalty.unwrap_or(1.0);
+    params.presence_penalty = req.presence_penalty.unwrap_or(0.0);
+    params.frequency_penalty = req.frequency_penalty.unwrap_or(0.0);
     params.seed = req.seed;
     params.max_tokens = req
         .max_completion_tokens
@@ -228,6 +297,20 @@ pub(crate) async fn chat_completions(
     params
         .validate()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    if req.tools.len() > MAX_TOOLS {
+        return Err(ApiError::bad_request(format!(
+            "tools length must be <= {MAX_TOOLS}"
+        )));
+    }
+    let mut tools = req.tools;
+    let mut chat_messages = convert_messages(req.messages)?;
+    apply_tool_choice(
+        &tool_choice,
+        &mut tools,
+        &mut chat_messages,
+        req.state_id.is_some(),
+    )?;
 
     // N2 (`clade:REV-57`): acquire concurrency permit BEFORE tokenization & grammar compilation so
     // burst traffic cannot exhaust CPU/RAM behind the semaphore gate.
@@ -239,13 +322,12 @@ pub(crate) async fn chat_completions(
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
-    let tool_schemas = extract_tool_param_types(&req.tools);
-    let chat_messages = convert_messages(req.messages)?;
+    let tool_schemas = extract_tool_param_types(&tools);
     let (encoded, matcher) = prepare_prompt_and_guidance(
         &state.tokenizer,
         state.guidance.as_ref(),
         chat_messages,
-        req.tools,
+        tools,
         effort,
         true,
         req.state_id.is_some(),
@@ -272,6 +354,7 @@ pub(crate) async fn chat_completions(
             checkpoint_offsets: encoded.checkpoint_offsets,
             base_state_id: req.state_id,
             save_state: req.save_state,
+            requested_state_id: None,
             params,
             matcher,
             matcher_activate_after,
@@ -285,6 +368,10 @@ pub(crate) async fn chat_completions(
     let created = unix_timestamp();
     let model_name = req.model;
     let starts_in_thinking = effort.thinking_enabled();
+    let include_usage = req
+        .stream_options
+        .and_then(|o| o.include_usage)
+        .unwrap_or(true);
 
     if req.stream {
         let sse = build_openai_sse(
@@ -297,6 +384,7 @@ pub(crate) async fn chat_completions(
             starts_in_thinking,
             stop_sequences,
             tool_schemas,
+            include_usage,
         );
         Ok(sse.into_response())
     } else {
@@ -345,6 +433,7 @@ fn build_openai_sse(
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
     tool_schemas: ToolParamSchemas,
+    include_usage: bool,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct SseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
@@ -354,6 +443,8 @@ fn build_openai_sse(
         completion_id: String,
         created: u64,
         model_name: String,
+        fingerprint: String,
+        include_usage: bool,
         /// Pre-serialized static chunk prefix up to `"delta":` to avoid per-token `Value` trees.
         chunk_prefix: String,
         /// Reusable JSON serialization scratch buffer (0 intermediate allocs per token).
@@ -368,10 +459,12 @@ fn build_openai_sse(
         finished: bool,
     }
 
+    let fingerprint = system_fingerprint();
     let escaped_id = serde_json::to_string(&completion_id).unwrap_or_else(|_| "\"\"".to_owned());
     let escaped_model = serde_json::to_string(&model_name).unwrap_or_else(|_| "\"\"".to_owned());
+    let escaped_fp = serde_json::to_string(&fingerprint).unwrap_or_else(|_| "\"\"".to_owned());
     let chunk_prefix = format!(
-        r#"{{"id":{escaped_id},"object":"chat.completion.chunk","created":{created},"model":{escaped_model},"choices":[{{"index":0,"delta":"#
+        r#"{{"id":{escaped_id},"object":"chat.completion.chunk","created":{created},"model":{escaped_model},"system_fingerprint":{escaped_fp},"choices":[{{"index":0,"delta":"#
     );
 
     let initial = SseState {
@@ -383,6 +476,8 @@ fn build_openai_sse(
         completion_id,
         created,
         model_name,
+        fingerprint,
+        include_usage,
         chunk_prefix,
         json_buf: Vec::with_capacity(512),
         token_batch: Vec::with_capacity(MAX_SSE_COALESCE_TOKENS),
@@ -483,20 +578,28 @@ fn build_openai_sse(
                         "object": "chat.completion.chunk",
                         "created": st.created,
                         "model": st.model_name,
+                        "system_fingerprint": st.fingerprint,
                         "choices": [{
                             "index": 0,
                             "delta": {},
                             "finish_reason": finish.as_openai_str(),
                         }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.generated_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.generated_tokens,
-                            "prompt_tokens_details": {
-                                "cached_tokens": stats.cached_prefix_tokens,
-                            }
-                        }
                     });
+                    if st.include_usage
+                        && let Some(obj) = final_chunk.as_object_mut()
+                    {
+                        obj.insert(
+                            "usage".to_owned(),
+                            json!({
+                                "prompt_tokens": stats.prompt_tokens,
+                                "completion_tokens": stats.generated_tokens,
+                                "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                                "prompt_tokens_details": {
+                                    "cached_tokens": stats.cached_prefix_tokens,
+                                }
+                            }),
+                        );
+                    }
                     if let Some(ref sid) = saved_state_id
                         && let Some(obj) = final_chunk.as_object_mut()
                     {
@@ -508,8 +611,9 @@ fn build_openai_sse(
                     st.finished = true;
                 }
                 TokenEvent::Error(err) => {
+                    let api_err = ApiError::from(err);
                     let err_chunk = json!({
-                        "error": { "type": "internal_error", "message": err }
+                        "error": { "type": api_err.kind, "message": api_err.message }
                     });
                     st.pending
                         .push_back(Event::default().data(err_chunk.to_string()));
@@ -681,6 +785,7 @@ async fn collect_openai_json(
                     "object": "chat.completion",
                     "created": created,
                     "model": model_name,
+                    "system_fingerprint": system_fingerprint(),
                     "choices": [{
                         "index": 0,
                         "message": msg,
@@ -702,7 +807,7 @@ async fn collect_openai_json(
                 }
                 return Ok(resp);
             }
-            TokenEvent::Error(err) => return Err(ApiError::internal(err)),
+            TokenEvent::Error(err) => return Err(ApiError::from(err)),
         }
     }
 
@@ -774,19 +879,69 @@ fn parse_response_format(
     }
 }
 
+fn parse_openai_tool_choice(
+    choice: Option<OpenAiToolChoice>,
+) -> Result<ResolvedToolChoice, ApiError> {
+    let Some(c) = choice else {
+        return Ok(ResolvedToolChoice::Auto);
+    };
+    match c {
+        OpenAiToolChoice::Mode(mode) => match mode.as_str() {
+            "auto" => Ok(ResolvedToolChoice::Auto),
+            "none" => Ok(ResolvedToolChoice::None),
+            "required" => Ok(ResolvedToolChoice::Required),
+            other => Err(ApiError::bad_request(format!(
+                "unsupported tool_choice `{other}` (expected `auto`, `none`, `required`, or \
+                 function object)"
+            ))),
+        },
+        OpenAiToolChoice::Named(named) => {
+            if named.kind != "function" {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported tool_choice.type `{}` (expected `function`)",
+                    named.kind
+                )));
+            }
+            let name = named
+                .function
+                .map(|f| f.name)
+                .or(named.name)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| ApiError::bad_request("tool_choice.function.name is required"))?;
+            Ok(ResolvedToolChoice::Named(name))
+        }
+    }
+}
+
 fn convert_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, ApiError> {
     let mut out = Vec::with_capacity(raw.len());
     for m in raw {
+        let role = validate_and_normalize_openai_role(&m.role)?;
         let content = match m.content {
             None => String::new(),
             Some(OpenAiContent::Text(s)) => s,
             Some(OpenAiContent::Parts(parts)) => {
+                if parts.len() > MAX_CONTENT_PARTS {
+                    return Err(ApiError::bad_request(format!(
+                        "message content parts length must be <= {MAX_CONTENT_PARTS}"
+                    )));
+                }
                 let mut joined = String::new();
                 for p in parts {
-                    if p.kind == "text"
-                        && let Some(t) = p.text
-                    {
-                        joined.push_str(&t);
+                    match p.kind.as_str() {
+                        "text" | "input_text" | "output_text" => {
+                            if let Some(t) = p.text {
+                                joined.push_str(&t);
+                            }
+                        }
+                        "image_url" | "image" | "input_audio" | "file" => {
+                            return Err(ApiError::bad_request(format!(
+                                "content part type `{}` is not supported in text-only mode \
+                                 (multimodal planned for M5)",
+                                p.kind
+                            )));
+                        }
+                        _ => {}
                     }
                 }
                 joined
@@ -808,7 +963,7 @@ fn convert_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, ApiErro
             });
         }
         out.push(ChatMessage {
-            role: m.role,
+            role,
             content,
             reasoning_content: m.reasoning_content,
             tool_calls,
@@ -818,9 +973,551 @@ fn convert_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, ApiErro
     Ok(out)
 }
 
-fn unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CompletionPrompt {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OpenAiCompletionRequest {
+    model: String,
+    prompt: CompletionPrompt,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    n: Option<usize>,
+    #[serde(default)]
+    stop: Option<StopSpec>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    echo: bool,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    stream_options: Option<OpenAiStreamOptions>,
+    #[serde(default)]
+    state_id: Option<StateId>,
+    #[serde(default)]
+    save_state: bool,
+}
+
+/// `POST /v1/completions` handler (legacy raw-prompt OpenAI completions, SSE + JSON).
+pub(crate) async fn completions(
+    State(state): State<AppState>,
+    Json(req): Json<OpenAiCompletionRequest>,
+) -> Result<Response, ApiError> {
+    if let Some(n) = req.n
+        && n != 1
+    {
+        return Err(ApiError::bad_request(
+            "only `n = 1` is supported; use `/v1/state/fork` for multi-branch sampling",
+        ));
+    }
+    let prompt_text = match req.prompt {
+        CompletionPrompt::Single(s) => s,
+        CompletionPrompt::Multiple(mut v) if v.len() == 1 => v.remove(0),
+        CompletionPrompt::Multiple(_) => {
+            return Err(ApiError::bad_request(
+                "batch prompt arrays with length != 1 are not supported; send concurrent requests \
+                 instead",
+            ));
+        }
+    };
+    if prompt_text.is_empty() {
+        return Err(ApiError::bad_request("prompt must be non-empty"));
+    }
+
+    let cfg = state.config.load();
+    let alias = cfg
+        .resolve_alias(&req.model)
+        .ok_or_else(|| ApiError::not_found(format!("unknown model `{}`", req.model)))?;
+
+    let stop_sequences = match req.stop {
+        Some(StopSpec::Single(s)) => vec![s],
+        Some(StopSpec::Multiple(v)) => v,
+        None => Vec::new(),
+    };
+    let mut params = SamplingParams::default();
+    params.temperature = req.temperature.unwrap_or(alias.default_temperature);
+    params.top_p = req.top_p.unwrap_or(alias.default_top_p);
+    params.top_k = req.top_k.unwrap_or(0);
+    params.min_p = req.min_p.unwrap_or(0.0);
+    params.repetition_penalty = req.repetition_penalty.unwrap_or(1.0);
+    params.presence_penalty = req.presence_penalty.unwrap_or(0.0);
+    params.frequency_penalty = req.frequency_penalty.unwrap_or(0.0);
+    params.seed = req.seed;
+    params.max_tokens = req.max_tokens.unwrap_or(alias.default_max_tokens);
+    params.stop_sequences.clone_from(&stop_sequences);
+    params
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let permit = state
+        .concurrency
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::overloaded("server concurrency limit reached"))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
+
+    let prompt_for_tok = prompt_text.clone();
+    let token_ids = if prompt_for_tok.len() <= 2048 {
+        state
+            .tokenizer
+            .encode(&prompt_for_tok)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+    } else {
+        let tok = state.tokenizer.clone();
+        task::spawn_blocking(move || tok.encode(&prompt_for_tok))
+            .await
+            .map_err(|e| ApiError::internal(format!("completion tokenization failed: {e}")))?
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
+    if token_ids.is_empty() {
+        return Err(ApiError::bad_request("encoded prompt is empty"));
+    }
+    if token_ids.len().saturating_add(params.max_tokens) > cfg.max_context_tokens {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({}) + max_tokens ({}) exceeds max_context_tokens ({})",
+            token_ids.len(),
+            params.max_tokens,
+            cfg.max_context_tokens
+        )));
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    state
+        .actor
+        .send(ActorCommand::Generate(Box::new(GenerateCommand {
+            prompt_ids: token_ids,
+            checkpoint_offsets: Vec::new(),
+            base_state_id: req.state_id,
+            save_state: req.save_state,
+            requested_state_id: None,
+            params,
+            matcher: None,
+            matcher_activate_after: None,
+            cancel,
+            tx,
+        })))
+        .await
+        .map_err(ApiError::internal)?;
+
+    let completion_id = format!("cmpl-{}", Uuid::new_v4().simple());
+    let created = unix_timestamp();
+    let model_name = req.model;
+    let echo_prefix = req.echo.then_some(prompt_text);
+    let include_usage = req
+        .stream_options
+        .and_then(|o| o.include_usage)
+        .unwrap_or(true);
+
+    if req.stream {
+        let sse = build_completion_sse(
+            rx,
+            guard,
+            state.tokenizer.clone(),
+            completion_id,
+            created,
+            model_name,
+            stop_sequences,
+            echo_prefix,
+            include_usage,
+        );
+        Ok(sse.into_response())
+    } else {
+        let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
+        let resp = tokio::time::timeout(
+            timeout_dur,
+            collect_completion_json(
+                rx,
+                guard,
+                state.tokenizer.clone(),
+                completion_id,
+                created,
+                model_name,
+                stop_sequences,
+                echo_prefix,
+            ),
+        )
+        .await
+        .map_err(|_| ApiError::internal("generation request timed out"))??;
+        Ok(Json(resp).into_response())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_completion_sse(
+    rx: mpsc::UnboundedReceiver<TokenEvent>,
+    guard: RequestGuard,
+    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    completion_id: String,
+    created: u64,
+    model_name: String,
+    stop_sequences: Vec<String>,
+    echo_prefix: Option<String>,
+    include_usage: bool,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    struct CmplSseState {
+        rx: mpsc::UnboundedReceiver<TokenEvent>,
+        guard: RequestGuard,
+        decoder: IncrementalDecoder,
+        stop_filter: RawStopFilter,
+        completion_id: String,
+        created: u64,
+        model_name: String,
+        fingerprint: String,
+        include_usage: bool,
+        echo_prefix: Option<String>,
+        token_batch: Vec<u32>,
+        deferred_terminal: Option<TokenEvent>,
+        pending: VecDeque<Event>,
+        finished: bool,
+    }
+
+    let initial = CmplSseState {
+        rx,
+        guard,
+        decoder: IncrementalDecoder::new(tokenizer),
+        stop_filter: RawStopFilter::new(stop_sequences),
+        completion_id,
+        created,
+        model_name,
+        fingerprint: system_fingerprint(),
+        include_usage,
+        echo_prefix,
+        token_batch: Vec::with_capacity(MAX_SSE_COALESCE_TOKENS),
+        deferred_terminal: None,
+        pending: VecDeque::with_capacity(8),
+        finished: false,
+    };
+
+    let s = stream::unfold(initial, |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok(ev), st));
+            }
+            if st.finished {
+                return None;
+            }
+            if let Some(prefix) = st.echo_prefix.take() {
+                let chunk = json!({
+                    "id": st.completion_id,
+                    "object": "text_completion",
+                    "created": st.created,
+                    "model": st.model_name,
+                    "system_fingerprint": st.fingerprint,
+                    "choices": [{
+                        "text": prefix,
+                        "index": 0,
+                        "logprobs": null,
+                        "finish_reason": null,
+                    }]
+                });
+                return Some((Ok(Event::default().data(chunk.to_string())), st));
+            }
+
+            let ev = if let Some(deferred) = st.deferred_terminal.take() {
+                deferred
+            } else if let Some(ev) = st.rx.recv().await {
+                ev
+            } else {
+                st.finished = true;
+                return Some((Ok(Event::default().data("[DONE]")), st));
+            };
+
+            match ev {
+                TokenEvent::Token(first_id) => {
+                    st.token_batch.clear();
+                    st.token_batch.push(first_id);
+                    while st.token_batch.len() < MAX_SSE_COALESCE_TOKENS {
+                        match st.rx.try_recv() {
+                            Ok(TokenEvent::Token(id)) => st.token_batch.push(id),
+                            Ok(other) => {
+                                st.deferred_terminal = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let chunk_str = st.decoder.push_batch(&st.token_batch).unwrap_or_default();
+                    if !chunk_str.is_empty() {
+                        let (text, hit_stop) = st.stop_filter.push(&chunk_str);
+                        if !text.is_empty() {
+                            let chunk = json!({
+                                "id": st.completion_id,
+                                "object": "text_completion",
+                                "created": st.created,
+                                "model": st.model_name,
+                                "system_fingerprint": st.fingerprint,
+                                "choices": [{
+                                    "text": text,
+                                    "index": 0,
+                                    "logprobs": null,
+                                    "finish_reason": null,
+                                }]
+                            });
+                            st.pending
+                                .push_back(Event::default().data(chunk.to_string()));
+                        }
+                        if hit_stop {
+                            st.guard.cancel_now();
+                        }
+                    }
+                }
+                TokenEvent::Done {
+                    stats,
+                    saved_state_id,
+                } => {
+                    let tail = st.decoder.finish().unwrap_or_default();
+                    let (mut text, _) = st.stop_filter.push(&tail);
+                    text.push_str(&st.stop_filter.finish());
+                    if !text.is_empty() {
+                        let chunk = json!({
+                            "id": st.completion_id,
+                            "object": "text_completion",
+                            "created": st.created,
+                            "model": st.model_name,
+                            "system_fingerprint": st.fingerprint,
+                            "choices": [{
+                                "text": text,
+                                "index": 0,
+                                "logprobs": null,
+                                "finish_reason": null,
+                            }]
+                        });
+                        st.pending
+                            .push_back(Event::default().data(chunk.to_string()));
+                    }
+                    let finish = if st.stop_filter.hit_stop() {
+                        FinishReason::StopSequence
+                    } else {
+                        stats.finish_reason
+                    };
+                    let mut final_chunk = json!({
+                        "id": st.completion_id,
+                        "object": "text_completion",
+                        "created": st.created,
+                        "model": st.model_name,
+                        "system_fingerprint": st.fingerprint,
+                        "choices": [{
+                            "text": "",
+                            "index": 0,
+                            "logprobs": null,
+                            "finish_reason": finish.as_openai_str(),
+                        }]
+                    });
+                    if st.include_usage
+                        && let Some(obj) = final_chunk.as_object_mut()
+                    {
+                        obj.insert(
+                            "usage".to_owned(),
+                            json!({
+                                "prompt_tokens": stats.prompt_tokens,
+                                "completion_tokens": stats.generated_tokens,
+                                "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                            }),
+                        );
+                    }
+                    if let Some(ref sid) = saved_state_id
+                        && let Some(obj) = final_chunk.as_object_mut()
+                    {
+                        obj.insert("state_id".to_owned(), json!(sid.as_str()));
+                    }
+                    st.pending
+                        .push_back(Event::default().data(final_chunk.to_string()));
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                    st.finished = true;
+                }
+                TokenEvent::Error(err) => {
+                    let api_err = ApiError::from(err);
+                    let err_chunk = json!({
+                        "error": { "type": api_err.kind, "message": api_err.message }
+                    });
+                    st.pending
+                        .push_back(Event::default().data(err_chunk.to_string()));
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                    st.finished = true;
+                }
+            }
+        }
+    });
+
+    Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_completion_json(
+    mut rx: mpsc::UnboundedReceiver<TokenEvent>,
+    guard: RequestGuard,
+    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    completion_id: String,
+    created: u64,
+    model_name: String,
+    stop_sequences: Vec<String>,
+    echo_prefix: Option<String>,
+) -> Result<Value, ApiError> {
+    let has_stops = !stop_sequences.is_empty();
+    let mut decoder = has_stops.then(|| IncrementalDecoder::new(tokenizer.clone()));
+    let mut bulk_ids: Vec<u32> = if has_stops {
+        Vec::new()
+    } else {
+        Vec::with_capacity(256)
+    };
+    let mut stop_filter = RawStopFilter::new(stop_sequences);
+    let mut text = echo_prefix.unwrap_or_default();
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TokenEvent::Token(id) => {
+                if let Some(ref mut dec) = decoder {
+                    let s = dec
+                        .push(id)
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    let (emitted, hit_stop) = stop_filter.push(&s);
+                    text.push_str(&emitted);
+                    if hit_stop {
+                        guard.cancel_now();
+                    }
+                } else {
+                    bulk_ids.push(id);
+                }
+            }
+            TokenEvent::Done {
+                stats,
+                saved_state_id,
+            } => {
+                if let Some(ref mut dec) = decoder {
+                    let tail = dec
+                        .finish()
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    let (emitted, _) = stop_filter.push(&tail);
+                    text.push_str(&emitted);
+                } else if !bulk_ids.is_empty() {
+                    let full = tokenizer
+                        .decode(&bulk_ids, false)
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    let (emitted, _) = stop_filter.push(&full);
+                    text.push_str(&emitted);
+                }
+                text.push_str(&stop_filter.finish());
+
+                let finish = if stop_filter.hit_stop() {
+                    FinishReason::StopSequence
+                } else {
+                    stats.finish_reason
+                };
+                let mut resp = json!({
+                    "id": completion_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "system_fingerprint": system_fingerprint(),
+                    "choices": [{
+                        "text": text,
+                        "index": 0,
+                        "logprobs": null,
+                        "finish_reason": finish.as_openai_str(),
+                    }],
+                    "usage": {
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    }
+                });
+                if let Some(ref sid) = saved_state_id
+                    && let Some(obj) = resp.as_object_mut()
+                {
+                    obj.insert("state_id".to_owned(), json!(sid.as_str()));
+                }
+                return Ok(resp);
+            }
+            TokenEvent::Error(err) => return Err(ApiError::from(err)),
+        }
+    }
+
+    Err(ApiError::internal(
+        "inference stream terminated unexpectedly",
+    ))
+}
+
+/// Lightweight stop-sequence holdback filter for raw `/v1/completions` (preserves XML tags
+/// verbatim without `<think>` / `<tool_call>` parsing).
+struct RawStopFilter {
+    stops: Vec<String>,
+    buf: String,
+    stopped: bool,
+}
+
+impl RawStopFilter {
+    const fn new(stops: Vec<String>) -> Self {
+        Self {
+            stops,
+            buf: String::new(),
+            stopped: false,
+        }
+    }
+
+    const fn hit_stop(&self) -> bool {
+        self.stopped
+    }
+
+    fn push(&mut self, chunk: &str) -> (String, bool) {
+        if self.stopped || chunk.is_empty() {
+            return (String::new(), false);
+        }
+        if self.stops.is_empty() {
+            return (chunk.to_owned(), false);
+        }
+        self.buf.push_str(chunk);
+        if let Some(pos) = self.stops.iter().filter_map(|s| self.buf.find(s)).min() {
+            let before = self.buf.get(..pos).unwrap_or_default().to_owned();
+            self.buf.clear();
+            self.stopped = true;
+            return (before, true);
+        }
+        let max_keep = self
+            .stops
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        if self.buf.len() <= max_keep {
+            return (String::new(), false);
+        }
+        let mut emit_len = self.buf.len() - max_keep;
+        while emit_len > 0 && !self.buf.is_char_boundary(emit_len) {
+            emit_len -= 1;
+        }
+        if emit_len == 0 {
+            return (String::new(), false);
+        }
+        let emitted = self.buf.get(..emit_len).unwrap_or_default().to_owned();
+        self.buf.drain(..emit_len);
+        (emitted, false)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.stopped {
+            return String::new();
+        }
+        std::mem::take(&mut self.buf)
+    }
 }

@@ -96,14 +96,20 @@ impl From<StateId> for String {
 }
 
 /// Qwen4 native `reasoning_effort` levels supported by `chat_template.jinja`.
+///
+/// Also accepts common OpenAI / Codex aliases (`"none"` -> `Off`, `"minimal"` -> `Low`,
+/// `"medium"` -> `High`) while always rendering canonical Qwen4 template strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     /// Disables `<think>` block (`enable_thinking: false`).
+    #[serde(alias = "none")]
     Off,
     /// Brief thinking budget.
+    #[serde(alias = "minimal")]
     Low,
     /// Standard high reasoning effort (Qwen4 default).
+    #[serde(alias = "medium")]
     High,
     /// Extended deep reasoning effort.
     Xhigh,
@@ -148,6 +154,12 @@ pub struct SamplingParams {
     /// Repetition penalty (`1.0` disables penalty).
     #[serde(default = "default_repetition_penalty")]
     pub repetition_penalty: f32,
+    /// OpenAI additive presence penalty (`-2.0..=2.0`, `0.0` disables penalty).
+    #[serde(default)]
+    pub presence_penalty: f32,
+    /// OpenAI additive frequency penalty per prior occurrence (`-2.0..=2.0`, `0.0` disables).
+    #[serde(default)]
+    pub frequency_penalty: f32,
     /// Optional RNG seed for reproducible stochastic sampling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -179,6 +191,8 @@ impl Default for SamplingParams {
             top_k: 0,
             min_p: 0.0,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: None,
             max_tokens: default_max_tokens(),
             stop_sequences: Vec::new(),
@@ -217,6 +231,18 @@ impl SamplingParams {
                 reason: "must be finite and within 0.5..=2.0".to_owned(),
             });
         }
+        if !self.presence_penalty.is_finite() || !(-2.0..=2.0).contains(&self.presence_penalty) {
+            return Err(CoreError::Validation {
+                field: "presence_penalty",
+                reason: "must be finite and within -2.0..=2.0".to_owned(),
+            });
+        }
+        if !self.frequency_penalty.is_finite() || !(-2.0..=2.0).contains(&self.frequency_penalty) {
+            return Err(CoreError::Validation {
+                field: "frequency_penalty",
+                reason: "must be finite and within -2.0..=2.0".to_owned(),
+            });
+        }
         if self.max_tokens == 0 || self.max_tokens > MAX_GENERATION_TOKENS {
             return Err(CoreError::Validation {
                 field: "max_tokens",
@@ -242,10 +268,19 @@ impl SamplingParams {
         Ok(())
     }
 
-    /// Returns `true` when sampling is strictly deterministic greedy decoding.
+    /// Returns `true` when any token penalty (`repetition_penalty`, `presence_penalty`, or
+    /// `frequency_penalty`) is active.
+    #[must_use]
+    pub fn has_penalties(&self) -> bool {
+        (self.repetition_penalty - 1.0).abs() >= f32::EPSILON
+            || self.presence_penalty.abs() >= f32::EPSILON
+            || self.frequency_penalty.abs() >= f32::EPSILON
+    }
+
+    /// Returns `true` when sampling is strictly deterministic greedy decoding with no penalties.
     #[must_use]
     pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0 && (self.repetition_penalty - 1.0).abs() < f32::EPSILON
+        self.temperature <= 0.0 && !self.has_penalties()
     }
 }
 
