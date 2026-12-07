@@ -16,8 +16,8 @@ pub const MAX_STOP_SEQUENCES: usize = 8;
 /// Maximum length in bytes of a single stop sequence.
 pub const MAX_STOP_SEQUENCE_BYTES: usize = 64;
 
-/// Maximum generated tokens allowed per request.
-pub const MAX_GENERATION_TOKENS: usize = 32_768;
+/// Maximum generated tokens allowed per request (full 128K Qwen4 context window).
+pub const MAX_GENERATION_TOKENS: usize = 131_072;
 
 /// Maximum prompt messages accepted per request.
 pub const MAX_CHAT_MESSAGES: usize = 256;

@@ -100,7 +100,7 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   systemPrompt: "",
   temperature: 0.2,
   topP: 0.9,
-  maxTokens: 2048,
+  maxTokens: 32768,
   reasoningEffort: "auto",
   presencePenalty: 0.0,
   frequencyPenalty: 0.0,

@@ -188,18 +188,43 @@ export function SettingsDrawer({
             >
               Max Tokens
             </label>
-            <span className="font-mono">{settings.maxTokens}</span>
+            <span className="font-mono">
+              {settings.maxTokens >= 1024 && settings.maxTokens % 1024 === 0
+                ? `${settings.maxTokens / 1024}K (${settings.maxTokens})`
+                : settings.maxTokens}
+            </span>
           </div>
           <input
             id="qwen4-param-max-tokens"
             type="range"
-            min={64}
-            max={16384}
-            step={64}
+            min={512}
+            max={131072}
+            step={512}
             value={settings.maxTokens}
             onChange={(e) => update("maxTokens", Number(e.target.value))}
             className="w-full accent-[#D97757]"
           />
+          <div className="mt-1.5 grid grid-cols-4 gap-1">
+            {[
+              { label: "8K", value: 8192 },
+              { label: "32K", value: 32768 },
+              { label: "64K", value: 65536 },
+              { label: "128K", value: 131072 },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => update("maxTokens", preset.value)}
+                className={`rounded-lg py-0.5 text-[11px] font-medium transition ${
+                  settings.maxTokens === preset.value
+                    ? "bg-[#D97757] text-white"
+                    : "border border-[#DFDCD2] bg-[#FAF9F5] text-[#6B685E] hover:border-[#D97757]/60 hover:text-[#141413] dark:border-[#3D3C38] dark:bg-[#2A2926] dark:text-[#A6A39A] dark:hover:text-[#F4F3EE]"
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Penalties (OpenAI Chat / Responses only) */}

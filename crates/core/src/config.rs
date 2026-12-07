@@ -178,7 +178,7 @@ const fn default_max_concurrency() -> usize {
 }
 
 const fn default_request_timeout_secs() -> u64 {
-    300
+    1800
 }
 
 const fn default_max_states() -> usize {
@@ -204,7 +204,7 @@ pub fn default_aliases() -> HashMap<String, VirtualModelAlias> {
             reasoning_effort: ReasoningEffort::Off,
             default_temperature: 0.2,
             default_top_p: 0.9,
-            default_max_tokens: 4096,
+            default_max_tokens: 16_384,
             allow_effort_override: false,
         },
     );
@@ -215,7 +215,7 @@ pub fn default_aliases() -> HashMap<String, VirtualModelAlias> {
             reasoning_effort: ReasoningEffort::High,
             default_temperature: 0.6,
             default_top_p: 0.95,
-            default_max_tokens: 16_384,
+            default_max_tokens: 32_768,
             allow_effort_override: true,
         },
     );
@@ -226,7 +226,7 @@ pub fn default_aliases() -> HashMap<String, VirtualModelAlias> {
             reasoning_effort: ReasoningEffort::Low,
             default_temperature: 0.3,
             default_top_p: 0.95,
-            default_max_tokens: 8192,
+            default_max_tokens: 32_768,
             allow_effort_override: true,
         },
     );

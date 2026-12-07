@@ -27,7 +27,8 @@ use qwen4_rs_core::{
     ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
 };
 use qwen4_rs_tokenizer::{
-    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas, extract_tool_param_types,
+    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
+    assistant_prefill_has_content, extract_tool_param_types,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -297,6 +298,8 @@ pub(crate) async fn create_response(
     let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
     let tool_schemas = extract_tool_param_types(&tools);
+    let starts_in_thinking =
+        effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
     let (encoded, matcher) = prepare_prompt_and_guidance(
         &state.tokenizer,
         state.guidance.as_ref(),
@@ -347,7 +350,6 @@ pub(crate) async fn create_response(
     let created_at = unix_timestamp();
     let model_name = req.model;
     let previous_response_id = req.previous_response_id.map(|id| id.as_str().to_owned());
-    let starts_in_thinking = effort.thinking_enabled();
 
     if req.stream {
         let sse = build_responses_sse(

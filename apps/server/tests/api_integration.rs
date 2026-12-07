@@ -212,6 +212,7 @@ fn test_app(cfg: ServerConfig, reply_tokens: Vec<u32>) -> Router {
         metrics: Arc::new(ServerMetrics::new()),
         concurrency: Arc::new(Semaphore::new(4)),
         rate_limiter,
+        store: qwen4_rs_server::store::ConversationStore::open_in_memory().ok(),
     };
     build_router(state)
 }
@@ -711,6 +712,7 @@ async fn test_should_report_anthropic_stop_sequence_and_block_dns_rebinding_and_
         metrics: Arc::new(ServerMetrics::new()),
         concurrency: Arc::new(Semaphore::new(4)),
         rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
+        store: None,
     });
     let (status, body) = send_json(&dead_app, Method::GET, "/health", None, None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
@@ -1110,6 +1112,7 @@ async fn test_should_enforce_rate_limit_and_cancel_gpu_on_client_disconnect() {
         metrics: Arc::new(ServerMetrics::new()),
         concurrency: Arc::new(Semaphore::new(4)),
         rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
+        store: None,
     });
     let stream_req = Request::builder()
         .method(Method::POST)

@@ -22,7 +22,8 @@ use qwen4_rs_core::{
     ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
 };
 use qwen4_rs_tokenizer::{
-    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas, extract_tool_param_types,
+    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
+    assistant_prefill_has_content, extract_tool_param_types,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -323,6 +324,8 @@ pub(crate) async fn chat_completions(
     let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
     let tool_schemas = extract_tool_param_types(&tools);
+    let starts_in_thinking =
+        effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
     let (encoded, matcher) = prepare_prompt_and_guidance(
         &state.tokenizer,
         state.guidance.as_ref(),
@@ -367,7 +370,6 @@ pub(crate) async fn chat_completions(
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_timestamp();
     let model_name = req.model;
-    let starts_in_thinking = effort.thinking_enabled();
     let include_usage = req
         .stream_options
         .and_then(|o| o.include_usage)
