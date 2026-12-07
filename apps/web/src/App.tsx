@@ -842,7 +842,11 @@ export function App() {
                       )}
 
                       {msg.content ? (
-                        <MarkdownView content={msg.content} />
+                        <MarkdownView
+                          content={msg.content}
+                          apiKey={settings.apiKey}
+                          isStreaming={isThisStreaming}
+                        />
                       ) : isThisStreaming && !msg.reasoning && !msg.error ? (
                         <span className="inline-block h-4 w-2 animate-pulse rounded-xs bg-[#D97757]" />
                       ) : null}

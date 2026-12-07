@@ -86,6 +86,7 @@ pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Rout
         .route("/state/fork", post(routes::state::fork_state))
         .route("/state", get(routes::state::list_states))
         .route("/state/{id}", delete(routes::state::delete_state))
+        .route("/sandbox/run", post(routes::sandbox::run_sandbox))
         .fallback(|| async { middleware::ApiError::not_found("unknown API endpoint") })
         .layer(axum_mw::from_fn_with_state(
             state.clone(),

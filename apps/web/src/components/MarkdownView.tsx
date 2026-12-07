@@ -1,59 +1,16 @@
-import { Check, Copy } from "lucide-react";
-import { useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { copyTextToClipboard } from "../clipboard";
+import { CodeArtifact } from "./CodeArtifact";
 
-function CodeBlock({
-  className,
-  children,
+export function MarkdownView({
+  content,
+  apiKey = "",
+  isStreaming = false,
 }: {
-  className?: string;
-  children: ReactNode;
+  content: string;
+  apiKey?: string;
+  isStreaming?: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
-  const match = /language-([\w-]+)/.exec(className ?? "");
-  const lang = match?.[1] ?? "text";
-  const raw = String(children).replace(/\n$/, "");
-
-  const handleCopy = () => {
-    void copyTextToClipboard(raw).then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    });
-  };
-
-  return (
-    <div className="my-3.5 overflow-hidden rounded-xl border border-[#E5E2D9] bg-[#1C1B19] text-[#F4F3EE] dark:border-[#3D3C38]">
-      <div className="flex items-center justify-between border-b border-white/10 bg-[#262522] px-3.5 py-1.5 font-sans text-xs text-[#A6A39A]">
-        <span className="font-mono lowercase">{lang}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[#A6A39A] transition hover:bg-white/10 hover:text-[#F4F3EE]"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3.5 w-3.5 text-[#D97757]" />
-              <span>Copied</span>
-            </>
-          ) : (
-            <>
-              <Copy className="h-3.5 w-3.5" />
-              <span>Copy</span>
-            </>
-          )}
-        </button>
-      </div>
-      <pre className="overflow-x-auto p-3.5 text-[13px] leading-relaxed">
-        <code>{raw}</code>
-      </pre>
-    </div>
-  );
-}
-
-export function MarkdownView({ content }: { content: string }) {
   return (
     <div className="markdown-body break-words text-[15.5px]">
       <ReactMarkdown
@@ -64,11 +21,18 @@ export function MarkdownView({ content }: { content: string }) {
           },
           code({ node: _node, className, children, ...rest }) {
             void _node;
-            const isBlock =
-              Boolean(className?.startsWith("language-")) ||
-              String(children).includes("\n");
+            const match = /language-([\w-]+)/.exec(className ?? "");
+            const raw = String(children).replace(/\n$/, "");
+            const isBlock = Boolean(match) || String(children).includes("\n");
             if (isBlock) {
-              return <CodeBlock className={className}>{children}</CodeBlock>;
+              return (
+                <CodeArtifact
+                  lang={match?.[1] ?? "text"}
+                  code={raw}
+                  apiKey={apiKey}
+                  isStreaming={isStreaming}
+                />
+              );
             }
             return (
               <code
