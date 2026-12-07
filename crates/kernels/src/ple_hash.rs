@@ -44,10 +44,10 @@ fn with_ple_hash_kernel<R>(f: impl FnOnce(&MetalKernel) -> Result<R>) -> Result<
     })
 }
 
-/// Computes per-head PLE n-gram table row indices `[ngram_heads, 1, S]` (`Int32`) directly on GPU.
+/// Computes per-head PLE n-gram table row indices `[ngram_heads, B, S]` (`Int32`) directly on GPU.
 ///
 /// Expected shapes:
-/// - `history`: `[1, (ngram_size - 1) + S]` (`Int32`)
+/// - `history`: `[B, (ngram_size - 1) + S]` (`Int32`, `B >= 1`)
 /// - `mults`: `[ngram_size]` (`Int64`)
 /// - `sizes`: `[ngram_heads]` (`Int64`), where `ngram_heads = (ngram_size - 1) * heads_per_ngram`
 ///
@@ -66,10 +66,11 @@ pub fn ple_ngram_hash(
     const NAME: &str = "ple_ngram_hash";
 
     let hist_shape = history.shape();
-    if hist_shape.len() != 2 || hist_shape.first().copied() != Some(1) {
+    let batch = *hist_shape.first().unwrap_or(&0);
+    if hist_shape.len() != 2 || batch <= 0 {
         return Err(KernelError::InvalidArgs {
             kernel: NAME,
-            reason: format!("expected history shape [1, prev+S], got {hist_shape:?}"),
+            reason: format!("expected history shape [B, prev+S] with B>=1, got {hist_shape:?}"),
         });
     }
     let total_len = *hist_shape.get(1).unwrap_or(&0);
@@ -104,7 +105,7 @@ pub fn ple_ngram_hash(
 
     let tg_x = seq_len.min(64);
     let outputs = [MetalKernelOutput {
-        shape: vec![ngram_heads, 1, seq_len],
+        shape: vec![ngram_heads, batch, seq_len],
         dtype: Dtype::Int32,
     }];
     let options = MetalKernelApplyOptions {
@@ -124,12 +125,19 @@ pub fn ple_ngram_hash(
         let inputs = [&hist_i32, &mults_i64, &sizes_i64, &eos_arr, &s_arr];
         // SAFETY:
         // - All inputs are row-contiguous (`ensure_row_contiguous: true`) with validated shapes:
-        //   `history` `[1, prev + S]`, `mults` `[NGRAM_SIZE]`, `sizes` `[NGRAM_HEADS]`.
-        // - Each thread `pos in 0..S` writes disjoint output elements `rows[h * S + pos]` for `h in
-        //   0..NGRAM_HEADS`, matching output shape `[NGRAM_HEADS, 1, S]` (`Int32`).
+        //   `history` `[B, prev + S]`, `mults` `[NGRAM_SIZE]`, `sizes` `[NGRAM_HEADS]`.
+        // - Each thread `(pos, bi)` with `pos < S, bi < B` writes disjoint output elements `rows[(h
+        //   * B + bi) * S + pos]` matching output shape `[NGRAM_HEADS, B, S]` (`Int32`).
         #[allow(unsafe_code)]
-        let mut results =
-            unsafe { kernel.apply(&inputs, &outputs, (seq_len, 1, 1), (tg_x, 1, 1), options)? };
+        let mut results = unsafe {
+            kernel.apply(
+                &inputs,
+                &outputs,
+                (seq_len, batch, 1),
+                (tg_x, 1, 1),
+                options,
+            )?
+        };
         results.pop().ok_or_else(|| KernelError::InvalidArgs {
             kernel: NAME,
             reason: "kernel did not return rows output".to_owned(),
@@ -185,6 +193,20 @@ mod tests {
                 gpu_vals[9 + pos],
                 i32::try_from(h3.rem_euclid(sizes_host[3]))?
             );
+        }
+
+        // Batched B=2 parity test (`clade:REV-57` P5)
+        let hist2_host: [i32; 10] = [248_044, 248_044, 7734, 264, 61446, 11, 22, 33, 44, 55];
+        let history2 = Array::from_slice(&hist2_host, &[2, 5]);
+        let rows2 = ple_ngram_hash(&history2, &mults, &sizes, eos, 3, 2)?;
+        transforms::eval([&rows2])?;
+        assert_eq!(rows2.shape(), &[4, 2, 3]);
+        let vals2 = rows2.as_slice::<i32>();
+        // Batch row 0 must match the B=1 output identically across all 4 heads.
+        for h in 0..4_usize {
+            for pos in 0..3_usize {
+                assert_eq!(vals2[(h * 2) * 3 + pos], gpu_vals[h * 3 + pos]);
+            }
         }
         Ok(())
     }

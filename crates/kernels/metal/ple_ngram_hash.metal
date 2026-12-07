@@ -1,30 +1,34 @@
 // GPU n-gram hash kernel for Qwen4 PLE (Per-Layer Embedding).
-// Computes exact 64-bit XOR-multiply-mod hashes for all 16 heads without any CPU sync,
-// enabling full double-buffered async_eval pipelining across decode steps.
+// Computes exact 64-bit XOR-multiply-mod hashes for all 16 heads across batch `B` without any CPU
+// sync, enabling both single-stream async_eval pipelining and B>1 continuous batched decode.
 //
 // Inputs:
-//   history: [1, prev + S] (Int32, where prev = NGRAM_SIZE - 1)
+//   history: [B, prev + S] (Int32, where prev = NGRAM_SIZE - 1)
 //   mults:   [NGRAM_SIZE]  (Int64)
 //   sizes:   [NGRAM_HEADS] (Int64)
 //   eos:     scalar Int64
 //   S:       scalar Int32
 // Output:
-//   rows:    [NGRAM_HEADS, 1, S] (Int32)
+//   rows:    [NGRAM_HEADS, B, S] (Int32)
 //
-// Grid: (S, 1, 1), Threadgroup: (min(S, 64), 1, 1).
+// Grid: (S, B, 1), Threadgroup: (min(S, 64), 1, 1).
 
 int pos = static_cast<int>(thread_position_in_grid.x);
-if (pos >= S) {
+int bi = static_cast<int>(thread_position_in_grid.y);
+int b_size = static_cast<int>(history_shape[0]);
+if (pos >= S || bi >= b_size) {
   return;
 }
 
 constexpr int PREV = NGRAM_SIZE - 1;
-long t0 = static_cast<long>(history[PREV + pos]);
+int row_base = bi * (PREV + S);
+
+long t0 = static_cast<long>(history[row_base + PREV + pos]);
 long mixed = t0 * mults[0];
 long prev_tok = t0;
 
 for (int order = 1; order < NGRAM_SIZE; ++order) {
-  long raw_older = static_cast<long>(history[PREV + pos - order]);
+  long raw_older = static_cast<long>(history[row_base + PREV + pos - order]);
   long tok = (order >= 2 && prev_tok == eos) ? eos : raw_older;
   prev_tok = tok;
   mixed = mixed ^ (tok * mults[order]);
@@ -37,6 +41,6 @@ for (int order = 1; order < NGRAM_SIZE; ++order) {
     if (r < 0) {
       r += sz;
     }
-    rows[h * S + pos] = static_cast<int>(r);
+    rows[(h * b_size + bi) * S + pos] = static_cast<int>(r);
   }
 }

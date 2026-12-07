@@ -267,7 +267,12 @@ impl Qwen4Tokenizer {
         {
             checkpoint_offsets.push(header_ids.len());
         }
-        if !pre_gen_ids.is_empty()
+        // For non-thinking long-context prompts (>= 16K), skip the redundant `pre_gen` checkpoint
+        // 6 tokens before generation so we don't trigger a 1.8–3.6 GB CoW copy of the entire KV
+        // buffer right before token 0; thinking mode always checkpoints `pre_gen` (C2).
+        let keep_pre_gen = effort.thinking_enabled() || pre_gen_ids.len() < 16_384;
+        if keep_pre_gen
+            && !pre_gen_ids.is_empty()
             && pre_gen_ids.len() < token_ids.len()
             && token_ids.get(..pre_gen_ids.len()) == Some(pre_gen_ids.as_slice())
             && checkpoint_offsets.last().copied() != Some(pre_gen_ids.len())

@@ -140,18 +140,32 @@ impl Drop for RequestGuard {
     }
 }
 
-/// `GET /health` readiness endpoint reporting hardware, NAX, and loaded model info.
+/// `GET /health` readiness endpoint reporting live Metal actor status, hardware, NAX, and loaded
+/// model info (`clade:REV-57` N4: returns `503 Service Unavailable` if the actor thread exited).
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    if !state.actor.is_alive() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "unhealthy",
+                "version": VERSION,
+                "error": "inference actor thread is not running",
+            })),
+        );
+    }
     let info = state.actor.info();
     let cfg = state.config.load();
     let mut aliases: Vec<&str> = cfg.aliases.keys().map(String::as_str).collect();
     aliases.sort_unstable();
-    Json(json!({
-        "status": "ok",
-        "version": VERSION,
-        "engine": info,
-        "models": aliases,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "version": VERSION,
+            "engine": info,
+            "models": aliases,
+        })),
+    )
 }
 
 /// `GET /metrics` Prometheus text exposition endpoint.

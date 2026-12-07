@@ -49,7 +49,7 @@ for (int t = 0; t < T; ++t) {
     if (thread_index_in_simdgroup == 0) {
       y[dv_idx] = static_cast<InT>(out);
     }
-  } else {
+  } else if (thread_index_in_simdgroup == 0) {
     y[dv_idx] = static_cast<InT>(0);
   }
 

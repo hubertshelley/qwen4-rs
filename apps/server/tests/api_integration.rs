@@ -668,4 +668,31 @@ async fn test_should_report_anthropic_stop_sequence_and_block_dns_rebinding_and_
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. N4: `/health` returns 503 Service Unavailable once actor channel disconnects
+    let (dead_tx, dead_rx) = flume::unbounded::<ActorCommand>();
+    drop(dead_rx);
+    let dead_actor = ActorHandle::from_parts(
+        dead_tx,
+        EngineInfo {
+            chip_brand: "Apple M5 Pro".to_owned(),
+            nax_verified: true,
+            mtp_available: true,
+            mtp_draft_depth: 2,
+            num_layers: 40,
+            vocab_size: 248_320,
+        },
+    );
+    let (tok, _) = build_test_tokenizer();
+    let dead_app = build_router(AppState {
+        config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
+        actor: dead_actor,
+        tokenizer: tok,
+        guidance: None,
+        metrics: Arc::new(ServerMetrics::new()),
+        concurrency: Arc::new(Semaphore::new(4)),
+    });
+    let (status, body) = send_json(&dead_app, Method::GET, "/health", None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
+    assert!(body.contains("unhealthy"));
 }
