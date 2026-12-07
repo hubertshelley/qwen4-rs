@@ -2,6 +2,16 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.4.1] - 2026-12-07
+
+### Added
+- **One-Flag Runtime Profiles (`--profile` / `-p`, `QWEN4_PROFILE`, YAML `profile`)**:
+  - `balanced`: `dense=6`, `vocab=zh-en`, `lm_head=native`, `ple=native`, `ple_resident=false` (recommended daily driver, near-lossless, `~20 GiB` wired RAM).
+  - `fast`: `dense=4`, `vocab=zh-en`, `lm_head=4`, `ple=native`, `ple_resident=false` (max speed, `-49% lm_head`, `19.6 GiB` wired RAM).
+  - `compact` (aliases `low-mem`, `36gb`): `dense=4`, `vocab=zh-en`, `lm_head=4`, `ple=3`, `ple_resident=false` (`-3.58 GiB` physical RAM, `19.6 GiB` wired RAM, `~7.1 s` cold load).
+  - `native` (alias `lossless`): original checkpoint defaults.
+  - Explicit individual flags (e.g., `--profile fast --vocab-filter all`) always override specific profile settings; `qwen4 models` now lists all runtime profiles.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

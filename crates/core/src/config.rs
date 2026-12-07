@@ -245,6 +245,118 @@ impl FromStr for PleBits {
     }
 }
 
+/// High-level runtime tuning profile preset bundling `--dense-bits`, `--vocab-filter`,
+/// `--lm-head-bits`, `--ple-bits`, and `--ple-resident` (`clade:DES-399`).
+///
+/// Individual CLI or YAML flags always override specific fields of the chosen profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeProfile {
+    /// Lossless checkpoint defaults (`dense=native, vocab=all, lm_head=native, ple=native,
+    /// ple_resident=true`).
+    Native,
+    /// Recommended daily driver for EN+ZH+Code on 48–64 GB Macs: near-lossless 6-bit dense,
+    /// 100% lossless EN+ZH output pruning, and non-resident PLE (`19.6 GiB` wired RAM).
+    Balanced,
+    /// Maximum speed for EN+ZH+Code on 48–64 GB Macs: 4-bit dense, EN+ZH vocab pruning, 4-bit
+    /// `lm_head` (-49% bandwidth), and non-resident PLE (`19.6 GiB` wired RAM).
+    Fast,
+    /// Minimum physical RAM (~36 GB Macs) & fastest cold boot (~7.1 s): `fast` plus 3-bit PLE
+    /// (`-3.58 GiB` physical RAM, `19.6 GiB` wired RAM).
+    Compact,
+}
+
+impl RuntimeProfile {
+    /// All canonical profile variants in presentation order.
+    pub const ALL: [Self; 4] = [Self::Native, Self::Balanced, Self::Fast, Self::Compact];
+
+    /// Short human-readable summary shown in CLI help and `qwen4 models`.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Native => "Lossless defaults (8b dense, 248K vocab, 6b lm_head, 4b wired PLE)",
+            Self::Balanced => {
+                "Recommended EN+ZH daily driver (6b dense, zh-en vocab, 6b lm_head, non-resident \
+                 PLE -> ~20 GiB wired)"
+            }
+            Self::Fast => {
+                "Max speed EN+ZH (4b dense, zh-en vocab, 4b lm_head -49%, non-resident PLE -> \
+                 ~19.6 GiB wired)"
+            }
+            Self::Compact => {
+                "Lowest RAM / 36 GB Macs (4b dense, zh-en vocab, 4b lm_head, 3b non-resident PLE \
+                 -> -3.6 GiB RAM, ~7s load)"
+            }
+        }
+    }
+
+    /// Returns the expanded `(dense_bits, vocab_filter, lm_head_bits, ple_bits, ple_resident)`
+    /// tuple for this profile.
+    #[must_use]
+    pub const fn resolved_settings(self) -> (DenseBits, VocabFilter, LmHeadBits, PleBits, bool) {
+        match self {
+            Self::Native => (
+                DenseBits::Native,
+                VocabFilter::All,
+                LmHeadBits::Native,
+                PleBits::Native,
+                true,
+            ),
+            Self::Balanced => (
+                DenseBits::Bits6,
+                VocabFilter::ZhEn,
+                LmHeadBits::Native,
+                PleBits::Native,
+                false,
+            ),
+            Self::Fast => (
+                DenseBits::Bits4,
+                VocabFilter::ZhEn,
+                LmHeadBits::Bits4,
+                PleBits::Native,
+                false,
+            ),
+            Self::Compact => (
+                DenseBits::Bits4,
+                VocabFilter::ZhEn,
+                LmHeadBits::Bits4,
+                PleBits::Bits3,
+                false,
+            ),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native => f.write_str("native"),
+            Self::Balanced => f.write_str("balanced"),
+            Self::Fast => f.write_str("fast"),
+            Self::Compact => f.write_str("compact"),
+        }
+    }
+}
+
+impl FromStr for RuntimeProfile {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "lossless" | "default" => Ok(Self::Native),
+            "balanced" | "daily" | "quality" => Ok(Self::Balanced),
+            "fast" | "speed" | "turbo" => Ok(Self::Fast),
+            "compact" | "low-mem" | "lowmem" | "36gb" => Ok(Self::Compact),
+            other => Err(CoreError::Validation {
+                field: "profile",
+                reason: format!(
+                    "invalid value `{other}`: expected `native`, `balanced`, `fast`, or `compact`"
+                ),
+            }),
+        }
+    }
+}
+
 /// Complete runtime configuration for `qwen4-rs-server`, loaded from YAML + env + CLI overrides.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +383,11 @@ pub struct ServerConfig {
     /// Speculative draft depth `K` per verify pass (M5 Pro Pareto optimum: `2`).
     #[serde(default = "default_mtp_depth")]
     pub mtp_draft_depth: usize,
+    /// Optional high-level runtime profile preset (`native` | `balanced` | `fast` | `compact`).
+    /// Individual fields (`dense_bits`, `vocab_filter`, `lm_head_bits`, `ple_bits`,
+    /// `ple_resident`) override specific settings from the profile.
+    #[serde(default)]
+    pub profile: Option<RuntimeProfile>,
     /// Optional load-time bit-width compression for 8-bit dense projections (`native` | `6` |
     /// `4`).
     #[serde(default)]
@@ -347,6 +464,7 @@ impl fmt::Debug for ServerConfig {
             .field("wired_limit_gib", &self.wired_limit_gib)
             .field("mtp_enabled", &self.mtp_enabled)
             .field("mtp_draft_depth", &self.mtp_draft_depth)
+            .field("profile", &self.profile)
             .field("dense_bits", &self.dense_bits)
             .field("vocab_filter", &self.vocab_filter)
             .field("lm_head_bits", &self.lm_head_bits)
@@ -459,6 +577,7 @@ impl Default for ServerConfig {
             wired_limit_gib: default_wired_limit_gib(),
             mtp_enabled: true,
             mtp_draft_depth: default_mtp_depth(),
+            profile: None,
             dense_bits: DenseBits::Native,
             vocab_filter: VocabFilter::All,
             lm_head_bits: LmHeadBits::Native,
@@ -495,11 +614,50 @@ impl ServerConfig {
         }
         builder = builder.add_source(config::Environment::with_prefix("QWEN4").separator("__"));
         let built = builder.build()?;
+        let has_dense =
+            built.get::<String>("denseBits").is_ok() || built.get::<String>("dense_bits").is_ok();
+        let has_vocab = built.get::<String>("vocabFilter").is_ok()
+            || built.get::<String>("vocab_filter").is_ok();
+        let has_lm_head = built.get::<String>("lmHeadBits").is_ok()
+            || built.get::<String>("lm_head_bits").is_ok();
+        let has_ple =
+            built.get::<String>("pleBits").is_ok() || built.get::<String>("ple_bits").is_ok();
+        let has_ple_res =
+            built.get::<bool>("pleResident").is_ok() || built.get::<bool>("ple_resident").is_ok();
         let mut cfg: Self = built.try_deserialize()?;
+        if let Some(profile) = cfg.profile {
+            let (dense, vocab, lm_head, ple, ple_res) = profile.resolved_settings();
+            if !has_dense {
+                cfg.dense_bits = dense;
+            }
+            if !has_vocab {
+                cfg.vocab_filter = vocab;
+            }
+            if !has_lm_head {
+                cfg.lm_head_bits = lm_head;
+            }
+            if !has_ple {
+                cfg.ple_bits = ple;
+            }
+            if !has_ple_res {
+                cfg.ple_resident = ple_res;
+            }
+        }
         if cfg.aliases.is_empty() {
             cfg.aliases = default_aliases();
         }
         Ok(cfg)
+    }
+
+    /// Applies all settings from `profile` onto `self` (storing `self.profile = Some(profile)`).
+    pub fn apply_profile(&mut self, profile: RuntimeProfile) {
+        let (dense, vocab, lm_head, ple, ple_res) = profile.resolved_settings();
+        self.profile = Some(profile);
+        self.dense_bits = dense;
+        self.vocab_filter = vocab;
+        self.lm_head_bits = lm_head;
+        self.ple_bits = ple;
+        self.ple_resident = ple_res;
     }
 
     /// Resolves the `tokenizer.json` path (explicit override or `<model_dir>/tokenizer.json`).
@@ -686,5 +844,47 @@ mod tests {
 
         cfg.api_key = Some(SecretString::from("secret-123".to_owned()));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_should_apply_runtime_profiles_and_allow_field_overrides() {
+        use super::{DenseBits, LmHeadBits, PleBits, RuntimeProfile, VocabFilter};
+
+        let mut cfg = ServerConfig::default();
+        cfg.apply_profile(RuntimeProfile::Balanced);
+        assert_eq!(cfg.dense_bits, DenseBits::Bits6);
+        assert_eq!(cfg.vocab_filter, VocabFilter::ZhEn);
+        assert_eq!(cfg.lm_head_bits, LmHeadBits::Native);
+        assert_eq!(cfg.ple_bits, PleBits::Native);
+        assert!(!cfg.ple_resident);
+
+        cfg.apply_profile(RuntimeProfile::Fast);
+        assert_eq!(cfg.dense_bits, DenseBits::Bits4);
+        assert_eq!(cfg.vocab_filter, VocabFilter::ZhEn);
+        assert_eq!(cfg.lm_head_bits, LmHeadBits::Bits4);
+        assert_eq!(cfg.ple_bits, PleBits::Native);
+        assert!(!cfg.ple_resident);
+
+        cfg.apply_profile(RuntimeProfile::Compact);
+        assert_eq!(cfg.dense_bits, DenseBits::Bits4);
+        assert_eq!(cfg.vocab_filter, VocabFilter::ZhEn);
+        assert_eq!(cfg.lm_head_bits, LmHeadBits::Bits4);
+        assert_eq!(cfg.ple_bits, PleBits::Bits3);
+        assert!(!cfg.ple_resident);
+
+        // Explicit individual override after profile application
+        cfg.vocab_filter = VocabFilter::All;
+        assert_eq!(cfg.vocab_filter, VocabFilter::All);
+        assert_eq!(cfg.ple_bits, PleBits::Bits3);
+
+        assert_eq!(
+            "compact".parse::<RuntimeProfile>().ok(),
+            Some(RuntimeProfile::Compact)
+        );
+        assert_eq!(
+            "36gb".parse::<RuntimeProfile>().ok(),
+            Some(RuntimeProfile::Compact)
+        );
+        assert!("unknown-profile".parse::<RuntimeProfile>().is_err());
     }
 }

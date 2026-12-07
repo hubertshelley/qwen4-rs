@@ -90,7 +90,7 @@
 | **`+ --ple-resident false`** *(省 12.2 GiB 锁)* | **`183,075`** | **`201 MiB`** | `12,207 MiB` | **`19,630 MiB`** | **`8.48 s`** | `104.8 tok/s` | **`103.5 tok/s`** (`58.1%`) | **`121.1 tok/s`** | **通过** |
 | **极限精简（`+ --ple-bits 3`）** *(省 3.6 GiB)* | **`183,075`** | **`201 MiB`** | **`8,545 MiB`** | **`19,630 MiB`** | **`7.14 s`** | **`119.4 tok/s`** | **`105.5 tok/s`** (`60.2%`) | **`117.7 tok/s`** | **通过** |
 
-> 日常中英文编程推荐：`qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open`（36 GB 内存 Mac 可再加 `--ple-bits 3` 额外省下 3.58 GiB 物理内存）。
+> 一键推荐 Profile：`qwen4 serve --open --profile balanced`（近无损主力档，约 20 GiB Wired）、`--profile fast`（极限速度档，19.6 GiB Wired，lm_head 腰斩 49%）、`--profile compact`（36 GB Mac 省内存档，再省 3.58 GiB RAM，7.14 秒冷加载）。支持单项覆盖（如 `--profile fast --vocab-filter all`）。
 
 ---
 
@@ -102,14 +102,14 @@
 
 ```bash
 # 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 522 KB Metal 4 metallib 与 Web UI）
-tar -xzf qwen4-v0.4.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.4.0-aarch64-apple-darwin
+tar -xzf qwen4-v0.4.1-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.4.1-aarch64-apple-darwin
 
 # 2. 检查芯片、原生 Metal 4 AOT 引擎、内嵌前端与本地缓存
 ./qwen4 doctor
 
-# 3. 启动服务并打开 Anthropic 风格 Web 界面（推荐中英编程精简参数）
-./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open
+# 3. 启动服务并打开 Anthropic 风格 Web 界面（一键选择 balanced | fast | compact | native）
+./qwen4 serve --profile fast --open
 ```
 
 > 完全自包含：可将 `./qwen4` 直接复制到 `~/.local/bin/qwen4`，无需任何外部 `.metallib` 或动态库。
@@ -135,8 +135,11 @@ qwen4 serve --dense-bits 4 --open
 ## CLI 常用命令
 
 ```bash
-# 启动服务与内嵌 Web UI 并自动打开浏览器（缺少模型时自动从 Hugging Face 下载）
-qwen4 serve --open
+# 启动服务与内嵌 Web UI 并自动打开浏览器（一键选择运行时 Profile）
+qwen4 serve --open --profile balanced   # 近无损主力档（约 20 GiB Wired）
+qwen4 serve --open --profile fast       # 极限速度档（19.6 GiB Wired，lm_head 腰斩 49%）
+qwen4 serve --open --profile compact    # 36 GB Mac 省内存档（再省 3.58 GiB，7.1 秒冷加载）
+qwen4 serve --open --profile fast --vocab-filter all   # 组合单项覆盖
 
 # 国内镜像加速自动下载 / 私有仓库 Token
 HF_ENDPOINT=https://hf-mirror.com qwen4 serve --open

@@ -118,6 +118,18 @@ struct ServeArgs {
     #[arg(long, env = "QWEN4_DRAFT_DEPTH")]
     draft_depth: Option<usize>,
 
+    /// High-level tuning profile preset (`native`, `balanced`, `fast`, `compact`).
+    /// - `balanced`: 6-bit dense + zh-en vocab + non-resident PLE (recommended daily driver, ~20
+    ///   GiB wired)
+    /// - `fast`: 4-bit dense + zh-en vocab + 4-bit lm_head + non-resident PLE (max speed, ~19.6
+    ///   GiB wired)
+    /// - `compact`: `fast` + 3-bit PLE (-3.6 GiB RAM, 36 GB Macs, ~7s load)
+    /// - `native`: lossless checkpoint defaults
+    ///
+    /// Explicit individual flags (`--dense-bits`, `--vocab-filter`, etc.) override the profile.
+    #[arg(long, short = 'p', env = "QWEN4_PROFILE")]
+    profile: Option<qwen4_rs_core::RuntimeProfile>,
+
     /// Optional load-time bit-width compression for 8-bit dense projections (`native`, `6`, `4`).
     /// `6` saves ~470 MB/step with near-lossless quality; `4` saves ~950 MB/step for max speed.
     #[arg(long, env = "QWEN4_DENSE_BITS")]
@@ -302,6 +314,9 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     if let Some(depth) = args.draft_depth {
         cfg.mtp_draft_depth = depth;
     }
+    if let Some(profile) = args.profile {
+        cfg.apply_profile(profile);
+    }
     if let Some(dense_bits) = args.dense_bits {
         cfg.dense_bits = dense_bits;
     }
@@ -481,6 +496,12 @@ fn cmd_models(args: ModelsArgs) -> Result<()> {
             "will auto-download (~15 MiB)"
         }
     )?;
+
+    writeln!(out, "\nRuntime Profiles (`qwen4 serve --profile <name>`):")?;
+    for profile in qwen4_rs_core::RuntimeProfile::ALL {
+        let name = profile.to_string();
+        writeln!(out, "  - {name:<10} {}", profile.description())?;
+    }
 
     writeln!(
         out,
