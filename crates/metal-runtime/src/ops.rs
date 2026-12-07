@@ -3,7 +3,7 @@
 //! Attention, Layer-2 PLE, Quantized Embedding, and GPU Argmax.
 
 use crate::{
-    buffer::BufferView,
+    buffer::{BufferView, MetalBuffer},
     context::{ComputePipeline, MetalContext},
     encoder::CommandBatch,
     error::{MetalError, Result},
@@ -104,6 +104,8 @@ pub struct NativePipelines {
     pub qsa_indexer_score: ComputePipeline,
     /// QSA sparse indexer 256-bin Top-512 block selection + token index expansion.
     pub qsa_indexer_topk: ComputePipeline,
+    /// 4-byte dummy buffer bound when `vocab_map` is unused (`use_vocab_map == 0`).
+    pub dummy_vocab_map: MetalBuffer,
 }
 
 impl NativePipelines {
@@ -167,6 +169,7 @@ impl NativePipelines {
             qsa_indexer_prep_q: ctx.pipeline("qsa_indexer_prep_q_native")?,
             qsa_indexer_score: ctx.pipeline("qsa_indexer_score_blocks_native")?,
             qsa_indexer_topk: ctx.pipeline("qsa_indexer_select_topk_native")?,
+            dummy_vocab_map: ctx.buffer_from_slice(&[0_u32])?,
         })
     }
 }
@@ -1113,7 +1116,8 @@ pub fn encode_ple_gate_and_conv(
     batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
 }
 
-/// Encodes vectorized single-pass GPU argmax over BF16 `logits[S, V] -> out_ids[S]` (`u32`).
+/// Encodes vectorized single-pass GPU argmax over BF16 `logits[S, V] -> out_ids[S]` (`u32`),
+/// optionally remapping compact vocabulary indices to original token IDs via `vocab_map`.
 ///
 /// # Errors
 ///
@@ -1126,16 +1130,46 @@ pub fn encode_argmax_bf16(
     s: u32,
     vocab: u32,
 ) -> Result<()> {
+    encode_argmax_bf16_mapped(batch, pipes, logits, out_ids, None, s, vocab)
+}
+
+/// Encodes GPU argmax with optional compact-to-original vocabulary index remapping
+/// (`clade:DES-399`).
+///
+/// # Errors
+///
+/// Propagates encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_argmax_bf16_mapped(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    logits: BufferView<'_>,
+    out_ids: BufferView<'_>,
+    vocab_map: Option<BufferView<'_>>,
+    s: u32,
+    vocab: u32,
+) -> Result<()> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct ArgmaxParams {
         s: u32,
         v: u32,
+        use_vocab_map: u32,
     }
+    let use_vocab_map = u32::from(vocab_map.is_some());
+    let map_view = vocab_map.unwrap_or_else(|| pipes.dummy_vocab_map.view());
     batch.set_pipeline(&pipes.argmax_bf16)?;
     batch.set_buffer(0, logits)?;
     batch.set_buffer(1, out_ids)?;
-    batch.set_bytes(2, &ArgmaxParams { s, v: vocab })?;
+    batch.set_buffer(2, map_view)?;
+    batch.set_bytes(
+        3,
+        &ArgmaxParams {
+            s,
+            v: vocab,
+            use_vocab_map,
+        },
+    )?;
     batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
 }
 
@@ -1397,7 +1431,7 @@ pub fn encode_ple_rollback(
 pub struct SampleParams {
     /// Batch/sequence rows `S`.
     pub s: u32,
-    /// Vocabulary size `V`.
+    /// Active (possibly compacted) vocabulary size `V`.
     pub v: u32,
     /// `0` = BF16 logits, `1` = F32 preprocessed logits.
     pub src_is_f32: u32,
@@ -1411,6 +1445,10 @@ pub struct SampleParams {
     pub min_p: f32,
     /// Per-step deterministic RNG seed.
     pub rng_seed: u32,
+    /// Non-zero when a compact vocabulary map is bound at buffer(3).
+    pub use_vocab_map: u32,
+    /// Full original vocabulary size (bounds-check for `orig_to_compact`).
+    pub full_vocab: u32,
 }
 
 /// Encodes BF16 -> F32 logits conversion with optional `llguidance` u32 grammar bitmask.
@@ -1430,6 +1468,39 @@ pub fn encode_logits_bf16_to_f32_mask(
     has_mask: bool,
     mask_words: u32,
 ) -> Result<()> {
+    encode_logits_bf16_to_f32_mask_mapped(
+        batch,
+        pipes,
+        logits_bf16,
+        grammar_mask,
+        logits_f32,
+        None,
+        s,
+        vocab,
+        has_mask,
+        mask_words,
+    )
+}
+
+/// Encodes BF16 -> F32 logits conversion + `llguidance` u32 bitmask with optional compact-to-orig
+/// vocabulary remapping (`clade:DES-399`).
+///
+/// # Errors
+///
+/// Propagates encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_logits_bf16_to_f32_mask_mapped(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    logits_bf16: BufferView<'_>,
+    grammar_mask: BufferView<'_>,
+    logits_f32: BufferView<'_>,
+    vocab_map: Option<BufferView<'_>>,
+    s: u32,
+    vocab: u32,
+    has_mask: bool,
+    mask_words: u32,
+) -> Result<()> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct PenaltyMaskParams {
@@ -1437,18 +1508,23 @@ pub fn encode_logits_bf16_to_f32_mask(
         v: u32,
         has_mask: u32,
         mask_words: u32,
+        use_vocab_map: u32,
     }
+    let use_vocab_map = u32::from(vocab_map.is_some());
+    let map_view = vocab_map.unwrap_or_else(|| pipes.dummy_vocab_map.view());
     batch.set_pipeline(&pipes.logits_bf16_to_f32_mask)?;
     batch.set_buffer(0, logits_bf16)?;
     batch.set_buffer(1, grammar_mask)?;
     batch.set_buffer(2, logits_f32)?;
+    batch.set_buffer(3, map_view)?;
     batch.set_bytes(
-        3,
+        4,
         &PenaltyMaskParams {
             s,
             v: vocab,
             has_mask: u32::from(has_mask),
             mask_words,
+            use_vocab_map,
         },
     )?;
     batch.dispatch_threads((vocab as usize, s as usize, 1), (256, 1, 1))
@@ -1518,11 +1594,33 @@ pub fn encode_sample_top_p(
     out_probs: BufferView<'_>,
     params: SampleParams,
 ) -> Result<()> {
+    encode_sample_top_p_mapped(batch, pipes, logits_raw, out_ids, out_probs, None, params)
+}
+
+/// Encodes GPU Top-P sampling with optional compact-to-original vocabulary remapping
+/// (`clade:DES-399`).
+///
+/// # Errors
+///
+/// Propagates encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sample_top_p_mapped(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    logits_raw: BufferView<'_>,
+    out_ids: BufferView<'_>,
+    out_probs: BufferView<'_>,
+    vocab_map: Option<BufferView<'_>>,
+    mut params: SampleParams,
+) -> Result<()> {
+    params.use_vocab_map = u32::from(vocab_map.is_some());
+    let map_view = vocab_map.unwrap_or_else(|| pipes.dummy_vocab_map.view());
     batch.set_pipeline(&pipes.sample_top_p)?;
     batch.set_buffer(0, logits_raw)?;
     batch.set_buffer(1, out_ids)?;
     batch.set_buffer(2, out_probs)?;
-    batch.set_bytes(3, &params)?;
+    batch.set_buffer(3, map_view)?;
+    batch.set_bytes(4, &params)?;
     batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
 }
 
@@ -1540,11 +1638,41 @@ pub fn encode_target_prob_of_token(
     out_target_probs: BufferView<'_>,
     params: SampleParams,
 ) -> Result<()> {
+    encode_target_prob_of_token_mapped(
+        batch,
+        pipes,
+        logits_raw,
+        draft_ids,
+        out_target_probs,
+        None,
+        params,
+    )
+}
+
+/// Encodes exact target-distribution probability lookup with optional `orig_to_compact` mapping
+/// (`clade:DES-399`).
+///
+/// # Errors
+///
+/// Propagates encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_target_prob_of_token_mapped(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    logits_raw: BufferView<'_>,
+    draft_ids: BufferView<'_>,
+    out_target_probs: BufferView<'_>,
+    orig_to_compact: Option<BufferView<'_>>,
+    mut params: SampleParams,
+) -> Result<()> {
+    params.use_vocab_map = u32::from(orig_to_compact.is_some());
+    let map_view = orig_to_compact.unwrap_or_else(|| pipes.dummy_vocab_map.view());
     batch.set_pipeline(&pipes.target_prob_of_token)?;
     batch.set_buffer(0, logits_raw)?;
     batch.set_buffer(1, draft_ids)?;
     batch.set_buffer(2, out_target_probs)?;
-    batch.set_bytes(3, &params)?;
+    batch.set_buffer(3, map_view)?;
+    batch.set_bytes(4, &params)?;
     batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
 }
 
@@ -1726,10 +1854,12 @@ mod tests {
     };
 
     use super::{
-        GdnParams, HcMixParams, HcNormParams, MoeParams, NativePipelines, QsaParams,
-        encode_argmax_bf16, encode_gdn_core, encode_hc_inject_and_norm, encode_hc_post_mix,
-        encode_hc_scale_silu, encode_moe_down_combine_4b, encode_moe_gate_up_swiglu_4b,
-        encode_moe_router_topk, encode_qsa_dense_gated,
+        GdnParams, HcMixParams, HcNormParams, MoeParams, NativePipelines, PleHashParams, QsaParams,
+        SampleParams, encode_argmax_bf16, encode_argmax_bf16_mapped, encode_gdn_core,
+        encode_hc_inject_and_norm, encode_hc_post_mix, encode_hc_scale_silu,
+        encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
+        encode_moe_gate_up_swiglu_4b, encode_moe_router_topk, encode_ple_hash_lookup,
+        encode_qsa_dense_gated, encode_sample_top_p_mapped, encode_target_prob_of_token_mapped,
     };
     use crate::{MetalBuffer, MetalContext, StorageMode, encode_moe_grouped_prefill_4b};
 
@@ -2451,6 +2581,301 @@ mod tests {
         assert!(
             max_sparse <= 2e-2,
             "sparse GQA-8 QSA diverged from Flash-Decoding: max_err={max_sparse}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_compact_quant_rows_and_remap_sampler_and_grammar_mask() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+        let (full_v, d) = (128_u32, 256_u32);
+        let qopts = QuantizeOptions {
+            group_size: Some(64),
+            bits: Some(6),
+            mode: QuantizationMode::Affine,
+        };
+        let w_full = random::normal::<f32>(&[full_v as i32, d as i32], None, Some(0.1), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let (wq, ws, wb) = quantize(&w_full, qopts)?;
+        let wb = wb.ok_or_else(|| anyhow::anyhow!("missing biases"))?;
+        let x = random::normal::<f32>(&[1, d as i32], None, Some(0.4), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        transforms::eval([&wq, &ws, &wb, &x])?;
+
+        let owned = crate::OwnedQuantWeight {
+            w_q: ctx.buffer_from_slice(&to_u32(&wq)?)?,
+            scales: ctx.buffer_from_slice(&to_u16(&ws)?)?,
+            biases: ctx.buffer_from_slice(&to_u16(&wb)?)?,
+            out_dim: full_v,
+            in_dim: d,
+            bits: 6,
+            group_size: 64,
+        };
+        // Keep only even rows (64 out of 128) -> compact row `c` corresponds to orig ID `2*c`.
+        let keep: Vec<u32> = (0..full_v).filter(|id| id % 2 == 0).collect();
+        let compact_v = keep.len() as u32;
+        let mut orig_to_compact = vec![-1_i32; full_v as usize];
+        for (c, &orig) in keep.iter().enumerate() {
+            orig_to_compact[orig as usize] = c as i32;
+        }
+        let compacted = owned.compact_rows(&ctx, &keep)?;
+        assert_eq!(compacted.out_dim, compact_v);
+
+        let x_buf = ctx.buffer_from_slice(&to_u16(&x)?)?;
+        let map_c2o = ctx.buffer_from_slice(&keep)?;
+        let map_o2c = ctx.buffer_from_slice(&orig_to_compact)?;
+        let logits_full = ctx.alloc_buffer(full_v as usize * 2, StorageMode::Shared)?;
+        let logits_comp = ctx.alloc_buffer(compact_v as usize * 2, StorageMode::Shared)?;
+        let logits_f32 = ctx.alloc_buffer(compact_v as usize * 4, StorageMode::Shared)?;
+        let out_id = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let out_prob = ctx.alloc_buffer(4, StorageMode::Shared)?;
+
+        let mut batch = ctx.begin_batch()?;
+        crate::encode_qmv_or_qmm(
+            &mut batch,
+            &pipes.quant,
+            x_buf.view(),
+            owned.as_view(),
+            logits_full.view(),
+            1,
+        )?;
+        crate::encode_qmv_or_qmm(
+            &mut batch,
+            &pipes.quant,
+            x_buf.view(),
+            compacted.as_view(),
+            logits_comp.view(),
+            1,
+        )?;
+        encode_argmax_bf16_mapped(
+            &mut batch,
+            &pipes,
+            logits_comp.view(),
+            out_id.view(),
+            Some(map_c2o.view()),
+            1,
+            compact_v,
+        )?;
+        batch.commit_and_wait()?;
+
+        let full_l: Vec<f32> = logits_full
+            .to_vec::<u16>()?
+            .into_iter()
+            .map(|u| bf16::from_bits(u).to_f32())
+            .collect();
+        let comp_l: Vec<f32> = logits_comp
+            .to_vec::<u16>()?
+            .into_iter()
+            .map(|u| bf16::from_bits(u).to_f32())
+            .collect();
+        for (c, &orig) in keep.iter().enumerate() {
+            assert_eq!(
+                comp_l[c].to_bits(),
+                full_l[orig as usize].to_bits(),
+                "compacted logit mismatch at compact={c} orig={orig}"
+            );
+        }
+        let expected_orig = keep
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                full_l[a as usize]
+                    .partial_cmp(&full_l[b as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(0);
+        let got_orig = out_id.to_vec::<u32>()?[0];
+        assert_eq!(
+            got_orig, expected_orig,
+            "mapped argmax must emit original token_id"
+        );
+
+        // Verify `llguidance` original-ID bitmask only allows orig token `42` (compact `21`).
+        let mut mask = vec![0_u32; (full_v as usize).div_ceil(32)];
+        mask[42 / 32] |= 1_u32 << (42 % 32);
+        let mask_buf = ctx.buffer_from_slice(&mask)?;
+        let sp = SampleParams {
+            s: 1,
+            v: compact_v,
+            src_is_f32: 1,
+            top_k: 0,
+            inv_temp: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            rng_seed: 7,
+            use_vocab_map: 1,
+            full_vocab: full_v,
+        };
+        let draft_buf = ctx.buffer_from_slice(&[42_i32])?;
+        let tprob_buf = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let mut batch = ctx.begin_batch()?;
+        encode_logits_bf16_to_f32_mask_mapped(
+            &mut batch,
+            &pipes,
+            logits_comp.view(),
+            mask_buf.view(),
+            logits_f32.view(),
+            Some(map_c2o.view()),
+            1,
+            compact_v,
+            true,
+            mask.len() as u32,
+        )?;
+        encode_sample_top_p_mapped(
+            &mut batch,
+            &pipes,
+            logits_f32.view(),
+            out_id.view(),
+            out_prob.view(),
+            Some(map_c2o.view()),
+            sp,
+        )?;
+        encode_target_prob_of_token_mapped(
+            &mut batch,
+            &pipes,
+            logits_f32.view(),
+            draft_buf.view(),
+            tprob_buf.view(),
+            Some(map_o2c.view()),
+            SampleParams {
+                inv_temp: 1.0,
+                ..sp
+            },
+        )?;
+        batch.commit_and_wait()?;
+
+        assert_eq!(
+            out_id.to_vec::<u32>()?[0],
+            42,
+            "masked sampler must select orig ID 42"
+        );
+        assert!(
+            (tprob_buf.to_vec::<f32>()?[0] - 1.0).abs() < 1e-4,
+            "target prob for sole allowed orig ID 42 must be 1.0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_4bit_ple_lookup_with_3bit_requantized_ple() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+        let (rows, head_dim) = (256_u32, 128_u32);
+        let qopts = QuantizeOptions {
+            group_size: Some(32),
+            bits: Some(4),
+            mode: QuantizationMode::Affine,
+        };
+        let table = random::normal::<f32>(&[rows as i32, head_dim as i32], None, Some(0.25), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let (tw, ts, tb) = quantize(&table, qopts)?;
+        let tb = tb.ok_or_else(|| anyhow::anyhow!("missing ple biases"))?;
+        transforms::eval([&tw, &ts, &tb])?;
+
+        let owned4 = crate::OwnedQuantWeight {
+            w_q: ctx.buffer_from_slice(&to_u32(&tw)?)?,
+            scales: ctx.buffer_from_slice(&to_u16(&ts)?)?,
+            biases: ctx.buffer_from_slice(&to_u16(&tb)?)?,
+            out_dim: rows,
+            in_dim: head_dim,
+            bits: 4,
+            group_size: 32,
+        };
+        let owned3 = owned4.requantize_gpu(&ctx, 3)?;
+        assert_eq!(owned3.bits, 3);
+        assert_eq!(owned3.group_size, 64);
+
+        let mults = ctx.buffer_from_slice(&[13_i64, 37, 97])?;
+        let head_sizes = ctx.buffer_from_slice(&[64_i64; 4])?;
+        let head_offs = ctx.buffer_from_slice(&[0_i64, 64, 128, 192])?;
+        let prev_tail = ctx.buffer_from_slice(&[10_i32, 20])?;
+        let toks = ctx.buffer_from_slice(&[30_i32, 40, 50])?;
+        let new_tail4 = ctx.alloc_buffer(8, StorageMode::Shared)?;
+        let new_tail3 = ctx.alloc_buffer(8, StorageMode::Shared)?;
+        let out4 = ctx.alloc_buffer(3 * 4 * (head_dim as usize) * 2, StorageMode::Shared)?;
+        let out3 = ctx.alloc_buffer(3 * 4 * (head_dim as usize) * 2, StorageMode::Shared)?;
+
+        let base_p = PleHashParams {
+            s: 3,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            num_heads: 4,
+            head_dim,
+            bits: 4,
+            group_size: 32,
+            _pad0: 0,
+            eos_token_id: 2,
+            weight_scale: 1.0,
+            _pad1: 0,
+        };
+        let mut batch = ctx.begin_batch()?;
+        encode_ple_hash_lookup(
+            &mut batch,
+            &pipes,
+            prev_tail.view(),
+            toks.view(),
+            mults.view(),
+            head_sizes.view(),
+            head_offs.view(),
+            owned4.w_q.view(),
+            owned4.scales.view(),
+            owned4.biases.view(),
+            out4.view(),
+            new_tail4.view(),
+            base_p,
+        )?;
+        encode_ple_hash_lookup(
+            &mut batch,
+            &pipes,
+            prev_tail.view(),
+            toks.view(),
+            mults.view(),
+            head_sizes.view(),
+            head_offs.view(),
+            owned3.w_q.view(),
+            owned3.scales.view(),
+            owned3.biases.view(),
+            out3.view(),
+            new_tail3.view(),
+            PleHashParams {
+                bits: 3,
+                group_size: 64,
+                ..base_p
+            },
+        )?;
+        batch.commit_and_wait()?;
+
+        assert_eq!(new_tail4.to_vec::<i32>()?, new_tail3.to_vec::<i32>()?);
+        let v4: Vec<f32> = out4
+            .to_vec::<u16>()?
+            .into_iter()
+            .map(|u| bf16::from_bits(u).to_f32())
+            .collect();
+        let v3: Vec<f32> = out3
+            .to_vec::<u16>()?
+            .into_iter()
+            .map(|u| bf16::from_bits(u).to_f32())
+            .collect();
+        let dot: f64 = v4
+            .iter()
+            .zip(v3.iter())
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum();
+        let n4: f64 = v4
+            .iter()
+            .map(|a| f64::from(*a) * f64::from(*a))
+            .sum::<f64>()
+            .sqrt();
+        let n3: f64 = v3
+            .iter()
+            .map(|b| f64::from(*b) * f64::from(*b))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (n4 * n3);
+        assert!(
+            cos > 0.96,
+            "3-bit PLE lookup cosine similarity too low: cos={cos}"
         );
         Ok(())
     }

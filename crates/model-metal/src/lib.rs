@@ -13,6 +13,7 @@ pub mod config;
 pub mod error;
 pub mod model;
 pub mod mtp;
+pub mod vocab;
 
 pub use cache::{MetalLayerCache, MetalModelCache, MetalScratch, MetalVerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4MetalConfig, RopeParams, TextConfig};
@@ -22,3 +23,4 @@ pub use mtp::{
     DRAFT_SHORTLIST_VOCAB, MetalGrammarDriver, MetalMaskAction, MetalMtpHead, MetalMtpReport,
     MetalSamplingConfig, PromptLookupDrafter, StreamGenerationStats,
 };
+pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};

@@ -112,6 +112,139 @@ impl FromStr for DenseBits {
     }
 }
 
+/// Output-head language vocabulary filter (`clade:DES-399`).
+///
+/// Compacts `lm_head` and MTP `draft_lm_head` rows at load time while preserving original token
+/// IDs for `embed_tokens` and the 12.23 GiB Layer-1 PLE n-gram hash table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VocabFilter {
+    /// Keep the full 248,320 vocabulary (default).
+    #[default]
+    All,
+    /// Keep English/ASCII/Code + Chinese CJK + Symbols/Emoji + Byte-fallback + Special tokens
+    /// (~183K rows, 26.2% less `lm_head` bandwidth per token).
+    ZhEn,
+}
+
+impl fmt::Display for VocabFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::ZhEn => f.write_str("zh-en"),
+        }
+    }
+}
+
+impl FromStr for VocabFilter {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "full" | "none" | "default" => Ok(Self::All),
+            "zh-en" | "zhen" | "en-zh" | "enzh" | "cjk-en" => Ok(Self::ZhEn),
+            other => Err(CoreError::Validation {
+                field: "vocab_filter",
+                reason: format!("invalid value `{other}`: expected `all` or `zh-en`"),
+            }),
+        }
+    }
+}
+
+/// Load-time bit-width policy for `lm_head` (`clade:DES-399`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LmHeadBits {
+    /// Keep checkpoint native `lm_head` precision (6-bit `g64`, default).
+    #[default]
+    Native,
+    /// Re-quantize `lm_head` to 4-bit affine `g64` on GPU at load time (~33% smaller; ~51%
+    /// smaller when combined with `--vocab-filter zh-en`).
+    Bits4,
+}
+
+impl LmHeadBits {
+    /// Returns the target bit-width (`Some(4)`), or `None` for [`Self::Native`].
+    #[must_use]
+    pub const fn target_bits(self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::Bits4 => Some(4),
+        }
+    }
+}
+
+impl fmt::Display for LmHeadBits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native => f.write_str("native"),
+            Self::Bits4 => f.write_str("4"),
+        }
+    }
+}
+
+impl FromStr for LmHeadBits {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "6" | "default" => Ok(Self::Native),
+            "4" | "bits4" | "q4" => Ok(Self::Bits4),
+            other => Err(CoreError::Validation {
+                field: "lm_head_bits",
+                reason: format!("invalid value `{other}`: expected `native` or `4`"),
+            }),
+        }
+    }
+}
+
+/// Load-time bit-width policy for the 12.23 GiB Layer-1 PLE n-gram table (`clade:DES-399`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PleBits {
+    /// Keep checkpoint native 4-bit `g32` PLE table (12.23 GiB, default).
+    #[default]
+    Native,
+    /// Stream-requantize the PLE table on GPU to 3-bit `g64` (~7.64 GiB, saves ~4.58 GiB RAM
+    /// without peak-RAM spike).
+    Bits3,
+}
+
+impl PleBits {
+    /// Returns the target bit-width (`Some(3)`), or `None` for [`Self::Native`].
+    #[must_use]
+    pub const fn target_bits(self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::Bits3 => Some(3),
+        }
+    }
+}
+
+impl fmt::Display for PleBits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native => f.write_str("native"),
+            Self::Bits3 => f.write_str("3"),
+        }
+    }
+}
+
+impl FromStr for PleBits {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "4" | "default" => Ok(Self::Native),
+            "3" | "bits3" | "q3" => Ok(Self::Bits3),
+            other => Err(CoreError::Validation {
+                field: "ple_bits",
+                reason: format!("invalid value `{other}`: expected `native` or `3`"),
+            }),
+        }
+    }
+}
+
 /// Complete runtime configuration for `qwen4-rs-server`, loaded from YAML + env + CLI overrides.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +275,20 @@ pub struct ServerConfig {
     /// `4`).
     #[serde(default)]
     pub dense_bits: DenseBits,
+    /// Optional output-head vocabulary filter (`all` | `zh-en`, `clade:DES-399`).
+    #[serde(default)]
+    pub vocab_filter: VocabFilter,
+    /// Optional load-time GPU compression for `lm_head` (`native` | `4`, `clade:DES-399`).
+    #[serde(default)]
+    pub lm_head_bits: LmHeadBits,
+    /// Optional load-time GPU compression for the Layer-1 PLE n-gram table (`native` | `3`,
+    /// `clade:DES-399`).
+    #[serde(default)]
+    pub ple_bits: PleBits,
+    /// Whether to pin the 12.23 GiB Layer-1 PLE table in the `MTLResidencySet` wired lock
+    /// (default: `true`; set `false` to release ~12.2 GiB wired RAM with near-zero speed impact).
+    #[serde(default = "default_true")]
+    pub ple_resident: bool,
     /// Allow startup when NAX GEMM kernels are absent on M5+ hosts (testing only).
     #[serde(default)]
     pub allow_missing_nax: bool,
@@ -201,6 +348,10 @@ impl fmt::Debug for ServerConfig {
             .field("mtp_enabled", &self.mtp_enabled)
             .field("mtp_draft_depth", &self.mtp_draft_depth)
             .field("dense_bits", &self.dense_bits)
+            .field("vocab_filter", &self.vocab_filter)
+            .field("lm_head_bits", &self.lm_head_bits)
+            .field("ple_bits", &self.ple_bits)
+            .field("ple_resident", &self.ple_resident)
             .field("allow_missing_nax", &self.allow_missing_nax)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_concurrency", &self.max_concurrency)
@@ -309,6 +460,10 @@ impl Default for ServerConfig {
             mtp_enabled: true,
             mtp_draft_depth: default_mtp_depth(),
             dense_bits: DenseBits::Native,
+            vocab_filter: VocabFilter::All,
+            lm_head_bits: LmHeadBits::Native,
+            ple_bits: PleBits::Native,
+            ple_resident: true,
             allow_missing_nax: false,
             max_body_bytes: default_max_body_bytes(),
             max_concurrency: default_max_concurrency(),

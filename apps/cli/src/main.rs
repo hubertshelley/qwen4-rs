@@ -123,6 +123,27 @@ struct ServeArgs {
     #[arg(long, env = "QWEN4_DENSE_BITS")]
     dense_bits: Option<qwen4_rs_core::DenseBits>,
 
+    /// Optional output-head language filter (`all`, `zh-en`). `zh-en` prunes ~65K non-EN/ZH
+    /// output rows from `lm_head` & `draft_lm_head` (26.2% less `lm_head` bandwidth, lossless
+    /// for EN/ZH/Code, preserves original token IDs for PLE integrity).
+    #[arg(long, env = "QWEN4_VOCAB_FILTER")]
+    vocab_filter: Option<qwen4_rs_core::VocabFilter>,
+
+    /// Optional load-time GPU compression for `lm_head` (`native`, `4`). Combined with
+    /// `--vocab-filter zh-en`, cuts `lm_head` bandwidth in half (`394 MiB -> ~194 MiB/step`).
+    #[arg(long, env = "QWEN4_LM_HEAD_BITS")]
+    lm_head_bits: Option<qwen4_rs_core::LmHeadBits>,
+
+    /// Optional load-time GPU compression for the 12.23 GiB Layer-1 PLE n-gram table
+    /// (`native`, `3`). `3` streams 4-bit g32 -> 3-bit g64 (~4.58 GiB RAM saved).
+    #[arg(long, env = "QWEN4_PLE_BITS")]
+    ple_bits: Option<qwen4_rs_core::PleBits>,
+
+    /// Whether to wire the 12.23 GiB PLE n-gram table into `MTLResidencySet` (`true` | `false`).
+    /// Setting `false` releases ~12.2 GiB of wired GPU lock with near-zero decode speed impact.
+    #[arg(long, env = "QWEN4_PLE_RESIDENT")]
+    ple_resident: Option<bool>,
+
     /// Optional API key required via `Authorization: Bearer <key>` or `x-api-key`.
     #[arg(long, env = "QWEN4_API_KEY")]
     api_key: Option<SecretString>,
@@ -283,6 +304,18 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     }
     if let Some(dense_bits) = args.dense_bits {
         cfg.dense_bits = dense_bits;
+    }
+    if let Some(vocab_filter) = args.vocab_filter {
+        cfg.vocab_filter = vocab_filter;
+    }
+    if let Some(lm_head_bits) = args.lm_head_bits {
+        cfg.lm_head_bits = lm_head_bits;
+    }
+    if let Some(ple_bits) = args.ple_bits {
+        cfg.ple_bits = ple_bits;
+    }
+    if let Some(ple_resident) = args.ple_resident {
+        cfg.ple_resident = ple_resident;
     }
     let cli_api_key = args
         .api_key

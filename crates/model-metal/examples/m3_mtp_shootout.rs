@@ -4,9 +4,14 @@
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use qwen4_rs_core::DenseBits;
-use qwen4_rs_model_metal::{MetalQwen4Model, MetalSamplingConfig};
+use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
+use qwen4_rs_model_metal::{MetalQwen4Model, MetalSamplingConfig, ModelLoadOptions};
 use tokenizers::Tokenizer;
+
+const PROMPT_ZH: &str = "<|im_start|>user\n请用简明清晰的中文解释 Rust \
+                         的所有权（Ownership）和借用检查器（Borrow \
+                         Checker）的核心规则，并给出一个简短代码示例。<|im_end|>\\
+                         n<|im_start|>assistant\n<think>\n\n</think>\n";
 
 const PROMPT_LRU: &str = "<|im_start|>user\nWrite a complete, idiomatic Rust implementation of a \
                           thread-safe LRU cache with O(1) get and put operations, including unit \
@@ -50,6 +55,22 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let k: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2);
     let long_paras: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(180);
+    let vocab_filter: VocabFilter = std::env::var("QWEN4_VOCAB_FILTER")
+        .ok()
+        .map_or(Ok(VocabFilter::All), |s| s.parse())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let lm_head_bits: LmHeadBits = std::env::var("QWEN4_LM_HEAD_BITS")
+        .ok()
+        .map_or(Ok(LmHeadBits::Native), |s| s.parse())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ple_bits: PleBits = std::env::var("QWEN4_PLE_BITS")
+        .ok()
+        .map_or(Ok(PleBits::Native), |s| s.parse())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ple_resident: bool = std::env::var("QWEN4_PLE_RESIDENT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(true);
 
     let tokenizer = Tokenizer::from_file(&tok_path)
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
@@ -62,19 +83,32 @@ fn main() -> Result<()> {
     };
 
     let t_load = Instant::now();
-    let model = MetalQwen4Model::from_dir(&model_dir, dense_bits).with_context(|| {
-        format!(
-            "failed to load Native Metal 4 model from {}",
-            model_dir.display()
-        )
-    })?;
+    let load_opts = ModelLoadOptions {
+        dense_bits,
+        vocab_filter,
+        lm_head_bits,
+        ple_bits,
+        ple_resident,
+        tokenizer_path: Some(tok_path.clone()),
+        include_mtp: true,
+    };
+    let model =
+        MetalQwen4Model::from_dir_with_load_options(&model_dir, &load_opts).with_context(|| {
+            format!(
+                "failed to load Native Metal 4 model from {}",
+                model_dir.display()
+            )
+        })?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let eos_ids = model.config().all_eos_token_ids();
 
     println!("\n================================================================================");
     println!(
-        " Native Metal 4 Phase M3 Shootout (Zero-MLX!) | dense_bits={dense_bits} | K={k} | \
-         load={load_secs:.2}s"
+        " Native Metal 4 Shootout | dense={dense_bits} | vocab={vocab_filter} ({}) | lm_head={}b \
+         | ple={ple_bits} (res={ple_resident}) | K={k} | load={load_secs:.2}s | wired={} MiB",
+        model.active_vocab(),
+        model.lm_head_bits(),
+        model.wired_bytes() / (1024 * 1024),
     );
     println!("================================================================================");
 
@@ -146,6 +180,26 @@ fn main() -> Result<()> {
         r_st.mean_tokens_per_cycle(),
         r_st.acceptance_rate() * 100.0,
         r_st.mean_encode_us,
+    );
+
+    // 4b. Chinese Rust Explanation 256 tokens (Greedy, MTP K) — validates EN+ZH vocab filter & PLE!
+    let zh_ids = encode(PROMPT_ZH)?;
+    let r_zh = model.generate_mtp(&zh_ids, 256, &eos_ids, k, MetalSamplingConfig::default())?;
+    let txt_zh = tokenizer
+        .decode(&r_zh.token_ids, false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        " [ZH-Rust 256t Greedy K={k}] {:.1} tok/s | TTFT={:.1} ms | accept={:.2} tok/cyc ({:.1}%) \
+         | preview={}",
+        r_zh.decode_tok_per_sec(),
+        r_zh.ttft_secs * 1e3,
+        r_zh.mean_tokens_per_cycle(),
+        r_zh.acceptance_rate() * 100.0,
+        txt_zh
+            .chars()
+            .take(72)
+            .collect::<String>()
+            .replace('\n', " "),
     );
 
     // 5. Long-Context QSA Sparse Indexer (> 2048 tokens!)

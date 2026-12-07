@@ -608,11 +608,16 @@ fn run_metal_thread(
     let _liveness = LivenessGuard(alive);
 
     let load_start = Instant::now();
-    let model = match MetalQwen4Model::from_dir_with_options(
-        &cfg.model_dir,
-        cfg.dense_bits,
-        cfg.mtp_enabled,
-    ) {
+    let load_opts = qwen4_rs_model_metal::ModelLoadOptions {
+        dense_bits: cfg.dense_bits,
+        vocab_filter: cfg.vocab_filter,
+        lm_head_bits: cfg.lm_head_bits,
+        ple_bits: cfg.ple_bits,
+        ple_resident: cfg.ple_resident,
+        tokenizer_path: cfg.tokenizer_path.clone(),
+        include_mtp: cfg.mtp_enabled,
+    };
+    let model = match MetalQwen4Model::from_dir_with_load_options(&cfg.model_dir, &load_opts) {
         Ok(m) => m,
         Err(e) => {
             let _ = ready_tx.send(Err(anyhow::Error::from(e)));
@@ -633,6 +638,11 @@ fn run_metal_thread(
         load_secs = format_args!("{load_secs:.2}"),
         warmup_secs = format_args!("{warmup_secs:.2}"),
         dense_bits = %cfg.dense_bits,
+        vocab_filter = %cfg.vocab_filter,
+        active_vocab = model.active_vocab(),
+        lm_head_bits = model.lm_head_bits(),
+        ple_bits = %cfg.ple_bits,
+        ple_resident = cfg.ple_resident,
         wired_mib = model.wired_bytes() / (1024 * 1024),
         metallib_kb = model.aot_metallib_bytes() / 1024,
         has_mtp = model.has_mtp(),

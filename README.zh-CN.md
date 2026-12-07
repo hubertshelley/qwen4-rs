@@ -11,14 +11,14 @@
 
 **专为 Apple Silicon（原生 Metal 4 AOT）打造的纯 Rust、零 MLX、零 Python `Qwen4-35B-A3B` 本地推理引擎、HTTP/SSE 服务、统一 CLI 与内嵌 Anthropic 风格 Web UI。**
 
-`qwen4-rs` 打包为仅 **`~8.6 MB`** 的单个自包含原生发行压缩包（内嵌 **521 KB AOT Metal 4 着色器库**，仅链接 Apple 系统框架——**零 MLX、零 `mlx.metallib`、零 Python**）。首次启动自动从 Hugging Face Hub 下载 `Qwen4-35B-A3B` 权重，**7.0 秒**冷启动就绪，长上下文 Prefill 达 **`1,058–1,135 tok/s`**（67K 上下文提速 **2.6–2.8×**，省下 106–113 秒），同时提供完整的 **OpenAI** 与 **Anthropic** 协议接口、**6.5 ms GPU 混合状态分叉（`/v1/state/fork`）**，并在二进制内部直接嵌入 **Anthropic 风格 React 聊天前端**——在 64 GB Apple M5 Pro 上实测端到端 HTTP/SSE 达 **132.2 tok/s**（Anthropic `<think>` 达 **122.2 tok/s**、随机采样 `top_p` 达 **117.8 tok/s**、**67.4K 超长上下文解码仍达 `119.9 tok/s`**）。
+`qwen4-rs` 打包为仅 **`~8.6 MB`** 的单个自包含原生发行压缩包（内嵌 **522 KB AOT Metal 4 着色器库**，仅链接 Apple 系统框架——**零 MLX、零 `mlx.metallib`、零 Python**）。首次启动自动从 Hugging Face Hub 下载 `Qwen4-35B-A3B` 权重，**7.0 秒**冷启动就绪，长上下文 Prefill 达 **`1,058–1,135 tok/s`**（67K 上下文提速 **2.6–2.8×**，省下 106–113 秒），内置零改盘加载期安全裁剪开关（`--vocab-filter zh-en`、`--lm-head-bits 4`、`--ple-bits 3`、`--ple-resident false`，wired 显存直降 **38.8%** 至 **19.6 GiB**，`lm_head` 带宽腰斩 **49%**），同时提供完整的 **OpenAI** 与 **Anthropic** 协议接口、**6.5 ms GPU 混合状态分叉（`/v1/state/fork`）**，并在二进制内部直接嵌入 **Anthropic 风格 React 聊天前端**——在 64 GB Apple M5 Pro 上实测端到端 HTTP/SSE 达 **132.2 tok/s**（Anthropic `<think>` 达 **122.2 tok/s**、随机采样 `top_p` 达 **117.8 tok/s**、**67.4K 超长上下文解码仍达 `119.9 tok/s`**）。
 
 ---
 
 ## 核心特性
 
 - **零 MLX 原生 Apple Metal 4 静态重放引擎（内嵌 `521 KB` AOT Metallib）**：自研 Metal 4.0 计算着色器全套（含 M5 NAX `mpp::tensor_ops::matmul2d` 与 Metal 3.2 便携回退的 `qmv_affine.metal`、超融合 `hc_ops.metal`、M5 NAX 分组排序 MoE prefill 内核 `moe_ops.metal` 带来 **7.97× 加速**、4 核 `gdn_ops.metal`、GQA-8 共享 KV prefill 与单遍 Flash-Decoding `qsa_ops.metal`、16-block 寄存器驻留 `qsa_indexer.metal`、`ple_and_sample.metal`、`sampler.metal`），全 40 层编入单一 `MTLCommandBuffer`（CPU 编码仅 `~265 µs/周期`），配合 `MTLResidencySet` 权重常驻与并行直读 `pread` 加载（35B 冷加载仅 **5.1–5.7 秒**）。
-- **`1,058–1,135 tok/s` 超长上下文 Prefill 与 O(1) 67K 解码（`clade:RES-165`）**：Apple M5 NAX `TM=32, BN=64, BK=64` 分组排序 MoE + GQA-8 Shared-KV 注意力将 **6.4K TTFT 压至 `5.66 秒`**（`1,135 tok/s`，**2.55× 提速**）、**67.4K TTFT 从 `~177 秒` 压至 `63.68 秒`**（`1,058 tok/s`，**2.79× 提速**）；配合 16-block 寄存器驻留 QSA 稀疏索引器，在 **67,390 tokens 上下文下仍保持 `119.9 tok/s`** 解码与 100% 大海捞针召回。
+- **零改盘加载期安全模型裁剪与显存治理（`clade:DES-399`, `clade:RES-166`）**：`--vocab-filter zh-en` 在 GPU 端精准裁剪 ~65K 非中英输出行（`248K -> 183K`）并原地还原原 `token_id`，**100% 不碰 12.23 GiB PLE 哈希表**；叠加 `--lm-head-bits 4` 将每步 `lm_head` 读取腰斩（`394 -> 201 MiB`，decode 提速 **+10–16.7%** 且提升中文 MTP 接受率至 `60.2%`）；`--ple-resident false` 释放 **12.16 GiB** wired 锁定显存（`32.1 -> 19.6 GiB`）；`--ple-bits 3` 流式 GPU 压至 3-bit `g64`（再省 **3.58 GiB** 物理内存，冷加载提速至 **`7.14 s`**）。
 - **单 CommandBuffer 无损 Lightning MTP + 6-gram Prompt Lookup**：保留 1 层原生精度 MTP 草稿头（`K=2` 为 M5 Pro 最优）+ 3-bit `151,680` 短表 `draft_lm_head` + `~0.35 ms` GPU 局部回滚，实测 `--dense-bits 4` 达 **116.0–132.2 tok/s**、`native` 达 **96.6–111.7 tok/s**，支持贪婪精确一致与无损 Leviathan 随机采样校验。
 - **8.6 MB 纯净单文件分发 + 自动 Hugging Face 下载**：彻底告别 215 MB `mlx.metallib`、C++ 运行时与 Python。执行 `qwen4 serve --dense-bits 4 --open` 即可开箱使用，自动拉取缺失权重与 companion tokenizer 至 `~/.cache/huggingface/hub`（支持 Range 断点续传、完整性校验与 `HF_ENDPOINT` 国内镜像）。
 - **内嵌 Anthropic 风格 Web 工作室 + 本地 SQLite 持久化**：React 19 + Tailwind CSS v4 前端通过 `rust-embed` 直接打入单文件，支持原生切换 Anthropic `/v1/messages`、OpenAI Chat 与 Responses，内置可折叠 `<think>`、Claude Artifacts HTML/React/Mermaid 实时预览与沙箱 Python/Rust 运行器、最高 128K 输出与自动续写、实时 TTFT/tok/s 遥测与一键 `/v1/state/fork`。
@@ -33,7 +33,7 @@
 
 ## 性能基准测试（Performance Benchmarks）
 
-以下所有 `qwen4-rs` 数据均在 **Apple M5 Pro（64 GB 统一内存，307 GB/s LPDDR5X，macOS 27.0.1，原生 Metal 4 AOT）** 上使用 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` 实测获得（完整报告见 `clade:RES-164`、`clade:RES-165`）。
+以下所有 `qwen4-rs` 数据均在 **Apple M5 Pro（64 GB 统一内存，307 GB/s LPDDR5X，macOS 27.0.1，原生 Metal 4 AOT）** 上使用 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` 实测获得（完整报告见 `clade:RES-164`、`clade:RES-165`、`clade:RES-166`）。
 
 ### 1. 原生 Metal 4 对比原 MLX 及主流 Apple Silicon 推理引擎
 
@@ -80,6 +80,18 @@
 
 > 40 层 256 专家 MoE Prefill（`S=512`）借助 M5 NAX `TM=32, BN=64, BK=64` 分组内核从 **`1,167 ms` 降至 `146 ms`（7.97× 加速）**；10 层 QSA 稀疏 Prefill 借助 GQA-8 共享 KV SRAM 分块从 **`124 ms` 降至 `86 ms`（1.44× 加速）**。
 
+### 5. 加载期安全模型裁剪与 PLE 显存治理实测（`v0.4.0`, `clade:DES-399`, `clade:RES-166`）
+
+| 配置（`--dense-bits 4, K=2`） | 活跃词表 | `lm_head` | PLE 显存 | Wired 锁定 | 冷加载 | LRU 256t | 中文 Rust 256t（接受率） | 6.4K 长上下文 | 大海捞针 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **基线（`all, 6b, 4b, res=true`）** | `248,320` | `394 MiB` | `12,207 MiB` | `32,084 MiB` | `12.49 s` | `102.3 tok/s` | `95.0 tok/s` (`53.0%`) | `107.0 tok/s` | **通过** |
+| **`--vocab-filter zh-en`** *(100% 无损中英)* | **`183,075`** | **`290 MiB`** | `12,207 MiB` | `31,927 MiB` | `10.42 s` | `100.6 tok/s` | **`98.1 tok/s`** (`53.0%`) | **`112.0 tok/s`** | **通过** |
+| **`+ --lm-head-bits 4`** *(腰斩 `lm_head`)* | **`183,075`** | **`201 MiB`** | `12,207 MiB` | `31,837 MiB` | `9.71 s` | `103.8 tok/s` | **`99.6 tok/s`** (`53.3%`) | **`120.9 tok/s`** | **通过** |
+| **`+ --ple-resident false`** *(省 12.2 GiB 锁)* | **`183,075`** | **`201 MiB`** | `12,207 MiB` | **`19,630 MiB`** | **`8.48 s`** | `104.8 tok/s` | **`103.5 tok/s`** (`58.1%`) | **`121.1 tok/s`** | **通过** |
+| **极限精简（`+ --ple-bits 3`）** *(省 3.6 GiB)* | **`183,075`** | **`201 MiB`** | **`8,545 MiB`** | **`19,630 MiB`** | **`7.14 s`** | **`119.4 tok/s`** | **`105.5 tok/s`** (`60.2%`) | **`117.7 tok/s`** | **通过** |
+
+> 日常中英文编程推荐：`qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open`（36 GB 内存 Mac 可再加 `--ple-bits 3` 额外省下 3.58 GiB 物理内存）。
+
 ---
 
 ## 快速开始
@@ -89,15 +101,15 @@
 从 [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases) 下载最新版本自包含压缩包：
 
 ```bash
-# 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 521 KB Metal 4 metallib 与 Web UI）
-tar -xzf qwen4-v0.3.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.3.0-aarch64-apple-darwin
+# 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 522 KB Metal 4 metallib 与 Web UI）
+tar -xzf qwen4-v0.4.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.4.0-aarch64-apple-darwin
 
 # 2. 检查芯片、原生 Metal 4 AOT 引擎、内嵌前端与本地缓存
 ./qwen4 doctor
 
-# 3. 启动服务并打开 Anthropic 风格 Web 界面（首次运行自动从 HF 下载模型）
-./qwen4 serve --dense-bits 4 --open
+# 3. 启动服务并打开 Anthropic 风格 Web 界面（推荐中英编程精简参数）
+./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open
 ```
 
 > 完全自包含：可将 `./qwen4` 直接复制到 `~/.local/bin/qwen4`，无需任何外部 `.metallib` 或动态库。
