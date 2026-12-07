@@ -9,21 +9,20 @@
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20NAX-141413)](https://tyrchen.github.io/qwen4-rs/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
-**A pure Rust, zero-Python local inference engine, HTTP/SSE server, unified CLI, and embedded Anthropic-style Web UI purpose-built for `Qwen4-35B-A3B` on Apple Silicon (Metal 4 NAX).**
+**A pure Rust, Zero-MLX, zero-Python local inference engine, HTTP/SSE server, unified CLI, and embedded Anthropic-style Web UI purpose-built for `Qwen4-35B-A3B` on Apple Silicon (Native Metal 4 AOT).**
 
-`qwen4-rs` ships as a single native binary (`qwen4`) that automatically downloads `Qwen4-35B-A3B` weights from Hugging Face Hub on first run, serves full **OpenAI** + **Anthropic** APIs plus **zero-prefill 128K GPU state forking**, and bundles an **Anthropic-style React Web Chat UI** right inside the binary — reaching **100.1 tok/s** single-stream decode and **158.2 tok/s** concurrent batch throughput on a 64 GB Apple M5 Pro.
+`qwen4-rs` ships as a **single 8.6 MB self-contained release archive** (`qwen4` binary with an embedded **466 KB AOT Metal 4 shader library**, linking Apple system frameworks only — **zero MLX, zero `mlx.metallib`, zero Python**). It automatically downloads `Qwen4-35B-A3B` weights from Hugging Face Hub on first run, boots in **7.0 s**, serves full **OpenAI** + **Anthropic** APIs plus **GPU hybrid state forking**, and bundles an **Anthropic-style React Web Chat UI** right inside the binary — reaching **132.2 tok/s** end-to-end HTTP/SSE decode (**122.2 tok/s** Anthropic `<think>`, **117.8 tok/s** stochastic `top_p`, **130.9 tok/s** code refactoring) on a 64 GB Apple M5 Pro.
 
 ---
 
 ## Highlights
 
-- **Single-Binary `qwen4` CLI with Automatic Hugging Face Downloads**: Run `qwen4 serve --open` and start chatting. Missing model weights (`oq4e-mtp`, `4bit`, `oq6e-mtp`, or any `org/repo`) and companion tokenizers are fetched automatically into standard `~/.cache/huggingface/hub` with HTTP `Range` resume, `Content-Range` & byte-count verification, atomic `.part` renames, and `HF_ENDPOINT` mirror support — reusing existing `hf` / `mlx-lm` / `oMLX` caches with 0 bytes re-downloaded.
-- **Embedded Anthropic-Style Web Chat UI**: Warm editorial React 19 UI bundled directly into `qwen4` via `rust-embed` (warm cream light default + warm dark toggle, native Anthropic `/v1/messages` + OpenAI Chat + OpenAI Responses switching, collapsible `<think>` viewer, live TTFT / tok/s / cache-hit telemetry, JSON Schema editor, and one-click `/v1/state/fork` branching).
-- **Purpose-Built for Qwen4-35B-A3B Hybrid Architecture**: Native Metal kernels (`gated_delta_step`, `ple_ngram_hash`, fused `qk_norm_rope`) for all 40 layers (30 Gated DeltaNet + 10 QSA + Layer 2 PLE N-gram + 256-expert Top-8 MoE) with M5+ **Metal 4 NAX** startup verification.
-- **Lossless Lightning MTP Speculative Decoding**: Built-in 1-layer Multi-Token Prediction (`K=2` optimal on M5 Pro) delivers **92.2–100.1 tok/s** end-to-end HTTP/SSE with 72–74% acceptance rate and bit-exact target distribution.
-- **Adaptive Continuous Batching**: Seamlessly switches between single-stream Lightning MTP (`B=1`, 92–100 tok/s) and heterogeneous continuous batching (`B=2..8`, up to **158.2 tok/s** total with zero-copy DeltaNet scatter), with `<20 ms` cooperative preemption for control-plane calls and automatic MTP recovery when concurrency drops back to 1.
-- **Grammar-Aware Lightning MTP (`llguidance`)**: JSON Schema constrained decoding runs **with** Lightning MTP enabled (**66.4 tok/s**), including delayed grammar activation after `</think>` in reasoning mode (**63.9 tok/s**).
-- **Zero-Prefill 128K GPU State Forking (`/v1/state/fork`)**: Snapshot the hybrid DeltaNet + QSA KV + PLE state once and branch new parallel agent trajectories in **14.9 ms** (**483.8 ms** warm TTFT vs 93.2 s full 128K prefill).
+- **Zero-MLX Native Apple Metal 4 Engine (`466 KB` Embedded AOT Metallib)**: Custom Metal 4.0 compute shaders (`qmv_affine.metal` with M5 NAX `mpp::tensor_ops::matmul2d` + Metal 3.2 portable fallback, mega-fused `hc_ops.metal` & `moe_ops.metal`, 4-kernel `gdn_ops.metal`, single-pass Flash-Decoding `qsa_ops.metal`, `qsa_indexer.metal`, `ple_and_sample.metal`, `sampler.metal`) execute all 40 layers in a single `MTLCommandBuffer` (`~265 µs` CPU encode/cycle) with `MTLResidencySet` weight wiring and direct-`pread` parallel loading (**5.1–5.7 s** cold 35B load).
+- **Single-CommandBuffer Lossless Lightning MTP + 6-gram Prompt Lookup**: Built-in 1-layer native-precision Multi-Token Prediction (`K=2` optimal on M5 Pro) + 3-bit `151,680` shortlist `draft_lm_head` + `~0.35 ms` GPU partial rollback delivers **116.0–132.2 tok/s** (`--dense-bits 4`) and **96.6–111.7 tok/s** (`native`) with exact greedy parity and lossless Leviathan stochastic verification.
+- **Standalone 8.6 MB Distribution (`qwen4` CLI + Auto HF Downloads)**: No `mlx.metallib` (was 215 MB), no C++ runtime, no Python. Run `qwen4 serve --open` and start chatting; missing weights (`oq4e-mtp`, `4bit`, `oq6e-mtp`, or any `org/repo`) and companion tokenizers are fetched automatically into standard `~/.cache/huggingface/hub` with HTTP `Range` resume, integrity verification, and `HF_ENDPOINT` mirror support.
+- **Embedded Anthropic-Style Web Chat UI + Local SQLite Persistence**: Warm editorial React 19 UI bundled directly into `qwen4` via `rust-embed` (warm cream light default + warm dark toggle, native Anthropic `/v1/messages` + OpenAI Chat + OpenAI Responses switching, collapsible `<think>` viewer, Claude Artifacts HTML/React/Mermaid preview + sandboxed Python/Rust runner, up to 128K output with seamless auto-continue, live TTFT / tok/s / cache-hit telemetry, JSON Schema editor, and one-click `/v1/state/fork` branching).
+- **GPU Grammar-Constrained Decoding (`llguidance`)**: Native GPU bitmask application (`logits_bf16_to_f32_mask_native`) achieves **81.6 tok/s** end-to-end HTTP/SSE on strict JSON Schema with delayed activation after `</think>` in reasoning mode.
+- **Sub-10 ms GPU Hybrid State Forking (`/v1/state/fork`)**: Snapshot the complete DeltaNet + QSA KV + PLE + MTP GPU state once and branch parallel agent trajectories via lossless `ushort4` GPU slicing in **6.51 ms** with dynamic KV capacity growth up to 128K and O(1) QSA sparse indexing (`kv_len > 2048`).
 - **Drop-In OpenAI + Anthropic + Claude Code Compatibility**:
   - OpenAI: `/v1/chat/completions`, `/v1/responses` (`store=true`, `previous_response_id`), `/v1/completions`, `/v1/models`, `/v1/models/{id}`
   - Anthropic: `/v1/messages` (`thinking`, `redacted_thinking`, `signature_delta`, `output_config`, `stop_sequences`), `/v1/messages/count_tokens`
@@ -33,107 +32,78 @@
 
 ## Performance Benchmarks
 
-All `qwen4-rs` numbers below were measured **end-to-end over HTTP/SSE** on an **Apple M5 Pro (64 GB unified memory, macOS 26.2, Metal 4 NAX verified)** using `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`--wired-limit-gib 48`).
+All `qwen4-rs` numbers below were measured on an **Apple M5 Pro (64 GB unified memory, 307 GB/s LPDDR5X, macOS 27.0.1, Native Metal 4 AOT)** using `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`clade:RES-164`).
 
-### 1. Comparison with Ollama, LM Studio, llama.cpp, and mlx-lm / oMLX
+### 1. Native Metal 4 vs Prior MLX & Mainstream Apple Silicon Runtimes
 
-| Runtime / Tool | Stack & Backend | Single-Stream Decode (4-bit / oQ4e, Apple Silicon Pro-class) | Multi-Request Batching (`B=8`) | Lossless Lightning MTP | JSON Schema w/ Speculative Decode | 128K Hybrid State Fork (`/v1/state/fork`) | Native Anthropic `/v1/messages` + `thinking` | OpenAI `/v1/responses` | Zero-Python Single Binary + Embedded UI |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qwen4-rs` (this project)** | Pure Rust + MLX 0.32.5 Metal 4 NAX + custom Qwen4 Metal kernels | **92.2–100.1 tok/s** *(measured on M5 Pro 64 GB w/ MTP `K=2`; 54.9 tok/s w/o MTP)* | **158.2 tok/s** *(heterogeneous `B=8`, 3.74× scaling post-M4)* | **Yes** (built-in `K=2`, 74% accept) | **Yes** (`llguidance` **66.4 tok/s**) | **Yes** (**14.9 ms** CoW fork, 484 ms warm TTFT) | **Yes** (native SSE + `thinking` + `count_tokens`) | **Yes** (`store` + `previous_response_id`) | **Yes** (`qwen4` binary + Anthropic-style Web UI) |
-| **Ollama** | Go + llama.cpp / MLX runner | ~58–77 tok/s *(published M4/M5 Pro community ref.)* | Limited slot batching | Partial / backend-dependent | Grammar only (no MTP fusion) | No | Partial compatibility layer | No | Go binary (no embedded Chat UI) |
-| **LM Studio** | Electron Desktop + llama.cpp / MLX | ~40–65 tok/s *(published 4-bit GGUF/MLX ref.)* | Single-user focus | Backend-dependent | GBNF / grammar only | No | Partial | Partial | Closed-source desktop app |
-| **llama.cpp (`llama-server`)** | C++ + GGUF Metal | ~43–65 tok/s *(M-series Pro/Max 4-bit GGUF ref.)* | Static slots (no MTP switch) | Separate draft model | GBNF (no native MTP) | Slot save/restore (file-based) | Partial | No | C++ binary + basic UI |
-| **`mlx-lm` / `oMLX`** | Python + MLX Metal | ~55–95+ tok/s *(depends on MTP & quant; Python event loop overhead)* | `oMLX` batching | `mlx-lm` / `oMLX` (varies by version) | Outlines / Python logits processors | Prefix cache only | `oMLX` partial | Partial | Requires Python + venv |
+| Runtime / Tool | Stack & Backend | Single-Stream Decode (4-bit / oQ4e, Apple Silicon Pro-class) | Cold 35B Load | Lossless Lightning MTP | JSON Schema (`llguidance`) | GPU Hybrid State Fork (`/v1/state/fork`) | Native Anthropic `/v1/messages` + `thinking` | Release Size & External Runtime |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-rs` (Native Metal 4)** | **Pure Rust + Native Metal 4 AOT (Zero-MLX, `#![forbid(unsafe_code)]` model)** | **117.8–132.2 tok/s** *(HTTP/SSE `--dense-bits 4`; **96.6–111.7 tok/s** `native`; **89.5 tok/s** w/o MTP)* | **5.1–5.7 s** *(7.0 s to `/health`)* | **Yes** (single-CB `K=2` + Prompt Lookup) | **Yes** (**81.6 tok/s** GPU bitmask) | **Yes** (**6.51 ms** 2-way GPU fork) | **Yes** (**122.2 tok/s** SSE + `<think>`) | **8.6 MB** single binary (466 KB embedded metallib) |
+| `qwen4-rs` *(prior MLX 0.32.5)* | Pure Rust + MLX Metal 4 NAX | 92.2–100.1 tok/s *(79.2 tok/s w/o MTP `4b`)* | ~14–16 s | Yes (`K=2`) | Yes (65.8 tok/s) | Yes (14.9 ms) | Yes (77.0 tok/s) | ~55 MB + 215 MB `mlx.metallib` |
+| **Ollama** | Go + llama.cpp / MLX runner | ~58–77 tok/s *(published M4/M5 Pro community ref.)* | ~10–15 s | Partial / backend-dependent | Grammar only | No | Partial compatibility layer | Go binary (no embedded Chat UI) |
+| **LM Studio** | Electron Desktop + llama.cpp / MLX | ~40–65 tok/s *(published 4-bit GGUF/MLX ref.)* | ~10–20 s | Backend-dependent | GBNF / grammar only | No | Partial | Closed-source desktop app |
+| **llama.cpp (`llama-server`)** | C++ + GGUF Metal | ~43–65 tok/s *(M-series Pro/Max 4-bit GGUF ref.)* | ~8–15 s | Separate draft model | GBNF | File-based slot save | Partial | C++ binary + basic UI |
+| **`mlx-lm` / `oMLX`** | Python + MLX Metal | ~55–95+ tok/s *(depends on MTP & quant; Python overhead)* | ~12–18 s | `mlx-lm` / `oMLX` | Outlines / Python logits | Prefix cache only | `oMLX` partial | Requires Python + venv + 215 MB `mlx.metallib` |
 
-> **Transparency note**: `qwen4-rs` figures are directly measured on our Apple M5 Pro 64 GB host (full methodology and raw logs archived in this project). Reference ranges for Ollama, LM Studio, `llama.cpp`, and `mlx-lm` reflect published Apple Silicon Pro/Max-class community benchmarks for 4-bit Qwen4-35B-A3B / Qwen3.5-35B-A3B weights and vary with exact chip bandwidth, quantization format (GGUF `Q4_K_M` vs MLX `oQ4e-mtp`), and whether MTP speculative decoding is enabled.
+> **Transparency note**: All `qwen4-rs` figures are directly measured on our Apple M5 Pro 64 GB host (full methodology and raw logs archived in `clade:RES-164`). Reference ranges for Ollama, LM Studio, `llama.cpp`, and `mlx-lm` reflect published Apple Silicon Pro/Max-class community benchmarks for 4-bit Qwen4-35B-A3B / Qwen3.5-35B-A3B weights and vary with exact chip bandwidth and quantization format.
 
-### 2. End-to-End Scenarios (Apple M5 Pro 64 GB, HTTP/SSE)
+### 2. End-to-End Standalone `qwen4 serve` HTTP/SSE Benchmarks (`--dense-bits 4`, Apple M5 Pro 64 GB)
 
-| Scenario | Alias / Sampling | TTFT | Engine Decode | End-to-End SSE | Notes |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **Cold first request (code)** | `qwen4-instant`, `temp=0.0` | **122.8 ms** | **100.1 tok/s** | **99.4 tok/s** | MTP accept rate 74.1%, 32.36 GB active GPU |
-| **Stochastic coding (`top_p`)** | `qwen4-instant`, `temp=0.2, top_p=0.9` | **29.4 ms** | **92.2 tok/s** | **91.5 tok/s** | Sort-free 14-step GPU bisection `top_p` (+9.6% vs sort) |
-| **Reasoning (`<think>`)** | `qwen4-reasoner`, `temp=0.6, top_p=0.95` | 112.5 ms | **77.5 tok/s** | **77.0 tok/s** | Full chain-of-thought prose, MTP accept 72.2% |
-| **Multi-turn reasoning cache** | `qwen4-reasoner` Turn 1 → Turn 2 | 157.1 → **95.4 ms** | 54.5 tok/s | 54.5 tok/s | `223 / 247` tokens cached (**90.3% prefix hit**) |
-| **State save & resume** | `save_state=true` → `state_id` | **57.3 ms** | **91.4 tok/s** | **91.4 tok/s** | Zero redundant system-prompt prefill |
-| **JSON Schema + MTP** | `qwen4-reasoner` + `json_schema` | 154.3 ms | **66.4 tok/s** | **65.8 tok/s** | 100% valid schema via `llguidance` + MTP |
-| **Think-then-JSON + MTP** | `enable_thinking=true` + `json_schema` | 138.8 ms | **63.9 tok/s** | **63.1 tok/s** | Free `<think>` followed by constrained JSON |
+| Scenario | Protocol / Endpoint | TTFT | End-to-End SSE | Prior MLX SSE | Speedup vs MLX | Verification |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Cold server startup** | `GET /health` | **7.00 s** | — | ~20+ s | **~3× faster** | 35B `pread` load + GPU requant + warmup |
+| **Greedy coding (256t)** | `POST /v1/chat/completions` | 220.2 ms | **132.2 tok/s** | 99.4 tok/s | **+33.0%** | `qwen4-instant`, `temp=0.0`, `K=2` |
+| **Stochastic coding (256t)** | `POST /v1/chat/completions` | **35.1 ms** *(prefix hit)* | **117.8 tok/s** | 91.5 tok/s | **+28.7%** | `temp=0.6, top_p=0.95`, Leviathan MTP |
+| **Anthropic reasoning (`<think>`)** | `POST /v1/messages` | 190.7 ms | **122.2 tok/s** | 77.0 tok/s | **+58.7%** | `qwen4-reasoner`, native `thinking` blocks |
+| **JSON Schema (`llguidance`)** | `POST /v1/chat/completions` | 211.7 ms | **81.6 tok/s** | 65.8 tok/s | **+24.0%** | 100% strict schema valid |
+| **GPU State Fork & Continuation** | `POST /v1/state/fork` | **6.51 ms** *(2 branches)* | **288.2 ms** *(20t reply)* | 14.9 ms | **2.3× faster** | 100% exact recall (`cached_tokens=45`) |
 
-### 3. Long-Context Scaling (1K → 128K + 128K `/v1/state/fork`)
+### 3. Precision & Workload Shootout (`m3_mtp_shootout`, `K=2`, Apple M5 Pro 64 GB)
 
-End-to-end HTTP/SSE with `qwen4-instant` (`temp=0.0`, Needle-in-a-Haystack placed in the middle of each document):
+| Mode & Precision | Cold Load | Base `S=1` Decode | LRU 256t Greedy (`K=2`) | Refactor 384t Greedy (`K=2`) | LRU 256t Stoch (`t=0.6, p=0.95`) | LongCtx 6.4K QSA-Sparse (`K=2`) | Host Encode / Cycle |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Native Metal 4 (`native`)** | **5.10 s** | **73.4 tok/s** *(MLX 63.6, +15.4%)* | **96.6 tok/s** *(MLX 88.0, +9.8%)* | **111.7 tok/s** | **89.4 tok/s** *(MLX 84.6, +5.7%)* | **104.1 tok/s** (PASS) | **269 µs** |
+| **Native Metal 4 (`--dense-bits 6`)** | **5.70 s** | **78.6 tok/s** *(+11.5%)* | **109.0 tok/s** | **119.1 tok/s** | **111.1 tok/s** | **104.6 tok/s** (PASS) | **259 µs** |
+| **Native Metal 4 (`--dense-bits 4`)** | **5.22 s** | **89.5 tok/s** *(MLX 79.2, +13.0%)* | **116.0 tok/s** *(MLX 102.4, +13.3%)* | **130.9 tok/s** *(MLX 111.9, +17.0%)* | **120.2 tok/s** *(MLX 97.2, +23.7%)* | **123.3 tok/s** (PASS) | **265 µs** |
 
-| Context Window | Prompt Tokens | Prefill Time | Prefill Throughput | Decode (Engine / SSE) | Active GPU RAM | Needle Recall |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **1K** | 1,137 | 0.74 s | **1,534.1 tok/s** | **80.6 / 79.9 tok/s** | 32.92 GB | PASS |
-| **8K** | 8,770 | 4.74 s | **1,851.3 tok/s** | **74.9 / 74.3 tok/s** | 33.44 GB | PASS |
-| **32K** | 34,979 | 21.47 s | **1,629.0 tok/s** | 46.3–**83.0 tok/s** | 35.09 GB | PASS |
-| **64K** | 69,875 | 44.66 s | **1,564.5 tok/s** | **52.7 / 51.9 tok/s** | 33.76 GB | PASS |
-| **128K** | 122,243 | 93.18 s | **1,311.8 tok/s** | **71.6 / 71.6 tok/s** | 34.89 GB | PASS |
-| **128K `/v1/state/fork`** | 122,199 base + turn | **fork 14.9 ms** | **warm TTFT 483.8 ms** | **73.0 tok/s** *(cold-host)* / 31.4 *(heat-soaked)* | 37.77 GB | PASS |
-
-### 4. Adaptive Continuous Batching (`B = 1..8`, Heterogeneous Prompts)
-
-8 completely unrelated prompts running concurrently (MTP disabled in batch mode; automatically switches back to 92–100 tok/s MTP when concurrency drops to 1):
-
-| Concurrent Batch `B` | Step Latency | Per-Request Speed | Aggregate Throughput | Speedup vs `B=1` | Active GPU RAM |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| **1** | 18.21 ms | 54.9 tok/s | 54.9 tok/s | 1.00× | 31.57 GB |
-| **2** | 21.96 ms | 45.5 tok/s | **91.1 tok/s** | 1.66× | 31.64 GB |
-| **4** | 28.70 ms | 34.8 tok/s | **139.4 tok/s** | 2.54× | 31.79 GB |
-| **6** | 41.93 ms | 23.9 tok/s | **143.1 tok/s** | 2.61× | 31.94 GB |
-| **8** | 50.58 ms | 19.8 tok/s | **158.2 tok/s** | **2.88×** *(3.74× post-M4 zero-copy)* | 32.09 GB |
-
-### 5. Quantization Kernel Study on Apple M5 Pro NAX (`make m4-mxfp4`)
-
-| Quantization | Heavy-Tail Cosine Sim | Dense QSA `B=1` (us) | 256-Expert MoE `gather_qmm` `B=1` (us) | MoE Prefill `S=512` (TFLOP/s) | Bytes / Param |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `affine_4b_g64` *(MoE in `oQ4e-mtp`)* | 0.990898 | **27.4** | **55.3** | **6.21** | 0.562 |
-| `mxfp4_g32` | 0.986346 | 27.6 | 57.3 | 6.05 | **0.531** |
-| `affine_6b_g64` *(Dense/Embed in `oQ4e-mtp`)* | 0.999419 | 36.9 | 75.2 | 4.87 | 0.812 |
-| `mxfp8_g32` | **0.999644** | 57.5 | 111.6 | 4.53 | 1.031 |
-
-This confirms why `oQ4e-mtp` (4-bit `g64` routed MoE + 6-bit `g64` dense/embeddings + 1-layer MTP) is the Pareto-optimal default preset on 64 GB Apple M5 Pro.
+> Pass `--dense-bits 6` (near-lossless) or `--dense-bits 4` (max speed) to `qwen4 serve` to compress 8-bit dense projections on GPU at load time while keeping routed 4-bit MoE, 6-bit `lm_head`, and the 1-layer MTP draft head at full native precision.
 
 ---
 
 ## Quick Start
 
-### Option A: Download Prebuilt Binary (Apple Silicon, macOS 26.2+)
+### Option A: Download Prebuilt Binary (Apple Silicon, Single 8.6 MB Archive)
 
-Download the latest release tarball from [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases):
+Download the latest self-contained release tarball from [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases):
 
 ```bash
-# 1. Extract the release bundle (contains `qwen4` + colocated Metal 4 NAX `mlx.metallib`)
+# 1. Extract the single standalone `qwen4` binary (Zero-MLX, embedded 466 KB Metal 4 metallib + Web UI)
 tar -xzf qwen4-v0.1.0-aarch64-apple-darwin.tar.gz
 cd qwen4-v0.1.0-aarch64-apple-darwin
 
-# 2. Verify Apple Silicon hardware, Metal 4 NAX kernels, and embedded Web UI
+# 2. Verify Apple Silicon hardware, Native Metal 4 AOT engine, and embedded Web UI
 ./qwen4 doctor
 
 # 3. Start server + Anthropic-style Web UI (auto-downloads `oq4e-mtp` on first run)
-./qwen4 serve --open
+./qwen4 serve --dense-bits 4 --open
 ```
 
-> Keep `mlx.metallib` in the same directory as `qwen4` (or install both to the same prefix, e.g. `~/.local/bin/`).
+> Completely self-contained: copy `./qwen4` anywhere on your `PATH` (e.g. `~/.local/bin/qwen4`). Zero external `.metallib` or dylib files required.
 
 ### Option B: Build from Source
 
-Prerequisites: Apple Silicon Mac (recommended 48–64 GB unified memory, macOS 26.2+ for M5 Metal 4 NAX), Rust toolchain (`rustup`), CMake, and `pnpm` (for building the embedded Web UI).
+Prerequisites: Apple Silicon Mac (recommended 48–64 GB unified memory, Xcode CLI tools for `xcrun metal`), Rust toolchain (`rustup`), and `pnpm` (for building the embedded Web UI). No CMake or MLX checkout required!
 
 ```bash
 git clone https://github.com/tyrchen/qwen4-rs.git
 cd qwen4-rs
 
-# 1. Fetch & patch MLX 0.32.5 (enables M5 Metal 4 NAX + sorted gather_qmm)
-make setup-mlx-0325
-
-# 2. Install frontend dependencies and install `qwen4` (with embedded Web UI) to ~/.cargo/bin
+# 1. Build embedded React Web UI & install standalone `qwen4` to ~/.cargo/bin
 make web-install
 make install
 
-# 3. Launch server + browser UI (automatically pulls missing weights from Hugging Face)
-qwen4 serve --open
+# 2. Launch server + browser UI (automatically pulls missing weights from Hugging Face)
+qwen4 serve --dense-bits 4 --open
 ```
 
 ---
@@ -241,17 +211,14 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```text
 qwen4-rs/
 ├── apps/
-│   ├── cli/          # Unified `qwen4` binary (serve, pull, models, chat, doctor, HF hub, rust-embed UI)
-│   ├── server/       # Reusable Axum HTTP/SSE server runtime (OpenAI + Anthropic + /v1/state + SIGHUP)
-│   └── web/          # Anthropic-style React 19 + Vite + Tailwind CSS v4 local studio UI
+│   ├── cli/            # Standalone Zero-MLX `qwen4` binary (serve, pull, models, chat, doctor, HF hub, rust-embed UI)
+│   ├── server/         # Zero-MLX Axum HTTP/SSE server runtime (OpenAI + Anthropic + /v1/state + SQLite + sandbox)
+│   └── web/            # Anthropic-style React 19 + Vite + Tailwind CSS v4 studio UI (Artifacts preview + 128K auto-continue)
 ├── crates/
-│   ├── core/         # Config, typed errors, sampling params, virtual model aliases, validation
-│   ├── mlx-bridge/   # Apple Silicon hardware probe, Metal 4 NAX metallib audit, RAII Metal claim
-│   ├── kernels/      # Custom Metal kernels: gated_delta_step, ple_ngram_hash, fused qk_norm_rope
-│   ├── loader/       # SafeTensors sharded weight loader & affine/MXFP quantization specs
-│   ├── tokenizer/    # HF tokenizer, Qwen4 MiniJinja chat template, llguidance grammar factory
-│   └── model/        # 40-layer Qwen4-35B-A3B, Lightning MTP, adaptive continuous batcher, StatePool
-└── patches/          # MLX 0.32.5 Metal 4 NAX patch for mlx-rs
+│   ├── metal-runtime/  # Native Apple Metal 4 AOT runtime (466 KB embedded metallib, direct-pread loader, MTLResidencySet, QMV/NAX/MoE/GDN/QSA/PLE/Sampler kernels)
+│   ├── model-metal/    # #![forbid(unsafe_code)] Zero-MLX 40-layer Qwen4-35B-A3B engine, single-CB Lightning MTP, QSA sparse indexer, GPU cache cloning
+│   ├── core/           # Config, typed errors, sampling params, DenseBits, virtual model aliases, validation
+│   └── tokenizer/      # HF tokenizer, Qwen4 MiniJinja chat template, llguidance grammar factory
 ```
 
 ---
