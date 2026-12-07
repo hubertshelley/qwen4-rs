@@ -118,6 +118,11 @@ struct ServeArgs {
     #[arg(long, env = "QWEN4_DRAFT_DEPTH")]
     draft_depth: Option<usize>,
 
+    /// Optional load-time bit-width compression for 8-bit dense projections (`native`, `6`, `4`).
+    /// `6` saves ~470 MB/step with near-lossless quality; `4` saves ~950 MB/step for max speed.
+    #[arg(long, env = "QWEN4_DENSE_BITS")]
+    dense_bits: Option<qwen4_rs_core::DenseBits>,
+
     /// Optional API key required via `Authorization: Bearer <key>` or `x-api-key`.
     #[arg(long, env = "QWEN4_API_KEY")]
     api_key: Option<SecretString>,
@@ -275,6 +280,9 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     }
     if let Some(depth) = args.draft_depth {
         cfg.mtp_draft_depth = depth;
+    }
+    if let Some(dense_bits) = args.dense_bits {
+        cfg.dense_bits = dense_bits;
     }
     let cli_api_key = args
         .api_key

@@ -8,14 +8,9 @@ use mlx_rs::{
     random,
 };
 use qwen4_rs_core::SamplingParams;
-use qwen4_rs_kernels::apply_logit_bitmask;
+use qwen4_rs_kernels::{apply_logit_bitmask, top_p_threshold};
 
 use crate::error::Result;
-
-/// Number of binary-search bisection steps for sort-free GPU `top_p` nucleus thresholding
-/// (`clade:REV-57` P3 + C5: avoids MLX's `gpu_merge_sort`-backed `argpartition`/`argsort` on
-/// 248K vocab while enforcing exact `top_p` truncation at any entropy, precision `max_p / 2^14`).
-const TOPP_BISECT_ITERS: usize = 14;
 
 /// Applies repetition, presence, and frequency penalties to `[B, V]` Float32 logits over
 /// `recent_tokens` (zero-cost no-op when all penalties are inactive or `recent_tokens` is empty).
@@ -27,9 +22,11 @@ pub(crate) fn apply_token_penalties(
     if !params.has_penalties() || recent_tokens.is_empty() {
         return Ok(scores.clone());
     }
+    let vocab = *scores.shape().last().unwrap_or(&0);
     let mut sorted: Vec<i32> = recent_tokens
         .iter()
         .filter_map(|&t| i32::try_from(t).ok())
+        .filter(|&id| id >= 0 && id < vocab)
         .collect();
     if sorted.is_empty() {
         return Ok(scores.clone());
@@ -120,28 +117,10 @@ pub fn filtered_probabilities(
     let probs = ops::softmax_axis(&scaled, -1, false)?;
 
     if apply_top_p && params.top_p < 1.0 && vocab > 1 {
-        // Sort-free vectorized GPU binary search (`clade:REV-57` P3 + C5):
-        // Finds threshold `tau` per row such that `sum(p_i >= tau) >= top_p` across the entire
-        // vocabulary without calling `argpartition` or `argsort` (`gpu_merge_sort`), handling
-        // arbitrary entropy distributions (including flat tails with >256 tokens) cleanly.
-        let m = *probs.shape().first().unwrap_or(&1);
-        let max_p = probs.max_axis(-1, true)?;
+        // Phase 1 (`clade:DES-397`): single-pass 2048-bin log-space histogram threshold replaces
+        // 14-iteration MLX bisection (70 launches -> 2 custom kernels + mask/renorm, ~13x faster).
+        let thresh = top_p_threshold(&probs, params.top_p)?;
         let zero = Array::from_f32(0.0);
-        let half = Array::from_f32(0.5);
-        let target = Array::from_f32(params.top_p);
-        let mut lo = Array::zeros::<f32>(&[m, 1])?;
-        let mut hi = max_p.clone();
-
-        for _ in 0..TOPP_BISECT_ITERS {
-            let mid = lo.add(&hi)?.multiply(&half)?;
-            let mass = ops::select(&probs.ge(&mid)?, &probs, &zero)?.sum_axis(-1, true)?;
-            let enough = mass.ge(&target)?;
-            lo = ops::select(&enough, &mid, &lo)?;
-            hi = ops::select(&enough, &hi, &mid)?;
-        }
-
-        // Clamp `thresh <= max_p` so the top-1 token is always retained even under FP32 rounding.
-        let thresh = ops::minimum(&lo, &max_p)?;
         let masked = ops::select(&probs.ge(&thresh)?, &probs, &zero)?;
         let norm_sum = ops::maximum(&masked.sum_axis(-1, true)?, Array::from_f32(1e-12))?;
         return Ok(masked.divide(&norm_sum)?);

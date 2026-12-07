@@ -7,6 +7,7 @@
 pub mod error;
 pub mod fused_ops;
 pub mod gated_delta;
+pub mod perf_kernels;
 pub mod ple_hash;
 pub mod sparse_attention;
 
@@ -17,5 +18,9 @@ pub use fused_ops::{
     swiglu_split_last,
 };
 pub use gated_delta::{gated_delta_reference, gated_delta_step};
+pub use perf_kernels::{
+    compute_g_beta_strided, gdn_conv_silu_qknorm, moe_combine_shared, moe_router_topk8,
+    mul_sigmoid_qsa_strided, qk_norm_rope_qsa_fused, rms_norm_gated_strided, top_p_threshold,
+};
 pub use ple_hash::ple_ngram_hash;
 pub use sparse_attention::{SparseAttnVariant, qsa_indexed_attention, supports_qsa_indexed};

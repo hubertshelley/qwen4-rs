@@ -17,7 +17,7 @@ use std::{
 use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_mlx_bridge::{MemorySnapshot, RuntimeConfig, init_runtime};
 use qwen4_rs_model::{
-    FirstTokenOutcome, GrammarDriver, HybridModelCache, MaskAction, Qwen4Model,
+    FirstTokenOutcome, GrammarDriver, HybridModelCache, MaskAction, ModelLoadOptions, Qwen4Model,
     StreamGenerationStats,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
@@ -593,11 +593,10 @@ fn run_metal_thread(
     };
 
     let load_start = Instant::now();
-    let model_res = if cfg.mtp_enabled {
-        Qwen4Model::from_dir_with_mtp(&cfg.model_dir)
-    } else {
-        Qwen4Model::from_dir(&cfg.model_dir)
-    };
+    let mut load_opts = ModelLoadOptions::default();
+    load_opts.include_mtp = cfg.mtp_enabled;
+    load_opts.dense_bits = cfg.dense_bits;
+    let model_res = Qwen4Model::from_dir_with_options(&cfg.model_dir, load_opts);
     let model = match model_res {
         Ok(m) => m,
         Err(e) => {

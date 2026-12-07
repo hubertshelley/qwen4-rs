@@ -6,11 +6,12 @@ use mlx_rs::{
     Array, fast, ops,
     ops::{
         DequantizeOptions, GatherQmmOptions, QuantizationMode, QuantizeOptions,
-        QuantizedMatmulOptions, dequantize, gather_qmm, matmul, quantize, quantized_matmul,
+        QuantizedMatmulOptions, dequantize, gather_qmm, indexing::TryIndexOp, matmul, quantize,
+        quantized_matmul,
     },
     transforms,
 };
-use qwen4_rs_kernels::{hc_grouped_rms_norm, rms_norm_gated};
+use qwen4_rs_kernels::{hc_grouped_rms_norm, rms_norm_gated, rms_norm_gated_strided};
 use qwen4_rs_loader::{ModuleQuantSpec, QuantModeName, QuantizationConfig};
 
 use crate::error::{ModelError, Result};
@@ -217,6 +218,60 @@ impl LinearLayer {
                 mode: QuantModeName::Affine,
             },
         }))
+    }
+
+    /// Returns a zero-copy prefix row view `[0..max_rows]` of this linear projection when
+    /// `0 < max_rows < self.out_dim()`, used for lossless greedy MTP vocabulary shortlisting
+    /// (`clade:DES-397` Phase 3, zero additional GPU memory).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX indexing errors.
+    pub fn slice_rows(&self, max_rows: i32) -> Result<Option<Self>> {
+        if max_rows <= 0 || max_rows >= self.out_dim() {
+            return Ok(None);
+        }
+        match self {
+            Self::Dense { weight } => Ok(Some(Self::Dense {
+                weight: weight.try_index((..max_rows, ..))?,
+            })),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                spec,
+            } => {
+                let w = weight.try_index((..max_rows, ..))?;
+                let s = scales.try_index((..max_rows, ..))?;
+                let b = match biases {
+                    Some(bias) => Some(bias.try_index((..max_rows, ..))?),
+                    None => None,
+                };
+                Ok(Some(Self::Quantized {
+                    weight: w,
+                    scales: s,
+                    biases: b,
+                    spec: *spec,
+                }))
+            }
+        }
+    }
+
+    /// Re-quantizes `self` in place to `(target_bits, group_size, Affine)` when `self` is
+    /// currently quantized at strictly higher precision (`spec.bits > target_bits`), dropping the
+    /// old higher-bit weight immediately (`clade:DES-397` Phase 3/4).
+    ///
+    /// Returns `Ok(true)` if the layer was re-quantized, `Ok(false)` if left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX dequantize/quantize/eval errors.
+    pub fn requantize_in_place(&mut self, target_bits: i32, group_size: i32) -> Result<bool> {
+        let Some(coarse) = self.to_coarse_draft_copy(target_bits, group_size)? else {
+            return Ok(false);
+        };
+        *self = coarse;
+        Ok(true)
     }
 
     /// Forces eager materialization of this layer's weight tensors from lazy safetensors `pread`
@@ -622,6 +677,23 @@ impl RmsNormGated {
         Ok(rms_norm_gated(
             x,
             gate,
+            &self.weight,
+            self.use_sigmoid,
+            self.eps,
+        )?)
+    }
+
+    /// Computes `rms_norm(x, weight) * act(gate.float32)` reading `gate` directly from a fused
+    /// `[B, S, IN_STRIDE]` projection buffer at `gate_off` without intermediate copy.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX or Metal kernel errors.
+    pub fn forward_strided(&self, x: &Array, proj_all: &Array, gate_off: i32) -> Result<Array> {
+        Ok(rms_norm_gated_strided(
+            x,
+            proj_all,
+            gate_off,
             &self.weight,
             self.use_sigmoid,
             self.eps,

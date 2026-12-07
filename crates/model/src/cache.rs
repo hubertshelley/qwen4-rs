@@ -206,6 +206,9 @@ pub struct IndexerCache {
     compress_ratio: i32,
     /// Pre-reserved block capacity for zero-reallocation long prefill.
     reserved_blocks: i32,
+    /// Set when `recent_raw_k` compacted during decode (`s < 32`) and awaits a single end-of-step
+    /// batched `async_eval` so we never fragment Metal command buffers mid-forward.
+    pending_tail_flush: bool,
 }
 
 impl Default for IndexerCache {
@@ -226,6 +229,7 @@ impl IndexerCache {
             n_blocks: 0,
             compress_ratio: 4,
             reserved_blocks: 0,
+            pending_tail_flush: false,
         }
     }
 
@@ -370,9 +374,14 @@ impl IndexerCache {
             self.n_blocks = required_blocks;
         }
 
-        // Maintain tiny recent raw-key ring buffer (<= 32 tokens) for next incomplete tail & MTP
-        // rollback. When `s >= INDEXER_RECENT_RAW_KEEP`, slice directly from `raw_k` (never
-        // chaining `prev_r`) so multi-chunk prefill never pins a 128K lazy graph chain!
+        // Maintain tiny recent raw-key ring buffer (32..63 tokens) for next incomplete tail & MTP
+        // rollback.
+        // - During prefill (`s >= INDEXER_RECENT_RAW_KEEP`), slice directly from `raw_k` and detach
+        //   with `async_eval` so 128K multi-chunk prefill never pins full chunk tensors.
+        // - During decode (`s < INDEXER_RECENT_RAW_KEEP`), NEVER call `async_eval` mid-forward
+        //   (which previously shattered every 40-layer step into 10 tiny Metal command buffers and
+        //   stalled `Graph` for ~12 ms!). Instead compact once every 32 tokens (`full_len >= 64`)
+        //   and defer a single batched end-of-pass flush via `pending_tail_flush`.
         let new_offset = prev_offset + s;
         if s >= INDEXER_RECENT_RAW_KEEP {
             let tail_slice = raw_k
@@ -381,20 +390,21 @@ impl IndexerCache {
             mlx_rs::transforms::async_eval([&tail_slice])?;
             self.recent_raw_k = Some(tail_slice);
             self.recent_start = new_offset - INDEXER_RECENT_RAW_KEEP;
+            self.pending_tail_flush = false;
         } else {
             let full_recent = match &self.recent_raw_k {
                 Some(prev_r) => ops::concatenate(&[prev_r, raw_k], 1)?,
                 None => raw_k.clone(),
             };
             let full_len = *full_recent.shape().get(1).unwrap_or(&s);
-            if full_len > INDEXER_RECENT_RAW_KEEP {
+            if full_len >= INDEXER_RECENT_RAW_KEEP * 2 {
                 let drop_n = full_len - INDEXER_RECENT_RAW_KEEP;
                 let tail_slice = full_recent
                     .try_index((.., drop_n..full_len, ..))?
                     .contiguous()?;
-                mlx_rs::transforms::async_eval([&tail_slice])?;
                 self.recent_raw_k = Some(tail_slice);
                 self.recent_start = new_offset - INDEXER_RECENT_RAW_KEEP;
+                self.pending_tail_flush = true;
             } else {
                 self.recent_raw_k = Some(full_recent);
                 self.recent_start = new_offset - full_len;
@@ -468,8 +478,13 @@ pub enum LayerCache {
 pub struct DeltaNetVerifyTrace {
     /// Pre-verify recurrent state `[1, Hv, Dv, Dk]`.
     pub prev_state: Array,
-    /// Full conv input `[1, keep + verify_len, conv_dim]` so `conv_state` slices in O(1).
-    pub conv_input: Array,
+    /// Pre-verify causal conv state `[1, conv_keep, conv_dim]`.
+    pub prev_conv_state: Array,
+    /// Raw fused projection (or `mixed_qkv`) `[1, verify_len, stride]` where cols `0..conv_dim`
+    /// hold the verify round's `mixed_qkv`, avoiding eager `concat` on full acceptance.
+    pub conv_qkv_src: Array,
+    /// Width of `mixed_qkv` (`conv_dim`).
+    pub conv_dim: i32,
     /// Causal conv state length (`conv_kernel_size - 1`).
     pub conv_keep: i32,
     /// Normalized `q` `[1, verify_len, Hk, Dk]`.
@@ -557,10 +572,14 @@ impl VerifyTrace {
                     indexer.trim_to(target);
                 }
                 (LayerCache::DeltaNet(dn), LayerVerifyTrace::DeltaNet(t)) => {
-                    // Exact O(1) Conv1d state slice for `accepted` tokens.
+                    // Exact Conv1d state reconstruction for `accepted` tokens (only runs on
+                    // partial reject; zero concat cost on full accept).
+                    let acc_qkv = t.conv_qkv_src.try_index((.., ..accepted, ..t.conv_dim))?;
+                    let conv_cat = ops::concatenate(&[&t.prev_conv_state, &acc_qkv], 1)?;
+                    let total_c = t.conv_keep + accepted;
                     dn.conv_state = Some(
-                        t.conv_input
-                            .try_index((.., accepted..(accepted + t.conv_keep), ..))?
+                        conv_cat
+                            .try_index((.., (total_c - t.conv_keep)..total_c, ..))?
                             .contiguous()?,
                     );
                     // Replay only the `accepted` steps from `prev_state` using packed Metal kernel.
@@ -688,6 +707,33 @@ impl HybridModelCache {
         self.mtp_pending_h = None;
     }
 
+    /// Submits a single batched `async_eval` for any QSA indexer `recent_raw_k` tails that were
+    /// compacted during this decode pass (fires at most once every 32 tokens, never mid-forward).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX evaluation errors.
+    pub fn flush_indexer_tails_async(&mut self) -> Result<()> {
+        let mut to_flush: Vec<&Array> = Vec::new();
+        for layer in &mut self.layers {
+            if let LayerCache::Qsa { indexer, .. } = layer
+                && indexer.pending_tail_flush
+            {
+                indexer.pending_tail_flush = false;
+                if let Some(ref tail) = indexer.recent_raw_k {
+                    to_flush.push(tail);
+                }
+                if let Some(ref bk) = indexer.block_keys {
+                    to_flush.push(bk);
+                }
+            }
+        }
+        if !to_flush.is_empty() {
+            mlx_rs::transforms::async_eval(to_flush)?;
+        }
+        Ok(())
+    }
+
     /// Detaches any axis-0 zero-copy slice views stored in DeltaNet / PLE layer states into
     /// standalone `[1, ...]` allocations so persisting a batched request's cache into
     /// `PrefixCache` or `StatePool` never pins a `[B, ...]` batch backing buffer.
@@ -801,9 +847,12 @@ mod tests {
             qwen4_rs_kernels::gated_delta_step(&q, &k, &v, &g, &beta, &prev_state, None)?;
 
         let conv_keep = 3_i32;
-        let conv_input = ops::arange::<i32, i32>(0, conv_keep + s, 1)?
+        let prev_conv_state = ops::arange::<i32, i32>(0, conv_keep, 1)?
             .as_dtype(Dtype::Float32)?
-            .reshape(&[1, conv_keep + s, 1])?;
+            .reshape(&[1, conv_keep, 1])?;
+        let conv_qkv_src = ops::arange::<i32, i32>(conv_keep, conv_keep + s, 1)?
+            .as_dtype(Dtype::Float32)?
+            .reshape(&[1, s, 1])?;
         let ple_conv_keep = 9_i32;
         let ple_conv_full = ops::arange::<i32, i32>(0, ple_conv_keep + s, 1)?
             .as_dtype(Dtype::Float32)?
@@ -821,7 +870,9 @@ mod tests {
         if let Some(slot) = trace.layers.get_mut(0) {
             *slot = Some(LayerVerifyTrace::DeltaNet(Box::new(DeltaNetVerifyTrace {
                 prev_state: prev_state.clone(),
-                conv_input,
+                prev_conv_state,
+                conv_qkv_src,
+                conv_dim: 1,
                 conv_keep,
                 q: q.clone(),
                 k: k.clone(),

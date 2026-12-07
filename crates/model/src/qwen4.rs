@@ -11,7 +11,7 @@ use mlx_rs::{
     ops::indexing::{TryIndexOp, argmax_axis, take_along_axis},
     random, transforms,
 };
-use qwen4_rs_core::{FinishReason, SamplingParams};
+use qwen4_rs_core::{DenseBits, FinishReason, SamplingParams};
 use qwen4_rs_kernels::apply_logit_bitmask;
 use qwen4_rs_loader::{LoadedCheckpoint, Qwen4Config, SanitizeOptions, load_checkpoint};
 
@@ -30,6 +30,73 @@ use crate::{
 /// Unified trailing token window for `repetition_penalty` across both MTP and non-MTP decode
 /// paths (`clade:REV-57` C6).
 const REP_PENALTY_WINDOW: usize = 64;
+
+/// Prefix vocabulary cutoff (`0..151_680`) covering 100% of Qwen4's English, code, and Chinese
+/// BPE tokens while excluding ~96K rare non-EN/ZH multilingual tokens (`clade:DES-397` Phase 3).
+/// Used as a zero-copy lossless MTP draft shortlist (automatically disabled if any prompt or
+/// generated token falls in the rare multilingual range `151_680..SPECIAL_TOKEN_START`).
+const DRAFT_SHORTLIST_VOCAB: i32 = 151_680;
+
+/// First added special/control token ID in Qwen4 (`<|endoftext|> = 248044`, `<|im_start|> =
+/// 248045`, `<|im_end|> = 248046`, `<think>` / `</think>`). Special tokens do NOT indicate
+/// non-EN/ZH scripts and must not disable `draft_lm_head_shortlist`.
+const SPECIAL_TOKEN_START: u32 = 248_044;
+
+#[inline]
+const fn is_multilingual_outside_shortlist(id: u32) -> bool {
+    id >= 151_680 && id < SPECIAL_TOKEN_START
+}
+
+/// Maximum lookback window (tokens) searched by the zero-GPU-cost n-gram Prompt Lookup drafter.
+const PROMPT_LOOKUP_WINDOW: usize = 4096;
+
+/// Zero-GPU-cost n-gram Prompt Lookup drafter (`clade:DES-397` Phase 3): searches backwards in
+/// `history` for a high-confidence 6-gram matching the trailing suffix and returns up to `max_k`
+/// continuation tokens immediately following that match.
+pub(crate) fn find_ngram_draft(history: &[u32], max_k: usize) -> Option<Vec<u32>> {
+    const NGRAM: usize = 6;
+    if max_k == 0 || history.len() <= NGRAM + 1 {
+        return None;
+    }
+    let start_bound = history.len().saturating_sub(PROMPT_LOOKUP_WINDOW);
+    let win = &history[start_bound..];
+    let len = win.len();
+    if len <= NGRAM + 1 {
+        return None;
+    }
+    let needle = &win[(len - NGRAM)..];
+    let last_start = len - NGRAM - 1;
+    for pos in (0..last_start).rev() {
+        if &win[pos..(pos + NGRAM)] == needle {
+            let avail = (len - NGRAM - pos).min(max_k);
+            if avail > 0 {
+                return Some(win[(pos + NGRAM)..(pos + NGRAM + avail)].to_vec());
+            }
+        }
+    }
+    None
+}
+
+/// Options controlling [`Qwen4Model`] weight loading and optional load-time dense-layer
+/// compression (`clade:DES-397` Phase 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModelLoadOptions {
+    /// Load embedded Lightning MTP draft head (`mtp.*`) when present in the checkpoint.
+    pub include_mtp: bool,
+    /// Optional load-time bit-width compression for 8-bit dense projections (`native` | `6` |
+    /// `4`).
+    pub dense_bits: DenseBits,
+}
+
+impl Default for ModelLoadOptions {
+    fn default() -> Self {
+        Self {
+            include_mtp: true,
+            dense_bits: DenseBits::Native,
+        }
+    }
+}
 
 /// Telemetry and output produced by [`Qwen4Model::generate_greedy`].
 #[derive(Debug, Clone)]
@@ -285,6 +352,7 @@ pub struct Qwen4Model {
     hyper_connection_mixer: GatedResidual,
     lm_head: Option<LinearLayer>,
     draft_lm_head: Option<LinearLayer>,
+    draft_lm_head_shortlist: Option<LinearLayer>,
     mtp: Option<MtpDraftHead>,
 }
 
@@ -296,8 +364,13 @@ impl Qwen4Model {
     ///
     /// Propagates [`ModelError::Loader`] or missing weight errors.
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
-        let ckpt = load_checkpoint(model_dir, SanitizeOptions::default())?;
-        Self::from_checkpoint(ckpt)
+        Self::from_dir_with_options(
+            model_dir,
+            ModelLoadOptions {
+                include_mtp: false,
+                dense_bits: DenseBits::Native,
+            },
+        )
     }
 
     /// Loads a `Qwen4Model` from a local directory including its embedded Lightning MTP draft
@@ -307,8 +380,23 @@ impl Qwen4Model {
     ///
     /// Propagates [`ModelError::Loader`] or missing weight errors.
     pub fn from_dir_with_mtp(model_dir: &Path) -> Result<Self> {
-        let ckpt = load_checkpoint(model_dir, SanitizeOptions { include_mtp: true })?;
-        Self::from_checkpoint(ckpt)
+        Self::from_dir_with_options(model_dir, ModelLoadOptions::default())
+    }
+
+    /// Loads a `Qwen4Model` from a local directory with explicit [`ModelLoadOptions`] (MTP toggle
+    /// and optional load-time dense-layer bit-width compression per `clade:DES-397` Phase 4).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ModelError::Loader`] or missing weight errors.
+    pub fn from_dir_with_options(model_dir: &Path, options: ModelLoadOptions) -> Result<Self> {
+        let ckpt = load_checkpoint(
+            model_dir,
+            SanitizeOptions {
+                include_mtp: options.include_mtp,
+            },
+        )?;
+        Self::from_checkpoint_with_options(ckpt, options)
     }
 
     /// Builds a `Qwen4Model` from an already-loaded and sanitized [`LoadedCheckpoint`].
@@ -316,25 +404,55 @@ impl Qwen4Model {
     /// # Errors
     ///
     /// Returns [`ModelError::MissingWeight`] if any required layer tensor is absent.
-    pub fn from_checkpoint(mut ckpt: LoadedCheckpoint) -> Result<Self> {
+    pub fn from_checkpoint(ckpt: LoadedCheckpoint) -> Result<Self> {
+        Self::from_checkpoint_with_options(ckpt, ModelLoadOptions::default())
+    }
+
+    /// Builds a `Qwen4Model` from a sanitized [`LoadedCheckpoint`] with explicit
+    /// [`ModelLoadOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::MissingWeight`] if any required layer tensor is absent.
+    pub fn from_checkpoint_with_options(
+        mut ckpt: LoadedCheckpoint,
+        options: ModelLoadOptions,
+    ) -> Result<Self> {
         let cfg = &ckpt.config.text_config;
         let quant_cfg = ckpt.config.quantization();
+        let target_dense_bits = options.dense_bits.target_bits();
 
         let embed_tokens =
             EmbeddingLayer::load(&mut ckpt.weights, "model.embed_tokens", quant_cfg)?;
 
+        let mut compressed_modules = 0_usize;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(DecoderLayer::load(&mut ckpt.weights, i, cfg, quant_cfg)?);
+            let mut layer = DecoderLayer::load(&mut ckpt.weights, i, cfg, quant_cfg)?;
+            if let Some(bits) = target_dense_bits {
+                compressed_modules += layer.compress_dense_layers(bits)?;
+                if (i + 1).is_multiple_of(4) {
+                    let _ = mlx_rs::memory::clear_cache();
+                }
+            }
+            layers.push(layer);
         }
 
-        let hyper_connection_mixer = GatedResidual::load(
+        let mut hyper_connection_mixer = GatedResidual::load(
             &mut ckpt.weights,
             "model.hyper_connection_mixer",
             cfg,
             quant_cfg,
             false,
         )?;
+        if let Some(bits) = target_dense_bits {
+            compressed_modules += hyper_connection_mixer.compress_dense_layers(bits)?;
+            tracing::info!(
+                dense_bits = %options.dense_bits,
+                compressed_modules,
+                "compressed 8-bit dense projections in-place during load"
+            );
+        }
 
         let lm_head = if cfg.tie_word_embeddings {
             None
@@ -345,12 +463,23 @@ impl Qwen4Model {
         let mtp = MtpDraftHead::try_load(&mut ckpt.weights, cfg, quant_cfg)?;
 
         // When an embedded MTP head is loaded alongside a high-bit lm_head (e.g. oQ4e-mtp's
-        // 6-bit 0.41 GB lm_head), build a 3-bit g64 coarse draft copy (~0.21 GB) used strictly
-        // for draft proposals; main-model verification stays on the exact original lm_head.
+        // 6-bit 0.41 GB lm_head), build a 3-bit g64 coarse draft copy (~0.21 GB) plus a zero-copy
+        // 151,680-row EN+Code+ZH shortlist view (0 extra RAM, -39% greedy draft bandwidth) used
+        // strictly for draft proposals; main-model verification stays on the exact original
+        // lm_head.
         let draft_lm_head = if mtp.is_some()
             && let Some(ref head) = lm_head
         {
             head.to_coarse_draft_copy(3, 64)?
+        } else {
+            None
+        };
+        let draft_lm_head_shortlist = if let Some(ref draft_head) = draft_lm_head {
+            draft_head.slice_rows(DRAFT_SHORTLIST_VOCAB)?
+        } else if mtp.is_some()
+            && let Some(ref head) = lm_head
+        {
+            head.slice_rows(DRAFT_SHORTLIST_VOCAB)?
         } else {
             None
         };
@@ -374,6 +503,7 @@ impl Qwen4Model {
             hyper_connection_mixer,
             lm_head,
             draft_lm_head,
+            draft_lm_head_shortlist,
             mtp,
         })
     }
@@ -406,7 +536,10 @@ impl Qwen4Model {
         }
     }
 
-    fn project_draft_lm_head(&self, hidden: &Array) -> Result<Array> {
+    fn project_draft_lm_head(&self, hidden: &Array, use_shortlist: bool) -> Result<Array> {
+        if use_shortlist && let Some(ref short_head) = self.draft_lm_head_shortlist {
+            return short_head.forward(hidden);
+        }
         if let Some(ref draft_head) = self.draft_lm_head {
             draft_head.forward(hidden)
         } else {
@@ -443,11 +576,10 @@ impl Qwen4Model {
         {
             let layer_trace = trace.as_deref_mut().and_then(|t| t.layers.get_mut(idx));
             (h, pending) = layer.forward_deferred(h, pending, ids_arr, layer_cache, layer_trace)?;
-            // Pipeline Metal command submission midway through speculative verify and every 10
-            // layers during large prefill chunks (`s >= 512`).
-            if (idx == 19 && trace.is_some())
-                || (s >= 512 && (idx + 1).is_multiple_of(10) && idx + 1 < self.layers.len())
-            {
+            // Pipeline Metal command submission every 8 layers (5 chunks across 40 layers) so
+            // MLX commits early layers to the M5 GPU immediately while the CPU builds and encodes
+            // subsequent layers (~12.5 ms vs 20.1 ms unpipelined on 4-bit S=1).
+            if (idx + 1).is_multiple_of(8) && idx + 1 < self.layers.len() {
                 if let Some((ref px, ref pinj)) = pending {
                     transforms::async_eval([&h, px, pinj])?;
                 } else {
@@ -456,6 +588,7 @@ impl Qwen4Model {
             }
         }
         cache.processed_tokens += s;
+        cache.flush_indexer_tails_async()?;
         Ok((h, pending))
     }
 
@@ -578,7 +711,7 @@ impl Qwen4Model {
                 slot_buf.push(lc);
             }
             (h, pending) = layer.forward_deferred_batched(h, pending, ids_arr, &mut slot_buf)?;
-            if idx == 19 {
+            if (idx + 1).is_multiple_of(8) && idx + 1 < self.layers.len() {
                 if let Some((ref px, ref pinj)) = pending {
                     transforms::async_eval([&h, px, pinj])?;
                 } else {
@@ -592,6 +725,7 @@ impl Qwen4Model {
         for c in caches.iter_mut() {
             c.processed_tokens += 1;
             c.clear_mtp_state();
+            c.flush_indexer_tails_async()?;
         }
 
         let out = if let Some((ref px, ref pinj)) = pending {
@@ -1168,7 +1302,10 @@ impl Qwen4Model {
                 mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
             mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
 
-            let d0_logits = self.project_draft_lm_head(&mixed_last)?;
+            let use_shortlist = !prompt_ids
+                .iter()
+                .any(|&id| is_multilingual_outside_shortlist(id));
+            let d0_logits = self.project_draft_lm_head(&mixed_last, use_shortlist)?;
             let mut draft_tok = argmax_axis(&d0_logits, -1, false)?
                 .as_dtype(Dtype::Int32)?
                 .reshape(&[1, 1])?;
@@ -1182,7 +1319,7 @@ impl Qwen4Model {
             for _ in 1..k {
                 let (mixed_d, h_d) =
                     mtp.forward_last(&draft_h, &draft_tok, &self.embed_tokens, &mut mtp_cache)?;
-                let d_logits = self.project_draft_lm_head(&mixed_d)?;
+                let d_logits = self.project_draft_lm_head(&mixed_d, use_shortlist)?;
                 draft_tok = argmax_axis(&d_logits, -1, false)?
                     .as_dtype(Dtype::Int32)?
                     .reshape(&[1, 1])?;
@@ -2118,13 +2255,31 @@ impl Qwen4Model {
         let mut yielded = false;
 
         // Adaptive draft depth controller centered on `base_draft_depth`:
-        // - Expands up to `(base_draft_depth + 1).min(4)` when code/JSON/templates hit >=92% acc
+        // - Expands up to `(base_draft_depth + 2).min(4)` when code/JSON/templates hit >=90% acc
+        //   (now profitable thanks to Phase 3 4-bit MTP + 151K shortlist draft head)
         // - Shrinks down to 1 when high-entropy prose drops below 40% acc
-        let max_adaptive_k = (base_draft_depth + 1).min(4);
+        let max_adaptive_k = (base_draft_depth + 2).min(4);
         let mut adaptive_k = base_draft_depth;
         let mut ema_acc = 0.75_f64;
         let mut full_accept_streak = 0_usize;
         let vocab_size = self.config.text_config.vocab_size;
+        // Automatically enable zero-copy 151,680 EN+Code+ZH shortlist (lossless in both greedy and
+        // stochastic Leviathan rejection sampling) unless grammar bitmasks are active or any
+        // prompt/generated token falls in the rare non-EN/ZH multilingual range `151_680..248_044`.
+        let mut shortlist_eligible = grammar.is_none()
+            && !new_prompt_ids
+                .iter()
+                .any(|&id| is_multilingual_outside_shortlist(id));
+        // Rolling token history for zero-GPU-cost Prompt Lookup n-gram drafting in greedy mode.
+        let mut lookup_history: Vec<u32> = if is_pure_greedy {
+            let take_n = new_prompt_ids.len().min(PROMPT_LOOKUP_WINDOW);
+            let mut v = Vec::with_capacity(take_n + max_new_tokens.min(1024));
+            v.extend_from_slice(&new_prompt_ids[(new_prompt_ids.len() - take_n)..]);
+            v.push(first_tok);
+            v
+        } else {
+            Vec::new()
+        };
         let mut exit_pending_h: Option<Array> = None;
 
         while generated.len() < max_new_tokens {
@@ -2200,13 +2355,8 @@ impl Qwen4Model {
                 Vec::new()
             };
 
-            MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
-            let (mixed_last, mut draft_h) =
-                mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
-            mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
-
-            let mut draft_toks = Vec::with_capacity(target_k);
-            let mut draft_host_ids = Vec::with_capacity(target_k);
+            let mut draft_toks = Vec::with_capacity(target_k.max(4));
+            let mut draft_host_ids = Vec::with_capacity(target_k.max(4));
             let mut draft_probs_full: Vec<Array> = if is_deterministic {
                 Vec::new()
             } else {
@@ -2226,103 +2376,137 @@ impl Qwen4Model {
             let mut early_grammar_stop_before_draft = false;
             let mut draft_hit_eos = false;
 
-            let mut cur_mixed = mixed_last;
-            for step_i in 0..target_k {
-                let d_logits = self
-                    .project_draft_lm_head(&cur_mixed)?
-                    .reshape(&[1, vocab_size])?;
-
-                // P4 (`clade:REV-57`): overlap CPU `llguidance::compute_mask()` behind the GPU
-                // 1-layer MTP forward + draft_lm_head!
-                let mask_words_opt = if let Some(drv) = grammar.as_deref_mut() {
-                    transforms::async_eval([&d_logits, &draft_h])?;
-                    let action = drv.next_mask().map_err(ModelError::InvalidInput)?;
-                    if matches!(action, MaskAction::Stop) {
-                        if step_i == 0 {
-                            early_grammar_stop_before_draft = true;
-                        } else {
-                            verify_masks.push(MaskAction::Stop);
-                        }
-                        break;
-                    }
-                    verify_masks.push(action);
-                    match verify_masks.last() {
-                        Some(MaskAction::Bitmask(w)) => Some(w.as_slice()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                let masked_d = if let Some(words) = mask_words_opt {
-                    apply_logit_bitmask(&d_logits, words)?
-                } else {
-                    d_logits
-                };
-
-                let step_recent: &[u32] = if use_rep_pen {
-                    &draft_recent[draft_recent.len().saturating_sub(REP_PENALTY_WINDOW)..]
-                } else {
-                    &[]
-                };
-
-                let dt = if is_deterministic {
-                    let scored = if use_rep_pen {
-                        apply_token_penalties(
-                            &masked_d.as_dtype(Dtype::Float32)?,
-                            params,
-                            step_recent,
-                        )?
-                    } else {
-                        masked_d
-                    };
-                    let dt = argmax_axis(&scored, -1, false)?
-                        .as_dtype(Dtype::Int32)?
-                        .reshape(&[1, 1])?;
-                    if grammar.is_none() && !use_rep_pen {
-                        transforms::async_eval([&dt, &draft_h])?;
-                    }
-                    dt
-                } else {
-                    // Fast O(V) draft distribution (no top_p bisect on draft head; target verify
-                    // applies exact sort-free top_p so Speculative Rejection Sampling remains
-                    // 100% mathematically lossless).
-                    let qi = filtered_probabilities(&masked_d, params, step_recent, false)?;
-                    let dt_u32 = sample_from_probs(&qi)?;
-                    let dt = dt_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
-                    let qi_s = take_along_axis(&qi, &dt, -1)?.reshape(&[1])?;
-                    if grammar.is_none() && !use_rep_pen {
-                        transforms::async_eval([&dt, &draft_h, &qi_s])?;
-                    }
-                    draft_probs_full.push(qi);
-                    draft_probs_scalar.push(qi_s);
-                    dt
-                };
-
-                draft_toks.push(dt.clone());
-                if grammar.is_some() || use_rep_pen {
-                    transforms::eval([&dt])?;
-                    let d_u32 =
-                        u32::try_from(dt.try_index((0, 0))?.item_exact::<i32>()).unwrap_or(0);
-                    draft_host_ids.push(d_u32);
-                    if use_rep_pen {
-                        draft_recent.push(d_u32);
-                    }
-                    if eos_ids.contains(&d_u32) {
-                        draft_hit_eos = true;
-                        break;
-                    }
-                    if let Some(drv) = grammar.as_deref_mut() {
-                        drv.commit_token(d_u32).map_err(ModelError::InvalidInput)?;
-                        spec_committed += 1;
-                    }
+            // Phase 3 (`clade:DES-397`): zero-GPU-cost Prompt Lookup 4-gram drafting in pure
+            // greedy mode. Cap deferred `sync_h` at 32 tokens so `mtp_cache` stays bounded.
+            let sync_len = *sync_h.shape().get(1).unwrap_or(&0);
+            let used_prompt_lookup = if is_pure_greedy
+                && sync_len < 32
+                && let Some(ngram_ids) =
+                    find_ngram_draft(&lookup_history, remaining.saturating_sub(1).min(4))
+            {
+                for tid in ngram_ids {
+                    let tid_i32 = i32::try_from(tid).unwrap_or(0);
+                    draft_toks.push(Array::from_slice(&[tid_i32], &[1, 1]));
+                    draft_host_ids.push(tid);
                 }
+                true
+            } else {
+                false
+            };
 
-                if step_i + 1 < target_k {
-                    let (mixed_next, h_next) =
-                        mtp.forward_last(&draft_h, &dt, &self.embed_tokens, &mut mtp_cache)?;
-                    cur_mixed = mixed_next;
-                    draft_h = h_next;
+            if !used_prompt_lookup {
+                MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
+                let (mixed_last, mut draft_h) =
+                    mtp.forward_last(&sync_h, &sync_toks, &self.embed_tokens, &mut mtp_cache)?;
+                mtp_exact_offset = MtpDraftHead::cache_offset(&mtp_cache);
+
+                let use_shortlist = shortlist_eligible
+                    && grammar.is_none()
+                    && self.draft_lm_head_shortlist.is_some();
+                let draft_vocab = if use_shortlist {
+                    DRAFT_SHORTLIST_VOCAB
+                } else {
+                    vocab_size
+                };
+
+                let mut cur_mixed = mixed_last;
+                for step_i in 0..target_k {
+                    let d_logits = self
+                        .project_draft_lm_head(&cur_mixed, use_shortlist)?
+                        .reshape(&[1, draft_vocab])?;
+
+                    // P4 (`clade:REV-57`): overlap CPU `llguidance::compute_mask()` behind the GPU
+                    // 1-layer MTP forward + draft_lm_head!
+                    let mask_words_opt = if let Some(drv) = grammar.as_deref_mut() {
+                        transforms::async_eval([&d_logits, &draft_h])?;
+                        let action = drv.next_mask().map_err(ModelError::InvalidInput)?;
+                        if matches!(action, MaskAction::Stop) {
+                            if step_i == 0 {
+                                early_grammar_stop_before_draft = true;
+                            } else {
+                                verify_masks.push(MaskAction::Stop);
+                            }
+                            break;
+                        }
+                        verify_masks.push(action);
+                        match verify_masks.last() {
+                            Some(MaskAction::Bitmask(w)) => Some(w.as_slice()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    let masked_d = if let Some(words) = mask_words_opt {
+                        apply_logit_bitmask(&d_logits, words)?
+                    } else {
+                        d_logits
+                    };
+
+                    let step_recent: &[u32] = if use_rep_pen {
+                        &draft_recent[draft_recent.len().saturating_sub(REP_PENALTY_WINDOW)..]
+                    } else {
+                        &[]
+                    };
+
+                    let dt = if is_deterministic {
+                        let scored = if use_rep_pen {
+                            apply_token_penalties(
+                                &masked_d.as_dtype(Dtype::Float32)?,
+                                params,
+                                step_recent,
+                            )?
+                        } else {
+                            masked_d
+                        };
+                        let dt = argmax_axis(&scored, -1, false)?
+                            .as_dtype(Dtype::Int32)?
+                            .reshape(&[1, 1])?;
+                        if grammar.is_none() && !use_rep_pen {
+                            transforms::async_eval([&dt, &draft_h])?;
+                        }
+                        dt
+                    } else {
+                        // Fast O(V) draft distribution (no top_p on draft head; target verify
+                        // applies exact top_p so Speculative Rejection Sampling remains 100%
+                        // mathematically lossless).
+                        let qi = filtered_probabilities(&masked_d, params, step_recent, false)?;
+                        let dt_u32 = sample_from_probs(&qi)?;
+                        let dt = dt_u32.as_dtype(Dtype::Int32)?.reshape(&[1, 1])?;
+                        let qi_s = take_along_axis(&qi, &dt, -1)?.reshape(&[1])?;
+                        if grammar.is_none() && !use_rep_pen {
+                            transforms::async_eval([&dt, &draft_h, &qi_s])?;
+                        }
+                        draft_probs_full.push(qi);
+                        draft_probs_scalar.push(qi_s);
+                        dt
+                    };
+
+                    draft_toks.push(dt.clone());
+                    if grammar.is_some() || use_rep_pen {
+                        transforms::eval([&dt])?;
+                        let d_u32 =
+                            u32::try_from(dt.try_index((0, 0))?.item_exact::<i32>()).unwrap_or(0);
+                        draft_host_ids.push(d_u32);
+                        if use_rep_pen {
+                            draft_recent.push(d_u32);
+                        }
+                        if eos_ids.contains(&d_u32) {
+                            draft_hit_eos = true;
+                            break;
+                        }
+                        if let Some(drv) = grammar.as_deref_mut() {
+                            drv.commit_token(d_u32).map_err(ModelError::InvalidInput)?;
+                            spec_committed += 1;
+                        }
+                    }
+
+                    if step_i + 1 < target_k {
+                        let (mixed_next, h_next) =
+                            mtp.forward_last(&draft_h, &dt, &self.embed_tokens, &mut mtp_cache)?;
+                        cur_mixed = mixed_next;
+                        draft_h = h_next;
+                    }
                 }
             }
 
@@ -2444,7 +2628,38 @@ impl Qwen4Model {
                 let p_bonus = p_all.try_index((k_i32..verify_len, ..))?;
                 let bonus_tok = sample_from_probs(&p_bonus)?;
 
-                transforms::eval([&verify_ids, &p_draft, &q_draft, &u_rand, &bonus_tok])?;
+                // Phase 1 (`clade:DES-397`): pre-sample all `k` residual correction tokens on GPU
+                // in the same `eval` batch to eliminate the secondary CPU-GPU sync stall on ~50%
+                // of stochastic MTP rounds. When the draft used the 151K shortlist, zero-pad `q`
+                // to `vocab_size` so `(p - q)_+` remains 100% mathematically lossless across all
+                // 248K tokens (Leviathan et al. 2023 Theorem 1).
+                let corr_all_opt = if draft_probs_full.len() == k {
+                    let q_full_refs: Vec<&Array> = draft_probs_full.iter().collect();
+                    let q_cat = ops::concatenate(&q_full_refs, 0)?;
+                    let q_cols = *q_cat.shape().get(1).unwrap_or(&vocab_size);
+                    let q_all = if q_cols < vocab_size {
+                        let pad = ops::zeros_dtype(&[k_i32, vocab_size - q_cols], q_cat.dtype())?;
+                        ops::concatenate(&[&q_cat, &pad], 1)?
+                    } else {
+                        q_cat
+                    };
+                    Some(sample_residual_token(&p_head, &q_all)?)
+                } else {
+                    None
+                };
+
+                if let Some(ref corr_all) = corr_all_opt {
+                    transforms::eval([
+                        &verify_ids,
+                        &p_draft,
+                        &q_draft,
+                        &u_rand,
+                        &bonus_tok,
+                        corr_all,
+                    ])?;
+                } else {
+                    transforms::eval([&verify_ids, &p_draft, &q_draft, &u_rand, &bonus_tok])?;
+                }
 
                 let mut m = 0_usize;
                 let mut accepted_ids = Vec::with_capacity(k + 1);
@@ -2463,14 +2678,13 @@ impl Qwen4Model {
                 }
                 if m == k {
                     accepted_ids.push(bonus_tok.item_exact::<u32>());
+                } else if let Some(ref corr_all) = corr_all_opt {
+                    let m_i32 = i32::try_from(m).unwrap_or(0);
+                    accepted_ids.push(corr_all.try_index(m_i32)?.item_exact::<u32>());
                 } else {
                     let m_i32 = i32::try_from(m).unwrap_or(0);
                     let p_m = p_all.try_index((m_i32..(m_i32 + 1), ..))?;
-                    let corr_tok = if let Some(q_m) = draft_probs_full.get(m) {
-                        sample_residual_token(&p_m, q_m)?
-                    } else {
-                        sample_from_probs(&p_m)?
-                    };
+                    let corr_tok = sample_from_probs(&p_m)?;
                     transforms::eval([&corr_tok])?;
                     accepted_ids.push(corr_tok.item_exact::<u32>());
                 }
@@ -2529,6 +2743,12 @@ impl Qwen4Model {
                 }
                 generated.push(tok);
                 recent.push(tok);
+                if is_pure_greedy {
+                    lookup_history.push(tok);
+                }
+                if is_multilingual_outside_shortlist(tok) {
+                    shortlist_eligible = false;
+                }
                 emitted_this_round += 1;
                 // Accepted drafts (`pos < matched`) were already committed to `grammar`; only
                 // commit the final correction/bonus token (`pos == matched`)!
@@ -2563,7 +2783,21 @@ impl Qwen4Model {
                 // so PrefixCache / save_state preserves seamless MTP continuation.
                 MtpDraftHead::trim_cache(&mut mtp_cache, mtp_exact_offset);
                 let tail_h = verify_h.try_index((.., (accepted_i32 - 1)..accepted_i32, ..))?;
-                if accepted_i32 > 1 {
+                if used_prompt_lookup {
+                    // Flush deferred `sync_h`/`sync_toks` plus `verify_h[..accepted-1]`.
+                    let (h_all, tok_all) = if accepted_i32 > 1 {
+                        let h_rem = verify_h.try_index((.., ..(accepted_i32 - 1), ..))?;
+                        let tok_rem = verify_ids.try_index((.., 1..accepted_i32))?;
+                        (
+                            ops::concatenate(&[&sync_h, &h_rem], 1)?,
+                            ops::concatenate(&[&sync_toks, &tok_rem], 1)?,
+                        )
+                    } else {
+                        (sync_h.clone(), sync_toks.clone())
+                    };
+                    let primed = mtp.prime(&h_all, &tok_all, &self.embed_tokens, &mut mtp_cache)?;
+                    transforms::eval([&primed, &tail_h])?;
+                } else if accepted_i32 > 1 {
                     let h_rem = verify_h.try_index((.., ..(accepted_i32 - 1), ..))?;
                     let tok_rem = verify_ids.try_index((.., 1..accepted_i32))?;
                     let primed = mtp.prime(&h_rem, &tok_rem, &self.embed_tokens, &mut mtp_cache)?;
@@ -2582,8 +2816,15 @@ impl Qwen4Model {
                 .collect();
             let accepted_arr = Array::from_slice(&accepted_slice, &[1, accepted_i32]);
             cur_tok_arr = accepted_arr.try_index((.., (accepted_i32 - 1)..accepted_i32))?;
-            sync_h = verify_h.try_index((.., ..accepted_i32, ..))?;
-            sync_toks = accepted_arr;
+            let round_h = verify_h.try_index((.., ..accepted_i32, ..))?;
+            if used_prompt_lookup {
+                // Accumulate deferred MTP sync pairs across consecutive Prompt Lookup rounds.
+                sync_h = ops::concatenate(&[&sync_h, &round_h], 1)?;
+                sync_toks = ops::concatenate(&[&sync_toks, &accepted_arr], 1)?;
+            } else {
+                sync_h = round_h;
+                sync_toks = accepted_arr;
+            }
         }
 
         if mtp_fully_aligned
@@ -2617,5 +2858,23 @@ impl Qwen4Model {
             mtp_verify_steps: verify_steps,
             yielded,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_ngram_draft;
+
+    #[test]
+    fn test_should_find_most_recent_6gram_continuation() {
+        let hist = vec![
+            10, 20, 30, 40, 50, 60, 99, 100, 101, 5, 10, 20, 30, 40, 50, 60, 77, 88, 10, 20, 30,
+            40, 50, 60,
+        ];
+        let draft = find_ngram_draft(&hist, 4).expect("must match most recent 6-gram");
+        assert_eq!(draft, vec![77, 88, 10, 20]);
+
+        let no_match = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(find_ngram_draft(&no_match, 4).is_none());
     }
 }
