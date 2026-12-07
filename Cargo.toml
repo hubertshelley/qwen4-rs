@@ -47,13 +47,13 @@ url = "2.5"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # workspace crates
-qwen4-rs-core = { path = "crates/core" }
-qwen4-rs-kernels = { path = "crates/kernels" }
-qwen4-rs-loader = { path = "crates/loader" }
-qwen4-rs-mlx-bridge = { path = "crates/mlx-bridge" }
-qwen4-rs-model = { path = "crates/model" }
-qwen4-rs-server = { path = "apps/server" }
-qwen4-rs-tokenizer = { path = "crates/tokenizer" }
+qwen4-rs-core = { version = "0.1.0", path = "crates/core" }
+qwen4-rs-kernels = { version = "0.1.0", path = "crates/kernels" }
+qwen4-rs-loader = { version = "0.1.0", path = "crates/loader" }
+qwen4-rs-mlx-bridge = { version = "0.1.0", path = "crates/mlx-bridge" }
+qwen4-rs-model = { version = "0.1.0", path = "crates/model" }
+qwen4-rs-server = { version = "0.1.0", path = "apps/server" }
+qwen4-rs-tokenizer = { version = "0.1.0", path = "crates/tokenizer" }
 
 [profile.release]
 opt-level = 3

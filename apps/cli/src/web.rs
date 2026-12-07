@@ -7,7 +7,7 @@ use axum::Router;
 
 // `rust_embed`'s debug-mode `impl RustEmbed` calls `std::fs::symlink_metadata`;
 // release builds embed all bytes directly into the binary with zero filesystem I/O.
-#[cfg(qwen4_embedded_web)]
+#[cfg(any(qwen4_embedded_web_local, qwen4_embedded_web))]
 #[allow(clippy::disallowed_methods)]
 mod embedded {
     use std::path::{Component, Path};
@@ -21,6 +21,12 @@ mod embedded {
     };
     use rust_embed::Embed;
 
+    #[cfg(qwen4_embedded_web_local)]
+    #[derive(Embed)]
+    #[folder = "web-dist"]
+    struct WebAssets;
+
+    #[cfg(all(not(qwen4_embedded_web_local), qwen4_embedded_web))]
     #[derive(Embed)]
     #[folder = "../web/dist"]
     struct WebAssets;
@@ -94,11 +100,11 @@ mod embedded {
 /// Builds the embedded web UI fallback router when `apps/web/dist` was bundled at compile time.
 #[must_use]
 pub fn embedded_web_router() -> Option<Router> {
-    #[cfg(qwen4_embedded_web)]
+    #[cfg(any(qwen4_embedded_web_local, qwen4_embedded_web))]
     {
         embedded::router()
     }
-    #[cfg(not(qwen4_embedded_web))]
+    #[cfg(not(any(qwen4_embedded_web_local, qwen4_embedded_web)))]
     {
         None
     }
