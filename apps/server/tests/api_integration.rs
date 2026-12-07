@@ -1162,6 +1162,10 @@ async fn test_should_enforce_review_hardening_role_auth_order_and_error_mapping(
         let (st, _) = send_json(&auth_app, Method::GET, "/v1/models", None, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
     }
+    // Unknown `/v1/*` fallback routes must ALSO enforce auth (no endpoint enumeration oracle).
+    let (st_unauth_404, _) =
+        send_json(&auth_app, Method::GET, "/v1/no-such-route", None, None).await;
+    assert_eq!(st_unauth_404, StatusCode::UNAUTHORIZED);
     let (st_ok, _) = send_json(
         &auth_app,
         Method::GET,
@@ -1269,4 +1273,24 @@ async fn test_should_enforce_review_hardening_role_auth_order_and_error_mapping(
         body_fail_sse.contains("\"status\":\"failed\"") && body_fail_sse.contains("\"response\":{"),
         "response.failed must wrap a full response envelope: {body_fail_sse}"
     );
+
+    // 5. Static web UI hosting serves index.html on `/` while keeping `/v1/*` JSON 404 isolated
+    let dist_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist");
+    if dist_dir.join("index.html").is_file() {
+        let mut web_cfg = ServerConfig::default();
+        web_cfg.web_dir = Some(dist_dir);
+        let web_app = test_app(web_cfg, vec![ids["Hello"]]);
+
+        let (st_root, root_body) = send_json(&web_app, Method::GET, "/", None, None).await;
+        assert_eq!(st_root, StatusCode::OK);
+        assert!(root_body.contains("<!doctype html>"));
+
+        let (st_api_404, api_404_body) =
+            send_json(&web_app, Method::GET, "/v1/no-such-route", None, None).await;
+        assert_eq!(st_api_404, StatusCode::NOT_FOUND);
+        assert!(
+            api_404_body.contains("not_found_error"),
+            "unknown /v1/* route must return JSON 404, not SPA HTML: {api_404_body}"
+        );
+    }
 }

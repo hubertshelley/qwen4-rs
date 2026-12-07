@@ -110,6 +110,10 @@ pub struct ServerConfig {
     /// fixing `clade:REV-57` H5).
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    /// Optional directory containing the built React chat UI static bundle (`index.html` + assets)
+    /// served at `/` on the same port.
+    #[serde(default)]
+    pub web_dir: Option<PathBuf>,
     /// Optional Bearer / `x-api-key` secret. Required if `listen_addr` is non-loopback unless
     /// `allow_unauthenticated_remote` is explicitly `true`.
     #[serde(default)]
@@ -142,6 +146,7 @@ impl fmt::Debug for ServerConfig {
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("web_dir", &self.web_dir)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field(
                 "allow_unauthenticated_remote",
@@ -248,6 +253,7 @@ impl Default for ServerConfig {
             rate_limit_rpm: None,
             rate_limit_burst: None,
             cors_allowed_origins: Vec::new(),
+            web_dir: None,
             api_key: None,
             allow_unauthenticated_remote: false,
             aliases: default_aliases(),

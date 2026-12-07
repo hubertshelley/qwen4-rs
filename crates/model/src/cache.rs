@@ -688,6 +688,48 @@ impl HybridModelCache {
         self.mtp_pending_h = None;
     }
 
+    /// Detaches any axis-0 zero-copy slice views stored in DeltaNet / PLE layer states into
+    /// standalone `[1, ...]` allocations so persisting a batched request's cache into
+    /// `PrefixCache` or `StatePool` never pins a `[B, ...]` batch backing buffer.
+    pub fn detach_delta_views(&mut self) {
+        let mut to_eval: Vec<&Array> = Vec::new();
+        for layer in &self.layers {
+            if let LayerCache::DeltaNet(dn) = layer {
+                if let Some(ref a) = dn.conv_state {
+                    to_eval.push(a);
+                }
+                if let Some(ref a) = dn.recurrent_state {
+                    to_eval.push(a);
+                }
+                if let Some(ref a) = dn.ple_conv_state {
+                    to_eval.push(a);
+                }
+                if let Some(ref a) = dn.ple_ngram_tail {
+                    to_eval.push(a);
+                }
+            }
+        }
+        if !to_eval.is_empty() {
+            let _ = mlx_rs::transforms::eval(to_eval);
+        }
+        for layer in &mut self.layers {
+            if let LayerCache::DeltaNet(dn) = layer {
+                if let Some(ref a) = dn.conv_state {
+                    dn.conv_state = Some(a.deep_clone());
+                }
+                if let Some(ref a) = dn.recurrent_state {
+                    dn.recurrent_state = Some(a.deep_clone());
+                }
+                if let Some(ref a) = dn.ple_conv_state {
+                    dn.ple_conv_state = Some(a.deep_clone());
+                }
+                if let Some(ref a) = dn.ple_ngram_tail {
+                    dn.ple_ngram_tail = Some(a.deep_clone());
+                }
+            }
+        }
+    }
+
     /// Forks the entire 40-layer hybrid state (30 DeltaNet + PLE + 10 QSA + synchronized 1-layer
     /// MTP state) into an independent branch with zero re-prefill.
     #[must_use]

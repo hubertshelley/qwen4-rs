@@ -10,12 +10,28 @@ m1-generate:
 m2-mtp:
 	@cargo run --release -p qwen4-rs-model --example m2_mtp_bench -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(MAX_TOKENS),256) $(or $(DEPTHS),3,4,5)
 
+m4-mxfp4:
+	@cargo run --release -p qwen4-rs-model --example m4_mxfp4_nax_bench
+
+m4-batch:
+	@cargo run --release -p qwen4-rs-model --example bench_batch_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(STEPS),48)
+
+web-install:
+	@cd apps/web && pnpm install
+
+web-dev:
+	@cd apps/web && pnpm dev
+
+web-build:
+	@cd apps/web && pnpm build
+
 serve:
 	@cargo run --release -p qwen4-rs-server -- \
 		$(if $(CONFIG),--config $(CONFIG),) \
 		$(if $(MODEL_DIR),--model-dir $(MODEL_DIR),) \
 		$(if $(TOKENIZER),--tokenizer $(TOKENIZER),) \
-		$(if $(LISTEN),--listen $(LISTEN),)
+		$(if $(LISTEN),--listen $(LISTEN),) \
+		$(if $(WEB_DIR),--web-dir $(WEB_DIR),)
 
 setup-mlx-0325:
 	@if [ ! -d vendors/mlx-rs ]; then \
@@ -83,4 +99,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build m4-mxfp4 m4-batch web-install web-dev web-build serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule

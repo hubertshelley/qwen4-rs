@@ -1616,7 +1616,14 @@ fn step_active_batch(
     }
 
     for (idx, reason) in finished_indices.into_iter().rev() {
-        let ag = active_batch.remove(idx);
+        let mut ag = active_batch.remove(idx);
+        if ag.req.save_state
+            || (ag.req.base_state_id.is_none() && reason != FinishReason::Cancelled)
+        {
+            // Detach zero-copy axis-0 batch slices into standalone [1, ...] buffers once on the
+            // cold finalize path so PrefixCache/StatePool never pin a [B, ...] allocation.
+            ag.cache.detach_delta_views();
+        }
         let mut stats = StreamGenerationStats::default();
         stats.prompt_tokens = ag.total_prompt;
         stats.cached_prefix_tokens = ag.cached_prefix_tokens;
