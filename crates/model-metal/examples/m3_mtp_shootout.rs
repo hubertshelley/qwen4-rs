@@ -49,6 +49,7 @@ fn main() -> Result<()> {
         .map_or(Ok(DenseBits::Bits4), |s| s.parse())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let k: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(2);
+    let long_paras: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(180);
 
     let tokenizer = Tokenizer::from_file(&tok_path)
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
@@ -150,7 +151,7 @@ fn main() -> Result<()> {
     // 5. Long-Context QSA Sparse Indexer (> 2048 tokens!)
     let mut long_text =
         String::from("<|im_start|>user\nRemember this exact secret codename: TITAN-M5-4096.\n\n");
-    for i in 0..180 {
+    for i in 0..long_paras {
         long_text.push_str(&format!(
             "Paragraph {i}: Apple Silicon unified memory architecture enables zero-copy Metal 4 \
              tensor execution across 40 hybrid Gated DeltaNet and QSA sparse attention layers.\n"

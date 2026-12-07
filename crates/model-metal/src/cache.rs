@@ -67,6 +67,12 @@ pub struct MetalScratch {
     pub moe_top_w: ArenaSlot,
     /// Fused MoE `gate+up+SwiGLU` intermediate `[max_s, 8, 512]` (BF16).
     pub moe_inter: ArenaSlot,
+    /// Expert-grouped MoE prefill bucket offsets `[E + 1]` (U32).
+    pub moe_expert_offsets: ArenaSlot,
+    /// Expert-grouped MoE prefill sorted slot indices `[max_s * top_k]` (U32).
+    pub moe_sorted_slots: ArenaSlot,
+    /// Expert-grouped MoE prefill per-slot weighted down-proj output `[max_s * top_k, D]` (BF16).
+    pub moe_expert_out: ArenaSlot,
     /// Shared expert fused `gate_up` `[max_s, 1024]` (BF16).
     pub shared_gu: ArenaSlot,
     /// Shared expert SwiGLU act `[max_s, 512]` (BF16).
@@ -141,7 +147,16 @@ impl MetalScratch {
         let max_idx_blocks = (max_ctx / r).max(1024) + 16;
         let idx_tok_cols = ((cfg.indexer_budget / r) + 1) * r;
 
-        let logits_f32_bytes = if max_s <= 8 { s * vocab * 4 } else { 256 };
+        let logits_rows = if max_s <= 8 { s } else { 1 };
+        let logits_bf16_bytes = logits_rows * vocab * 2;
+        let logits_f32_bytes = logits_rows * vocab * 4;
+        let moe_grouped_out_bytes = if max_s >= 8 {
+            s * (cfg.num_experts_per_tok as usize) * d * 2
+        } else {
+            256
+        };
+        let moe_offsets_bytes = ((cfg.num_experts as usize) + 1) * 4;
+        let moe_slots_bytes = (s * (cfg.num_experts_per_tok as usize) * 4).max(256);
 
         let est_bytes = s
             * (hc * d * 2 * 12
@@ -150,8 +165,11 @@ impl MetalScratch {
                 + qsa_q.max(gdn_v) * 2 * 5
                 + (max_idx_blocks as usize) * 4
                 + (idx_tok_cols as usize) * 4
-                + (cfg.num_experts_per_tok as usize * cfg.moe_intermediate_size as usize) * 2
-                + vocab * 2)
+                + (cfg.num_experts_per_tok as usize * cfg.moe_intermediate_size as usize) * 2)
+            + moe_grouped_out_bytes
+            + moe_offsets_bytes
+            + moe_slots_bytes
+            + logits_bf16_bytes
             + logits_f32_bytes
             + (4 << 20);
 
@@ -182,6 +200,9 @@ impl MetalScratch {
         let moe_inter = arena.reserve(
             s * (cfg.num_experts_per_tok as usize) * (cfg.moe_intermediate_size as usize) * 2,
         )?;
+        let moe_expert_offsets = arena.reserve(moe_offsets_bytes)?;
+        let moe_sorted_slots = arena.reserve(moe_slots_bytes)?;
+        let moe_expert_out = arena.reserve(moe_grouped_out_bytes)?;
         let shared_gu =
             arena.reserve(s * 2 * (cfg.shared_expert_intermediate_size as usize) * 2)?;
         let shared_act = arena.reserve(s * (cfg.shared_expert_intermediate_size as usize) * 2)?;
@@ -197,7 +218,7 @@ impl MetalScratch {
         let mtp_proj_emb = arena.reserve(s * d * 2)?;
         let mtp_hid_norm = arena.reserve(s * hc * d * 2)?;
         let mtp_proj_hid = arena.reserve(s * hc * d * 2)?;
-        let logits = arena.reserve(s * vocab * 2)?;
+        let logits = arena.reserve(logits_bf16_bytes)?;
         let logits_f32 = arena.reserve(logits_f32_bytes)?;
 
         Ok(Self {
@@ -227,6 +248,9 @@ impl MetalScratch {
             moe_top_idx,
             moe_top_w,
             moe_inter,
+            moe_expert_offsets,
+            moe_sorted_slots,
+            moe_expert_out,
             shared_gu,
             shared_act,
             shared_out,

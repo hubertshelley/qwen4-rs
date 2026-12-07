@@ -2,6 +2,23 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Apple M5 NAX Expert-Grouped Sorted MoE Prefill (`crates/metal-runtime/shaders/moe_ops.metal`, `clade:RES-165`)**:
+  - `moe_bucket_sort_native` (single-threadgroup GPU counting sort across 256 experts, `< 5 µs`), `moe_grouped_gate_up_swiglu_4b`, `moe_grouped_down_4b` (`TM=32, BN=64, BK=64` hardware M5 NAX `mpp::tensor_ops::matmul2d<16, 32, 16>`, coalesced 32-byte weight loads matching exact group size `G=64`, `13.8 KiB` SRAM for 2 TGs/core, fused in-register SwiGLU, portable Metal 3.2 `#else` fallback), and vectorized `bfloat4` `moe_combine_shared_native`.
+  - Cuts 40-layer 256-expert MoE prefill at `S=512` from **`1,013–1,167 ms` -> `141–146 ms` (`7.19–7.97x` speedup)**; `S=256` from **`528–577 ms` -> `128–131 ms` (`4.11–4.41x`)**.
+  - Raised `PREFILL_CHUNK` from `256` to `512` and kept `logits`/`logits_f32` sized to `logits_rows = 1` when `max_s > 8` (saving 253 MiB Private GPU RAM and fixing `llguidance`/penalties on prompts > 8 tokens).
+- **Prefill GQA-8 Shared-KV Dense & Sparse QSA Attention (`crates/metal-runtime/shaders/qsa_ops.metal`)**:
+  - `qsa_dense_sdpa_prefill_gqa8_native` and `qsa_indexed_sdpa_prefill_gqa8_native` (`S >= 8`): 8 query heads per KV group cooperatively cache 8 K/V vectors once into `8 KiB` SRAM -> 8x DRAM traffic reduction, accelerating 10-layer QSA Sparse prefill (`kv=6656`) from **`124 ms` -> `86 ms` (`1.44x`)**.
+- **16-Block Register-Resident QSA Sparse Indexer (`crates/metal-runtime/shaders/qsa_indexer.metal`)**:
+  - Caches all 4 indexer query heads once into 16 FP32 registers and sweeps `16` consecutive `block_keys` per simdgroup (16x fewer `q_idx` reads and threadgroups at 64K–128K contexts).
+
+### Performance (`Qwen4-35B-A3B-oQ4e-mtp`, Apple M5 Pro 64 GB, `clade:RES-165`)
+- **6,420-token Prefill TTFT**: dropped from **`14.45 s` (`444 tok/s`)** -> **`5.66 s` (`1,135 tok/s`, `--dense-bits 4`, 2.55x faster)** / **`5.77 s` (`1,114 tok/s`, `--dense-bits 6`, 2.51x faster)** with 100% needle recall.
+- **67,390-token Ultra-Long Context Prefill TTFT**: dropped from **`~177.5 s` (`380 tok/s`)** -> **`63.68 s` (`1,058 tok/s`, `--dense-bits 4`, 2.79x faster)** / **`67.88 s` (`993 tok/s`, `--dense-bits 6`, 2.62x faster)** — saving **> 106–113 seconds** per 67K prompt.
+- **67,390-token Sparse QSA Decode (`K=2`)**: sustains **`119.9 tok/s`** (`--dense-bits 4`, flat O(1) scaling vs `124.0 tok/s` at 6.4K) with 100% verbatim needle-in-a-haystack recall at token position #10 out of 67,390.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

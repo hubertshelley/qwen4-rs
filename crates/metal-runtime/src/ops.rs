@@ -50,12 +50,24 @@ pub struct NativePipelines {
     pub moe_gate_up_swiglu_4b: ComputePipeline,
     /// Fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + shared_gate * shared_out`.
     pub moe_down_combine_4b: ComputePipeline,
+    /// Expert-grouped MoE prefill 256-bucket counting sort (`S >= 8`).
+    pub moe_bucket_sort: ComputePipeline,
+    /// Expert-grouped MoE prefill fused `gate + up + SwiGLU` (`TM=16` SRAM tiling).
+    pub moe_grouped_gate_up_4b: ComputePipeline,
+    /// Expert-grouped MoE prefill `down_proj` (`TM=16` SRAM tiling, `NR=2`).
+    pub moe_grouped_down_4b: ComputePipeline,
+    /// Expert-grouped MoE prefill vectorized `top_k` + `shared_out` reduction.
+    pub moe_combine_shared: ComputePipeline,
     /// Zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache write.
     pub qsa_qk_rope_kv: ComputePipeline,
     /// Causal GQA dense SDPA + fused output `mul_sigmoid` gate.
     pub qsa_dense_sdpa_gated: ComputePipeline,
+    /// Prefill GQA-8 shared-KV dense SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
+    pub qsa_dense_sdpa_prefill_gqa8: ComputePipeline,
     /// Zero-copy sparse indexed GQA SDPA + fused output `mul_sigmoid` gate.
     pub qsa_indexed_sdpa_gated: ComputePipeline,
+    /// Prefill GQA-8 shared-KV sparse indexed SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
+    pub qsa_indexed_sdpa_prefill_gqa8: ComputePipeline,
     /// Fused PLE 64-bit n-gram hash + 16-head 4-bit lookup + rolling tail update.
     pub ple_hash_lookup: ComputePipeline,
     /// Fused PLE key/query RMSNorm + signed-sqrt gate + conv RMSNorm.
@@ -128,9 +140,15 @@ impl NativePipelines {
             moe_topk8: ctx.pipeline("moe_topk8_softmax_native")?,
             moe_gate_up_swiglu_4b: ctx.pipeline("moe_gate_up_swiglu_qmv_4b")?,
             moe_down_combine_4b: ctx.pipeline("moe_down_combine_qmv_4b")?,
+            moe_bucket_sort: ctx.pipeline("moe_bucket_sort_native")?,
+            moe_grouped_gate_up_4b: ctx.pipeline("moe_grouped_gate_up_swiglu_4b")?,
+            moe_grouped_down_4b: ctx.pipeline("moe_grouped_down_4b")?,
+            moe_combine_shared: ctx.pipeline("moe_combine_shared_native")?,
             qsa_qk_rope_kv: ctx.pipeline("qsa_qk_norm_rope_kv_write_native")?,
             qsa_dense_sdpa_gated: ctx.pipeline("qsa_dense_sdpa_gated_native")?,
+            qsa_dense_sdpa_prefill_gqa8: ctx.pipeline("qsa_dense_sdpa_prefill_gqa8_native")?,
             qsa_indexed_sdpa_gated: ctx.pipeline("qsa_indexed_sdpa_gated_native")?,
+            qsa_indexed_sdpa_prefill_gqa8: ctx.pipeline("qsa_indexed_sdpa_prefill_gqa8_native")?,
             ple_hash_lookup: ctx.pipeline("ple_ngram_hash_lookup_native")?,
             ple_gate_norm: ctx.pipeline("ple_gate_norm_native")?,
             ple_short_conv_add: ctx.pipeline("ple_short_conv_add_native")?,
@@ -784,6 +802,94 @@ pub fn encode_moe_down_combine_4b(
     batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
 }
 
+/// Encodes Expert-Grouped Sorted 4-bit MoE Prefill (`S >= 8`, up to `S = 512`):
+/// 1. `moe_bucket_sort_native` -> groups all `S * top_k` token-expert pairs by expert (`< 5 us`)
+/// 2. `moe_grouped_gate_up_swiglu_4b` -> reads each expert's 4-bit `gate/up` ONCE per 16 tokens
+/// 3. `moe_grouped_down_4b` -> reads each expert's 4-bit `down` ONCE per 16 tokens
+/// 4. `moe_combine_shared_native` -> reduces `top_k` weighted outputs + `sigmoid(shared_gate) *
+///    shared_out`.
+///
+/// # Errors
+///
+/// Propagates encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_grouped_prefill_4b(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    x: BufferView<'_>,
+    top_idx: BufferView<'_>,
+    top_weights: BufferView<'_>,
+    gate_w: BufferView<'_>,
+    gate_s: BufferView<'_>,
+    gate_b: BufferView<'_>,
+    up_w: BufferView<'_>,
+    up_s: BufferView<'_>,
+    up_b: BufferView<'_>,
+    down_w: BufferView<'_>,
+    down_s: BufferView<'_>,
+    down_b: BufferView<'_>,
+    shared_out: BufferView<'_>,
+    shared_gate_logit: BufferView<'_>,
+    expert_offsets: BufferView<'_>,
+    sorted_slots: BufferView<'_>,
+    inter_buf: BufferView<'_>,
+    expert_out_buf: BufferView<'_>,
+    out: BufferView<'_>,
+    params: MoeParams,
+) -> Result<()> {
+    // 1. Counting sort `S * top_k` slots into 256 expert buckets on GPU.
+    batch.set_pipeline(&pipes.moe_bucket_sort)?;
+    batch.set_buffer(0, top_idx)?;
+    batch.set_buffer(1, expert_offsets)?;
+    batch.set_buffer(2, sorted_slots)?;
+    batch.set_bytes(3, &params)?;
+    batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+
+    // 2. Expert-grouped Apple M5 NAX fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
+    batch.set_pipeline(&pipes.moe_grouped_gate_up_4b)?;
+    batch.set_buffer(0, x)?;
+    batch.set_buffer(1, expert_offsets)?;
+    batch.set_buffer(2, sorted_slots)?;
+    batch.set_buffer(3, gate_w)?;
+    batch.set_buffer(4, gate_s)?;
+    batch.set_buffer(5, gate_b)?;
+    batch.set_buffer(6, up_w)?;
+    batch.set_buffer(7, up_s)?;
+    batch.set_buffer(8, up_b)?;
+    batch.set_buffer(9, inter_buf)?;
+    batch.set_bytes(10, &params)?;
+    batch.dispatch_threadgroups(
+        ((params.i as usize).div_ceil(64), 1, params.e as usize),
+        (32, 4, 1),
+    )?;
+
+    // 3. Expert-grouped Apple M5 NAX `down_proj` (`TM=32, BN=64, BK=64`).
+    batch.set_pipeline(&pipes.moe_grouped_down_4b)?;
+    batch.set_buffer(0, inter_buf)?;
+    batch.set_buffer(1, expert_offsets)?;
+    batch.set_buffer(2, sorted_slots)?;
+    batch.set_buffer(3, top_weights)?;
+    batch.set_buffer(4, down_w)?;
+    batch.set_buffer(5, down_s)?;
+    batch.set_buffer(6, down_b)?;
+    batch.set_buffer(7, expert_out_buf)?;
+    batch.set_bytes(8, &params)?;
+    batch.dispatch_threadgroups(
+        ((params.d as usize).div_ceil(64), 1, params.e as usize),
+        (32, 4, 1),
+    )?;
+
+    // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) * shared_out`.
+    batch.set_pipeline(&pipes.moe_combine_shared)?;
+    batch.set_buffer(0, expert_out_buf)?;
+    batch.set_buffer(1, shared_out)?;
+    batch.set_buffer(2, shared_gate_logit)?;
+    batch.set_buffer(3, out)?;
+    batch.set_bytes(4, &params)?;
+    let d4 = (params.d as usize) / 4;
+    batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+}
+
 /// Uniform parameters for native Metal 4 QSA attention kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -848,14 +954,24 @@ pub fn encode_qsa_dense_gated(
         (32, 1, 1),
     )?;
 
-    batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
+    let use_gqa8 = params.s >= 8 && params.hq == params.hk * 8 && params.d == 256;
+    if use_gqa8 {
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_prefill_gqa8)?;
+    } else {
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
+    }
     batch.set_buffer(0, q_buf)?;
     batch.set_buffer(1, k_cache)?;
     batch.set_buffer(2, v_cache)?;
     batch.set_buffer(3, proj_all)?;
     batch.set_buffer(4, gated_out)?;
     batch.set_bytes(5, &params)?;
-    batch.dispatch_threadgroups((1, params.hq as usize, params.s as usize), (256, 1, 1))
+    let grid_y = if use_gqa8 {
+        params.hk as usize
+    } else {
+        params.hq as usize
+    };
+    batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
 }
 
 /// Uniform parameters for PLE n-gram hash + 16-head lookup.
@@ -1549,13 +1665,14 @@ pub fn encode_qsa_indexed_gated(
         (32, idx_params.n_heads as usize, 1),
     )?;
 
-    // 2b. Score all visible blocks via vectorized `bfloat4` dot products
+    // 2b. Score all visible blocks via register-resident `q_idx` sweeping 16 blocks/simdgroup.
     batch.set_pipeline(&pipes.qsa_indexer_score)?;
     batch.set_buffer(0, q_idx_buf)?;
     batch.set_buffer(1, block_keys)?;
     batch.set_buffer(2, block_scores)?;
     batch.set_bytes(3, &idx_params)?;
-    let grid_y = (idx_params.n_blocks as usize).div_ceil(4) * 4;
+    let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
+    let grid_y = block_groups.div_ceil(4) * 4;
     batch.dispatch_threads((32, grid_y, idx_params.s as usize), (32, 4, 1))?;
 
     // 3. Top-512 block selection + token index expansion
@@ -1565,9 +1682,14 @@ pub fn encode_qsa_indexed_gated(
     batch.set_bytes(2, &idx_params)?;
     batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
 
-    // 4. Zero-copy Flash-Decoding sparse GQA SDPA + fused `mul_sigmoid` gate
+    // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
     let sel_k = (idx_params.block_topk + 1) * idx_params.r;
-    batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+    let use_gqa8 = qsa_params.s >= 8 && qsa_params.hq == qsa_params.hk * 8 && qsa_params.d == 256;
+    if use_gqa8 {
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_prefill_gqa8)?;
+    } else {
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+    }
     batch.set_buffer(0, q_buf)?;
     batch.set_buffer(1, k_cache)?;
     batch.set_buffer(2, v_cache)?;
@@ -1581,10 +1703,12 @@ pub fn encode_qsa_indexed_gated(
             sel_k,
         },
     )?;
-    batch.dispatch_threadgroups(
-        (1, qsa_params.hq as usize, qsa_params.s as usize),
-        (256, 1, 1),
-    )
+    let grid_y = if use_gqa8 {
+        qsa_params.hk as usize
+    } else {
+        qsa_params.hq as usize
+    };
+    batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
 }
 
 #[cfg(test)]
@@ -1607,7 +1731,7 @@ mod tests {
         encode_hc_scale_silu, encode_moe_down_combine_4b, encode_moe_gate_up_swiglu_4b,
         encode_moe_router_topk, encode_qsa_dense_gated,
     };
-    use crate::{MetalContext, StorageMode};
+    use crate::{MetalBuffer, MetalContext, StorageMode, encode_moe_grouped_prefill_4b};
 
     fn to_u16(a: &Array) -> Result<Vec<u16>> {
         let f = a.contiguous()?.as_dtype(Dtype::Float32)?;
@@ -2028,6 +2152,306 @@ mod tests {
             assert_eq!(got, ref_ids.as_slice::<u32>());
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_qmv_for_sorted_grouped_moe_prefill_s64() -> anyhow::Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+        let (s, d, inter, e, top_k, g) = (64_u32, 2048_u32, 512_u32, 256_u32, 8_u32, 64_u32);
+        let moe_p = MoeParams {
+            s,
+            d,
+            i: inter,
+            e,
+            top_k,
+            g,
+        };
+
+        let x_mlx = random::normal::<f32>(&[s as i32, d as i32], None, Some(0.25), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let gate_w_mlx = random::normal::<f32>(&[e as i32, d as i32], None, Some(0.15), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let sh_out_mlx = random::normal::<f32>(&[s as i32, d as i32], None, Some(0.2), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let sh_gate_mlx =
+            random::normal::<f32>(&[s as i32], None, Some(0.5), None)?.as_dtype(Dtype::Bfloat16)?;
+
+        let qopts = QuantizeOptions {
+            group_size: Some(g as i32),
+            bits: Some(4),
+            mode: QuantizationMode::Affine,
+        };
+        let quant_3d =
+            |rows: i32, cols: i32| -> anyhow::Result<(MetalBuffer, MetalBuffer, MetalBuffer)> {
+                let w_f = random::normal::<f32>(&[e as i32, rows, cols], None, Some(0.1), None)?
+                    .as_dtype(Dtype::Bfloat16)?;
+                let (wq, sc, bi_opt) = quantize(&w_f, qopts)?;
+                let bi = bi_opt.ok_or_else(|| anyhow::anyhow!("missing affine bias"))?;
+                transforms::eval([&wq, &sc, &bi])?;
+                Ok((
+                    ctx.buffer_from_slice(&to_u32(&wq)?)?,
+                    ctx.buffer_from_slice(&to_u16(&sc)?)?,
+                    ctx.buffer_from_slice(&to_u16(&bi)?)?,
+                ))
+            };
+
+        let (gw, gs, gb) = quant_3d(inter as i32, d as i32)?;
+        let (uw, us, ub) = quant_3d(inter as i32, d as i32)?;
+        let (dw, ds, db) = quant_3d(d as i32, inter as i32)?;
+
+        let x_buf = ctx.buffer_from_slice(&to_u16(&x_mlx)?)?;
+        let router_w = ctx.buffer_from_slice(&to_u16(&gate_w_mlx)?)?;
+        let sh_out = ctx.buffer_from_slice(&to_u16(&sh_out_mlx)?)?;
+        let sh_gate = ctx.buffer_from_slice(&to_u16(&sh_gate_mlx)?)?;
+
+        let logits = ctx.alloc_buffer((s * e) as usize * 4, StorageMode::Shared)?;
+        let top_idx = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
+        let top_w = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
+        let inter_ref = ctx.alloc_buffer((s * top_k * inter) as usize * 2, StorageMode::Shared)?;
+        let out_ref = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+
+        let inter_grp = ctx.alloc_buffer((s * top_k * inter) as usize * 2, StorageMode::Shared)?;
+        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, StorageMode::Shared)?;
+        let sorted_slots = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
+        let expert_out = ctx.alloc_buffer((s * top_k * d) as usize * 2, StorageMode::Shared)?;
+        let out_grp = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+
+        let mut b = ctx.begin_batch()?;
+        encode_moe_router_topk(
+            &mut b,
+            &pipes,
+            x_buf.view(),
+            router_w.view(),
+            logits.view(),
+            top_idx.view(),
+            top_w.view(),
+            moe_p,
+        )?;
+        encode_moe_gate_up_swiglu_4b(
+            &mut b,
+            &pipes,
+            x_buf.view(),
+            top_idx.view(),
+            gw.view(),
+            gs.view(),
+            gb.view(),
+            uw.view(),
+            us.view(),
+            ub.view(),
+            inter_ref.view(),
+            moe_p,
+        )?;
+        encode_moe_down_combine_4b(
+            &mut b,
+            &pipes,
+            inter_ref.view(),
+            top_idx.view(),
+            top_w.view(),
+            dw.view(),
+            ds.view(),
+            db.view(),
+            sh_out.view(),
+            sh_gate.view(),
+            out_ref.view(),
+            moe_p,
+        )?;
+        encode_moe_grouped_prefill_4b(
+            &mut b,
+            &pipes,
+            x_buf.view(),
+            top_idx.view(),
+            top_w.view(),
+            gw.view(),
+            gs.view(),
+            gb.view(),
+            uw.view(),
+            us.view(),
+            ub.view(),
+            dw.view(),
+            ds.view(),
+            db.view(),
+            sh_out.view(),
+            sh_gate.view(),
+            offsets.view(),
+            sorted_slots.view(),
+            inter_grp.view(),
+            expert_out.view(),
+            out_grp.view(),
+            moe_p,
+        )?;
+        b.commit_and_wait()?;
+
+        let ref_v: Vec<f32> = out_ref
+            .to_vec::<u16>()?
+            .into_iter()
+            .map(|u| bf16::from_bits(u).to_f32())
+            .collect();
+        let grp_v: Vec<f32> = out_grp
+            .to_vec::<u16>()?
+            .into_iter()
+            .map(|u| bf16::from_bits(u).to_f32())
+            .collect();
+
+        let mut max_err = 0.0_f32;
+        let mut sum_err = 0.0_f64;
+        for (a, b) in ref_v.iter().zip(grp_v.iter()) {
+            assert!(b.is_finite(), "non-finite grouped MoE output");
+            let e = (a - b).abs();
+            max_err = max_err.max(e);
+            sum_err += f64::from(e);
+        }
+        let mean_err = sum_err / (ref_v.len() as f64);
+        assert!(
+            max_err <= 5e-2 && mean_err <= 5e-3,
+            "sorted grouped MoE prefill diverged from QMV reference: max_err={max_err} \
+             mean_err={mean_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_flash_decoding_for_gqa8_prefill_qsa() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+        let (s, hq, hk, d, max_ctx) = (16_u32, 16_u32, 2_u32, 256_u32, 128_u32);
+        let in_stride = hq * 2 * d + 2 * hk * d;
+        let q = random::normal::<f32>(&[s as i32, hq as i32, d as i32], None, Some(0.3), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let kc = random::normal::<f32>(
+            &[hk as i32, max_ctx as i32, d as i32],
+            None,
+            Some(0.3),
+            None,
+        )?
+        .as_dtype(Dtype::Bfloat16)?;
+        let vc = random::normal::<f32>(
+            &[hk as i32, max_ctx as i32, d as i32],
+            None,
+            Some(0.3),
+            None,
+        )?
+        .as_dtype(Dtype::Bfloat16)?;
+        let proj = random::normal::<f32>(&[s as i32, in_stride as i32], None, Some(0.3), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        transforms::eval([&q, &kc, &vc, &proj])?;
+
+        let q_buf = ctx.buffer_from_slice(&to_u16(&q)?)?;
+        let kc_buf = ctx.buffer_from_slice(&to_u16(&kc)?)?;
+        let vc_buf = ctx.buffer_from_slice(&to_u16(&vc)?)?;
+        let proj_buf = ctx.buffer_from_slice(&to_u16(&proj)?)?;
+        let out_ref = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
+        let out_gqa8 = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
+
+        let params = QsaParams {
+            s,
+            hq,
+            hk,
+            d,
+            in_stride,
+            k_off: hq * 2 * d,
+            v_off: hq * 2 * d + hk * d,
+            rotary_dim: 64,
+            offset: 48,
+            max_ctx,
+            eps: 1e-6,
+            log_theta_inv: -2.0 * 1_000_000.0_f32.log2() / 64.0,
+            scale: (d as f32).sqrt().recip(),
+        };
+
+        let mut batch = ctx.begin_batch()?;
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, out_ref.view())?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, hq as usize, s as usize), (256, 1, 1))?;
+
+        batch.set_pipeline(&pipes.qsa_dense_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, out_gqa8.view())?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, hk as usize, s as usize), (256, 1, 1))?;
+        batch.commit_and_wait()?;
+
+        let mut max_dense = 0.0_f32;
+        for (a, b) in out_ref
+            .to_vec::<u16>()?
+            .iter()
+            .zip(out_gqa8.to_vec::<u16>()?.iter())
+        {
+            let e = (bf16::from_bits(*a).to_f32() - bf16::from_bits(*b).to_f32()).abs();
+            max_dense = max_dense.max(e);
+        }
+        assert!(
+            max_dense <= 2e-2,
+            "dense GQA-8 QSA diverged from Flash-Decoding: max_err={max_dense}"
+        );
+
+        let sel_k = 36_u32;
+        let mut idx_host = Vec::with_capacity((s * sel_k) as usize);
+        for tok in 0..s {
+            for j in 0..sel_k {
+                idx_host.push(if j < 30 {
+                    ((tok * 3 + j) % (48 + tok + 1)) as i32
+                } else {
+                    -1
+                });
+            }
+        }
+        let idx_buf = ctx.buffer_from_slice(&idx_host)?;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        let sp = QsaSparseParams {
+            base: params,
+            sel_k,
+        };
+
+        let mut batch = ctx.begin_batch()?;
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, idx_buf.view())?;
+        batch.set_buffer(5, out_ref.view())?;
+        batch.set_bytes(6, &sp)?;
+        batch.dispatch_threadgroups((1, hq as usize, s as usize), (256, 1, 1))?;
+
+        batch.set_pipeline(&pipes.qsa_indexed_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf.view())?;
+        batch.set_buffer(1, kc_buf.view())?;
+        batch.set_buffer(2, vc_buf.view())?;
+        batch.set_buffer(3, proj_buf.view())?;
+        batch.set_buffer(4, idx_buf.view())?;
+        batch.set_buffer(5, out_gqa8.view())?;
+        batch.set_bytes(6, &sp)?;
+        batch.dispatch_threadgroups((1, hk as usize, s as usize), (256, 1, 1))?;
+        batch.commit_and_wait()?;
+
+        let mut max_sparse = 0.0_f32;
+        for (a, b) in out_ref
+            .to_vec::<u16>()?
+            .iter()
+            .zip(out_gqa8.to_vec::<u16>()?.iter())
+        {
+            let e = (bf16::from_bits(*a).to_f32() - bf16::from_bits(*b).to_f32()).abs();
+            max_sparse = max_sparse.max(e);
+        }
+        assert!(
+            max_sparse <= 2e-2,
+            "sparse GQA-8 QSA diverged from Flash-Decoding: max_err={max_sparse}"
+        );
         Ok(())
     }
 }

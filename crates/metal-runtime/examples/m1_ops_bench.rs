@@ -15,8 +15,10 @@ use mlx_rs::{
     random, transforms,
 };
 use qwen4_rs_metal_runtime::{
-    MetalContext, MoeParams, NativePipelines, StorageMode, encode_moe_down_combine_4b,
-    encode_moe_gate_up_swiglu_4b, encode_moe_router_topk,
+    GdnParams, IndexerParams, MetalContext, MoeParams, NativePipelines, QsaParams, StorageMode,
+    encode_gdn_core, encode_moe_down_combine_4b, encode_moe_gate_up_swiglu_4b,
+    encode_moe_grouped_prefill_4b, encode_moe_router_topk, encode_qsa_indexed_gated,
+    encode_qsa_indexer_update,
 };
 
 fn to_u16(a: &Array) -> Result<Vec<u16>> {
@@ -264,5 +266,400 @@ fn main() -> Result<()> {
             mlx_us / m4_us
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Prefill S=512 Component Profiler (MoE QMV vs Grouped vs MLX, GDN, QSA!)
+    // -----------------------------------------------------------------------
+    println!("\n=== Prefill S=512 Component Breakdown (Apple M5 Pro) ===");
+    for s in [256_u32, 512_u32] {
+        let x = random::normal::<f32>(&[1, s as i32, d], None, Some(0.25), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let sh = random::normal::<f32>(&[1, s as i32, d], None, Some(0.2), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        let sg = random::normal::<f32>(&[1, s as i32, 1], None, Some(0.5), None)?
+            .as_dtype(Dtype::Bfloat16)?;
+        transforms::eval([&x, &sh, &sg])?;
+
+        let x_buf = ctx.buffer_from_slice(&to_u16(&x)?)?;
+        let sh_buf = ctx.buffer_from_slice(&to_u16(&sh)?)?;
+        let sg_buf = ctx.buffer_from_slice(&to_u16(&sg)?)?;
+        let logits_buf = ctx.alloc_buffer((s as usize) * (e as usize) * 4, StorageMode::Private)?;
+        let idx_buf =
+            ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, StorageMode::Private)?;
+        let wt_buf = ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, StorageMode::Private)?;
+        let inter_buf = ctx.alloc_buffer(
+            (s as usize) * (top_k as usize) * (i_dim as usize) * 2,
+            StorageMode::Private,
+        )?;
+        let out_buf = ctx.alloc_buffer((s as usize) * (d as usize) * 2, StorageMode::Private)?;
+        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, StorageMode::Private)?;
+        let sorted_slots =
+            ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, StorageMode::Private)?;
+        let expert_out = ctx.alloc_buffer(
+            (s as usize) * (top_k as usize) * (d as usize) * 2,
+            StorageMode::Private,
+        )?;
+        let params = MoeParams {
+            s,
+            d: d as u32,
+            i: i_dim as u32,
+            e: e as u32,
+            top_k: top_k as u32,
+            g: 64,
+        };
+
+        // Warmup + time OLD QMV MoE
+        let mut b = ctx.begin_batch()?;
+        encode_moe_router_topk(
+            &mut b,
+            &pipes,
+            x_buf.view(),
+            gate_w_buf.view(),
+            logits_buf.view(),
+            idx_buf.view(),
+            wt_buf.view(),
+            params,
+        )?;
+        b.commit_and_wait()?;
+
+        let mut b = ctx.begin_batch()?;
+        encode_moe_gate_up_swiglu_4b(
+            &mut b,
+            &pipes,
+            x_buf.view(),
+            idx_buf.view(),
+            gw_buf.view(),
+            gs_buf.view(),
+            gb_buf.view(),
+            uw_buf.view(),
+            us_buf.view(),
+            ub_buf.view(),
+            inter_buf.view(),
+            params,
+        )?;
+        encode_moe_down_combine_4b(
+            &mut b,
+            &pipes,
+            inter_buf.view(),
+            idx_buf.view(),
+            wt_buf.view(),
+            dw_buf.view(),
+            ds_buf.view(),
+            db_buf.view(),
+            sh_buf.view(),
+            sg_buf.view(),
+            out_buf.view(),
+            params,
+        )?;
+        b.commit_and_wait()?;
+
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            let mut b = ctx.begin_batch()?;
+            encode_moe_gate_up_swiglu_4b(
+                &mut b,
+                &pipes,
+                x_buf.view(),
+                idx_buf.view(),
+                gw_buf.view(),
+                gs_buf.view(),
+                gb_buf.view(),
+                uw_buf.view(),
+                us_buf.view(),
+                ub_buf.view(),
+                inter_buf.view(),
+                params,
+            )?;
+            encode_moe_down_combine_4b(
+                &mut b,
+                &pipes,
+                inter_buf.view(),
+                idx_buf.view(),
+                wt_buf.view(),
+                dw_buf.view(),
+                ds_buf.view(),
+                db_buf.view(),
+                sh_buf.view(),
+                sg_buf.view(),
+                out_buf.view(),
+                params,
+            )?;
+            b.commit_and_wait()?;
+        }
+        let qmv_ms = t0.elapsed().as_secs_f64() * 1e3 / 4.0;
+
+        // Warmup + time NEW Grouped MoE
+        let mut b = ctx.begin_batch()?;
+        encode_moe_grouped_prefill_4b(
+            &mut b,
+            &pipes,
+            x_buf.view(),
+            idx_buf.view(),
+            wt_buf.view(),
+            gw_buf.view(),
+            gs_buf.view(),
+            gb_buf.view(),
+            uw_buf.view(),
+            us_buf.view(),
+            ub_buf.view(),
+            dw_buf.view(),
+            ds_buf.view(),
+            db_buf.view(),
+            sh_buf.view(),
+            sg_buf.view(),
+            offsets.view(),
+            sorted_slots.view(),
+            inter_buf.view(),
+            expert_out.view(),
+            out_buf.view(),
+            params,
+        )?;
+        b.commit_and_wait()?;
+
+        let t1 = Instant::now();
+        for _ in 0..4 {
+            let mut b = ctx.begin_batch()?;
+            encode_moe_grouped_prefill_4b(
+                &mut b,
+                &pipes,
+                x_buf.view(),
+                idx_buf.view(),
+                wt_buf.view(),
+                gw_buf.view(),
+                gs_buf.view(),
+                gb_buf.view(),
+                uw_buf.view(),
+                us_buf.view(),
+                ub_buf.view(),
+                dw_buf.view(),
+                ds_buf.view(),
+                db_buf.view(),
+                sh_buf.view(),
+                sg_buf.view(),
+                offsets.view(),
+                sorted_slots.view(),
+                inter_buf.view(),
+                expert_out.view(),
+                out_buf.view(),
+                params,
+            )?;
+            b.commit_and_wait()?;
+        }
+        let grp_ms = t1.elapsed().as_secs_f64() * 1e3 / 4.0;
+
+        println!(
+            " S={s:>3} MoE 1L: Old QMV={qmv_ms:.2} ms (40L={:.0} ms) | New Grouped={grp_ms:.2} ms \
+             (40L={:.0} ms) | Speedup={:.2}x",
+            qmv_ms * 40.0,
+            grp_ms * 40.0,
+            qmv_ms / grp_ms
+        );
+    }
+
+    // Time 1L GDN core at S=512 AND 1L QSA sparse indexed at S=512, kv_len=8192
+    {
+        let s = 512_u32;
+        let in_stride = 12_352_u32;
+        let proj = ctx.alloc_buffer((s * in_stride) as usize * 2, StorageMode::Private)?;
+        let conv_a = ctx.alloc_buffer(3 * 8192 * 2, StorageMode::Private)?;
+        let conv_b = ctx.alloc_buffer(3 * 8192 * 2, StorageMode::Private)?;
+        let conv_w = ctx.alloc_buffer(4 * 8192 * 2, StorageMode::Private)?;
+        let a_log = ctx.alloc_buffer(32 * 4, StorageMode::Private)?;
+        let dt_b = ctx.alloc_buffer(32 * 4, StorageMode::Private)?;
+        let nw = ctx.alloc_buffer(128 * 2, StorageMode::Private)?;
+        let st = ctx.alloc_buffer(32 * 128 * 128 * 4, StorageMode::Private)?;
+        let qb = ctx.alloc_buffer((s * 16 * 128) as usize * 2, StorageMode::Private)?;
+        let kb = ctx.alloc_buffer((s * 16 * 128) as usize * 2, StorageMode::Private)?;
+        let vb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, StorageMode::Private)?;
+        let gb = ctx.alloc_buffer((s * 32) as usize * 4, StorageMode::Private)?;
+        let bb = ctx.alloc_buffer((s * 32) as usize * 4, StorageMode::Private)?;
+        let yb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, StorageMode::Private)?;
+        let outb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, StorageMode::Private)?;
+        let gp = GdnParams {
+            s,
+            hk: 16,
+            hv: 32,
+            d: 128,
+            conv_k: 4,
+            in_stride,
+            z_off: 8192,
+            b_off: 12288,
+            a_off: 12320,
+            use_sigmoid: 1,
+            eps: 1e-6,
+        };
+        let mut b = ctx.begin_batch()?;
+        encode_gdn_core(
+            &mut b,
+            &pipes,
+            proj.view(),
+            conv_a.view(),
+            conv_b.view(),
+            conv_w.view(),
+            a_log.view(),
+            dt_b.view(),
+            nw.view(),
+            st.view(),
+            st.view(),
+            qb.view(),
+            kb.view(),
+            vb.view(),
+            gb.view(),
+            bb.view(),
+            yb.view(),
+            outb.view(),
+            gp,
+        )?;
+        b.commit_and_wait()?;
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            let mut b = ctx.begin_batch()?;
+            encode_gdn_core(
+                &mut b,
+                &pipes,
+                proj.view(),
+                conv_a.view(),
+                conv_b.view(),
+                conv_w.view(),
+                a_log.view(),
+                dt_b.view(),
+                nw.view(),
+                st.view(),
+                st.view(),
+                qb.view(),
+                kb.view(),
+                vb.view(),
+                gb.view(),
+                bb.view(),
+                yb.view(),
+                outb.view(),
+                gp,
+            )?;
+            b.commit_and_wait()?;
+        }
+        let gdn_ms = t0.elapsed().as_secs_f64() * 1e3 / 4.0;
+        println!(
+            " S=512 GDN core 1L: {gdn_ms:.2} ms (30L={:.0} ms)",
+            gdn_ms * 30.0
+        );
+    }
+
+    {
+        let s = 512_u32;
+        let max_ctx = 8192_u32;
+        let offset = 6144_u32;
+        let in_stride = 10_880_u32;
+        let proj = ctx.alloc_buffer((s * in_stride) as usize * 2, StorageMode::Private)?;
+        let qw = ctx.alloc_buffer(256 * 2, StorageMode::Private)?;
+        let kw = ctx.alloc_buffer(256 * 2, StorageMode::Private)?;
+        let iqw = ctx.alloc_buffer(128 * 2, StorageMode::Private)?;
+        let ikw = ctx.alloc_buffer(128 * 2, StorageMode::Private)?;
+        let qbuf = ctx.alloc_buffer((s * 16 * 256) as usize * 2, StorageMode::Private)?;
+        let qidx = ctx.alloc_buffer((s * 4 * 128) as usize * 2, StorageMode::Private)?;
+        let kc = ctx.alloc_buffer((2 * max_ctx * 256) as usize * 2, StorageMode::Private)?;
+        let vc = ctx.alloc_buffer((2 * max_ctx * 256) as usize * 2, StorageMode::Private)?;
+        let pend = ctx.alloc_buffer(4 * 128 * 2, StorageMode::Private)?;
+        let bkeys = ctx.alloc_buffer((max_ctx / 4) as usize * 128 * 2, StorageMode::Private)?;
+        let scores = ctx.alloc_buffer((s * (max_ctx / 4)) as usize * 4, StorageMode::Private)?;
+        let tids = ctx.alloc_buffer((s * 513 * 4) as usize * 4, StorageMode::Private)?;
+        let outb = ctx.alloc_buffer((s * 16 * 256) as usize * 2, StorageMode::Private)?;
+        let qp = QsaParams {
+            s,
+            hq: 16,
+            hk: 2,
+            d: 256,
+            in_stride,
+            k_off: 8192,
+            v_off: 8704,
+            rotary_dim: 64,
+            offset,
+            max_ctx,
+            eps: 1e-6,
+            log_theta_inv: -2.0_f32 * (1e7_f32).log2() / 64.0,
+            scale: (256.0_f32).sqrt().recip(),
+        };
+        let ip = IndexerParams {
+            s,
+            in_stride,
+            idx_off: 9216,
+            n_heads: 4,
+            head_dim: 128,
+            rotary_dim: 64,
+            r: 4,
+            prev_offset: offset,
+            n_blocks: (offset + s) / 4,
+            block_topk: 512,
+            eps: 1e-6,
+            log_theta_inv: -2.0_f32 * (1e7_f32).log2() / 64.0,
+            scale: (128.0_f32).sqrt().recip(),
+        };
+        let mut b = ctx.begin_batch()?;
+        encode_qsa_indexer_update(
+            &mut b,
+            &pipes,
+            proj.view(),
+            ikw.view(),
+            pend.view(),
+            bkeys.view(),
+            ip,
+        )?;
+        encode_qsa_indexed_gated(
+            &mut b,
+            &pipes,
+            proj.view(),
+            qw.view(),
+            kw.view(),
+            iqw.view(),
+            qbuf.view(),
+            qidx.view(),
+            kc.view(),
+            vc.view(),
+            bkeys.view(),
+            scores.view(),
+            tids.view(),
+            outb.view(),
+            qp,
+            ip,
+        )?;
+        b.commit_and_wait()?;
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            let mut b = ctx.begin_batch()?;
+            encode_qsa_indexer_update(
+                &mut b,
+                &pipes,
+                proj.view(),
+                ikw.view(),
+                pend.view(),
+                bkeys.view(),
+                ip,
+            )?;
+            encode_qsa_indexed_gated(
+                &mut b,
+                &pipes,
+                proj.view(),
+                qw.view(),
+                kw.view(),
+                iqw.view(),
+                qbuf.view(),
+                qidx.view(),
+                kc.view(),
+                vc.view(),
+                bkeys.view(),
+                scores.view(),
+                tids.view(),
+                outb.view(),
+                qp,
+                ip,
+            )?;
+            b.commit_and_wait()?;
+        }
+        let qsa_ms = t0.elapsed().as_secs_f64() * 1e3 / 4.0;
+        println!(
+            " S=512 QSA Sparse (kv=6656) 1L: {qsa_ms:.2} ms (10L={:.0} ms)",
+            qsa_ms * 10.0
+        );
+    }
+
     Ok(())
 }
