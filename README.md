@@ -78,8 +78,8 @@ Download the latest self-contained release tarball from [GitHub Releases](https:
 
 ```bash
 # 1. Extract the single standalone `qwen4` binary (Zero-MLX, embedded 466 KB Metal 4 metallib + Web UI)
-tar -xzf qwen4-v0.1.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.1.0-aarch64-apple-darwin
+tar -xzf qwen4-v0.2.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.2.0-aarch64-apple-darwin
 
 # 2. Verify Apple Silicon hardware, Native Metal 4 AOT engine, and embedded Web UI
 ./qwen4 doctor
