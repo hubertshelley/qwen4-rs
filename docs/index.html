@@ -1,0 +1,1220 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>qwen4-rs — Pure Rust Apple Silicon Qwen4-35B-A3B Engine</title>
+    <meta
+      name="description"
+      content="Pure Rust, zero-Python local Qwen4-35B-A3B inference engine, OpenAI & Anthropic API server, unified CLI, and embedded Anthropic-style Web UI for Apple Silicon Metal 4 NAX."
+    />
+    <script>
+      try {
+        if (localStorage.getItem("qwen4_pages_theme") === "dark") {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <style>
+      :root {
+        --bg: #faf9f5;
+        --surface: #f0eee6;
+        --surface-2: #ffffff;
+        --border: #e5e2d9;
+        --ink: #141413;
+        --muted: #6b685e;
+        --subtle: #8c887d;
+        --accent: #d97757;
+        --accent-hover: #c66647;
+        --accent-soft: rgba(217, 119, 87, 0.13);
+        --code-bg: #1c1b19;
+        --code-ink: #f4f3ee;
+        --bar-track: #e6e3d8;
+        --bar-other: #b5b0a2;
+        --green: #2c7a56;
+      }
+
+      html.dark {
+        --bg: #262624;
+        --surface: #1f1e1c;
+        --surface-2: #2e2d2a;
+        --border: #3a3935;
+        --ink: #f4f3ee;
+        --muted: #a6a39a;
+        --subtle: #7e7b72;
+        --accent: #e08263;
+        --accent-hover: #d97757;
+        --accent-soft: rgba(217, 119, 87, 0.18);
+        --code-bg: #171614;
+        --code-ink: #f4f3ee;
+        --bar-track: #353430;
+        --bar-other: #68655c;
+        --green: #4fb382;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, "PingFang SC", "Hiragino Sans GB", sans-serif;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .serif {
+        font-family: ui-serif, Georgia, Cambria, "Iowan Old Style", "Songti SC", "Times New Roman", serif;
+      }
+
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      .container {
+        max-width: 1080px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      /* Navbar */
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        backdrop-filter: blur(12px);
+        background: color-mix(in srgb, var(--bg) 88%, transparent);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 62px;
+        gap: 16px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--ink);
+        font-weight: 600;
+        font-size: 18px;
+        letter-spacing: -0.01em;
+      }
+
+      .brand:hover {
+        text-decoration: none;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 22px;
+        font-size: 14px;
+      }
+
+      .nav-links a {
+        color: var(--muted);
+        font-weight: 500;
+      }
+
+      .nav-links a:hover {
+        color: var(--ink);
+        text-decoration: none;
+      }
+
+      .nav-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .pill-btn {
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--ink);
+        border-radius: 999px;
+        padding: 6px 12px;
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: border-color 0.15s, background 0.15s;
+      }
+
+      .pill-btn:hover {
+        border-color: var(--accent);
+      }
+
+      /* Hero */
+      .hero {
+        padding: 72px 0 54px;
+        text-align: center;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 14px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 12.5px;
+        font-weight: 600;
+        margin-bottom: 22px;
+      }
+
+      .hero h1 {
+        margin: 0 auto 18px;
+        max-width: 820px;
+        font-size: clamp(2.2rem, 5vw, 3.5rem);
+        line-height: 1.12;
+        font-weight: 500;
+        letter-spacing: -0.025em;
+      }
+
+      .hero p.lead {
+        margin: 0 auto 30px;
+        max-width: 680px;
+        font-size: 17px;
+        color: var(--muted);
+      }
+
+      .cta-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 12px;
+        margin-bottom: 42px;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--accent);
+        color: #fff;
+        padding: 11px 22px;
+        border-radius: 12px;
+        font-weight: 600;
+        font-size: 14.5px;
+        transition: background 0.15s, transform 0.1s;
+      }
+
+      .btn-primary:hover {
+        background: var(--accent-hover);
+        text-decoration: none;
+        transform: translateY(-1px);
+      }
+
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--surface-2);
+        color: var(--ink);
+        border: 1px solid var(--border);
+        padding: 11px 20px;
+        border-radius: 12px;
+        font-weight: 600;
+        font-size: 14.5px;
+        transition: border-color 0.15s, transform 0.1s;
+      }
+
+      .btn-secondary:hover {
+        border-color: var(--accent);
+        text-decoration: none;
+        transform: translateY(-1px);
+      }
+
+      /* KPI Grid */
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 14px;
+        margin-top: 12px;
+      }
+
+      .kpi {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 20px 18px;
+        text-align: left;
+      }
+
+      .kpi .val {
+        font-size: 28px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+        line-height: 1.15;
+      }
+
+      .kpi .val span {
+        color: var(--accent);
+      }
+
+      .kpi .label {
+        margin-top: 6px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      .kpi .sub {
+        margin-top: 3px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      /* Sections */
+      section {
+        padding: 58px 0;
+        border-top: 1px solid var(--border);
+      }
+
+      .sec-head {
+        margin-bottom: 28px;
+      }
+
+      .sec-eyebrow {
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--accent);
+        margin-bottom: 6px;
+      }
+
+      .sec-head h2 {
+        margin: 0 0 8px;
+        font-size: clamp(1.65rem, 3.2vw, 2.25rem);
+        font-weight: 500;
+        letter-spacing: -0.02em;
+      }
+
+      .sec-head p {
+        margin: 0;
+        color: var(--muted);
+        max-width: 720px;
+        font-size: 15.5px;
+      }
+
+      /* Feature Cards */
+      .cards-3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+      }
+
+      .card {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 22px;
+      }
+
+      .card h3 {
+        margin: 0 0 8px;
+        font-size: 16.5px;
+        font-weight: 600;
+      }
+
+      .card p {
+        margin: 0;
+        font-size: 14px;
+        color: var(--muted);
+      }
+
+      /* Benchmark Charts */
+      .bench-grid {
+        display: grid;
+        grid-template-columns: 1.15fr 0.85fr;
+        gap: 18px;
+        margin-bottom: 22px;
+      }
+
+      .panel {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        padding: 22px 24px;
+      }
+
+      .panel h3 {
+        margin: 0 0 4px;
+        font-size: 16.5px;
+        font-weight: 600;
+      }
+
+      .panel .panel-sub {
+        margin: 0 0 18px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .bar-row {
+        margin-bottom: 14px;
+      }
+
+      .bar-row:last-child {
+        margin-bottom: 0;
+      }
+
+      .bar-meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        font-size: 13px;
+        margin-bottom: 5px;
+        gap: 8px;
+      }
+
+      .bar-name {
+        font-weight: 600;
+      }
+
+      .bar-val {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12.5px;
+        color: var(--muted);
+      }
+
+      .bar-row.highlight .bar-val {
+        color: var(--accent);
+        font-weight: 700;
+      }
+
+      .bar-track {
+        height: 11px;
+        border-radius: 999px;
+        background: var(--bar-track);
+        overflow: hidden;
+      }
+
+      .bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: var(--bar-other);
+      }
+
+      .bar-row.highlight .bar-fill {
+        background: linear-gradient(90deg, var(--accent), #e69577);
+      }
+
+      .footnote {
+        margin-top: 14px;
+        font-size: 12px;
+        color: var(--subtle);
+      }
+
+      /* Tables */
+      .table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        background: var(--surface-2);
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13.5px;
+      }
+
+      th,
+      td {
+        padding: 11px 14px;
+        text-align: left;
+        border-bottom: 1px solid var(--border);
+      }
+
+      th {
+        background: var(--surface);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+
+      tr:last-child td {
+        border-bottom: none;
+      }
+
+      td.num,
+      th.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .tag-yes {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--green) 14%, transparent);
+        color: var(--green);
+        font-weight: 600;
+        font-size: 12px;
+      }
+
+      .tag-accent {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 600;
+        font-size: 12px;
+      }
+
+      /* Code Tabs */
+      .tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 12px;
+      }
+
+      .tab-btn {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--muted);
+        border-radius: 10px;
+        padding: 7px 14px;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .tab-btn.active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+
+      .code-box {
+        position: relative;
+        background: var(--code-bg);
+        color: var(--code-ink);
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        overflow: hidden;
+      }
+
+      .code-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 9px 16px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        font-size: 12px;
+        color: #a6a39a;
+      }
+
+      .copy-btn {
+        background: rgba(255, 255, 255, 0.08);
+        color: #f4f3ee;
+        border: none;
+        border-radius: 7px;
+        padding: 4px 10px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .copy-btn:hover {
+        background: rgba(255, 255, 255, 0.16);
+      }
+
+      pre {
+        margin: 0;
+        padding: 16px 18px;
+        overflow-x: auto;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      /* Footer */
+      footer {
+        border-top: 1px solid var(--border);
+        padding: 36px 0 54px;
+        color: var(--muted);
+        font-size: 13.5px;
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 14px;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+      }
+
+      @media (max-width: 900px) {
+        .kpi-grid {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .cards-3 {
+          grid-template-columns: 1fr;
+        }
+        .bench-grid {
+          grid-template-columns: 1fr;
+        }
+        .nav-links {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="container nav">
+        <a class="brand" href="#">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M12 2.25L13.95 8.55L19.8 5.2L15.95 10.65L22 12L15.95 13.35L19.8 18.8L13.95 15.45L12 21.75L10.05 15.45L4.2 18.8L8.05 13.35L2 12L8.05 10.65L4.2 5.2L10.05 8.55L12 2.25Z"
+              fill="#D97757"
+            />
+          </svg>
+          <span class="serif">qwen4-rs</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features" data-i18n="nav_features">Features</a>
+          <a href="#benchmarks" data-i18n="nav_benchmarks">Benchmarks</a>
+          <a href="#quickstart" data-i18n="nav_quickstart">Quick Start</a>
+          <a href="#architecture" data-i18n="nav_arch">Architecture</a>
+        </nav>
+        <div class="nav-actions">
+          <button type="button" id="lang-toggle" class="pill-btn">中文</button>
+          <button type="button" id="theme-toggle" class="pill-btn" aria-label="Toggle theme">Dark</button>
+          <a class="pill-btn" href="https://github.com/tyrchen/qwen4-rs" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <div class="container hero">
+        <div class="badge" data-i18n="hero_badge">
+          v0.1.0 · Apple Silicon Metal 4 NAX · Pure Rust
+        </div>
+        <h1 class="serif" data-i18n="hero_title">
+          Squeeze every token out of Qwen4-35B-A3B on Apple Silicon.
+        </h1>
+        <p class="lead" data-i18n="hero_lead">
+          A zero-Python Rust inference engine, OpenAI &amp; Anthropic API server, unified CLI with
+          automatic Hugging Face downloads, and an embedded Anthropic-style Web UI — all in one
+          native binary.
+        </p>
+        <div class="cta-row">
+          <a
+            class="btn-primary"
+            href="https://github.com/tyrchen/qwen4-rs/releases/latest"
+            target="_blank"
+            rel="noopener"
+            data-i18n="cta_download"
+            >Download macOS Release</a
+          >
+          <a class="btn-secondary" href="#quickstart" data-i18n="cta_quickstart">Quick Start</a>
+          <a
+            class="btn-secondary"
+            href="https://github.com/tyrchen/qwen4-rs"
+            target="_blank"
+            rel="noopener"
+            >GitHub Repo</a
+          >
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="val"><span>100.1</span> tok/s</div>
+            <div class="label" data-i18n="kpi1_label">Single-Stream Lightning MTP</div>
+            <div class="sub" data-i18n="kpi1_sub">M5 Pro 64 GB · 92.2 tok/s @ top_p=0.9</div>
+          </div>
+          <div class="kpi">
+            <div class="val"><span>158.2</span> tok/s</div>
+            <div class="label" data-i18n="kpi2_label">Heterogeneous Batching (B=8)</div>
+            <div class="sub" data-i18n="kpi2_sub">Adaptive MTP ↔ Batch · +0.52 GB RAM</div>
+          </div>
+          <div class="kpi">
+            <div class="val"><span>14.9</span> ms</div>
+            <div class="label" data-i18n="kpi3_label">128K GPU State Fork</div>
+            <div class="sub" data-i18n="kpi3_sub">Zero-prefill /v1/state/fork · 484 ms TTFT</div>
+          </div>
+          <div class="kpi">
+            <div class="val"><span>66.4</span> tok/s</div>
+            <div class="label" data-i18n="kpi4_label">JSON Schema + MTP</div>
+            <div class="sub" data-i18n="kpi4_sub">llguidance constrained + think-then-JSON</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Features -->
+      <section id="features">
+        <div class="container">
+          <div class="sec-head">
+            <div class="sec-eyebrow" data-i18n="feat_eyebrow">Built for Speed &amp; Craft</div>
+            <h2 class="serif" data-i18n="feat_title">One binary. Zero Python. Full local studio.</h2>
+            <p data-i18n="feat_desc">
+              Designed from scratch around Qwen4-35B-A3B’s 40-layer hybrid architecture (30 Gated
+              DeltaNet + 10 QSA + Layer 2 PLE + 256-expert MoE + Lightning MTP) and Apple M5 Pro
+              Metal 4 Neural Accelerators.
+            </p>
+          </div>
+          <div class="cards-3">
+            <div class="card">
+              <h3 data-i18n="f1_t">Auto Hugging Face Downloads</h3>
+              <p data-i18n="f1_d">
+                Run <code>qwen4 serve --open</code> directly. Automatically fetches missing weights
+                and companion tokenizers into <code>~/.cache/huggingface/hub</code> with Range
+                resume, integrity verification, and <code>HF_ENDPOINT</code> mirror support.
+              </p>
+            </div>
+            <div class="card">
+              <h3 data-i18n="f2_t">Embedded Anthropic-Style Web UI</h3>
+              <p data-i18n="f2_d">
+                Bundled right inside the binary via <code>rust-embed</code>. Warm editorial theme +
+                dark toggle, native Anthropic <code>/v1/messages</code>, OpenAI Chat &amp; Responses
+                switching, collapsible <code>&lt;think&gt;</code>, and one-click branch forking.
+              </p>
+            </div>
+            <div class="card">
+              <h3 data-i18n="f3_t">Custom Metal 4 NAX Kernels</h3>
+              <p data-i18n="f3_d">
+                Fused <code>qk_norm_rope.metal</code>, <code>gated_delta_step.metal</code>,
+                <code>ple_ngram_hash.metal</code>, sort-free GPU bisection <code>top_p</code>, and
+                zero-copy batched DeltaNet scatter cut kernel launches by 30–170 per step.
+              </p>
+            </div>
+            <div class="card">
+              <h3 data-i18n="f4_t">Drop-In OpenAI + Anthropic APIs</h3>
+              <p data-i18n="f4_d">
+                Point Claude Code or any OpenAI SDK straight at <code>127.0.0.1:8080</code>. Supports
+                <code>/v1/messages</code>, <code>count_tokens</code>, <code>/v1/responses</code>
+                with <code>previous_response_id</code>, and virtual model aliases.
+              </p>
+            </div>
+            <div class="card">
+              <h3 data-i18n="f5_t">128K CoW State Forking</h3>
+              <p data-i18n="f5_d">
+                Snapshot the complete hybrid DeltaNet + QSA KV + PLE state once, then fork parallel
+                agent trajectories in 14.9 ms with zero redundant prefill — 100% Needle-in-a-Haystack
+                recall up to 128K.
+              </p>
+            </div>
+            <div class="card">
+              <h3 data-i18n="f6_t">Production Hardened Rust</h3>
+              <p data-i18n="f6_d">
+                <code>#![forbid(unsafe_code)]</code> across workspace crates, GCRA rate limiting,
+                <code>SIGHUP</code> live YAML reload, DNS-rebinding Host protection, Prometheus
+                <code>/metrics</code>, and live actor <code>/health</code> probes.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Benchmarks -->
+      <section id="benchmarks">
+        <div class="container">
+          <div class="sec-head">
+            <div class="sec-eyebrow" data-i18n="bench_eyebrow">Apple M5 Pro 64 GB Benchmarks</div>
+            <h2 class="serif" data-i18n="bench_title">
+              How qwen4-rs compares to Ollama, LM Studio, llama.cpp &amp; mlx-lm
+            </h2>
+            <p data-i18n="bench_desc">
+              End-to-end HTTP/SSE measurements on Apple M5 Pro (64 GB unified memory, macOS 26.2,
+              Metal 4 NAX verified) running <code>Qwen4-35B-A3B-oQ4e-mtp</code>, alongside published
+              Apple Silicon Pro-class reference ranges for mainstream runtimes.
+            </p>
+          </div>
+
+          <div class="bench-grid">
+            <div class="panel">
+              <h3 data-i18n="chart1_title">Decode Throughput (tok/s, higher is better)</h3>
+              <p class="panel-sub" data-i18n="chart1_sub">
+                Qwen4-35B-A3B 4-bit / oQ4e-mtp on Apple Silicon Pro-class hardware
+              </p>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">qwen4-rs (B=8 Adaptive Batch)</span>
+                  <span class="bar-val">158.2 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
+              </div>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">qwen4-rs (B=1 Lightning MTP K=2, Code)</span>
+                  <span class="bar-val">100.1 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 63.3%"></div></div>
+              </div>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">qwen4-rs (B=1 MTP, temp=0.2 top_p=0.9)</span>
+                  <span class="bar-val">92.2 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 58.3%"></div></div>
+              </div>
+
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">mlx-lm / oMLX (Python MLX, ref.)</span>
+                  <span class="bar-val">~55–95 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 52%"></div></div>
+              </div>
+
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Ollama (M4/M5 Pro 4-bit, ref.)</span>
+                  <span class="bar-val">~58–77 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 44%"></div></div>
+              </div>
+
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">LM Studio / llama.cpp (4-bit GGUF, ref.)</span>
+                  <span class="bar-val">~40–65 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 37%"></div></div>
+              </div>
+
+              <p class="footnote" data-i18n="chart1_note">
+                qwen4-rs bars are directly measured over HTTP/SSE on M5 Pro 64 GB. Competitor bars
+                show typical published Apple Silicon Pro-class reference ranges.
+              </p>
+            </div>
+
+            <div class="panel">
+              <h3 data-i18n="chart2_title">1K → 128K Context Window (HTTP/SSE)</h3>
+              <p class="panel-sub" data-i18n="chart2_sub">
+                Measured Prefill throughput &amp; 100% Needle-in-a-Haystack recall
+              </p>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">8K Prompt (8,770 tok)</span>
+                  <span class="bar-val">1,851 tok/s · 74.9 dec</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
+              </div>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">32K Prompt (34,979 tok)</span>
+                  <span class="bar-val">1,629 tok/s · 83.0 peak</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 88%"></div></div>
+              </div>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">64K Prompt (69,875 tok)</span>
+                  <span class="bar-val">1,565 tok/s · 52.7 dec</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 84.5%"></div></div>
+              </div>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">1K Prompt (1,137 tok)</span>
+                  <span class="bar-val">1,534 tok/s · 80.6 dec</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 82.9%"></div></div>
+              </div>
+
+              <div class="bar-row highlight">
+                <div class="bar-meta">
+                  <span class="bar-name">128K Prompt (122,243 tok)</span>
+                  <span class="bar-val">1,312 tok/s · 71.6 dec</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 70.9%"></div></div>
+              </div>
+
+              <p class="footnote" data-i18n="chart2_note">
+                128K /v1/state/fork creates a CoW branch in 14.9 ms with 483.8 ms warm TTFT (vs 93.2
+                s full prefill) and 34.9–37.8 GB active GPU memory.
+              </p>
+            </div>
+          </div>
+
+          <!-- Comparison Matrix -->
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="tbl_runtime">Runtime</th>
+                  <th data-i18n="tbl_decode">Single-Stream</th>
+                  <th data-i18n="tbl_batch">Batching (B=8)</th>
+                  <th data-i18n="tbl_mtp">Lightning MTP</th>
+                  <th data-i18n="tbl_schema">JSON Schema + MTP</th>
+                  <th data-i18n="tbl_fork">128K State Fork</th>
+                  <th data-i18n="tbl_api">Anthropic + Responses</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>qwen4-rs</strong></td>
+                  <td><span class="tag-accent">92.2–100.1 tok/s</span></td>
+                  <td><span class="tag-accent">158.2 tok/s</span></td>
+                  <td><span class="tag-yes">Built-in K=2</span></td>
+                  <td><span class="tag-yes">66.4 tok/s</span></td>
+                  <td><span class="tag-yes">14.9 ms CoW</span></td>
+                  <td><span class="tag-yes">Full Native</span></td>
+                </tr>
+                <tr>
+                  <td>Ollama</td>
+                  <td>~58–77 tok/s</td>
+                  <td>Limited</td>
+                  <td>Partial</td>
+                  <td>No MTP fusion</td>
+                  <td>No</td>
+                  <td>Partial</td>
+                </tr>
+                <tr>
+                  <td>LM Studio</td>
+                  <td>~40–65 tok/s</td>
+                  <td>Single-user</td>
+                  <td>Backend-dep.</td>
+                  <td>GBNF only</td>
+                  <td>No</td>
+                  <td>Partial</td>
+                </tr>
+                <tr>
+                  <td>llama.cpp</td>
+                  <td>~43–65 tok/s</td>
+                  <td>Static slots</td>
+                  <td>External draft</td>
+                  <td>GBNF only</td>
+                  <td>File slot save</td>
+                  <td>Partial</td>
+                </tr>
+                <tr>
+                  <td>mlx-lm / oMLX</td>
+                  <td>~55–95+ tok/s</td>
+                  <td>oMLX batch</td>
+                  <td>Version-dep.</td>
+                  <td>Python logits</td>
+                  <td>Prefix cache</td>
+                  <td>Partial</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Start -->
+      <section id="quickstart">
+        <div class="container">
+          <div class="sec-head">
+            <div class="sec-eyebrow" data-i18n="qs_eyebrow">Get Running in 60 Seconds</div>
+            <h2 class="serif" data-i18n="qs_title">Zero setup friction.</h2>
+            <p data-i18n="qs_desc">
+              Download the prebuilt Apple Silicon release or build from source. Models are
+              auto-downloaded to your standard Hugging Face cache on first launch.
+            </p>
+          </div>
+
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab-btn active" data-tab="release">Release Binary</button>
+            <button type="button" class="tab-btn" data-tab="source">Build from Source</button>
+            <button type="button" class="tab-btn" data-tab="claude">Claude Code / Anthropic</button>
+            <button type="button" class="tab-btn" data-tab="openai">OpenAI / Responses</button>
+            <button type="button" class="tab-btn" data-tab="fork">128K State Fork</button>
+          </div>
+
+          <div class="code-box">
+            <div class="code-head">
+              <span id="code-lang" class="mono">bash</span>
+              <button type="button" id="copy-code" class="copy-btn">Copy</button>
+            </div>
+            <pre class="mono"><code id="code-content"></code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Architecture -->
+      <section id="architecture">
+        <div class="container">
+          <div class="sec-head">
+            <div class="sec-eyebrow" data-i18n="arch_eyebrow">Rust Workspace</div>
+            <h2 class="serif" data-i18n="arch_title">Cleanly layered from Metal kernels to UI.</h2>
+            <p data-i18n="arch_desc">
+              Every layer is typed, audited, and isolated: a dedicated Metal inference actor owns
+              GPU state, communicating with the Tokio Axum server over lock-free channels.
+            </p>
+          </div>
+          <div class="cards-3">
+            <div class="card">
+              <h3 class="mono">apps/cli &amp; apps/web</h3>
+              <p data-i18n="a1_d">
+                Unified <code>qwen4</code> CLI (<code>serve</code>, <code>pull</code>,
+                <code>models</code>, <code>chat</code>, <code>doctor</code>) with resumable HF Hub
+                downloader and embedded Anthropic-style React 19 UI.
+              </p>
+            </div>
+            <div class="card">
+              <h3 class="mono">apps/server</h3>
+              <p data-i18n="a2_d">
+                Reusable Axum HTTP/SSE server with OpenAI + Anthropic routes, <code>TCP_NODELAY</code>
+                streaming, GCRA rate limits, <code>SIGHUP</code> hot reload, and Prometheus metrics.
+              </p>
+            </div>
+            <div class="card">
+              <h3 class="mono">crates/model &amp; kernels</h3>
+              <p data-i18n="a3_d">
+                40-layer Qwen4-35B-A3B, Lightning MTP, adaptive continuous batcher, hybrid
+                <code>StatePool</code>, custom Metal kernels, and <code>llguidance</code> grammar
+                driver.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <div>
+          <strong class="serif">qwen4-rs</strong> · MIT License · Copyright © 2025–2026 Tyr Chen
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/tyrchen/qwen4-rs" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/tyrchen/qwen4-rs/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/tyrchen/qwen4-rs/blob/master/README.md" target="_blank" rel="noopener">README (EN)</a>
+          <a href="https://github.com/tyrchen/qwen4-rs/blob/master/README.zh-CN.md" target="_blank" rel="noopener">中文文档</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      const SNIPPETS = {
+        release: `# Download & extract macOS Apple Silicon release bundle (qwen4 + mlx.metallib)
+tar -xzf qwen4-v0.1.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.1.0-aarch64-apple-darwin
+
+# Verify Apple M5 Metal 4 NAX kernels & embedded Web UI
+./qwen4 doctor
+
+# Start API + Anthropic-style Web UI (auto-downloads oq4e-mtp on first run)
+./qwen4 serve --open
+
+# Optional: use a Hugging Face mirror
+HF_ENDPOINT=https://hf-mirror.com ./qwen4 serve --open`,
+        source: `git clone https://github.com/tyrchen/qwen4-rs.git
+cd qwen4-rs
+
+# Fetch & patch MLX 0.32.5 (Metal 4 NAX + sorted gather_qmm)
+make setup-mlx-0325
+
+# Build embedded React UI & install \`qwen4\` to ~/.cargo/bin
+make web-install
+make install
+
+qwen4 serve --open`,
+        claude: `# Point Claude Code directly at local qwen4-rs
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \\
+ANTHROPIC_AUTH_TOKEN=local \\
+claude --model qwen4-35b-a3b
+
+# Or stream Anthropic /v1/messages directly with thinking enabled
+curl -N http://127.0.0.1:8080/v1/messages \\
+  -H "Content-Type: application/json" \\
+  -H "anthropic-version: 2023-06-01" \\
+  -d '{
+    "model": "qwen4-reasoner",
+    "max_tokens": 512,
+    "stream": true,
+    "thinking": { "type": "enabled", "budget_tokens": 2048 },
+    "messages": [{ "role": "user", "content": "Prove sqrt(2) is irrational." }]
+  }'`,
+        openai: `# OpenAI Chat Completions
+curl http://127.0.0.1:8080/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "qwen4-instant",
+    "temperature": 0.2,
+    "messages": [{ "role": "user", "content": "Write quicksort in Rust." }]
+  }'
+
+# OpenAI Responses API with stateful chaining
+curl http://127.0.0.1:8080/v1/responses \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "store": true,
+    "input": "Remember my favorite mountain is Mount Fuji."
+  }'`,
+        fork: `# 1. Prefill a 128K document once and save hybrid GPU state
+STATE_ID=$(curl -s http://127.0.0.1:8080/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"qwen4-instant","save_state":true,"max_tokens":1,"messages":[{"role":"user","content":"<128K doc>..."}]}' \\
+  | jq -r '.state_id')
+
+# 2. Fork into parallel branches in ~14.9 ms (zero re-prefill)
+FORK_ID=$(curl -s -X POST http://127.0.0.1:8080/v1/state/fork \\
+  -H "Content-Type: application/json" \\
+  -d "{\\"state_id\\":\\"$STATE_ID\\"}" | jq -r '.state_id')
+
+# 3. Continue immediately from the forked GPU state
+curl http://127.0.0.1:8080/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d "{\\"model\\":\\"qwen4-instant\\",\\"state_id\\":\\"$FORK_ID\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"Summarize section 3.\\"}]}"`,
+      };
+
+      const I18N = {
+        zh: {
+          nav_features: "核心特性",
+          nav_benchmarks: "性能实测",
+          nav_quickstart: "快速开始",
+          nav_arch: "系统架构",
+          hero_badge: "v0.1.0 · Apple Silicon Metal 4 NAX · 纯 Rust",
+          hero_title: "在 Apple Silicon 上把 Qwen4-35B-A3B 榨到极致。",
+          hero_lead:
+            "零 Python 依赖的纯 Rust 本地推理引擎、完整 OpenAI & Anthropic 协议服务、支持自动下载 Hugging Face 模型的统一 CLI，以及直接内嵌的 Anthropic 风格 Web UI——全部浓缩进一个原生二进制文件。",
+          cta_download: "下载 macOS 发布版",
+          cta_quickstart: "快速开始",
+          kpi1_label: "单流 Lightning MTP 解码",
+          kpi1_sub: "M5 Pro 64 GB 实测 · top_p=0.9 达 92.2 tok/s",
+          kpi2_label: "8 路异构连续批处理",
+          kpi2_sub: "自适应 MTP ↔ Batch · 显存仅增 0.52 GB",
+          kpi3_label: "128K GPU 状态分叉",
+          kpi3_sub: "零重算 /v1/state/fork · 热 TTFT 484 ms",
+          kpi4_label: "JSON Schema + MTP",
+          kpi4_sub: "llguidance 语法受控 + 先思考后 JSON",
+          feat_eyebrow: "为速度与优雅而生",
+          feat_title: "单个二进制，零 Python，完整本地工作台。",
+          feat_desc:
+            "从底层针对 Qwen4-35B-A3B 的 40 层混合架构（30 Gated DeltaNet + 10 QSA + Layer 2 PLE + 256 专家 MoE + Lightning MTP）与 Apple M5 Pro Metal 4 神经网络加速器深度定制。",
+          f1_t: "自动从 Hugging Face 下载模型",
+          f1_d: "直接运行 qwen4 serve --open：自动拉取缺失权重与 companion tokenizer 到标准 ~/.cache/huggingface/hub（零重复下载），支持 Range 断点续传、完整性校验与 HF_ENDPOINT 国内镜像。",
+          f2_t: "内嵌 Anthropic 风格 Web 界面",
+          f2_d: "通过 rust-embed 直接打入二进制。温暖羊皮纸浅色 + 暖炭黑深色切换，原生支持 Anthropic /v1/messages、OpenAI Chat 与 Responses，内置思考折叠与一键分叉。",
+          f3_t: "自研 Metal 4 NAX 融合核",
+          f3_d: "融合 qk_norm_rope.metal、gated_delta_step.metal、ple_ngram_hash.metal、无排序 GPU 二分 top_p 与零拷贝批处理 DeltaNet 散射，每步削减 30–170 次核发射。",
+          f4_t: "完整兼容 OpenAI / Anthropic / Claude Code",
+          f4_d: "直接将 Claude Code 或任意 OpenAI SDK 指向 127.0.0.1:8080。原生支持 /v1/messages、count_tokens、/v1/responses（previous_response_id）与多虚拟模型别名。",
+          f5_t: "128K 零重算状态分叉",
+          f5_d: "一次 Prefill 固化 DeltaNet + QSA KV + PLE 混合 GPU 状态，14.9 ms Copy-on-Write 分叉并行 Agent 轨迹，1K–128K 大海捞针 100% 召回。",
+          f6_t: "生产级安全与运维能力",
+          f6_d: "全仓 #![forbid(unsafe_code)]、GCRA 限流、SIGHUP 热重载 YAML、DNS 重绑定 Host 防护、Prometheus /metrics 与存活探针 /health。",
+          bench_eyebrow: "Apple M5 Pro 64 GB 端到端实测",
+          bench_title: "qwen4-rs 对比 Ollama、LM Studio、llama.cpp 与 mlx-lm",
+          bench_desc:
+            "以下 qwen4-rs 数据均在 64 GB Apple M5 Pro（macOS 26.2，Metal 4 NAX 已验证）上运行 Qwen4-35B-A3B-oQ4e-mtp 通过 HTTP/SSE 实测获得，并附上主流工具在 Apple Silicon Pro 级芯片上的公开参考区间。",
+          chart1_title: "生成吞吐对比（tok/s，越高越好）",
+          chart1_sub: "Apple Silicon Pro 级芯片运行 Qwen4-35B-A3B 4-bit / oQ4e-mtp",
+          chart1_note: "qwen4-rs 数据为 M5 Pro 64 GB 端到端 HTTP/SSE 实测；其余工具为社区公开 Apple Silicon Pro 级参考区间。",
+          chart2_title: "1K → 128K 上下文窗口实测（HTTP/SSE）",
+          chart2_sub: "实测 Prefill 吞吐与 100% Needle-in-a-Haystack 召回",
+          chart2_note: "128K /v1/state/fork 仅需 14.9 ms 完成 CoW 分叉，热 TTFT 483.8 ms（对比完整 Prefill 93.2 s），Active 显存仅 34.9–37.8 GB。",
+          tbl_runtime: "工具 / 引擎",
+          tbl_decode: "单流 Decode",
+          tbl_batch: "并发批处理 (B=8)",
+          tbl_mtp: "Lightning MTP",
+          tbl_schema: "JSON Schema + MTP",
+          tbl_fork: "128K 状态分叉",
+          tbl_api: "Anthropic + Responses",
+          qs_eyebrow: "60 秒上手",
+          qs_title: "零折腾开箱即用。",
+          qs_desc: "下载预编译 Apple Silicon 发布包或从源码安装，首次启动自动从 Hugging Face 拉取模型。",
+          arch_eyebrow: "Rust Workspace 架构",
+          arch_title: "从 Metal 内核到 Web 界面的清晰分层。",
+          arch_desc: "独立 Metal 推理 Actor 独占 GPU 状态，通过无锁通道与 Tokio Axum 服务层通信，零共享锁竞争。",
+          a1_d: "统一 qwen4 CLI（serve/pull/models/chat/doctor），内置支持断点续传的 HF 下载器与 rust-embed Anthropic 风格 React 19 前端。",
+          a2_d: "可复用 Axum HTTP/SSE 服务端运行时，支持 OpenAI + Anthropic 路由、TCP_NODELAY、GCRA 限流、SIGHUP 热重载与 Prometheus 指标。",
+          a3_d: "40 层 Qwen4-35B-A3B 模型、Lightning MTP、自适应连续批处理调度器、混合 StatePool、自研 Metal 核与 llguidance 语法引擎。",
+        },
+      };
+
+      // Cache default English text
+      const EN_MAP = {};
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        EN_MAP[el.getAttribute("data-i18n")] = el.textContent;
+      });
+
+      let lang = "en";
+      const langBtn = document.getElementById("lang-toggle");
+      langBtn.addEventListener("click", () => {
+        lang = lang === "en" ? "zh" : "en";
+        langBtn.textContent = lang === "en" ? "中文" : "English";
+        document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+        const dict = lang === "en" ? EN_MAP : I18N.zh;
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const key = el.getAttribute("data-i18n");
+          if (dict[key]) el.textContent = dict[key];
+        });
+      });
+
+      // Theme toggle
+      const themeBtn = document.getElementById("theme-toggle");
+      const syncThemeLabel = () => {
+        themeBtn.textContent = document.documentElement.classList.contains("dark") ? "Light" : "Dark";
+      };
+      syncThemeLabel();
+      themeBtn.addEventListener("click", () => {
+        const isDark = document.documentElement.classList.toggle("dark");
+        try {
+          localStorage.setItem("qwen4_pages_theme", isDark ? "dark" : "light");
+        } catch {}
+        syncThemeLabel();
+      });
+
+      // Code tabs
+      const codeEl = document.getElementById("code-content");
+      let activeTab = "release";
+      const renderTab = (tab) => {
+        activeTab = tab;
+        codeEl.textContent = SNIPPETS[tab];
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.tab === tab);
+        });
+      };
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.addEventListener("click", () => renderTab(b.dataset.tab));
+      });
+      renderTab("release");
+
+      // Copy button
+      const copyBtn = document.getElementById("copy-code");
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(SNIPPETS[activeTab]);
+          copyBtn.textContent = "Copied";
+          setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
+        } catch {
+          copyBtn.textContent = "Select & Copy";
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -31,6 +31,24 @@ build-cli: web-build
 install: web-build
 	@cargo install --path apps/cli --locked
 
+package-release: build-cli
+	@VERSION=$$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
+	TARGET_DIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
+	BIN="$$TARGET_DIR/release/qwen4"; \
+	METALLIB=$$("$$BIN" doctor | sed -n 's/^  mlx\.metallib  : //p' | head -n 1); \
+	if [ ! -f "$$METALLIB" ]; then echo "mlx.metallib not found via qwen4 doctor" >&2; exit 1; fi; \
+	PKG="qwen4-v$$VERSION-aarch64-apple-darwin"; \
+	STAGE="$$TARGET_DIR/release-dist/$$PKG"; \
+	rm -rf "$$STAGE" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"; \
+	mkdir -p "$$STAGE"; \
+	cp "$$BIN" "$$STAGE/qwen4"; \
+	cp "$$METALLIB" "$$STAGE/mlx.metallib"; \
+	cp README.md README.zh-CN.md LICENSE.md "$$STAGE/"; \
+	chmod +x "$$STAGE/qwen4"; \
+	tar -C "$$TARGET_DIR/release-dist" -czf "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$PKG"; \
+	(cd "$$TARGET_DIR/release-dist" && shasum -a 256 "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
+	ls -lh "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"
+
 serve:
 	@cargo run --release -p qwen4-rs-server -- \
 		$(if $(CONFIG),--config $(CONFIG),) \
@@ -105,4 +123,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build m4-mxfp4 m4-batch web-install web-dev web-build build-cli install serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build m4-mxfp4 m4-batch web-install web-dev web-build build-cli install package-release serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
