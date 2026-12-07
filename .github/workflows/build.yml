@@ -58,8 +58,10 @@ jobs:
         run: rustup toolchain install
       - name: Install nightly rustfmt
         run: rustup toolchain install nightly --profile minimal --component rustfmt
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
+      - name: Install nextest & cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny
       - name: Cache MLX compiled metallib
         uses: actions/cache@v4
         with:
@@ -81,4 +83,4 @@ jobs:
       - name: Execute doc tests
         run: cargo test -p qwen4-rs-core --doc
       - name: Check dependencies (advisories, licenses, bans, sources)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        run: cargo deny check
