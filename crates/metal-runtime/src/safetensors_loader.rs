@@ -267,6 +267,72 @@ impl OwnedQuantWeight {
         *self = self.requantize_gpu(ctx, target_u32)?;
         Ok(true)
     }
+
+    /// Compacts `self` to keep only the rows listed in `keep_orig_ids` (e.g., EN+ZH+Code output
+    /// vocabulary pruning for `lm_head`, `clade:DES-399`), returning a new contiguous
+    /// [`OwnedQuantWeight`] in unified GPU memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgs`] if `keep_orig_ids` is empty or any index is out of
+    /// bounds (`>= self.out_dim`).
+    pub fn compact_rows(&self, ctx: &MetalContext, keep_orig_ids: &[u32]) -> Result<Self> {
+        if keep_orig_ids.is_empty() {
+            return Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::compact_rows",
+                reason: "keep_orig_ids must be non-empty".to_owned(),
+            });
+        }
+        let new_rows = keep_orig_ids.len();
+        let w_row_bytes = ((self.in_dim as usize) * (self.bits as usize)) / 8;
+        let sb_row_bytes = ((self.in_dim / self.group_size) as usize) * 2;
+
+        let src_w = self.w_q.as_bytes()?;
+        let src_s = self.scales.as_bytes()?;
+        let src_b = self.biases.as_bytes()?;
+
+        let mut dst_w = ctx.alloc_buffer(new_rows * w_row_bytes, StorageMode::Shared)?;
+        let mut dst_s = ctx.alloc_buffer(new_rows * sb_row_bytes, StorageMode::Shared)?;
+        let mut dst_b = ctx.alloc_buffer(new_rows * sb_row_bytes, StorageMode::Shared)?;
+
+        let dw = dst_w.as_mut_bytes()?;
+        let ds = dst_s.as_mut_bytes()?;
+        let db = dst_b.as_mut_bytes()?;
+
+        for (dst_idx, &orig_id) in keep_orig_ids.iter().enumerate() {
+            if orig_id >= self.out_dim {
+                return Err(MetalError::InvalidArgs {
+                    kernel: "OwnedQuantWeight::compact_rows",
+                    reason: format!(
+                        "orig_id={orig_id} out of bounds for out_dim={}",
+                        self.out_dim
+                    ),
+                });
+            }
+            let r = orig_id as usize;
+            let sw0 = r * w_row_bytes;
+            let dw0 = dst_idx * w_row_bytes;
+            dw[dw0..dw0 + w_row_bytes].copy_from_slice(&src_w[sw0..sw0 + w_row_bytes]);
+
+            let ss0 = r * sb_row_bytes;
+            let ds0 = dst_idx * sb_row_bytes;
+            ds[ds0..ds0 + sb_row_bytes].copy_from_slice(&src_s[ss0..ss0 + sb_row_bytes]);
+            db[ds0..ds0 + sb_row_bytes].copy_from_slice(&src_b[ss0..ss0 + sb_row_bytes]);
+        }
+
+        Ok(Self {
+            w_q: dst_w,
+            scales: dst_s,
+            biases: dst_b,
+            out_dim: u32::try_from(new_rows).map_err(|_| MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::compact_rows",
+                reason: format!("new_rows={new_rows} exceeds u32::MAX"),
+            })?,
+            in_dim: self.in_dim,
+            bits: self.bits,
+            group_size: self.group_size,
+        })
+    }
 }
 
 /// Direct-`pread` multi-shard safetensors repository for zero-MLX Qwen4 checkpoint loading.
@@ -535,6 +601,117 @@ impl SafetensorsRepo {
             Ok(())
         })?;
         Ok(dst)
+    }
+
+    /// Streams sharded quantized PLE n-gram tables (`[rows, head_dim]`, e.g. 4-bit `g32`
+    /// 12.23 GiB) directly through GPU `requantize_affine_g64` into compact 3-bit `g64` buffers
+    /// (~7.64 GiB) shard-by-shard with zero peak-RAM spike (`clade:DES-399`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] if any shard is missing, `head_dim` is not a multiple of 64, or
+    /// GPU requantization fails.
+    pub fn load_concat_ple_requantized_3bit(
+        &self,
+        ctx: &MetalContext,
+        shard_prefixes: &[String],
+        head_dim: u32,
+        src_bits: u32,
+        src_g: u32,
+    ) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer)> {
+        if !head_dim.is_multiple_of(64) {
+            return Err(MetalError::InvalidArgs {
+                kernel: "load_concat_ple_requantized_3bit",
+                reason: format!("head_dim={head_dim} must be a multiple of 64"),
+            });
+        }
+        let mut total_rows = 0_usize;
+        let mut shard_rows = Vec::with_capacity(shard_prefixes.len());
+        for pfx in shard_prefixes {
+            let meta =
+                self.meta(&format!("{pfx}.weight"))
+                    .ok_or_else(|| MetalError::InvalidArgs {
+                        kernel: "load_concat_ple_requantized_3bit",
+                        reason: format!("missing tensor '{pfx}.weight'"),
+                    })?;
+            let rows = *meta.shape.first().unwrap_or(&0);
+            shard_rows.push(rows);
+            total_rows += rows;
+        }
+
+        let dst_w_row_bytes = ((head_dim as usize) * 3) / 8;
+        let dst_sb_row_bytes = ((head_dim / 64) as usize) * 2;
+        let dst_w = ctx.alloc_buffer(total_rows * dst_w_row_bytes, StorageMode::Shared)?;
+        let dst_s = ctx.alloc_buffer(total_rows * dst_sb_row_bytes, StorageMode::Shared)?;
+        let dst_b = ctx.alloc_buffer(total_rows * dst_sb_row_bytes, StorageMode::Shared)?;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RequantParams {
+            n: u32,
+            k: u32,
+            src_bits: u32,
+            src_g: u32,
+            dst_bits: u32,
+        }
+        let pipe = ctx.pipeline("requantize_affine_g64")?;
+        let src_w_row_bytes = ((head_dim as usize) * (src_bits as usize)) / 8;
+        let src_sb_row_bytes = ((head_dim / src_g) as usize) * 2;
+
+        // Keep each Metal dispatch chunk bounded (<= 2M rows) to stay well within GPU watchdog.
+        const MAX_CHUNK_ROWS: usize = 2_000_000;
+        let mut dst_row_cursor = 0_usize;
+
+        for (pfx, &rows) in shard_prefixes.iter().zip(shard_rows.iter()) {
+            let (_, sw) = self.load_buffer(ctx, &format!("{pfx}.weight"))?;
+            let (_, ss) = self.load_buffer(ctx, &format!("{pfx}.scales"))?;
+            let (_, sb) = self.load_buffer(ctx, &format!("{pfx}.biases"))?;
+
+            let mut off = 0_usize;
+            while off < rows {
+                let cnt = (rows - off).min(MAX_CHUNK_ROWS);
+                let params = RequantParams {
+                    n: u32::try_from(cnt).unwrap_or(u32::MAX),
+                    k: head_dim,
+                    src_bits,
+                    src_g,
+                    dst_bits: 3,
+                };
+                let mut batch = ctx.begin_batch()?;
+                batch.set_pipeline(&pipe)?;
+                batch.set_buffer(0, sw.slice(off * src_w_row_bytes, cnt * src_w_row_bytes)?)?;
+                batch.set_buffer(1, ss.slice(off * src_sb_row_bytes, cnt * src_sb_row_bytes)?)?;
+                batch.set_buffer(2, sb.slice(off * src_sb_row_bytes, cnt * src_sb_row_bytes)?)?;
+                batch.set_buffer(
+                    3,
+                    dst_w.slice(
+                        (dst_row_cursor + off) * dst_w_row_bytes,
+                        cnt * dst_w_row_bytes,
+                    )?,
+                )?;
+                batch.set_buffer(
+                    4,
+                    dst_s.slice(
+                        (dst_row_cursor + off) * dst_sb_row_bytes,
+                        cnt * dst_sb_row_bytes,
+                    )?,
+                )?;
+                batch.set_buffer(
+                    5,
+                    dst_b.slice(
+                        (dst_row_cursor + off) * dst_sb_row_bytes,
+                        cnt * dst_sb_row_bytes,
+                    )?,
+                )?;
+                batch.set_bytes(6, &params)?;
+                batch.dispatch_threads((32, (head_dim / 64) as usize, cnt), (32, 1, 1))?;
+                batch.commit_and_wait()?;
+                off += cnt;
+            }
+            dst_row_cursor += rows;
+        }
+
+        Ok((dst_w, dst_s, dst_b))
     }
 
     /// Loads a 1D tensor as FP32 GPU [`MetalBuffer`] (accepting BF16 or F32 source dtypes).

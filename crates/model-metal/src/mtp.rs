@@ -2,12 +2,14 @@
 //! projection, 6-gram Prompt Lookup hybrid drafter, and GPU sampling configuration
 //! (`clade:DES-398` Phase M3).
 
-use qwen4_rs_core::{FinishReason, SamplingParams};
+use std::sync::Arc;
+
+use qwen4_rs_core::{DenseBits, FinishReason, SamplingParams};
 use qwen4_rs_metal_runtime::{
     BufferView, CommandBatch, EmbedParams, HcNormParams, MetalBuffer, MetalContext,
-    NativePipelines, OwnedQuantWeight, SafetensorsRepo, SampleParams, encode_argmax_bf16,
+    NativePipelines, OwnedQuantWeight, SafetensorsRepo, SampleParams, encode_argmax_bf16_mapped,
     encode_copy_bf16_slice, encode_embedding_tile, encode_mtp_add_broadcast, encode_qmv_or_qmm,
-    encode_rms_norm_full, encode_sample_top_p,
+    encode_rms_norm_full, encode_sample_top_p_mapped,
 };
 
 use crate::{
@@ -18,6 +20,7 @@ use crate::{
         MetalGatedResidual, MetalLayer, MetalMixer, encode_hc_block, encode_moe_block,
         encode_qsa_block, load_hc, load_moe, load_qsa, load_quant_linear,
     },
+    vocab::VocabProjectionMap,
 };
 
 /// Default zero-copy draft shortlist vocabulary (`151,680` covers 99.9%+ of EN, Code, CJK, and
@@ -104,9 +107,23 @@ impl MetalSamplingConfig {
         src_is_f32: bool,
         step_seed: u32,
     ) -> SampleParams {
+        self.to_gpu_params_full(s, vocab, vocab, src_is_f32, step_seed)
+    }
+
+    /// Converts to GPU [`SampleParams`] with explicit `full_vocab` for compacted vocabulary
+    /// remapping (`clade:DES-399`).
+    #[must_use]
+    pub fn to_gpu_params_full(
+        &self,
+        s: u32,
+        active_vocab: u32,
+        full_vocab: u32,
+        src_is_f32: bool,
+        step_seed: u32,
+    ) -> SampleParams {
         SampleParams {
             s,
-            v: vocab,
+            v: active_vocab,
             src_is_f32: u32::from(src_is_f32),
             top_k: self.top_k,
             inv_temp: if self.temperature > 0.0 {
@@ -117,6 +134,8 @@ impl MetalSamplingConfig {
             top_p: self.top_p.clamp(1e-4, 1.0),
             min_p: self.min_p.clamp(0.0, 0.9999),
             rng_seed: step_seed,
+            use_vocab_map: 0,
+            full_vocab,
         }
     }
 }
@@ -353,8 +372,11 @@ pub struct MetalMtpHead {
     /// 3-bit GPU-compressed `draft_lm_head` (`[vocab_size, D]`, sliced zero-copy to
     /// `shortlist_vocab`).
     pub(crate) draft_lm_head: OwnedQuantWeight,
-    /// Active shortlist row count (`min(151_680, vocab_size)`).
+    /// Active shortlist row count (`min(151_680, vocab_size)`, or full `active_vocab` when
+    /// `--vocab-filter zh-en` is enabled).
     pub(crate) shortlist_vocab: u32,
+    /// Optional shared compact-to-original vocabulary map (`clade:DES-399`).
+    pub(crate) vocab_map: Option<Arc<VocabProjectionMap>>,
 }
 
 impl MetalMtpHead {
@@ -366,12 +388,15 @@ impl MetalMtpHead {
     /// # Errors
     ///
     /// Propagates safetensors or Metal allocation/requantization errors.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_load(
         ctx: &MetalContext,
         repo: &SafetensorsRepo,
         tc: &TextConfig,
         lm_head: &OwnedQuantWeight,
         fold_one: bool,
+        dense_bits: DenseBits,
+        vocab_map: Option<Arc<VocabProjectionMap>>,
     ) -> Result<Option<Self>> {
         let pfx = if repo.meta("mtp.fc_embedding.weight").is_some() {
             "mtp."
@@ -389,13 +414,11 @@ impl MetalMtpHead {
         )?;
         let pre_fc_norm_hidden =
             repo.load_bf16_norm_weight(ctx, &format!("{pfx}pre_fc_norm_hidden.weight"), fold_one)?;
-        // Keep the single 1-layer MTP head at full native precision (< 45 MB total) so speculative
-        // draft acceptance never degrades when `--dense-bits 4` compresses the 40-layer main model.
-        let fc_embedding = load_quant_linear(ctx, repo, &format!("{pfx}fc_embedding"), d)?;
-        let fc_hidden = load_quant_linear(ctx, repo, &format!("{pfx}fc_hidden"), d)?;
+        let mut fc_embedding = load_quant_linear(ctx, repo, &format!("{pfx}fc_embedding"), d)?;
+        let mut fc_hidden = load_quant_linear(ctx, repo, &format!("{pfx}fc_hidden"), d)?;
 
         let lp = format!("{pfx}layers.0");
-        let attn_hc = load_hc(
+        let mut attn_hc = load_hc(
             ctx,
             repo,
             &format!("{lp}.attn_hyper_connection"),
@@ -403,8 +426,8 @@ impl MetalMtpHead {
             fold_one,
             true,
         )?;
-        let qsa = load_qsa(ctx, repo, &format!("{lp}.self_attn"), tc, fold_one)?;
-        let mlp_hc = load_hc(
+        let mut qsa = load_qsa(ctx, repo, &format!("{lp}.self_attn"), tc, fold_one)?;
+        let mut mlp_hc = load_hc(
             ctx,
             repo,
             &format!("{lp}.mlp_hyper_connection"),
@@ -412,9 +435,9 @@ impl MetalMtpHead {
             fold_one,
             true,
         )?;
-        let mlp = load_moe(ctx, repo, &format!("{lp}.mlp"), tc)?;
+        let mut mlp = load_moe(ctx, repo, &format!("{lp}.mlp"), tc)?;
 
-        let final_hc = load_hc(
+        let mut final_hc = load_hc(
             ctx,
             repo,
             &format!("{pfx}hyper_connection_mixer"),
@@ -423,13 +446,41 @@ impl MetalMtpHead {
             false,
         )?;
 
-        // Build 3-bit g64 `draft_lm_head` on GPU (~90 MB vs 396 MB 6-bit -> 4.4x smaller!).
+        // Lossless MTP draft-layer dense compression (`clade:DES-399`): the main model strictly
+        // verifies all drafted tokens, so compressing MTP's dense projections matches
+        // `--dense-bits` while keeping final output distribution 100% mathematically lossless.
+        if dense_bits != DenseBits::Native {
+            let _ = fc_embedding.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = fc_hidden.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = attn_hc.down.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = attn_hc.up.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = qsa.in_proj.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = qsa.o_proj.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = mlp_hc.down.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = mlp_hc.up.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = mlp
+                .shared_gate_up
+                .maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = mlp.shared_down.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = final_hc.down.maybe_compress_in_place(ctx, dense_bits)?;
+            let _ = final_hc.up.maybe_compress_in_place(ctx, dense_bits)?;
+        }
+
+        // Build 3-bit g64 `draft_lm_head` on GPU from (possibly compacted) `lm_head`.
+        // When `--vocab-filter zh-en` compacted `lm_head` (~183K EN+ZH+Code rows), retain ALL
+        // compacted rows in `draft_lm_head` so Chinese tokens past 151,680 are never truncated!
         let draft_lm_head = lm_head.requantize_gpu(ctx, 3)?;
-        let shortlist_vocab = DRAFT_SHORTLIST_VOCAB.min(tc.vocab_size);
+        let shortlist_vocab = if vocab_map.is_some() {
+            draft_lm_head.out_dim
+        } else {
+            DRAFT_SHORTLIST_VOCAB.min(draft_lm_head.out_dim)
+        };
 
         tracing::info!(
             shortlist_vocab,
             draft_bits = draft_lm_head.bits,
+            dense_bits = %dense_bits,
+            vocab_filtered = vocab_map.is_some(),
             "loaded native Metal 4 embedded Lightning MTP head + 3-bit shortlist draft_lm_head"
         );
 
@@ -448,6 +499,7 @@ impl MetalMtpHead {
             final_hc,
             draft_lm_head,
             shortlist_vocab,
+            vocab_map,
         }))
     }
 
@@ -688,33 +740,43 @@ impl MetalMtpHead {
             encode_copy_bf16_slice(batch, pipes, h_tail, h_dst, 0, 0, hc * d)?;
         }
 
-        // 6. 3-bit `151,680` zero-copy shortlist `draft_lm_head` + GPU argmax / Top-P sampler!
+        // 6. 3-bit shortlist `draft_lm_head` + GPU argmax / Top-P sampler (emitting original IDs!)
         let shortlist_w = self.draft_lm_head.slice_rows_view(self.shortlist_vocab)?;
+        let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
         encode_qmv_or_qmm(batch, &pipes.quant, mixed_v, shortlist_w, logits_v, 1)?;
         if sampling.is_greedy() {
-            encode_argmax_bf16(
+            encode_argmax_bf16_mapped(
                 batch,
                 pipes,
                 logits_v,
                 draft_tok_out,
+                c2o,
                 1,
                 self.shortlist_vocab,
             )?;
         } else if let Some(prob_out) = draft_prob_out {
-            encode_sample_top_p(
+            encode_sample_top_p_mapped(
                 batch,
                 pipes,
                 logits_v,
                 draft_tok_out,
                 prob_out,
-                sampling.to_gpu_params(1, self.shortlist_vocab, false, step_seed),
+                c2o,
+                sampling.to_gpu_params_full(
+                    1,
+                    self.shortlist_vocab,
+                    tc.vocab_size,
+                    false,
+                    step_seed,
+                ),
             )?;
         } else {
-            encode_argmax_bf16(
+            encode_argmax_bf16_mapped(
                 batch,
                 pipes,
                 logits_v,
                 draft_tok_out,
+                c2o,
                 1,
                 self.shortlist_vocab,
             )?;

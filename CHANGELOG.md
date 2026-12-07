@@ -2,6 +2,20 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.4.0] - 2026-12-07
+
+### Added
+- **Load-Time Safe Model Pruning & Memory/Bandwidth Compression (`clade:DES-399`, `clade:RES-166`)** — zero disk checkpoint modification, 100% opt-in CLI & YAML switches:
+  - **`--vocab-filter zh-en`**: compacts ONLY output-head rows (`lm_head` + 3-bit MTP `draft_lm_head`) from `248,320 -> 183,075` (-26.3%), retaining all English/ASCII/Code, Chinese CJK, universal symbols/emoji, 944 incomplete UTF-8 byte-fallback fragments, and all special/`added_tokens`. GPU kernels (`gpu_argmax_bf16_native`, `gpu_sample_top_p_native`, `gpu_target_prob_of_token_native`, `logits_bf16_to_f32_mask_native`) remap compact indices <-> original token IDs directly on GPU so `embed_tokens`, the 12.23 GiB Layer-1 PLE n-gram hash table, single-CommandBuffer Lightning MTP, and `llguidance` grammar masks stay 100% untouched. Also eliminates the old `151,680` shortlist Chinese truncation in MTP drafting.
+  - **`--lm-head-bits 4`**: on-GPU 6-bit -> 4-bit `g64` requantization of `lm_head` (built after 3-bit `draft_lm_head` quantizes from the full 6-bit source). Combined with `--vocab-filter zh-en`, halves per-token `lm_head` bandwidth (`394 MiB -> 201 MiB`, **-49.0%**).
+  - **`--ple-resident false`**: excludes the 3 giant Layer-1 PLE table buffers from `MTLResidencySet` wired GPU locking, releasing **12.16 GiB** of wired RAM (`32,084 MiB -> 19,630 MiB`, **-38.8%**) with zero slowdown (PLE reads only ~1 KB/token).
+  - **`--ple-bits 3`**: streams PLE shards through GPU `requantize_affine_g64` (`4-bit g32 -> 3-bit g64`) with zero peak-RAM spike (`12,207 MiB -> 8,545 MiB`, saving **3.58 GiB** physical RAM and accelerating cold load to **`7.14 s`**) + 3-bit unpack support in `ple_ngram_hash_lookup_native`.
+  - **Lossless MTP Draft-Layer Dense Compression**: synchronizes `mtp.layers.0` dense projections with `--dense-bits` (main model strictly verifies all drafted tokens, preserving exact output distribution).
+
+### Benchmarks (`Qwen4-35B-A3B-oQ4e-mtp`, Apple M5 Pro 64 GB, `--dense-bits 4, K=2`, `clade:RES-166`)
+- **`--vocab-filter zh-en --lm-head-bits 4 --ple-resident false`**: wired RAM **`19,630 MiB`** (-38.8%), `lm_head` **`201 MiB`** (-49%), **`121.1 tok/s`** 6.4K LongCtx (+13.2%), **`103.5 tok/s`** Chinese Rust (+8.9%, MTP accept `58.1%`), 100% needle recall.
+- **Full Compact (`+ --ple-bits 3`)**: **`7.14 s`** cold load (-42.8%), **`8,545 MiB`** PLE (-3.58 GiB RAM), **`19,630 MiB`** wired RAM (-12.16 GiB), **`119.4 tok/s`** LRU (+16.7%), **`105.5 tok/s`** Chinese Rust (+11.1%, MTP accept `60.2%`), **`117.7 tok/s`** 6.4K LongCtx (+10.0%), 100% needle recall.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

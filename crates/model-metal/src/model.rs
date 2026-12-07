@@ -10,24 +10,28 @@ use std::{
     collections::HashMap,
     ops::ControlFlow,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
-use qwen4_rs_core::{DenseBits, FinishReason, SamplingParams};
+use qwen4_rs_core::{DenseBits, FinishReason, PleBits, SamplingParams, VocabFilter};
 use qwen4_rs_metal_runtime::{
     BufferView, CommandBatch, EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams,
     MetalBuffer, MetalContext, MetalResidencySet, MoeParams, NativePipelines, OwnedQuantWeight,
-    PleGateParams, PleHashParams, QsaParams, SafetensorsRepo, StorageMode, encode_argmax_bf16,
-    encode_copy_bf16_slice, encode_embedding_tile, encode_gdn_conv_rollback, encode_gdn_core,
-    encode_gdn_step_only, encode_hc_inject_add, encode_hc_inject_and_norm, encode_hc_norm,
-    encode_hc_post_mix, encode_hc_scale_silu, encode_hc_up_post_mix_fused,
-    encode_logits_apply_penalties, encode_logits_bf16_to_f32_mask, encode_moe_down_combine_4b,
+    PleGateParams, PleHashParams, QsaParams, SafetensorsRepo, StorageMode,
+    encode_argmax_bf16_mapped, encode_copy_bf16_slice, encode_embedding_tile,
+    encode_gdn_conv_rollback, encode_gdn_core, encode_gdn_step_only, encode_hc_inject_add,
+    encode_hc_inject_and_norm, encode_hc_norm, encode_hc_post_mix, encode_hc_scale_silu,
+    encode_hc_up_post_mix_fused, encode_logits_apply_penalties,
+    encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
     encode_moe_gate_up_swiglu_4b, encode_moe_grouped_prefill_4b, encode_moe_router_mv,
     encode_moe_shared_fused, encode_moe_topk8, encode_mtp_pack_token, encode_ple_gate_and_conv,
     encode_ple_hash_lookup, encode_ple_rollback, encode_qmv_or_qmm, encode_qsa_dense_gated,
-    encode_qsa_indexed_gated, encode_qsa_indexer_update, encode_sample_top_p,
-    encode_swiglu_split_last, encode_target_prob_of_token,
+    encode_qsa_indexed_gated, encode_qsa_indexer_update, encode_sample_top_p_mapped,
+    encode_swiglu_split_last, encode_target_prob_of_token_mapped,
 };
 
 use crate::{
@@ -38,6 +42,7 @@ use crate::{
         MetalGrammarDriver, MetalMaskAction, MetalMtpHead, MetalMtpReport, MetalSamplingConfig,
         PromptLookupDrafter, StreamGenerationStats,
     },
+    vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
 
 /// Native Metal 4 generation telemetry.
@@ -163,6 +168,7 @@ pub struct MetalQwen4Model {
     layers: Vec<MetalLayer>,
     final_hc: MetalGatedResidual,
     lm_head: OwnedQuantWeight,
+    vocab_map: Option<Arc<VocabProjectionMap>>,
     mtp: Option<MetalMtpHead>,
     eos_token_id: i32,
     _residency: Option<MetalResidencySet>,
@@ -176,7 +182,13 @@ impl MetalQwen4Model {
     ///
     /// Returns [`MetalModelError`] on missing files/tensors or GPU allocation errors.
     pub fn from_dir(model_dir: &Path, dense_bits: DenseBits) -> Result<Self> {
-        Self::from_dir_with_options(model_dir, dense_bits, true)
+        Self::from_dir_with_load_options(
+            model_dir,
+            &ModelLoadOptions {
+                dense_bits,
+                ..ModelLoadOptions::default()
+            },
+        )
     }
 
     /// Loads a Qwen4-35B-A3B safetensors checkpoint directly into Apple Metal 4 GPU memory with
@@ -191,6 +203,26 @@ impl MetalQwen4Model {
         dense_bits: DenseBits,
         include_mtp: bool,
     ) -> Result<Self> {
+        Self::from_dir_with_load_options(
+            model_dir,
+            &ModelLoadOptions {
+                dense_bits,
+                include_mtp,
+                ..ModelLoadOptions::default()
+            },
+        )
+    }
+
+    /// Loads a Qwen4-35B-A3B checkpoint with full [`ModelLoadOptions`] (`--dense-bits`,
+    /// `--vocab-filter`, `--lm-head-bits`, `--ple-bits`, `--ple-resident`, `clade:DES-399`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalModelError`] on missing files/tensors, invalid tokenizer path, or GPU
+    /// allocation errors.
+    pub fn from_dir_with_load_options(model_dir: &Path, opts: &ModelLoadOptions) -> Result<Self> {
+        let dense_bits = opts.dense_bits;
+        let include_mtp = opts.include_mtp;
         let t0 = Instant::now();
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
@@ -200,14 +232,9 @@ impl MetalQwen4Model {
 
         // Detect weight prefix & HF/mlx-vlm offset-norm (`1 + w`) convention.
         let (root_pfx, lm_head_key, fold_one) = detect_prefix_and_fold(&repo)?;
-        let eos_token_id = i32::try_from(
-            config
-                .all_eos_token_ids()
-                .first()
-                .copied()
-                .unwrap_or(248_046),
-        )
-        .unwrap_or(248_046);
+        let eos_ids = config.all_eos_token_ids();
+        let eos_token_id =
+            i32::try_from(eos_ids.first().copied().unwrap_or(248_046)).unwrap_or(248_046);
 
         let embed = load_quant_linear(
             &ctx,
@@ -215,7 +242,24 @@ impl MetalQwen4Model {
             &format!("{root_pfx}embed_tokens"),
             tc.hidden_size,
         )?;
-        let lm_head = load_quant_linear(&ctx, &repo, &lm_head_key, tc.hidden_size)?;
+        let mut lm_head = load_quant_linear(&ctx, &repo, &lm_head_key, tc.hidden_size)?;
+
+        // Optional output-head language pruning (`--vocab-filter zh-en`, `clade:DES-399`):
+        // compacts ONLY `lm_head` (and downstream 3-bit `draft_lm_head`) while leaving
+        // `embed_tokens` and the 12.23 GiB Layer-1 PLE n-gram hash table 100% untouched!
+        let vocab_map: Option<Arc<VocabProjectionMap>> = match opts.vocab_filter {
+            VocabFilter::All => None,
+            VocabFilter::ZhEn => {
+                let tok_path = opts
+                    .tokenizer_path
+                    .clone()
+                    .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+                let keep_ids = build_zh_en_vocab_keep_ids(&tok_path, tc.vocab_size, &eos_ids)?;
+                let vm = VocabProjectionMap::from_keep_ids(&ctx, &keep_ids, tc.vocab_size)?;
+                lm_head = lm_head.compact_rows(&ctx, &keep_ids)?;
+                Some(Arc::new(vm))
+            }
+        };
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
         let mut compressed_count = 0_usize;
@@ -230,6 +274,7 @@ impl MetalQwen4Model {
                     tc,
                     ple_idx,
                     fold_one,
+                    opts.ple_bits,
                 )?)
             } else {
                 None
@@ -309,12 +354,28 @@ impl MetalQwen4Model {
         compressed_count += compress_hc(&ctx, &mut final_hc, dense_bits)?;
 
         // Detect and load embedded 1-layer Lightning MTP draft head + 3-bit shortlist
-        // `draft_lm_head`.
+        // `draft_lm_head` BEFORE optional 4-bit `lm_head` requantization so 3-bit drafting
+        // quantizes straight from the higher-precision 6-bit source (`clade:DES-399`).
         let mtp = if include_mtp {
-            MetalMtpHead::try_load(&ctx, &repo, tc, &lm_head, fold_one)?
+            MetalMtpHead::try_load(
+                &ctx,
+                &repo,
+                tc,
+                &lm_head,
+                fold_one,
+                dense_bits,
+                vocab_map.clone(),
+            )?
         } else {
             None
         };
+
+        // Optional load-time 6-bit -> 4-bit GPU compression on `lm_head` (`clade:DES-399`).
+        if let Some(target_bits) = opts.lm_head_bits.target_bits()
+            && lm_head.bits > target_bits
+        {
+            lm_head = lm_head.requantize_gpu(&ctx, target_bits)?;
+        }
 
         // Wire all active model weight buffers into a native Metal 4 `MTLResidencySet` attached
         // to the command queue (eliminating per-token IOAccelerator wire/unwire overhead across
@@ -333,6 +394,10 @@ impl MetalQwen4Model {
             }
             push_qw(&mut bufs, &embed);
             push_qw(&mut bufs, &lm_head);
+            if let Some(vm) = &vocab_map {
+                bufs.push(&vm.compact_to_orig);
+                bufs.push(&vm.orig_to_compact);
+            }
             push_hc(&mut bufs, &final_hc);
             if let Some(m) = &mtp {
                 m.collect_buffers(&mut bufs);
@@ -342,9 +407,11 @@ impl MetalQwen4Model {
                     bufs.push(&p.mults);
                     bufs.push(&p.head_sizes);
                     bufs.push(&p.head_row_offs);
-                    bufs.push(&p.table_w);
-                    bufs.push(&p.table_s);
-                    bufs.push(&p.table_b);
+                    if opts.ple_resident {
+                        bufs.push(&p.table_w);
+                        bufs.push(&p.table_s);
+                        bufs.push(&p.table_b);
+                    }
                     push_qw(&mut bufs, &p.key_proj);
                     push_qw(&mut bufs, &p.value_proj);
                     bufs.push(&p.norm_key);
@@ -389,10 +456,32 @@ impl MetalQwen4Model {
             ctx.wire_buffers(&bufs).ok()
         };
 
+        let lm_head_mib =
+            (lm_head.w_q.len_bytes() + lm_head.scales.len_bytes() + lm_head.biases.len_bytes())
+                / (1024 * 1024);
+        let (ple_bits_actual, ple_mib) =
+            layers
+                .iter()
+                .find_map(|l| l.ple.as_ref())
+                .map_or((0, 0), |p| {
+                    (
+                        p.bits,
+                        (p.table_w.len_bytes() + p.table_s.len_bytes() + p.table_b.len_bytes())
+                            / (1024 * 1024),
+                    )
+                });
+
         tracing::info!(
             device = ctx.device_name(),
             load_secs = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
             dense_bits = %dense_bits,
+            vocab_filter = %opts.vocab_filter,
+            active_vocab = lm_head.out_dim,
+            lm_head_bits = lm_head.bits,
+            lm_head_mib,
+            ple_bits = ple_bits_actual,
+            ple_mib,
+            ple_resident = opts.ple_resident,
             compressed_count,
             fold_one,
             has_mtp = mtp.is_some(),
@@ -408,10 +497,66 @@ impl MetalQwen4Model {
             layers,
             final_hc,
             lm_head,
+            vocab_map,
             mtp,
             eos_token_id,
             _residency: residency,
         })
+    }
+
+    /// Returns the active output vocabulary size (`<= config.text_config.vocab_size`).
+    #[must_use]
+    pub const fn active_vocab(&self) -> u32 {
+        self.lm_head.out_dim
+    }
+
+    /// Returns the loaded `lm_head` quantization bit-width (`6` or `4`).
+    #[must_use]
+    pub const fn lm_head_bits(&self) -> u32 {
+        self.lm_head.bits
+    }
+
+    #[inline]
+    fn vocab_c2o(&self) -> Option<BufferView<'_>> {
+        self.vocab_map.as_ref().map(|m| m.compact_to_orig.view())
+    }
+
+    #[inline]
+    fn vocab_o2c(&self) -> Option<BufferView<'_>> {
+        self.vocab_map.as_ref().map(|m| m.orig_to_compact.view())
+    }
+
+    /// Builds GPU penalty `(tok_ids, tok_counts, unique_n)` buffers, automatically remapping
+    /// original token IDs to compact indices when `--vocab-filter` is active.
+    fn build_penalty_bufs(
+        &self,
+        freq_map: &HashMap<u32, u32>,
+    ) -> Result<Option<(MetalBuffer, MetalBuffer, u32)>> {
+        if freq_map.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(freq_map.len());
+        let mut cnts = Vec::with_capacity(freq_map.len());
+        for (&orig_id, &cnt) in freq_map {
+            let mapped = match &self.vocab_map {
+                Some(vm) => match vm.orig_to_compact(orig_id) {
+                    Some(c) => c,
+                    None => continue,
+                },
+                None => orig_id,
+            };
+            ids.push(mapped);
+            cnts.push(cnt);
+        }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let n = u32::try_from(ids.len()).unwrap_or(0);
+        Ok(Some((
+            self.ctx.buffer_from_slice(&ids)?,
+            self.ctx.buffer_from_slice(&cnts)?,
+            n,
+        )))
     }
 
     /// Reference to the underlying [`MetalContext`].
@@ -1139,6 +1284,8 @@ impl MetalQwen4Model {
         )?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
+        let active_v = self.active_vocab();
+        let c2o = self.vocab_c2o();
         let need_f32_preproc = grammar_mask.is_some()
             || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0));
         if need_f32_preproc {
@@ -1147,14 +1294,15 @@ impl MetalQwen4Model {
                 Some((mv, mw)) => (mv, true, mw),
                 None => (logits_v, false, 0),
             };
-            encode_logits_bf16_to_f32_mask(
+            encode_logits_bf16_to_f32_mask_mapped(
                 batch,
                 &self.pipes,
                 logits_v,
                 mask_v,
                 logits_f32_v,
+                c2o,
                 proj_s,
-                tc.vocab_size,
+                active_v,
                 has_mask,
                 mask_words,
             )?;
@@ -1169,7 +1317,7 @@ impl MetalQwen4Model {
                     ids_v,
                     cnts_v,
                     proj_s,
-                    tc.vocab_size,
+                    active_v,
                     unique_n,
                     sampling.repetition_penalty,
                     sampling.presence_penalty,
@@ -1177,32 +1325,35 @@ impl MetalQwen4Model {
                 )?;
             }
             let prob_dst = out_probs.unwrap_or(a.view(scratch.moe_top_w)?);
-            encode_sample_top_p(
+            encode_sample_top_p_mapped(
                 batch,
                 &self.pipes,
                 logits_f32_v,
                 out_tok_ids,
                 prob_dst,
-                sampling.to_gpu_params(proj_s, tc.vocab_size, true, step_seed),
+                c2o,
+                sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
             )?;
         } else if sampling.is_greedy() {
-            encode_argmax_bf16(
+            encode_argmax_bf16_mapped(
                 batch,
                 &self.pipes,
                 logits_v,
                 out_tok_ids,
+                c2o,
                 proj_s,
-                tc.vocab_size,
+                active_v,
             )?;
         } else {
             let prob_dst = out_probs.unwrap_or(a.view(scratch.moe_top_w)?);
-            encode_sample_top_p(
+            encode_sample_top_p_mapped(
                 batch,
                 &self.pipes,
                 logits_v,
                 out_tok_ids,
                 prob_dst,
-                sampling.to_gpu_params(proj_s, tc.vocab_size, false, step_seed),
+                c2o,
+                sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, false, step_seed),
             )?;
         }
         Ok(())
@@ -1527,19 +1678,8 @@ impl MetalQwen4Model {
             } else {
                 None
             };
-            let pen_bufs = if is_last_chunk && sampling.has_penalties() && !freq_map.is_empty() {
-                let mut ids = Vec::with_capacity(freq_map.len());
-                let mut cnts = Vec::with_capacity(freq_map.len());
-                for (&k, &v) in &freq_map {
-                    ids.push(k);
-                    cnts.push(v);
-                }
-                let n = u32::try_from(ids.len()).unwrap_or(0);
-                Some((
-                    self.ctx.buffer_from_slice(&ids)?,
-                    self.ctx.buffer_from_slice(&cnts)?,
-                    n,
-                ))
+            let pen_bufs = if is_last_chunk && sampling.has_penalties() {
+                self.build_penalty_bufs(&freq_map)?
             } else {
                 None
             };
@@ -1772,19 +1912,8 @@ impl MetalQwen4Model {
                             self.ctx.buffer_from_slice(&words).map(|b| (b, n))
                         })
                         .transpose()?;
-                    let pen_bufs = if sampling.has_penalties() && !freq_map.is_empty() {
-                        let mut ids = Vec::with_capacity(freq_map.len());
-                        let mut cnts = Vec::with_capacity(freq_map.len());
-                        for (&k, &v) in &freq_map {
-                            ids.push(k);
-                            cnts.push(v);
-                        }
-                        let n = u32::try_from(ids.len()).unwrap_or(0);
-                        Some((
-                            self.ctx.buffer_from_slice(&ids)?,
-                            self.ctx.buffer_from_slice(&cnts)?,
-                            n,
-                        ))
+                    let pen_bufs = if sampling.has_penalties() {
+                        self.build_penalty_bufs(&freq_map)?
                     } else {
                         None
                     };
@@ -2119,14 +2248,16 @@ impl MetalQwen4Model {
             if !sampling.is_greedy() {
                 let logits_v = verify_scratch.arena.view(verify_scratch.logits)?;
                 let draft_slice_v = verify_ids_buf.slice(4, cur_k * 4)?;
-                encode_target_prob_of_token(
+                encode_target_prob_of_token_mapped(
                     &mut batch,
                     &self.pipes,
                     logits_v,
                     draft_slice_v,
                     target_draft_probs_buf.view(),
-                    sampling.to_gpu_params(
+                    self.vocab_o2c(),
+                    sampling.to_gpu_params_full(
                         u32::try_from(cur_k).unwrap_or(2),
+                        self.active_vocab(),
                         tc.vocab_size,
                         false,
                         verify_seed,
@@ -2473,19 +2604,8 @@ impl MetalQwen4Model {
             } else {
                 None
             };
-            let pen_bufs = if is_last_chunk && sampling.has_penalties() && !freq_map.is_empty() {
-                let mut ids = Vec::with_capacity(freq_map.len());
-                let mut cnts = Vec::with_capacity(freq_map.len());
-                for (&k, &v) in &freq_map {
-                    ids.push(k);
-                    cnts.push(v);
-                }
-                let n = u32::try_from(ids.len()).unwrap_or(0);
-                Some((
-                    self.ctx.buffer_from_slice(&ids)?,
-                    self.ctx.buffer_from_slice(&cnts)?,
-                    n,
-                ))
+            let pen_bufs = if is_last_chunk && sampling.has_penalties() {
+                self.build_penalty_bufs(&freq_map)?
             } else {
                 None
             };
@@ -2680,19 +2800,8 @@ impl MetalQwen4Model {
                 } else {
                     None
                 };
-                let pen_bufs = if sampling.has_penalties() && !freq_map.is_empty() {
-                    let mut ids = Vec::with_capacity(freq_map.len());
-                    let mut cnts = Vec::with_capacity(freq_map.len());
-                    for (&k, &v) in &freq_map {
-                        ids.push(k);
-                        cnts.push(v);
-                    }
-                    let n = u32::try_from(ids.len()).unwrap_or(0);
-                    Some((
-                        self.ctx.buffer_from_slice(&ids)?,
-                        self.ctx.buffer_from_slice(&cnts)?,
-                        n,
-                    ))
+                let pen_bufs = if sampling.has_penalties() {
+                    self.build_penalty_bufs(&freq_map)?
                 } else {
                     None
                 };
@@ -3040,14 +3149,16 @@ impl MetalQwen4Model {
             if !sampling.is_greedy() {
                 let logits_v = verify_scratch.arena.view(verify_scratch.logits)?;
                 let draft_slice_v = verify_ids_buf.slice(4, cur_k * 4)?;
-                encode_target_prob_of_token(
+                encode_target_prob_of_token_mapped(
                     &mut batch,
                     &self.pipes,
                     logits_v,
                     draft_slice_v,
                     target_draft_probs_buf.view(),
-                    sampling.to_gpu_params(
+                    self.vocab_o2c(),
+                    sampling.to_gpu_params_full(
                         u32::try_from(cur_k).unwrap_or(2),
+                        self.active_vocab(),
                         tc.vocab_size,
                         false,
                         verify_seed,
@@ -3657,7 +3768,15 @@ impl MetalQwen4Model {
                 logits_v,
                 1,
             )?;
-            encode_argmax_bf16(b, &self.pipes, logits_v, out_tok.view(), 1, tc.vocab_size)?;
+            encode_argmax_bf16_mapped(
+                b,
+                &self.pipes,
+                logits_v,
+                out_tok.view(),
+                self.vocab_c2o(),
+                1,
+                self.active_vocab(),
+            )?;
             Ok(())
         })?;
 
@@ -4340,6 +4459,7 @@ fn load_ple(
     tc: &TextConfig,
     ple_idx: usize,
     fold_one: bool,
+    ple_bits: PleBits,
 ) -> Result<MetalPle> {
     let layout = NgramLayout::build(
         tc.vocab_size as usize,
@@ -4358,67 +4478,61 @@ fn load_ple(
         .take_while(|i| repo.meta(&format!("{ng_pfx}.shards.{i}.weight")).is_some())
         .count();
 
-    let (table_w, table_s, table_b, head_dim, bits, group_size) = if num_shards > 0 {
-        let m0 = repo
-            .meta(&format!("{ng_pfx}.shards.0.weight"))
-            .ok_or_else(|| {
-                MetalModelError::InvalidConfig(format!("missing {ng_pfx}.shards.0.weight"))
-            })?;
-        let s0 = repo
-            .meta(&format!("{ng_pfx}.shards.0.scales"))
-            .ok_or_else(|| {
-                MetalModelError::InvalidConfig(format!("missing {ng_pfx}.shards.0.scales"))
-            })?;
-        let w_cols = *m0.shape.get(1).unwrap_or(&16) as u32;
-        let s_cols = *s0.shape.get(1).unwrap_or(&4) as u32;
-        let head_dim = tc.hidden_size / u32::try_from(layout.ngram_heads).unwrap_or(16);
-        let bits = (w_cols * 32) / head_dim.max(1);
-        let group_size = head_dim / s_cols.max(1);
-
-        let load_part = |part: &str| -> Result<MetalBuffer> {
-            let names: Vec<String> = (0..num_shards)
-                .map(|i| format!("{ng_pfx}.shards.{i}.{part}"))
-                .collect();
-            Ok(repo.load_concat_parallel(ctx, &names)?)
-        };
+    let (prefixes, first_w, first_s) = if num_shards > 0 {
+        let pfx_list: Vec<String> = (0..num_shards)
+            .map(|i| format!("{ng_pfx}.shards.{i}"))
+            .collect();
         (
-            load_part("weight")?,
-            load_part("scales")?,
-            load_part("biases")?,
-            head_dim,
-            bits,
-            group_size,
+            pfx_list,
+            format!("{ng_pfx}.shards.0.weight"),
+            format!("{ng_pfx}.shards.0.scales"),
         )
     } else {
-        // Pre-split per-head tables `0..ngram_heads`
-        let n_heads = layout.ngram_heads;
-        let m0 = repo
-            .meta(&format!("{ng_pfx}.0.weight"))
-            .ok_or_else(|| MetalModelError::InvalidConfig(format!("missing {ng_pfx}.0.weight")))?;
-        let s0 = repo
-            .meta(&format!("{ng_pfx}.0.scales"))
-            .ok_or_else(|| MetalModelError::InvalidConfig(format!("missing {ng_pfx}.0.scales")))?;
-        let w_cols = *m0.shape.get(1).unwrap_or(&16) as u32;
-        let s_cols = *s0.shape.get(1).unwrap_or(&4) as u32;
-        let head_dim = tc.hidden_size / u32::try_from(n_heads).unwrap_or(16);
-        let bits = (w_cols * 32) / head_dim.max(1);
-        let group_size = head_dim / s_cols.max(1);
-
-        let load_heads = |part: &str| -> Result<MetalBuffer> {
-            let names: Vec<String> = (0..n_heads)
-                .map(|h| format!("{ng_pfx}.{h}.{part}"))
-                .collect();
-            Ok(repo.load_concat_parallel(ctx, &names)?)
-        };
+        let pfx_list: Vec<String> = (0..layout.ngram_heads)
+            .map(|h| format!("{ng_pfx}.{h}"))
+            .collect();
         (
-            load_heads("weight")?,
-            load_heads("scales")?,
-            load_heads("biases")?,
-            head_dim,
-            bits,
-            group_size,
+            pfx_list,
+            format!("{ng_pfx}.0.weight"),
+            format!("{ng_pfx}.0.scales"),
         )
     };
+
+    let m0 = repo
+        .meta(&first_w)
+        .ok_or_else(|| MetalModelError::InvalidConfig(format!("missing {first_w}")))?;
+    let s0 = repo
+        .meta(&first_s)
+        .ok_or_else(|| MetalModelError::InvalidConfig(format!("missing {first_s}")))?;
+    let w_cols = *m0.shape.get(1).unwrap_or(&16) as u32;
+    let s_cols = *s0.shape.get(1).unwrap_or(&4) as u32;
+    let head_dim = tc.hidden_size / u32::try_from(layout.ngram_heads).unwrap_or(16);
+    let src_bits = (w_cols * 32) / head_dim.max(1);
+    let src_group_size = head_dim / s_cols.max(1);
+
+    let (table_w, table_s, table_b, bits, group_size) =
+        if ple_bits == PleBits::Bits3 && src_bits > 3 {
+            let (tw, ts, tb) = repo.load_concat_ple_requantized_3bit(
+                ctx,
+                &prefixes,
+                head_dim,
+                src_bits,
+                src_group_size,
+            )?;
+            (tw, ts, tb, 3_u32, 64_u32)
+        } else {
+            let load_part = |part: &str| -> Result<MetalBuffer> {
+                let names: Vec<String> = prefixes.iter().map(|p| format!("{p}.{part}")).collect();
+                Ok(repo.load_concat_parallel(ctx, &names)?)
+            };
+            (
+                load_part("weight")?,
+                load_part("scales")?,
+                load_part("biases")?,
+                src_bits,
+                src_group_size,
+            )
+        };
 
     let key_proj = load_quant_linear(ctx, repo, &format!("{prefix}.key_proj"), tc.hidden_size)?;
     let value_proj = load_quant_linear(ctx, repo, &format!("{prefix}.value_proj"), tc.hidden_size)?;

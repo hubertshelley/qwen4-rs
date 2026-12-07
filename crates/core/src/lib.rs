@@ -4,7 +4,9 @@ pub mod config;
 pub mod error;
 pub mod types;
 
-pub use config::{DenseBits, ServerConfig, VirtualModelAlias, default_aliases};
+pub use config::{
+    DenseBits, LmHeadBits, PleBits, ServerConfig, VirtualModelAlias, VocabFilter, default_aliases,
+};
 pub use error::{CoreError, Result};
 pub use types::{
     ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,

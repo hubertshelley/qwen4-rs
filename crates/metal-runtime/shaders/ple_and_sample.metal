@@ -84,6 +84,12 @@ kernel void ple_ngram_hash_lookup_native(
     if (p.bits == 4) {
         uchar bv = wp[d >> 1];
         q = (d & 1) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
+    } else if (p.bits == 3) {
+        uint grp = d >> 3;
+        uint rem = d & 7u;
+        const device uchar* ptr = wp + grp * 3u;
+        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
+        q = (bits24 >> (rem * 3u)) & 0x7u;
     } else if (p.bits == 8) {
         q = uint(wp[d]);
     }
@@ -233,12 +239,14 @@ kernel void ple_short_conv_add_native(
 struct ArgmaxParams {
     uint S;
     uint V;
+    uint use_vocab_map;
 };
 
 kernel void gpu_argmax_bf16_native(
     const device bfloat* logits [[buffer(0)]],
     device uint* out_ids [[buffer(1)]],
-    constant ArgmaxParams& p [[buffer(2)]],
+    const device uint* vocab_map [[buffer(2)]],
+    constant ArgmaxParams& p [[buffer(3)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -287,7 +295,7 @@ kernel void gpu_argmax_bf16_native(
         uint c2 = (v == g_max) ? id : p.V;
         uint winner = simd_min(c2);
         if (lane == 0) {
-            out_ids[s] = winner;
+            out_ids[s] = (p.use_vocab_map != 0u && winner < p.V) ? vocab_map[winner] : winner;
         }
     }
 }

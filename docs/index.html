@@ -619,16 +619,16 @@
     <main>
       <div class="container hero">
         <div class="badge" data-i18n="hero_badge">
-          v0.3.0 · Zero-MLX Native Metal 4 AOT · 1,135 tok/s Long-Context Prefill
+          v0.4.0 · Zero-MLX Metal 4 AOT · 19.6 GiB Wired RAM · 1,135 tok/s Prefill
         </div>
         <h1 class="serif" data-i18n="hero_title">
           Squeeze every token out of Qwen4-35B-A3B on Apple Silicon.
         </h1>
         <p class="lead" data-i18n="hero_lead">
-          A Zero-MLX, zero-Python Rust inference engine with an embedded 521 KB AOT Metal 4 shader
-          library (M5 NAX grouped MoE + GQA-8 shared-KV QSA), OpenAI &amp; Anthropic API server,
-          automatic Hugging Face downloads, and an embedded Anthropic-style Web UI — all in one
-          ~8.6 MB release archive.
+          A Zero-MLX, zero-Python Rust inference engine with an embedded 522 KB AOT Metal 4 shader
+          library (M5 NAX grouped MoE, GQA-8 shared-KV QSA, load-time EN+ZH vocab pruning &amp;
+          3-bit PLE), OpenAI &amp; Anthropic API server, automatic Hugging Face downloads, and an
+          embedded Anthropic-style Web UI — all in one ~8.6 MB release archive.
         </p>
         <div class="cta-row">
           <a
@@ -666,9 +666,9 @@
             <div class="sub" data-i18n="kpi3_sub">16-block indexer · 100% needle recall · 6.51 ms GPU fork</div>
           </div>
           <div class="kpi">
-            <div class="val"><span>8.6</span> MB</div>
-            <div class="label" data-i18n="kpi4_label">Zero-MLX Release Bundle</div>
-            <div class="sub" data-i18n="kpi4_sub">521 KB embedded Metal 4 metallib · 81.6 tok/s JSON Schema</div>
+            <div class="val"><span>19.6</span> GiB</div>
+            <div class="label" data-i18n="kpi4_label">Wired GPU RAM (-38.8%)</div>
+            <div class="sub" data-i18n="kpi4_sub">--vocab-filter zh-en + --ple-resident false · 8.6 MB binary</div>
           </div>
         </div>
       </div>
@@ -703,12 +703,12 @@
               </p>
             </div>
             <div class="card">
-              <h3 data-i18n="f3_t">Zero-MLX Native Metal 4 AOT + M5 NAX MoE</h3>
+              <h3 data-i18n="f3_t">Safe Load-Time Pruning &amp; M5 NAX MoE</h3>
               <p data-i18n="f3_d">
-                All 40 layers + Lightning MTP draft &amp; verify encode into one
-                <code>MTLCommandBuffer</code> (~265 µs CPU) via a 521 KB embedded Metal 4 library
-                (M5 NAX grouped MoE 7.97× prefill speedup + Metal 3.2 fallback), <code>MTLResidencySet</code>,
-                and 5.1 s direct-<code>pread</code> load.
+                522 KB embedded Metal 4 library (7.97× M5 NAX MoE prefill + Metal 3.2 fallback)
+                with zero-disk-edit <code>--vocab-filter zh-en</code> (183K EN/ZH output rows,
+                PLE hashes untouched), <code>--lm-head-bits 4</code> (-49% bandwidth), and
+                <code>--ple-bits 3</code> / <code>--ple-resident false</code> (19.6 GiB wired RAM).
               </p>
             </div>
             <div class="card">
@@ -870,8 +870,9 @@
               </div>
 
               <p class="footnote" data-i18n="chart2_note">
-                v0.3.0 (clade:RES-165): 40L MoE prefill 7.97× faster (146 ms/512t), 67.4K TTFT cut
-                from ~177 s to 63.68 s (2.79×), cold 35B load 5.1–5.7 s, GPU fork 6.51 ms.
+                v0.4.0 (clade:RES-166): --vocab-filter zh-en + --lm-head-bits 4 + --ple-resident
+                false halves lm_head (201 MiB), cuts wired RAM to 19.6 GiB (-38.8%), and hits
+                119.4 tok/s LRU / 105.5 tok/s ZH-Rust / 7.14 s cold load with --ple-bits 3.
               </p>
             </div>
           </div>
@@ -1037,18 +1038,18 @@
 
     <script>
       const SNIPPETS = {
-        release: `# Download & extract single standalone ~8.6 MB binary (Zero-MLX, embedded 521 KB Metal 4 metallib + Web UI)
-tar -xzf qwen4-v0.3.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.3.0-aarch64-apple-darwin
+        release: `# Download & extract single standalone ~8.6 MB binary (Zero-MLX, embedded 522 KB Metal 4 metallib + Web UI)
+tar -xzf qwen4-v0.4.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.4.0-aarch64-apple-darwin
 
 # Verify Apple Silicon hardware, Native Metal 4 AOT engine & embedded Web UI
 ./qwen4 doctor
 
-# Start API + Anthropic-style Web UI (auto-downloads oq4e-mtp on first run)
-./qwen4 serve --dense-bits 4 --open
+# Start API + Anthropic-style Web UI (recommended EN+ZH+Code compact flags: 19.6 GiB wired RAM!)
+./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open
 
-# Optional: use a Hugging Face mirror
-HF_ENDPOINT=https://hf-mirror.com ./qwen4 serve --dense-bits 4 --open`,
+# Optional: add --ple-bits 3 on 36 GB Macs (saves another 3.58 GiB RAM, 7.14 s cold load)
+./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-bits 3 --ple-resident false --open`,
         source: `git clone https://github.com/tyrchen/qwen4-rs.git
 cd qwen4-rs
 
@@ -1113,10 +1114,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \\
           nav_benchmarks: "性能实测",
           nav_quickstart: "快速开始",
           nav_arch: "系统架构",
-          hero_badge: "v0.3.0 · 零 MLX 原生 Metal 4 AOT · 1,135 tok/s 长上下文 Prefill",
+          hero_badge: "v0.4.0 · 零 MLX Metal 4 AOT · 19.6 GiB Wired 显存 · 1,135 tok/s Prefill",
           hero_title: "在 Apple Silicon 上把 Qwen4-35B-A3B 榨到极致。",
           hero_lead:
-            "零 MLX、零 Python 依赖的纯 Rust 原生 Metal 4 推理引擎（内嵌 521 KB AOT 着色器库，含 M5 NAX 分组 MoE 与 GQA-8 共享 KV）、完整 OpenAI & Anthropic 协议服务、自动 Hugging Face 下载 CLI 与内嵌 Anthropic 风格 Web UI——全部浓缩进仅 ~8.6 MB 的单一发行包。",
+            "零 MLX、零 Python 依赖的纯 Rust 原生 Metal 4 推理引擎（内嵌 522 KB AOT 着色器库，含 M5 NAX 分组 MoE、GQA-8 共享 KV、加载期中英词表裁剪与 3-bit PLE）、完整 OpenAI & Anthropic 协议服务、自动 Hugging Face 下载 CLI 与内嵌 Anthropic 风格 Web UI——全部浓缩进仅 ~8.6 MB 的单一发行包。",
           cta_download: "下载 macOS 发布版",
           cta_quickstart: "快速开始",
           kpi1_label: "HTTP/SSE Lightning MTP 解码",
@@ -1125,8 +1126,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \\
           kpi2_sub: "MoE 提速 7.97× · 67.4K TTFT 仅 63.7 秒（提速 2.79×）",
           kpi3_label: "67.4K 超长上下文 QSA 解码",
           kpi3_sub: "16-block 索引器 · 100% 大海捞针召回 · 6.51 ms GPU 分叉",
-          kpi4_label: "零 MLX 单文件发行包",
-          kpi4_sub: "内嵌 521 KB Metal 4 metallib · JSON Schema 81.6 tok/s",
+          kpi4_label: "Wired 锁定显存 (-38.8%)",
+          kpi4_sub: "--vocab-filter zh-en + --ple-resident false · 8.6 MB 单文件",
           feat_eyebrow: "为速度与优雅而生",
           feat_title: "单个二进制，零 Python，完整本地工作台。",
           feat_desc:
@@ -1135,8 +1136,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \\
           f1_d: "直接运行 qwen4 serve --dense-bits 4 --open：自动拉取缺失权重与 companion tokenizer 到标准 ~/.cache/huggingface/hub（零重复下载），支持 Range 断点续传、完整性校验与 HF_ENDPOINT 国内镜像。",
           f2_t: "内嵌 Anthropic 风格 Web 界面",
           f2_d: "通过 rust-embed 直接打入二进制。温暖羊皮纸浅色 + 暖炭黑深色切换，原生支持 Anthropic /v1/messages、OpenAI Chat 与 Responses，内置思考折叠、Artifacts 实时预览、SQLite 持久化与一键分叉。",
-          f3_t: "零 MLX 原生 Metal 4 AOT + M5 NAX MoE",
-          f3_d: "全 40 层与 Lightning MTP 编入单一 MTLCommandBuffer（CPU 编码 ~265 µs），内嵌 521 KB Metal 4 库（M5 NAX 分组 MoE 提速 7.97× + Metal 3.2 回退）、MTLResidencySet 常驻与 5.1 秒并行直读加载。",
+          f3_t: "加载期安全模型裁剪 + M5 NAX MoE",
+          f3_d: "内嵌 522 KB Metal 4 库（M5 NAX MoE Prefill 提速 7.97×），支持零改盘 --vocab-filter zh-en（183K 中英输出行，不碰 12.2 GiB PLE 哈希）、--lm-head-bits 4（带宽腰斩 49%）与 --ple-bits 3 / --ple-resident false（Wired 显存直降至 19.6 GiB）。",
           f4_t: "完整兼容 OpenAI / Anthropic / Claude Code",
           f4_d: "直接将 Claude Code 或任意 OpenAI SDK 指向 127.0.0.1:8080。原生支持 /v1/messages（含 <think> 达 122.2 tok/s）、count_tokens、/v1/responses 与多虚拟模型别名。",
           f5_t: "67K+ 稀疏 QSA 与 6.5 ms 状态分叉",
@@ -1152,7 +1153,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \\
           chart1_note: "qwen4-rs 数据为 M5 Pro 64 GB 端到端 HTTP/SSE 实测（clade:RES-164），零 MLX、零外部 metallib。",
           chart2_title: "多精度与多场景实测分解（原生 Metal 4）",
           chart2_sub: "m3_mtp_shootout (K=2) 覆盖 native、6-bit 与 4-bit 稠密层精度",
-          chart2_note: "v0.3.0 (clade:RES-165)：40 层 MoE prefill 提速 7.97×（146 ms/512t），67.4K TTFT 从 ~177 秒降至 63.68 秒（2.79×），35B 冷加载 5.1–5.7 秒，GPU 分叉 6.51 ms。",
+          chart2_note: "v0.4.0 (clade:RES-166)：--vocab-filter zh-en + --lm-head-bits 4 + --ple-resident false 将 lm_head 压至 201 MiB、Wired 显存降至 19.6 GiB (-38.8%)；叠加 --ple-bits 3 仅 7.14 秒冷加载，LRU 119.4 / 中文 Rust 105.5 tok/s。",
           tbl_runtime: "工具 / 引擎",
           tbl_decode: "单流 SSE",
           tbl_batch: "35B 冷加载",

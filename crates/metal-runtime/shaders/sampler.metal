@@ -17,14 +17,16 @@ struct PenaltyMaskParams {
     uint S;
     uint V;
     uint has_mask;
-    uint mask_words; // ceil(V / 32)
+    uint mask_words; // ceil(full_V / 32)
+    uint use_vocab_map;
 };
 
 kernel void logits_bf16_to_f32_mask_native(
     const device bfloat* logits_bf16 [[buffer(0)]],
     const device uint* grammar_mask [[buffer(1)]],
     device float* logits_f32 [[buffer(2)]],
-    constant PenaltyMaskParams& p [[buffer(3)]],
+    const device uint* vocab_map [[buffer(3)]],
+    constant PenaltyMaskParams& p [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint v = gid.x;
@@ -35,8 +37,9 @@ kernel void logits_bf16_to_f32_mask_native(
     size_t idx = size_t(s) * size_t(p.V) + v;
     float val = float(logits_bf16[idx]);
     if (p.has_mask != 0) {
-        uint word = v >> 5;
-        uint bit = v & 31u;
+        uint orig_v = (p.use_vocab_map != 0u) ? vocab_map[v] : v;
+        uint word = orig_v >> 5;
+        uint bit = orig_v & 31u;
         bool allowed = (word < p.mask_words) && (((grammar_mask[word] >> bit) & 1u) != 0u);
         if (!allowed) {
             val = -INFINITY;
@@ -106,6 +109,8 @@ struct SampleParams {
     float top_p;     // 0 < top_p <= 1.0
     float min_p;     // 0.0 = disabled
     uint rng_seed;   // per-step deterministic uint seed
+    uint use_vocab_map;
+    uint full_vocab; // full original vocab length for `orig_to_compact` bounds check
 };
 
 inline float u01_from_seed(uint seed, uint row) {
@@ -128,7 +133,8 @@ kernel void gpu_sample_top_p_native(
     const device uchar* logits_raw [[buffer(0)]],
     device uint* out_ids [[buffer(1)]],
     device float* out_probs [[buffer(2)]],
-    constant SampleParams& p [[buffer(3)]],
+    const device uint* vocab_map [[buffer(3)]],
+    constant SampleParams& p [[buffer(4)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -180,7 +186,8 @@ kernel void gpu_sample_top_p_native(
     // Greedy fast path (`inv_temp <= 0`)
     if (p.inv_temp <= 0.0f || !isfinite(max_logit)) {
         if (tid == 0) {
-            out_ids[s] = argmax_id;
+            out_ids[s] =
+                (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
             out_probs[s] = 1.0f;
         }
         return;
@@ -236,7 +243,7 @@ kernel void gpu_sample_top_p_native(
     hist_prob_sg[tid] = float(bin_c) * exp(-bin_delta_mid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float tg_delta_cut;
+    threadgroup float tg_delta_cut[1];
     if (tid == 0) {
         float target_mass = p.top_p * total_sum;
         float cum_mass = 0.0f;
@@ -255,10 +262,10 @@ kernel void gpu_sample_top_p_native(
                 break;
             }
         }
-        tg_delta_cut = max(cut, 0.0f);
+        tg_delta_cut[0] = max(cut, 0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float delta_cut = tg_delta_cut;
+    float delta_cut = tg_delta_cut[0];
 
     // Pass 3a: compute exact kept mass per thread (`thread_mass[tid]`).
     threadgroup float thread_mass[256];
@@ -277,15 +284,15 @@ kernel void gpu_sample_top_p_native(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Prefix sum across 256 threads + pick winning thread.
-    threadgroup uint win_tid;
-    threadgroup float win_rem;
-    threadgroup float kept_total;
+    threadgroup uint win_tid[1];
+    threadgroup float win_rem[1];
+    threadgroup float kept_total[1];
     if (tid == 0) {
         float total_kept = 0.0f;
         for (uint t = 0; t < 256; ++t) {
             total_kept += thread_mass[t];
         }
-        kept_total = max(total_kept, 1e-30f);
+        kept_total[0] = max(total_kept, 1e-30f);
         float draw = u01_from_seed(p.rng_seed, s) * total_kept;
         float acc = 0.0f;
         uint wt = 0u;
@@ -300,13 +307,13 @@ kernel void gpu_sample_top_p_native(
             wt = t;
             rem = 0.0f;
         }
-        win_tid = wt;
-        win_rem = rem;
+        win_tid[0] = wt;
+        win_rem[0] = rem;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Pass 3b: only the winning thread scans its stride to locate the exact winning token!
-    if (tid == win_tid) {
+    if (tid == win_tid[0]) {
         float acc = 0.0f;
         uint chosen = argmax_id;
         float chosen_w = 1.0f;
@@ -321,13 +328,13 @@ kernel void gpu_sample_top_p_native(
                 chosen = i;
                 chosen_w = w;
                 acc += w;
-                if (acc >= win_rem) {
+                if (acc >= win_rem[0]) {
                     break;
                 }
             }
         }
-        out_ids[s] = chosen;
-        out_probs[s] = chosen_w / kept_total;
+        out_ids[s] = (p.use_vocab_map != 0u && chosen < p.V) ? vocab_map[chosen] : chosen;
+        out_probs[s] = chosen_w / kept_total[0];
     }
 }
 
@@ -343,7 +350,8 @@ kernel void gpu_target_prob_of_token_native(
     const device uchar* logits_raw [[buffer(0)]],
     const device int* draft_ids [[buffer(1)]],
     device float* out_target_probs [[buffer(2)]],
-    constant SampleParams& p [[buffer(3)]],
+    const device int* orig_to_compact [[buffer(3)]],
+    constant SampleParams& p [[buffer(4)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -354,7 +362,14 @@ kernel void gpu_target_prob_of_token_native(
         return;
     }
     size_t row_base = size_t(s) * size_t(p.V);
-    uint tok = uint(draft_ids[s]);
+    int raw_tok = draft_ids[s];
+    int mapped_tok = raw_tok;
+    if (p.use_vocab_map != 0u) {
+        mapped_tok = (raw_tok >= 0 && uint(raw_tok) < p.full_vocab)
+            ? orig_to_compact[uint(raw_tok)]
+            : -1;
+    }
+    uint tok = (mapped_tok >= 0) ? uint(mapped_tok) : p.V;
 
     float best_v = -INFINITY;
     for (uint i = tid; i < p.V; i += 256) {

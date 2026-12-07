@@ -11,14 +11,14 @@
 
 **A pure Rust, Zero-MLX, zero-Python local inference engine, HTTP/SSE server, unified CLI, and embedded Anthropic-style Web UI purpose-built for `Qwen4-35B-A3B` on Apple Silicon (Native Metal 4 AOT).**
 
-`qwen4-rs` ships as a **single ~8.6 MB self-contained release archive** (`qwen4` binary with an embedded **521 KB AOT Metal 4 shader library**, linking Apple system frameworks only — **zero MLX, zero `mlx.metallib`, zero Python**). It automatically downloads `Qwen4-35B-A3B` weights from Hugging Face Hub on first run, boots in **7.0 s**, prefills up to **67K+ tokens at `1,058–1,135 tok/s`** (via M5 NAX sorted-grouped MoE + GQA-8 shared-KV QSA), serves full **OpenAI** + **Anthropic** APIs plus **GPU hybrid state forking**, and bundles an **Anthropic-style React Web Chat UI** right inside the binary — reaching **132.2 tok/s** end-to-end HTTP/SSE decode (**122.2 tok/s** Anthropic `<think>`, **117.8 tok/s** stochastic `top_p`, **119.9 tok/s** at **67.4K context**) on a 64 GB Apple M5 Pro.
+`qwen4-rs` ships as a **single ~8.6 MB self-contained release archive** (`qwen4` binary with an embedded **522 KB AOT Metal 4 shader library**, linking Apple system frameworks only — **zero MLX, zero `mlx.metallib`, zero Python**). It automatically downloads `Qwen4-35B-A3B` weights from Hugging Face Hub on first run, boots in **7.0 s**, prefills up to **67K+ tokens at `1,058–1,135 tok/s`** (via M5 NAX sorted-grouped MoE + GQA-8 shared-KV QSA), supports zero-disk-modification load-time pruning (`--vocab-filter zh-en`, `--lm-head-bits 4`, `--ple-bits 3`, `--ple-resident false` — cutting wired RAM by **38.8%** to **19.6 GiB** and `lm_head` bandwidth by **49%**), serves full **OpenAI** + **Anthropic** APIs plus **GPU hybrid state forking**, and bundles an **Anthropic-style React Web Chat UI** right inside the binary — reaching **132.2 tok/s** end-to-end HTTP/SSE decode (**122.2 tok/s** Anthropic `<think>`, **117.8 tok/s** stochastic `top_p`, **119.9 tok/s** at **67.4K context**) on a 64 GB Apple M5 Pro.
 
 ---
 
 ## Highlights
 
 - **Zero-MLX Native Apple Metal 4 Engine (`521 KB` Embedded AOT Metallib)**: Custom Metal 4.0 compute shaders (`qmv_affine.metal` with M5 NAX `mpp::tensor_ops::matmul2d` + Metal 3.2 portable fallback, mega-fused `hc_ops.metal`, M5 NAX sorted-grouped MoE prefill in `moe_ops.metal` — **7.97× faster** 40L MoE prefill, 4-kernel `gdn_ops.metal`, GQA-8 shared-KV prefill + Flash-Decoding `qsa_ops.metal`, 16-block register-resident `qsa_indexer.metal`, `ple_and_sample.metal`, `sampler.metal`) execute all 40 layers in a single `MTLCommandBuffer` (`~265 µs` CPU encode/cycle) with `MTLResidencySet` weight wiring and direct-`pread` parallel loading (**5.1–5.7 s** cold 35B load).
-- **1,058–1,135 tok/s Long-Context Prefill & Flat 67K Decode (`clade:RES-165`)**: Apple M5 NAX `TM=32, BN=64, BK=64` sorted-grouped MoE prefill + GQA-8 shared-KV QSA attention cuts **6.4K TTFT to `5.66 s`** (`1,135 tok/s`, **2.55× faster**) and **67.4K TTFT from `~177 s` to `63.68 s`** (`1,058 tok/s`, **2.79× faster**), while 16-block register-resident QSA sparse indexing sustains **`119.9 tok/s` decode at 67,390 tokens** with 100% needle-in-a-haystack recall.
+- **Safe Load-Time Pruning & Memory Governance (`clade:DES-399`, `clade:RES-166`)**: Zero-disk-modification CLI switches: `--vocab-filter zh-en` prunes ~65K non-EN/ZH output rows (`248K -> 183K`) on GPU while preserving original token IDs for the 12.23 GiB PLE n-gram hash table; `--lm-head-bits 4` halves per-token `lm_head` bandwidth (`394 -> 201 MiB`, **+10–16.7% decode** & higher Chinese MTP acceptance); `--ple-resident false` releases **12.16 GiB** wired GPU lock (`32.1 -> 19.6 GiB`); `--ple-bits 3` streams PLE to 3-bit `g64` (**-3.58 GiB RAM**, **`7.14 s`** cold load).
 - **Single-CommandBuffer Lossless Lightning MTP + 6-gram Prompt Lookup**: Built-in 1-layer native-precision Multi-Token Prediction (`K=2` optimal on M5 Pro) + 3-bit `151,680` shortlist `draft_lm_head` + `~0.35 ms` GPU partial rollback delivers **116.0–132.2 tok/s** (`--dense-bits 4`) and **96.6–111.7 tok/s** (`native`) with exact greedy parity and lossless Leviathan stochastic verification.
 - **Standalone 8.6 MB Distribution (`qwen4` CLI + Auto HF Downloads)**: No `mlx.metallib` (was 215 MB), no C++ runtime, no Python. Run `qwen4 serve --open` and start chatting; missing weights (`oq4e-mtp`, `4bit`, `oq6e-mtp`, or any `org/repo`) and companion tokenizers are fetched automatically into standard `~/.cache/huggingface/hub` with HTTP `Range` resume, integrity verification, and `HF_ENDPOINT` mirror support.
 - **Embedded Anthropic-Style Web Chat UI + Local SQLite Persistence**: Warm editorial React 19 UI bundled directly into `qwen4` via `rust-embed` (warm cream light default + warm dark toggle, native Anthropic `/v1/messages` + OpenAI Chat + OpenAI Responses switching, collapsible `<think>` viewer, Claude Artifacts HTML/React/Mermaid preview + sandboxed Python/Rust runner, up to 128K output with seamless auto-continue, live TTFT / tok/s / cache-hit telemetry, JSON Schema editor, and one-click `/v1/state/fork` branching).
@@ -33,7 +33,7 @@
 
 ## Performance Benchmarks
 
-All `qwen4-rs` numbers below were measured on an **Apple M5 Pro (64 GB unified memory, 307 GB/s LPDDR5X, macOS 27.0.1, Native Metal 4 AOT)** using `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`clade:RES-164`, `clade:RES-165`).
+All `qwen4-rs` numbers below were measured on an **Apple M5 Pro (64 GB unified memory, 307 GB/s LPDDR5X, macOS 27.0.1, Native Metal 4 AOT)** using `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`clade:RES-164`, `clade:RES-165`, `clade:RES-166`).
 
 ### 1. Native Metal 4 vs Prior MLX & Mainstream Apple Silicon Runtimes
 
@@ -80,6 +80,18 @@ All `qwen4-rs` numbers below were measured on an **Apple M5 Pro (64 GB unified m
 
 > 40-layer 256-expert MoE prefill (`S=512`) drops from **`1,167 ms` -> `146 ms` (7.97× faster)** via M5 NAX `TM=32, BN=64, BK=64` grouped kernels, and 10-layer QSA Sparse prefill drops from **`124 ms` -> `86 ms` (1.44×)** via GQA-8 shared-KV SRAM tiling.
 
+### 5. Load-Time Safe Model Pruning & Memory Governance (`v0.4.0`, `clade:DES-399`, `clade:RES-166`)
+
+| Mode (`--dense-bits 4, K=2`) | Active Vocab | `lm_head` | PLE RAM | Wired RAM | Cold Load | LRU 256t | ZH-Rust 256t (Accept) | LongCtx 6.4K | Needle |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Baseline (`all, 6b, 4b, res=true`)** | `248,320` | `394 MiB` | `12,207 MiB` | `32,084 MiB` | `12.49 s` | `102.3 tok/s` | `95.0 tok/s` (`53.0%`) | `107.0 tok/s` | **PASS** |
+| **`--vocab-filter zh-en`** *(100% lossless EN/ZH)* | **`183,075`** | **`290 MiB`** | `12,207 MiB` | `31,927 MiB` | `10.42 s` | `100.6 tok/s` | **`98.1 tok/s`** (`53.0%`) | **`112.0 tok/s`** | **PASS** |
+| **`+ --lm-head-bits 4`** *(halves `lm_head`)* | **`183,075`** | **`201 MiB`** | `12,207 MiB` | `31,837 MiB` | `9.71 s` | `103.8 tok/s` | **`99.6 tok/s`** (`53.3%`) | **`120.9 tok/s`** | **PASS** |
+| **`+ --ple-resident false`** *(-12.2 GiB wired)* | **`183,075`** | **`201 MiB`** | `12,207 MiB` | **`19,630 MiB`** | **`8.48 s`** | `104.8 tok/s` | **`103.5 tok/s`** (`58.1%`) | **`121.1 tok/s`** | **PASS** |
+| **Full Compact (`+ --ple-bits 3`)** *(-3.6 GiB RAM)* | **`183,075`** | **`201 MiB`** | **`8,545 MiB`** | **`19,630 MiB`** | **`7.14 s`** | **`119.4 tok/s`** | **`105.5 tok/s`** (`60.2%`) | **`117.7 tok/s`** | **PASS** |
+
+> Recommended for EN+ZH+Code daily use: `qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open` (or add `--ple-bits 3` on 36 GB Macs to save another 3.58 GiB physical RAM).
+
 ---
 
 ## Quick Start
@@ -89,15 +101,15 @@ All `qwen4-rs` numbers below were measured on an **Apple M5 Pro (64 GB unified m
 Download the latest self-contained release tarball from [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases):
 
 ```bash
-# 1. Extract the single standalone `qwen4` binary (Zero-MLX, embedded 521 KB Metal 4 metallib + Web UI)
-tar -xzf qwen4-v0.3.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.3.0-aarch64-apple-darwin
+# 1. Extract the single standalone `qwen4` binary (Zero-MLX, embedded 522 KB Metal 4 metallib + Web UI)
+tar -xzf qwen4-v0.4.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.4.0-aarch64-apple-darwin
 
 # 2. Verify Apple Silicon hardware, Native Metal 4 AOT engine, and embedded Web UI
 ./qwen4 doctor
 
 # 3. Start server + Anthropic-style Web UI (auto-downloads `oq4e-mtp` on first run)
-./qwen4 serve --dense-bits 4 --open
+./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open
 ```
 
 > Completely self-contained: copy `./qwen4` anywhere on your `PATH` (e.g. `~/.local/bin/qwen4`). Zero external `.metallib` or dylib files required.
