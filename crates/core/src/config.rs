@@ -5,6 +5,7 @@ use std::{
     fmt,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use secrecy::{ExposeSecret, SecretString};
@@ -52,6 +53,65 @@ const fn default_true() -> bool {
     true
 }
 
+/// Load-time bit-width policy for 8-bit dense projections (Gated DeltaNet, QSA, Hyper-Connections,
+/// and MoE shared experts) (`clade:DES-397` Phase 4).
+///
+/// In `oQ4e-mtp`, 8-bit dense layers account for 63.3% (1.91 GB) of active bytes per decode step:
+/// - `Native`: keep original checkpoint weights untouched (default, 100% lossless).
+/// - `Bits6`: re-quantize 8-bit dense layers to 6-bit `g64` at load time (~470 MB/step saved,
+///   cosine similarity ~0.9994 vs 0.9996).
+/// - `Bits4`: re-quantize 8-bit dense layers to 4-bit `g64` at load time (~950 MB/step saved,
+///   maximum decode throughput).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DenseBits {
+    /// Keep original checkpoint precision untouched (default).
+    #[default]
+    Native,
+    /// Re-quantize >6-bit dense projections to 6-bit affine `g64` at load time.
+    Bits6,
+    /// Re-quantize >4-bit dense projections to 4-bit affine `g64` at load time.
+    Bits4,
+}
+
+impl DenseBits {
+    /// Returns the target bit-width (`Some(6)` / `Some(4)`), or `None` for [`Self::Native`].
+    #[must_use]
+    pub const fn target_bits(self) -> Option<i32> {
+        match self {
+            Self::Native => None,
+            Self::Bits6 => Some(6),
+            Self::Bits4 => Some(4),
+        }
+    }
+}
+
+impl fmt::Display for DenseBits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native => f.write_str("native"),
+            Self::Bits6 => f.write_str("6"),
+            Self::Bits4 => f.write_str("4"),
+        }
+    }
+}
+
+impl FromStr for DenseBits {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "8" | "default" => Ok(Self::Native),
+            "6" | "bits6" | "q6" => Ok(Self::Bits6),
+            "4" | "bits4" | "q4" => Ok(Self::Bits4),
+            other => Err(CoreError::Validation {
+                field: "dense_bits",
+                reason: format!("invalid value `{other}`: expected `native`, `6`, or `4`"),
+            }),
+        }
+    }
+}
+
 /// Complete runtime configuration for `qwen4-rs-server`, loaded from YAML + env + CLI overrides.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +138,10 @@ pub struct ServerConfig {
     /// Speculative draft depth `K` per verify pass (M5 Pro Pareto optimum: `2`).
     #[serde(default = "default_mtp_depth")]
     pub mtp_draft_depth: usize,
+    /// Optional load-time bit-width compression for 8-bit dense projections (`native` | `6` |
+    /// `4`).
+    #[serde(default)]
+    pub dense_bits: DenseBits,
     /// Allow startup when NAX GEMM kernels are absent on M5+ hosts (testing only).
     #[serde(default)]
     pub allow_missing_nax: bool,
@@ -136,6 +200,7 @@ impl fmt::Debug for ServerConfig {
             .field("wired_limit_gib", &self.wired_limit_gib)
             .field("mtp_enabled", &self.mtp_enabled)
             .field("mtp_draft_depth", &self.mtp_draft_depth)
+            .field("dense_bits", &self.dense_bits)
             .field("allow_missing_nax", &self.allow_missing_nax)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_concurrency", &self.max_concurrency)
@@ -243,6 +308,7 @@ impl Default for ServerConfig {
             wired_limit_gib: default_wired_limit_gib(),
             mtp_enabled: true,
             mtp_draft_depth: default_mtp_depth(),
+            dense_bits: DenseBits::Native,
             allow_missing_nax: false,
             max_body_bytes: default_max_body_bytes(),
             max_concurrency: default_max_concurrency(),

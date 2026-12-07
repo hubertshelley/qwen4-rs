@@ -16,9 +16,10 @@ use mlx_rs::{
     transforms,
 };
 use qwen4_rs_kernels::{
-    SparseAttnVariant, compute_g_beta, gated_delta_step, hc_inject_add, hc_inject_and_norm,
-    hc_post_mix, hc_scale_silu, mul_sigmoid, ple_ngram_hash, qk_norm_rope, qsa_indexed_attention,
-    swiglu_fused, swiglu_split_last,
+    SparseAttnVariant, compute_g_beta, compute_g_beta_strided, gated_delta_step,
+    gdn_conv_silu_qknorm, hc_inject_add, hc_inject_and_norm, hc_post_mix, hc_scale_silu,
+    moe_combine_shared, moe_router_topk8, mul_sigmoid, mul_sigmoid_qsa_strided, ple_ngram_hash,
+    qk_norm_rope, qk_norm_rope_qsa_fused, qsa_indexed_attention, swiglu_fused, swiglu_split_last,
 };
 use qwen4_rs_loader::{LayerKind, NgramLayout, QuantizationConfig, TextConfig};
 
@@ -132,6 +133,29 @@ impl GatedResidual {
         )?;
         let (mixed, next_inject) = self.forward_from_normed(&normed)?;
         Ok((h_updated, mixed, next_inject))
+    }
+
+    /// Re-quantizes this Hyper-Connection's dense projections in place to `(target_bits, 64)` when
+    /// currently stored at strictly higher bit-width (`clade:DES-397` Phase 3/4).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX quantization errors.
+    pub fn compress_dense_layers(&mut self, target_bits: i32) -> Result<usize> {
+        let mut count = 0_usize;
+        if self
+            .input_mix_weight_down
+            .requantize_in_place(target_bits, 64)?
+        {
+            count += 1;
+        }
+        if self
+            .input_mix_weight_up
+            .requantize_in_place(target_bits, 64)?
+        {
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -253,22 +277,100 @@ impl GatedDeltaNet {
         let shape = x.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
 
-        let (mixed_qkv, z, b_proj, a_proj) = match &self.in_proj {
+        let keep = self.conv_kernel_size - 1;
+        let conv_state = match &cache.conv_state {
+            Some(st) => st.clone(),
+            None => ops::zeros_dtype(&[b, keep, self.conv_dim], x.dtype())?,
+        };
+
+        let (q_norm, k_norm, v, g, beta, fused_all, z_sep, conv_qkv_src) = match &self.in_proj {
+            GdnInProj::Fused { proj, splits } if self.dk == self.dv && self.dk % 32 == 0 => {
+                // Phase 2 (`clade:DES-397`): 6 total launches per DeltaNet layer (down from 17+
+                // ops + 6 hidden Copy kernels). Zero `conv_input` concat, zero `split_at_indices`.
+                let all = proj.forward(x)?;
+                let (g, beta) = compute_g_beta_strided(
+                    &all,
+                    splits[2],
+                    splits[1],
+                    self.n_v,
+                    &self.a_log,
+                    &self.dt_bias,
+                )?;
+                let (q_norm, k_norm, v, new_cs) = gdn_conv_silu_qknorm(
+                    &all,
+                    &conv_state,
+                    &self.conv1d_weight,
+                    self.n_k,
+                    self.n_v,
+                    self.dk,
+                    self.conv_kernel_size,
+                )?;
+                cache.conv_state = Some(new_cs);
+                let src_for_trace = all.clone();
+                (
+                    q_norm,
+                    k_norm,
+                    v,
+                    g,
+                    beta,
+                    Some((all, splits[0])),
+                    None,
+                    src_for_trace,
+                )
+            }
             GdnInProj::Fused { proj, splits } => {
                 let all = proj.forward(x)?;
-                let parts = all.split_at_indices(splits, -1)?;
-                let (Some(qkv), Some(z_flat), Some(bp), Some(ap)) =
-                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+                let mixed_qkv = all.try_index((.., .., ..splits[0]))?;
+                let (g, beta) = compute_g_beta_strided(
+                    &all,
+                    splits[2],
+                    splits[1],
+                    self.n_v,
+                    &self.a_log,
+                    &self.dt_bias,
+                )?;
+                let conv_input = ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
+                let total_len = *conv_input.shape().get(1).unwrap_or(&keep);
+                cache.conv_state = Some(
+                    conv_input
+                        .try_index((.., (total_len - keep)..total_len, ..))?
+                        .contiguous()?,
+                );
+                let conv_out = nn::silu(&ops::conv1d(
+                    &conv_input,
+                    &self.conv1d_weight,
+                    1,
+                    0,
+                    1,
+                    self.conv_dim,
+                )?)?;
+                let parts = conv_out.split_at_indices(&[self.key_dim, 2 * self.key_dim], -1)?;
+                let (Some(q_raw), Some(k_raw), Some(v_raw)) =
+                    (parts.first(), parts.get(1), parts.get(2))
                 else {
                     return Err(ModelError::InvalidInput(
-                        "fused GDN in_proj split failed".to_owned(),
+                        "conv_out split failed to yield q, k, v".to_owned(),
                     ));
                 };
+                let q = q_raw.reshape(&[b, s, self.n_k, self.dk])?;
+                let k = k_raw.reshape(&[b, s, self.n_k, self.dk])?;
+                let v = v_raw.reshape(&[b, s, self.n_v, self.dv])?;
+                let inv_scale = (self.dk as f32).sqrt().recip();
+                let inv_scale_sq = inv_scale * inv_scale;
+                let rms_eps = 1e-6_f32 * inv_scale_sq;
+                let q_norm = fast::rms_norm(&q, None, rms_eps)?
+                    .multiply(&Array::from_f32(inv_scale_sq).as_dtype(q.dtype())?)?;
+                let k_norm = fast::rms_norm(&k, None, rms_eps)?
+                    .multiply(&Array::from_f32(inv_scale).as_dtype(k.dtype())?)?;
                 (
-                    qkv.clone(),
-                    z_flat.reshape(&[b, s, self.n_v, self.dv])?,
-                    bp.clone(),
-                    ap.clone(),
+                    q_norm,
+                    k_norm,
+                    v,
+                    g,
+                    beta,
+                    Some((all, splits[0])),
+                    None,
+                    mixed_qkv,
                 )
             }
             GdnInProj::Separate {
@@ -276,58 +378,63 @@ impl GatedDeltaNet {
                 z: zp,
                 b: bp,
                 a: ap,
-            } => (
-                qkv.forward(x)?,
-                zp.forward(x)?.reshape(&[b, s, self.n_v, self.dv])?,
-                bp.forward(x)?,
-                ap.forward(x)?,
-            ),
+            } => {
+                let mixed_qkv = qkv.forward(x)?;
+                let z_out = zp.forward(x)?.reshape(&[b, s, self.n_v, self.dv])?;
+                let b_out = bp.forward(x)?;
+                let a_out = ap.forward(x)?;
+                let (g, beta) = compute_g_beta(&a_out, &b_out, &self.a_log, &self.dt_bias)?;
+                let (q_norm, k_norm, v) = if self.dk == self.dv && self.dk % 32 == 0 {
+                    let (qn, kn, vv, new_cs) = gdn_conv_silu_qknorm(
+                        &mixed_qkv,
+                        &conv_state,
+                        &self.conv1d_weight,
+                        self.n_k,
+                        self.n_v,
+                        self.dk,
+                        self.conv_kernel_size,
+                    )?;
+                    cache.conv_state = Some(new_cs);
+                    (qn, kn, vv)
+                } else {
+                    let conv_input = ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
+                    let total_len = *conv_input.shape().get(1).unwrap_or(&keep);
+                    cache.conv_state = Some(
+                        conv_input
+                            .try_index((.., (total_len - keep)..total_len, ..))?
+                            .contiguous()?,
+                    );
+                    let conv_out = nn::silu(&ops::conv1d(
+                        &conv_input,
+                        &self.conv1d_weight,
+                        1,
+                        0,
+                        1,
+                        self.conv_dim,
+                    )?)?;
+                    let parts = conv_out.split_at_indices(&[self.key_dim, 2 * self.key_dim], -1)?;
+                    let (Some(q_raw), Some(k_raw), Some(v_raw)) =
+                        (parts.first(), parts.get(1), parts.get(2))
+                    else {
+                        return Err(ModelError::InvalidInput(
+                            "conv_out split failed to yield q, k, v".to_owned(),
+                        ));
+                    };
+                    let q = q_raw.reshape(&[b, s, self.n_k, self.dk])?;
+                    let k = k_raw.reshape(&[b, s, self.n_k, self.dk])?;
+                    let v = v_raw.reshape(&[b, s, self.n_v, self.dv])?;
+                    let inv_scale = (self.dk as f32).sqrt().recip();
+                    let inv_scale_sq = inv_scale * inv_scale;
+                    let rms_eps = 1e-6_f32 * inv_scale_sq;
+                    let q_norm = fast::rms_norm(&q, None, rms_eps)?
+                        .multiply(&Array::from_f32(inv_scale_sq).as_dtype(q.dtype())?)?;
+                    let k_norm = fast::rms_norm(&k, None, rms_eps)?
+                        .multiply(&Array::from_f32(inv_scale).as_dtype(k.dtype())?)?;
+                    (q_norm, k_norm, v)
+                };
+                (q_norm, k_norm, v, g, beta, None, Some(z_out), mixed_qkv)
+            }
         };
-
-        let keep = self.conv_kernel_size - 1;
-        let conv_state = match &cache.conv_state {
-            Some(st) => st.clone(),
-            None => ops::zeros_dtype(&[b, keep, self.conv_dim], x.dtype())?,
-        };
-        let conv_input = ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
-        let total_len = *conv_input.shape().get(1).unwrap_or(&keep);
-        cache.conv_state = Some(
-            conv_input
-                .try_index((.., (total_len - keep)..total_len, ..))?
-                .contiguous()?,
-        );
-
-        let conv_out = nn::silu(&ops::conv1d(
-            &conv_input,
-            &self.conv1d_weight,
-            1,
-            0,
-            1,
-            self.conv_dim,
-        )?)?;
-
-        let parts = conv_out.split_at_indices(&[self.key_dim, 2 * self.key_dim], -1)?;
-        let (Some(q_raw), Some(k_raw), Some(v_raw)) = (parts.first(), parts.get(1), parts.get(2))
-        else {
-            return Err(ModelError::InvalidInput(
-                "conv_out split failed to yield q, k, v".to_owned(),
-            ));
-        };
-        let q = q_raw.reshape(&[b, s, self.n_k, self.dk])?;
-        let k = k_raw.reshape(&[b, s, self.n_k, self.dk])?;
-        let v = v_raw.reshape(&[b, s, self.n_v, self.dv])?;
-
-        // L2-normalize q/k and fold `dk^-0.5` readout scale into q (matches `normalize_qk`).
-        let inv_scale = (self.dk as f32).sqrt().recip();
-        let inv_scale_sq = inv_scale * inv_scale;
-        let rms_eps = 1e-6_f32 * inv_scale_sq;
-        let q_norm = fast::rms_norm(&q, None, rms_eps)?
-            .multiply(&Array::from_f32(inv_scale_sq).as_dtype(q.dtype())?)?;
-        let k_norm = fast::rms_norm(&k, None, rms_eps)?
-            .multiply(&Array::from_f32(inv_scale).as_dtype(k.dtype())?)?;
-
-        // Fused float32 scalar decay `g` and step size `beta` (1 launch replacing 8 ops).
-        let (g, beta) = compute_g_beta(&a_proj, &b_proj, &self.a_log, &self.dt_bias)?;
 
         let state_in = match &cache.recurrent_state {
             Some(st) => st.clone(),
@@ -340,7 +447,9 @@ impl GatedDeltaNet {
         if let Some(slot) = trace_out {
             *slot = Some(DeltaNetVerifyTrace {
                 prev_state: state_in,
-                conv_input,
+                prev_conv_state: conv_state,
+                conv_qkv_src,
+                conv_dim: self.conv_dim,
                 conv_keep: keep,
                 q: q_norm,
                 k: k_norm,
@@ -351,8 +460,42 @@ impl GatedDeltaNet {
             });
         }
 
-        let gated = self.norm.forward(&out, &z)?.reshape(&[b, s, -1])?;
+        let gated = if let Some((ref all, z_off)) = fused_all {
+            self.norm.forward_strided(&out, all, z_off)?
+        } else if let Some(ref z) = z_sep {
+            self.norm.forward(&out, z)?
+        } else {
+            return Err(ModelError::InvalidInput("missing GDN gate z".to_owned()));
+        }
+        .reshape(&[b, s, -1])?;
         self.out_proj.forward(&gated)
+    }
+
+    /// Re-quantizes this Gated DeltaNet's dense linear projections in place to `(target_bits, 64)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX quantization errors.
+    pub fn compress_dense_layers(&mut self, target_bits: i32) -> Result<usize> {
+        let mut count = 0_usize;
+        match &mut self.in_proj {
+            GdnInProj::Fused { proj, .. } => {
+                if proj.requantize_in_place(target_bits, 64)? {
+                    count += 1;
+                }
+            }
+            GdnInProj::Separate { qkv, z, b, a } => {
+                for l in [qkv, z, b, a] {
+                    if l.requantize_in_place(target_bits, 64)? {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if self.out_proj.requantize_in_place(target_bits, 64)? {
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -706,18 +849,36 @@ impl QsaAttention {
             });
         }
 
-        let (q_and_gate_flat, k_raw, v_raw, idx_qk) = match &self.in_proj {
+        let single_offset = [offset];
+        let batch_offsets: Vec<i32>;
+        let offsets: &[i32] = if b == 1 {
+            &single_offset
+        } else {
+            batch_offsets = vec![offset; usize::try_from(b).unwrap_or(1)];
+            &batch_offsets
+        };
+
+        let (q, k, v_raw, idx_qk, fused_all, gate_sep) = match &self.in_proj {
             QsaInProj::Fused { proj, splits } => {
                 let all = proj.forward(x)?;
-                let parts = all.split_at_indices(splits, -1)?;
-                let (Some(qf), Some(kf), Some(vf), Some(iqk)) =
-                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
-                else {
-                    return Err(ModelError::InvalidInput(
-                        "fused QSA qkv_idx split failed".to_owned(),
-                    ));
-                };
-                (qf.clone(), kf.clone(), vf.clone(), iqk.clone())
+                // Zero-copy Q/K RMSNorm + RoPE + gate strided read directly from `all`
+                // (`clade:DES-397` Phase 1).
+                let (q, k) = qk_norm_rope_qsa_fused(
+                    &all,
+                    splits[0],
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    self.q_norm.weight(),
+                    self.k_norm.weight(),
+                    offsets,
+                    self.rotary_dim,
+                    self.rope_theta,
+                    self.q_norm.eps(),
+                )?;
+                let v_raw = all.try_index((.., .., splits[1]..splits[2]))?;
+                let idx_qk = all.try_index((.., .., splits[2]..))?;
+                (q, k, v_raw, idx_qk, Some(all), None)
             }
             QsaInProj::Separate {
                 q_proj,
@@ -729,41 +890,39 @@ impl QsaAttention {
                         "missing QSA indexer projection".to_owned(),
                     ));
                 };
+                let q_and_gate =
+                    q_proj
+                        .forward(x)?
+                        .reshape(&[b, s, self.n_heads, 2 * self.head_dim])?;
+                let parts = q_and_gate.split_equal(2, -1)?;
+                let (Some(q_raw), Some(gate_raw)) = (parts.first(), parts.get(1)) else {
+                    return Err(ModelError::InvalidInput("q_proj split failed".to_owned()));
+                };
+                let gate = gate_raw.reshape(&[b, s, self.n_heads * self.head_dim])?;
+                let k_reshaped =
+                    k_proj
+                        .forward(x)?
+                        .reshape(&[b, s, self.n_kv_heads, self.head_dim])?;
+                let (q, k) = qk_norm_rope(
+                    q_raw,
+                    &k_reshaped,
+                    self.q_norm.weight(),
+                    self.k_norm.weight(),
+                    offsets,
+                    self.rotary_dim,
+                    self.rope_theta,
+                    self.q_norm.eps(),
+                )?;
                 (
-                    q_proj.forward(x)?,
-                    k_proj.forward(x)?,
+                    q,
+                    k,
                     v_proj.forward(x)?,
                     idx_proj.forward(x)?,
+                    None,
+                    Some(gate),
                 )
             }
         };
-
-        let q_and_gate = q_and_gate_flat.reshape(&[b, s, self.n_heads, 2 * self.head_dim])?;
-        let parts = q_and_gate.split_equal(2, -1)?;
-        let (Some(q_raw), Some(gate_raw)) = (parts.first(), parts.get(1)) else {
-            return Err(ModelError::InvalidInput("q_proj split failed".to_owned()));
-        };
-        let gate = gate_raw.reshape(&[b, s, self.n_heads * self.head_dim])?;
-
-        let k_reshaped = k_raw.reshape(&[b, s, self.n_kv_heads, self.head_dim])?;
-        let single_offset = [offset];
-        let batch_offsets: Vec<i32>;
-        let offsets: &[i32] = if b == 1 {
-            &single_offset
-        } else {
-            batch_offsets = vec![offset; usize::try_from(b).unwrap_or(1)];
-            &batch_offsets
-        };
-        let (q, k) = qk_norm_rope(
-            q_raw,
-            &k_reshaped,
-            self.q_norm.weight(),
-            self.k_norm.weight(),
-            offsets,
-            self.rotary_dim,
-            self.rope_theta,
-            self.q_norm.eps(),
-        )?;
         let v = v_raw
             .reshape(&[b, s, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
@@ -789,7 +948,13 @@ impl QsaAttention {
         let out =
             out.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.n_heads * self.head_dim])?;
-        let gated = mul_sigmoid(&out, &gate)?;
+        let gated = if let Some(ref all) = fused_all {
+            mul_sigmoid_qsa_strided(&out, all, self.n_heads, self.head_dim)?
+        } else if let Some(ref gate) = gate_sep {
+            mul_sigmoid(&out, gate)?
+        } else {
+            return Err(ModelError::InvalidInput("missing QSA gate".to_owned()));
+        };
         self.o_proj.forward(&gated)
     }
 
@@ -819,18 +984,35 @@ impl QsaAttention {
             )));
         }
 
-        let (q_and_gate_flat, k_raw, v_raw, idx_qk) = match &self.in_proj {
+        let mut offsets = Vec::with_capacity(caches.len());
+        for slot in caches.iter() {
+            let LayerCache::Qsa { kv, .. } = slot else {
+                return Err(ModelError::InvalidInput(
+                    "QSA layer requires Qsa cache slot".to_owned(),
+                ));
+            };
+            offsets.push(kv.offset());
+        }
+
+        let (q_all, k_all, v_raw, idx_qk, fused_all, gate_sep) = match &self.in_proj {
             QsaInProj::Fused { proj, splits } => {
                 let all = proj.forward(x)?;
-                let parts = all.split_at_indices(splits, -1)?;
-                let (Some(qf), Some(kf), Some(vf), Some(iqk)) =
-                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
-                else {
-                    return Err(ModelError::InvalidInput(
-                        "fused QSA qkv_idx split failed".to_owned(),
-                    ));
-                };
-                (qf.clone(), kf.clone(), vf.clone(), iqk.clone())
+                let (q_all, k_all) = qk_norm_rope_qsa_fused(
+                    &all,
+                    splits[0],
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    self.q_norm.weight(),
+                    self.k_norm.weight(),
+                    &offsets,
+                    self.rotary_dim,
+                    self.rope_theta,
+                    self.q_norm.eps(),
+                )?;
+                let v_raw = all.try_index((.., .., splits[1]..splits[2]))?;
+                let idx_qk = all.try_index((.., .., splits[2]..))?;
+                (q_all, k_all, v_raw, idx_qk, Some(all), None)
             }
             QsaInProj::Separate {
                 q_proj,
@@ -842,42 +1024,39 @@ impl QsaAttention {
                         "missing QSA indexer projection".to_owned(),
                     ));
                 };
+                let q_and_gate =
+                    q_proj
+                        .forward(x)?
+                        .reshape(&[b, 1, self.n_heads, 2 * self.head_dim])?;
+                let parts = q_and_gate.split_equal(2, -1)?;
+                let (Some(q_raw), Some(gate_raw)) = (parts.first(), parts.get(1)) else {
+                    return Err(ModelError::InvalidInput("q_proj split failed".to_owned()));
+                };
+                let gate = gate_raw.reshape(&[b, 1, self.n_heads * self.head_dim])?;
+                let k_reshaped =
+                    k_proj
+                        .forward(x)?
+                        .reshape(&[b, 1, self.n_kv_heads, self.head_dim])?;
+                let (q_all, k_all) = qk_norm_rope(
+                    q_raw,
+                    &k_reshaped,
+                    self.q_norm.weight(),
+                    self.k_norm.weight(),
+                    &offsets,
+                    self.rotary_dim,
+                    self.rope_theta,
+                    self.q_norm.eps(),
+                )?;
                 (
-                    q_proj.forward(x)?,
-                    k_proj.forward(x)?,
+                    q_all,
+                    k_all,
                     v_proj.forward(x)?,
                     idx_proj.forward(x)?,
+                    None,
+                    Some(gate),
                 )
             }
         };
-
-        let q_and_gate = q_and_gate_flat.reshape(&[b, 1, self.n_heads, 2 * self.head_dim])?;
-        let parts = q_and_gate.split_equal(2, -1)?;
-        let (Some(q_raw), Some(gate_raw)) = (parts.first(), parts.get(1)) else {
-            return Err(ModelError::InvalidInput("q_proj split failed".to_owned()));
-        };
-        let gate = gate_raw.reshape(&[b, 1, self.n_heads * self.head_dim])?;
-
-        let mut offsets = Vec::with_capacity(caches.len());
-        for slot in caches.iter() {
-            let LayerCache::Qsa { kv, .. } = slot else {
-                return Err(ModelError::InvalidInput(
-                    "QSA layer requires Qsa cache slot".to_owned(),
-                ));
-            };
-            offsets.push(kv.offset());
-        }
-        let k_reshaped = k_raw.reshape(&[b, 1, self.n_kv_heads, self.head_dim])?;
-        let (q_all, k_all) = qk_norm_rope(
-            q_raw,
-            &k_reshaped,
-            self.q_norm.weight(),
-            self.k_norm.weight(),
-            &offsets,
-            self.rotary_dim,
-            self.rope_theta,
-            self.q_norm.eps(),
-        )?;
         let v_all = v_raw
             .reshape(&[b, 1, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
@@ -908,7 +1087,13 @@ impl QsaAttention {
         let out = ops::concatenate(&refs, 0)?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, 1, self.n_heads * self.head_dim])?;
-        let gated = mul_sigmoid(&out, &gate)?;
+        let gated = if let Some(ref all) = fused_all {
+            mul_sigmoid_qsa_strided(&out, all, self.n_heads, self.head_dim)?
+        } else if let Some(ref gate) = gate_sep {
+            mul_sigmoid(&out, gate)?
+        } else {
+            return Err(ModelError::InvalidInput("missing QSA gate".to_owned()));
+        };
         self.o_proj.forward(&gated)
     }
 
@@ -929,8 +1114,11 @@ impl QsaAttention {
             *q_shape.get(3).unwrap_or(&self.head_dim),
         );
 
-        // Prefill (`S > 1`, `B == 1`): dispatch our Metal 4 `tensor_ops` fused indexed kernel.
-        if s > 1 && b == 1 {
+        // Single-sequence (`B == 1`, both `S == 1` decode and `S > 1` verify/prefill):
+        // dispatch our Metal 4 `tensor_ops` zero-copy fused indexed kernel (4.0x faster than
+        // gather+SDPA even at `S == 1`, eliminating 42 MB/step of KV gather copies per
+        // `clade:DES-397`).
+        if b == 1 {
             let k_buf = kv_cache.keys_buffer().unwrap_or(k_view);
             let v_buf = kv_cache.values_buffer().unwrap_or(v_view);
             let idx = ops::select(valid, tok, Array::from_int(-1))?.try_index((0, .., ..))?;
@@ -994,6 +1182,43 @@ impl QsaAttention {
         }
         let refs: Vec<&Array> = per_q.iter().collect();
         Ok(ops::concatenate(&refs, 2)?)
+    }
+
+    /// Re-quantizes this QSA attention block's dense linear projections in place to
+    /// `(target_bits, 64)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX quantization errors.
+    pub fn compress_dense_layers(&mut self, target_bits: i32) -> Result<usize> {
+        let mut count = 0_usize;
+        match &mut self.in_proj {
+            QsaInProj::Fused { proj, .. } => {
+                if proj.requantize_in_place(target_bits, 64)? {
+                    count += 1;
+                }
+            }
+            QsaInProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => {
+                for l in [q_proj, k_proj, v_proj] {
+                    if l.requantize_in_place(target_bits, 64)? {
+                        count += 1;
+                    }
+                }
+                if let Some(ref mut idx_proj) = self.indexer.index_qk_proj
+                    && idx_proj.requantize_in_place(target_bits, 64)?
+                {
+                    count += 1;
+                }
+            }
+        }
+        if self.o_proj.requantize_in_place(target_bits, 64)? {
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -1303,6 +1528,29 @@ impl SharedMlp {
         };
         self.down_proj.forward(&act)
     }
+
+    fn compress_dense_layers(&mut self, target_bits: i32) -> Result<usize> {
+        let mut count = 0_usize;
+        match &mut self.gate_up {
+            SharedGateUp::Fused(gu) => {
+                if gu.requantize_in_place(target_bits, 64)? {
+                    count += 1;
+                }
+            }
+            SharedGateUp::Separate { gate_proj, up_proj } => {
+                if gate_proj.requantize_in_place(target_bits, 64)? {
+                    count += 1;
+                }
+                if up_proj.requantize_in_place(target_bits, 64)? {
+                    count += 1;
+                }
+            }
+        }
+        if self.down_proj.requantize_in_place(target_bits, 64)? {
+            count += 1;
+        }
+        Ok(count)
+    }
 }
 
 /// Sparse Mixture-of-Experts block (256 routed experts top-8 + 1 sigmoid-gated shared expert).
@@ -1392,13 +1640,16 @@ impl SparseMoeBlock {
         );
 
         let logits = self.gate.forward(&x.as_dtype(Dtype::Float32)?)?;
-        let idx = ops::argpartition_axis(&logits.negative()?, self.top_k - 1, -1)?.try_index((
-            ..,
-            ..,
-            ..self.top_k,
-        ))?;
-        let top_logits = take_along_axis(&logits, &idx, -1)?;
-        let weights = ops::softmax_axis(&top_logits, -1, false)?;
+        let e_dim = *logits.shape().last().unwrap_or(&0);
+        let (idx, weights) = if e_dim > 0 && e_dim % 32 == 0 && e_dim <= 512 && self.top_k <= 16 {
+            moe_router_topk8(&logits, self.top_k)?
+        } else {
+            let idx = ops::argpartition_axis(&logits.negative()?, self.top_k - 1, -1)?
+                .try_index((.., .., ..self.top_k))?;
+            let top_logits = take_along_axis(&logits, &idx, -1)?;
+            let weights = ops::softmax_axis(&top_logits, -1, false)?;
+            (idx, weights)
+        };
 
         let num_tokens = b * s;
         let routed = if num_tokens * self.top_k >= 64 {
@@ -1433,14 +1684,31 @@ impl SparseMoeBlock {
                 .reshape(&[b, s, self.top_k, d])?
         };
 
-        let w_exp = weights.reshape(&[b, s, self.top_k, 1])?;
-        let out = routed
-            .multiply(&w_exp)?
-            .sum_axis(-2, false)?
-            .as_dtype(x.dtype())?;
-        let shared_gate = ops::sigmoid(&self.shared_expert_gate.forward(x)?)?;
+        let shared_gate_logit = self.shared_expert_gate.forward(x)?;
         let shared_out = self.shared_expert.forward(x)?;
-        Ok(out.add(&shared_gate.multiply(&shared_out)?)?)
+        Ok(moe_combine_shared(
+            &routed,
+            &weights,
+            &shared_out,
+            &shared_gate_logit,
+        )?)
+    }
+
+    /// Re-quantizes the MoE block's dense shared expert projections in place (leaving routed
+    /// 4-bit experts and router gate untouched).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX quantization errors.
+    pub fn compress_dense_layers(&mut self, target_bits: i32) -> Result<usize> {
+        let mut count = self.shared_expert.compress_dense_layers(target_bits)?;
+        if self
+            .shared_expert_gate
+            .requantize_in_place(target_bits, 64)?
+        {
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
@@ -1555,6 +1823,24 @@ impl DecoderLayer {
             }
         }
         Ok(())
+    }
+
+    /// Re-quantizes this layer's >`target_bits` dense projections (mixer, Hyper-Connections, and
+    /// MoE shared expert) in place to `(target_bits, 64)` (`clade:DES-397` Phase 3/4).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX quantization errors.
+    pub fn compress_dense_layers(&mut self, target_bits: i32) -> Result<usize> {
+        let mut count = 0_usize;
+        match &mut self.mixer {
+            LayerMixer::Linear(gdn) => count += gdn.compress_dense_layers(target_bits)?,
+            LayerMixer::Full(qsa) => count += qsa.compress_dense_layers(target_bits)?,
+        }
+        count += self.mlp.compress_dense_layers(target_bits)?;
+        count += self.attn_hc.compress_dense_layers(target_bits)?;
+        count += self.mlp_hc.compress_dense_layers(target_bits)?;
+        Ok(count)
     }
 
     /// Runs one Qwen4 decoder layer over the 4-stream residual state `h` with a deferred residual
