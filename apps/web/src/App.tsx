@@ -1,11 +1,9 @@
 import {
   ArrowUp,
-  Brain,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
-  Cpu,
   GitFork,
   MessageSquare,
   Moon,
@@ -13,11 +11,11 @@ import {
   Plus,
   RefreshCw,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Sun,
   Trash2,
   Wrench,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -27,6 +25,7 @@ import {
   forkState,
   streamInference,
 } from "./api";
+import { copyTextToClipboard } from "./clipboard";
 import { MarkdownView } from "./components/MarkdownView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import {
@@ -45,29 +44,36 @@ const STORAGE_KEY_THEME = "qwen4_rs_theme_v1";
 
 const STARTER_PROMPTS = [
   {
-    label: "Rust Code",
+    label: "Write safe Rust",
     prompt:
       "Write a lock-free SPSC ring buffer in safe Rust with clear doc comments and a unit test.",
   },
   {
-    label: "Deep Reasoning",
+    label: "Step-by-step reasoning",
     prompt:
-      "A snail climbs 3m up a 10m well each day and slides down 2m each night. On which day does it reach the top? Explain step by step.",
+      "A snail climbs 3m up a 10m well each day and slides down 2m each night. On which day does it reach the top? Explain clearly.",
   },
   {
-    label: "Performance Design",
+    label: "Architecture analysis",
     prompt:
       "Compare DeltaNet linear attention vs sparse QSA attention for 128K context inference on Apple Silicon unified memory.",
   },
   {
-    label: "Quick Summary",
+    label: "Protocol comparison",
     prompt:
-      "Summarize the key differences between OpenAI Chat Completions API and the newer Responses API in a concise Markdown table.",
+      "Compare Anthropic Messages API, OpenAI Chat Completions, and OpenAI Responses API in a concise Markdown table.",
   },
 ];
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function timeGreeting(): string {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 18) return "Good afternoon";
+  return "Good evening";
 }
 
 function createEmptyConversation(
@@ -76,12 +82,32 @@ function createEmptyConversation(
 ): Conversation {
   return {
     id: makeId("conv"),
-    title: "New chat",
+    title: "New conversation",
     model,
     apiMode,
     messages: [],
     updatedAt: Date.now(),
   };
+}
+
+/** Anthropic-inspired warm terracotta geometric starburst emblem. */
+function WarmSparkMark({ className = "h-6 w-6" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <path
+        d="M12 2.2v6.1m0 7.4v6.1M2.2 12h6.1m7.4 0h6.1M5.07 5.07l4.31 4.31m5.24 5.24 4.31 4.31M18.93 5.07l-4.31 4.31m-5.24 5.24-4.31 4.31"
+        stroke="#D97757"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+      />
+      <circle cx="12" cy="12" r="2.1" fill="#D97757" />
+    </svg>
+  );
 }
 
 function ThinkingBlock({
@@ -102,19 +128,24 @@ function ThinkingBlock({
     durationMs !== undefined ? `${(durationMs / 1000).toFixed(1)}s` : undefined;
 
   return (
-    <div className="mb-3 rounded-xl border border-black/10 bg-black/[0.025] dark:border-white/10 dark:bg-white/[0.03]">
+    <div className="mb-3.5 overflow-hidden rounded-xl border border-[#E5E2D9] bg-[#F3F1E8]/80 dark:border-[#3A3935] dark:bg-[#2E2D2A]">
       <button
         type="button"
+        aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-neutral-500 transition hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200"
+        className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-xs font-medium text-[#6B685E] transition hover:text-[#141413] dark:text-[#A6A39A] dark:hover:text-[#F4F3EE]"
       >
-        <Brain className="h-3.5 w-3.5 shrink-0" />
+        <span
+          className={`h-2 w-2 shrink-0 rounded-full ${
+            isStreaming ? "animate-pulse bg-[#D97757]" : "bg-[#B6B1A4] dark:bg-[#6E6B63]"
+          }`}
+        />
         <span>
           {isStreaming
             ? "Thinking..."
             : secs
               ? `Thought for ${secs}`
-              : "Reasoning trace"}
+              : "Thinking process"}
         </span>
         {expanded ? (
           <ChevronDown className="ml-auto h-3.5 w-3.5" />
@@ -123,7 +154,7 @@ function ThinkingBlock({
         )}
       </button>
       {expanded && (
-        <div className="max-h-72 overflow-y-auto border-t border-black/5 px-3.5 py-2.5 whitespace-pre-wrap text-xs leading-relaxed text-neutral-600 dark:border-white/5 dark:text-neutral-400">
+        <div className="max-h-72 overflow-y-auto border-t border-[#E5E2D9] px-4 py-3 whitespace-pre-wrap text-xs leading-relaxed text-[#57544C] dark:border-[#3A3935] dark:text-[#B5B2A8]">
           {reasoning}
         </div>
       )}
@@ -132,17 +163,25 @@ function ThinkingBlock({
 }
 
 export function App() {
+  // Default to Anthropic's warm cream light mode unless user toggled dark.
   const [dark, setDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem(STORAGE_KEY_THEME);
-    return saved ? saved === "dark" : true;
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_THEME);
+      return saved ? saved === "dark" : false;
+    } catch {
+      return false;
+    }
   });
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 1024,
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bannerError, setBannerError] = useState<string | null>(null);
 
   const [health, setHealth] = useState<EngineHealth | null>(null);
   const [models, setModels] = useState<ModelAliasInfo[]>([
-    { id: "qwen4-instant", description: "Low-latency non-thinking alias" },
-    { id: "qwen4-reasoner", description: "High-effort reasoning alias" },
+    { id: "qwen4-instant", description: "Fast non-thinking alias" },
+    { id: "qwen4-reasoner", description: "Extended thinking alias" },
     { id: "qwen4-35b-a3b", description: "Balanced Qwen4-35B-A3B alias" },
   ]);
   const [stateCount, setStateCount] = useState(0);
@@ -151,7 +190,11 @@ export function App() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
       if (raw) {
-        return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<ChatSettings>), apiKey: "" };
+        return {
+          ...DEFAULT_SETTINGS,
+          ...(JSON.parse(raw) as Partial<ChatSettings>),
+          apiKey: "",
+        };
       }
     } catch {
       // ignore
@@ -165,7 +208,6 @@ export function App() {
       if (raw) {
         const parsed = JSON.parse(raw) as Conversation[];
         if (Array.isArray(parsed) && parsed.length > 0) {
-          // Ephemeral GPU state IDs do not survive server restarts; clear on hydration.
           return parsed.map((c) => ({
             ...c,
             activeStateId: undefined,
@@ -176,7 +218,7 @@ export function App() {
     } catch {
       // ignore
     }
-    return [createEmptyConversation("qwen4-instant", "chat")];
+    return [createEmptyConversation("qwen4-instant", "anthropic")];
   });
   const [activeId, setActiveId] = useState<string>(
     () => conversations[0]?.id ?? "",
@@ -193,10 +235,8 @@ export function App() {
   const activeConv =
     conversations.find((c) => c.id === activeId) ?? conversations[0];
 
-  // Cancel any in-flight GPU generation when unmounting
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  // Apply dark class to <html>
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
     try {
@@ -206,7 +246,6 @@ export function App() {
     }
   }, [dark]);
 
-  // Persist conversations & non-secret settings (excluding ephemeral GPU state handles)
   useEffect(() => {
     try {
       const serializable = conversations.slice(0, 40).map((c) => ({
@@ -216,7 +255,7 @@ export function App() {
       }));
       localStorage.setItem(STORAGE_KEY_CONVS, JSON.stringify(serializable));
     } catch {
-      // quota exceeded or restricted storage
+      // ignore
     }
   }, [conversations]);
 
@@ -226,11 +265,10 @@ export function App() {
       void _secret;
       localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(persistable));
     } catch {
-      // ignore restricted storage
+      // ignore
     }
   }, [settings]);
 
-  // Poll /health, /v1/models, /v1/state
   const refreshServerInfo = useCallback(async () => {
     const h = await fetchHealth();
     setHealth(h);
@@ -238,7 +276,7 @@ export function App() {
       const list = await fetchModels(settings.apiKey);
       if (list.length > 0) setModels(list);
     } catch {
-      // keep fallback list if auth key not yet entered
+      // keep fallback list
     }
     setStateCount(await fetchStateCount(settings.apiKey));
   }, [settings.apiKey]);
@@ -249,7 +287,6 @@ export function App() {
     return () => clearInterval(timer);
   }, [refreshServerInfo]);
 
-  // Keep view pinned to bottom while streaming if user hasn't scrolled away
   const lastMsg = activeConv?.messages[activeConv.messages.length - 1];
   const streamTick = lastMsg
     ? lastMsg.content.length + (lastMsg.reasoning?.length ?? 0)
@@ -266,7 +303,6 @@ export function App() {
     }
   }, [activeConv?.messages.length, streamingMsgId, streamTick]);
 
-  // Auto-size textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -287,7 +323,7 @@ export function App() {
     if (streamingMsgId) return;
     const conv = createEmptyConversation(
       activeConv?.model ?? "qwen4-instant",
-      activeConv?.apiMode ?? "chat",
+      activeConv?.apiMode ?? "anthropic",
     );
     setConversations((prev) => [conv, ...prev]);
     setActiveId(conv.id);
@@ -300,18 +336,17 @@ export function App() {
     if (streamingMsgId && id === currentActiveId) {
       abortRef.current?.abort();
     }
-    setConversations((prev) => {
-      const remaining = prev.filter((c) => c.id !== id);
-      if (remaining.length === 0) {
-        const fresh = createEmptyConversation("qwen4-instant", "chat");
-        setActiveId(fresh.id);
-        return [fresh];
-      }
-      if (id === currentActiveId) {
-        setActiveId(remaining[0].id);
-      }
-      return remaining;
-    });
+    const remaining = conversations.filter((c) => c.id !== id);
+    if (remaining.length === 0) {
+      const fresh = createEmptyConversation("qwen4-instant", "anthropic");
+      setConversations([fresh]);
+      setActiveId(fresh.id);
+      return;
+    }
+    setConversations(remaining);
+    if (id === currentActiveId) {
+      setActiveId(remaining[0].id);
+    }
   };
 
   const handleStop = () => {
@@ -333,7 +368,7 @@ export function App() {
 
     const nextTitle =
       conv.messages.length === 0
-        ? (historyWithUser[0]?.content.slice(0, 42) || "New chat")
+        ? historyWithUser[0]?.content.slice(0, 42) || "New conversation"
         : conv.title;
 
     mutateConv(conv.id, (c) => ({
@@ -409,7 +444,6 @@ export function App() {
       });
     } catch (err) {
       if ((err as Error).name === "AbortError") {
-        // Remove empty pre-token placeholder so follow-up turns stay clean
         mutateConv(conv.id, (c) => ({
           ...c,
           messages: c.messages.filter(
@@ -421,7 +455,8 @@ export function App() {
         }));
       } else {
         const msg = err instanceof Error ? err.message : String(err);
-        const staleState = msg.includes("not found") && Boolean(conv.activeStateId);
+        const staleState =
+          msg.includes("not found") && Boolean(conv.activeStateId);
         mutateConv(conv.id, (c) => ({
           ...c,
           activeStateId: staleState ? undefined : c.activeStateId,
@@ -463,7 +498,6 @@ export function App() {
       msgs.pop();
     }
     if (msgs.length === 0) return;
-    // Clear state handle on regenerate so we cleanly re-evaluate from history
     const resetConv: Conversation = {
       ...activeConv,
       activeStateId: undefined,
@@ -480,7 +514,7 @@ export function App() {
       const sliced = activeConv.messages.slice(0, msgIndex + 1);
       const branched: Conversation = {
         id: makeId("conv"),
-        title: `Fork: ${activeConv.title.slice(0, 32)}`,
+        title: `Branch: ${activeConv.title.slice(0, 30)}`,
         model: activeConv.model,
         apiMode: activeConv.apiMode,
         messages: sliced,
@@ -490,44 +524,76 @@ export function App() {
       };
       setConversations((prev) => [branched, ...prev]);
       setActiveId(branched.id);
+      setBannerError(null);
       void fetchStateCount(settings.apiKey).then(setStateCount);
     } catch (err) {
-      alert(err instanceof Error ? err.message : String(err));
+      setBannerError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const copyMessage = (id: string, text: string) => {
-    void navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedId(id);
+      setTimeout(
+        () => setCopiedId((cur) => (cur === id ? null : cur)),
+        1500,
+      );
+    });
   };
 
   const isGenerating = streamingMsgId !== null;
   const online = health?.status === "ok";
 
+  const protocolLabel = (mode: ApiMode) => {
+    if (mode === "anthropic") return "Anthropic";
+    if (mode === "chat") return "OpenAI Chat";
+    return "Responses";
+  };
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-white text-neutral-900 dark:bg-[#212121] dark:text-[#ececec]">
-      {/* Left Sidebar */}
+    <div className="flex h-screen w-screen overflow-hidden bg-[#FAF9F5] text-[#141413] dark:bg-[#262624] dark:text-[#F4F3EE]">
+      {/* Left Warm Sand Sidebar (Claude.ai style; overlay on narrow viewports) */}
       {sidebarOpen && (
-        <aside className="flex h-full w-64 shrink-0 flex-col border-r border-black/10 bg-[#f9f9f9] dark:border-white/10 dark:bg-[#171717]">
-          <div className="flex items-center justify-between px-3 py-3">
-            <button
-              type="button"
-              onClick={() => setSidebarOpen(false)}
-              title="Hide sidebar"
-              className="rounded-lg p-2 text-neutral-500 transition hover:bg-black/5 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
-            >
-              <PanelLeft className="h-4 w-4" />
-            </button>
+        <>
+          <div
+            className="fixed inset-0 z-20 bg-black/25 lg:hidden"
+            onClick={() => setSidebarOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="fixed inset-y-0 left-0 z-30 flex h-full w-64 max-w-[82vw] shrink-0 flex-col border-r border-[#E5E2D9] bg-[#F0EEE6] shadow-xl lg:static lg:z-auto lg:shadow-none dark:border-[#3A3935] dark:bg-[#1F1E1C]">
+            <div className="flex items-center justify-between px-3.5 py-3">
+              <div className="flex items-center gap-2">
+                <WarmSparkMark className="h-5 w-5" />
+                <span className="font-serif-editorial text-[17px] font-semibold tracking-tight">
+                  Qwen4
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                title="Hide sidebar"
+                aria-label="Hide sidebar"
+                className="rounded-lg p-1.5 text-[#6B685E] transition hover:bg-black/5 hover:text-[#141413] dark:text-[#A6A39A] dark:hover:bg-white/10 dark:hover:text-[#F4F3EE]"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+            </div>
+
+          <div className="px-3 pb-2.5">
             <button
               type="button"
               onClick={handleNewChat}
               disabled={isGenerating}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition hover:bg-black/5 disabled:opacity-40 dark:hover:bg-white/10"
+              className="flex w-full items-center gap-2 rounded-xl border border-[#DFDCD2] bg-[#FAF9F5] px-3 py-2 text-xs font-medium text-[#141413] shadow-2xs transition hover:border-[#D97757]/60 hover:bg-white disabled:opacity-40 dark:border-[#3D3C38] dark:bg-[#2A2926] dark:text-[#F4F3EE] dark:hover:border-[#D97757]/60"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-3.5 w-3.5 text-[#D97757]" />
               <span>New chat</span>
             </button>
+          </div>
+
+          <div className="px-3.5 pt-1 pb-1 text-[10px] font-medium tracking-wider text-[#8C887D] uppercase dark:text-[#7E7B72]">
+            Recents
           </div>
 
           <div className="flex-1 space-y-0.5 overflow-y-auto px-2 py-1">
@@ -536,29 +602,36 @@ export function App() {
               return (
                 <div
                   key={c.id}
-                  onClick={() => !isGenerating && setActiveId(c.id)}
-                  className={`group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition ${
+                  className={`group flex items-center gap-1 rounded-xl px-1.5 py-1 text-xs transition ${
                     selected
-                      ? "bg-black/10 font-medium dark:bg-white/10"
-                      : "text-neutral-600 hover:bg-black/5 dark:text-neutral-300 dark:hover:bg-white/5"
+                      ? "bg-[#E4E1D6] font-medium text-[#141413] dark:bg-[#32312D] dark:text-[#F4F3EE]"
+                      : "text-[#57544C] hover:bg-[#E7E4DA]/70 dark:text-[#B5B2A8] dark:hover:bg-[#2A2926]"
                   }`}
                 >
-                  <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                  <span className="flex-1 truncate">{c.title}</span>
-                  {c.activeStateId && (
-                    <GitFork
-                      className="h-3 w-3 shrink-0 text-emerald-500"
-                      aria-label="Pinned hybrid GPU state"
-                    />
-                  )}
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleDeleteConv(c.id);
+                    disabled={isGenerating}
+                    onClick={() => {
+                      setActiveId(c.id);
+                      if (window.innerWidth < 1024) setSidebarOpen(false);
                     }}
-                    title="Delete chat"
-                    className="rounded p-0.5 opacity-0 transition hover:bg-black/10 group-hover:opacity-100 dark:hover:bg-white/15"
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-[#D97757]/60 disabled:opacity-60"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-55" />
+                    <span className="flex-1 truncate">{c.title}</span>
+                    {c.activeStateId && (
+                      <GitFork
+                        className="h-3 w-3 shrink-0 text-[#D97757]"
+                        aria-label="Pinned hybrid GPU state"
+                      />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteConv(c.id)}
+                    title="Delete conversation"
+                    aria-label={`Delete conversation ${c.title}`}
+                    className="rounded p-1 opacity-0 transition hover:bg-black/10 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-[#D97757]/60 dark:hover:bg-white/15"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -567,12 +640,12 @@ export function App() {
             })}
           </div>
 
-          {/* Engine Hardware & Health Footer */}
-          <div className="border-t border-black/10 p-3 text-[11px] dark:border-white/10">
+          {/* Hardware & Local Engine Status Card */}
+          <div className="border-t border-[#E5E2D9] p-3 text-[11px] dark:border-[#3A3935]">
             <div className="flex items-center gap-2 font-medium">
               <span
                 className={`h-2 w-2 rounded-full ${
-                  online ? "bg-emerald-500" : "bg-red-500"
+                  online ? "bg-emerald-600 dark:bg-emerald-400" : "bg-red-500"
                 }`}
               />
               <span className="truncate">
@@ -582,28 +655,29 @@ export function App() {
               </span>
             </div>
             {online && health?.engine && (
-              <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] text-neutral-500 dark:text-neutral-400">
-                <span className="rounded bg-black/5 px-1.5 py-0.5 dark:bg-white/10">
-                  {health.engine.naxVerified ? "NAX" : "Metal"}
+              <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] text-[#6B685E] dark:text-[#A6A39A]">
+                <span className="rounded-md bg-[#E4E1D6] px-1.5 py-0.5 dark:bg-[#2E2D2A]">
+                  {health.engine.naxVerified ? "Metal 4 NAX" : "Metal"}
                 </span>
                 {health.engine.mtpAvailable && (
-                  <span className="rounded bg-black/5 px-1.5 py-0.5 dark:bg-white/10">
+                  <span className="rounded-md bg-[#E4E1D6] px-1.5 py-0.5 dark:bg-[#2E2D2A]">
                     MTP K={health.engine.mtpDraftDepth}
                   </span>
                 )}
-                <span className="rounded bg-black/5 px-1.5 py-0.5 dark:bg-white/10">
+                <span className="rounded-md bg-[#E4E1D6] px-1.5 py-0.5 dark:bg-[#2E2D2A]">
                   {stateCount} states
                 </span>
               </div>
             )}
           </div>
-        </aside>
+          </aside>
+        </>
       )}
 
-      {/* Center Chat Workspace */}
+      {/* Main Warm Editorial Workspace */}
       <main className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar */}
-        <header className="flex h-13 shrink-0 items-center justify-between border-b border-black/5 px-3 dark:border-white/5">
+        {/* Minimal Top Header */}
+        <header className="flex h-13 shrink-0 items-center justify-between px-4">
           <div className="flex items-center gap-2">
             {!sidebarOpen && (
               <>
@@ -611,7 +685,8 @@ export function App() {
                   type="button"
                   onClick={() => setSidebarOpen(true)}
                   title="Show sidebar"
-                  className="rounded-lg p-2 text-neutral-500 transition hover:bg-black/5 dark:hover:bg-white/10"
+                  aria-label="Show sidebar"
+                  className="rounded-lg p-2 text-[#6B685E] transition hover:bg-black/5 dark:text-[#A6A39A] dark:hover:bg-white/10"
                 >
                   <PanelLeft className="h-4 w-4" />
                 </button>
@@ -620,66 +695,19 @@ export function App() {
                   onClick={handleNewChat}
                   disabled={isGenerating}
                   title="New chat"
-                  className="rounded-lg p-2 text-neutral-500 transition hover:bg-black/5 disabled:opacity-40 dark:hover:bg-white/10"
+                  aria-label="New chat"
+                  className="rounded-lg p-2 text-[#D97757] transition hover:bg-[#D97757]/10 disabled:opacity-40"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
               </>
             )}
 
-            {/* Model Alias Selector */}
-            <div className="relative">
-              <select
-                value={activeConv?.model ?? "qwen4-instant"}
-                disabled={isGenerating}
-                onChange={(e) =>
-                  activeConv &&
-                  mutateConv(activeConv.id, (c) => ({
-                    ...c,
-                    model: e.target.value,
-                  }))
-                }
-                className="cursor-pointer appearance-none rounded-xl bg-transparent py-1.5 pr-8 pl-2.5 text-sm font-semibold outline-none transition hover:bg-black/5 dark:hover:bg-white/10"
-              >
-                {models.map((m) => (
-                  <option
-                    key={m.id}
-                    value={m.id}
-                    className="bg-white text-neutral-900 dark:bg-[#212121] dark:text-white"
-                  >
-                    {m.id}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 opacity-60" />
-            </div>
-
-            {/* API Endpoint Switcher */}
-            <div className="hidden items-center rounded-lg bg-black/5 p-0.5 text-[11px] sm:flex dark:bg-white/5">
-              {(["chat", "responses"] as ApiMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  disabled={isGenerating}
-                  onClick={() =>
-                    activeConv &&
-                    mutateConv(activeConv.id, (c) => ({
-                      ...c,
-                      apiMode: mode,
-                      activeStateId: undefined,
-                      stateEncodedMessageCount: undefined,
-                    }))
-                  }
-                  className={`rounded-md px-2 py-1 font-medium transition ${
-                    activeConv?.apiMode === mode
-                      ? "bg-white text-neutral-900 shadow-xs dark:bg-[#2f2f2f] dark:text-white"
-                      : "text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white"
-                  }`}
-                >
-                  {mode === "chat" ? "/chat/completions" : "/responses"}
-                </button>
-              ))}
-            </div>
+            <span className="font-serif-editorial max-w-[260px] truncate text-sm text-[#57544C] dark:text-[#B5B2A8]">
+              {activeConv && activeConv.messages.length > 0
+                ? activeConv.title
+                : ""}
+            </span>
 
             {activeConv?.activeStateId && (
               <button
@@ -693,7 +721,7 @@ export function App() {
                     stateEncodedMessageCount: undefined,
                   }))
                 }
-                className="hidden items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 transition hover:bg-emerald-500/25 md:inline-flex dark:text-emerald-400"
+                className="inline-flex items-center gap-1 rounded-full border border-[#D97757]/35 bg-[#D97757]/10 px-2.5 py-0.5 text-[11px] font-medium text-[#C66647] transition hover:bg-[#D97757]/20 dark:text-[#E3886A]"
               >
                 <GitFork className="h-3 w-3" />
                 <span>State pinned ×</span>
@@ -706,7 +734,8 @@ export function App() {
               type="button"
               onClick={() => setDark((d) => !d)}
               title="Toggle light/dark theme"
-              className="rounded-lg p-2 text-neutral-500 transition hover:bg-black/5 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
+              aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
+              className="rounded-lg p-2 text-[#6B685E] transition hover:bg-black/5 hover:text-[#141413] dark:text-[#A6A39A] dark:hover:bg-white/10 dark:hover:text-[#F4F3EE]"
             >
               {dark ? (
                 <Sun className="h-4 w-4" />
@@ -718,10 +747,12 @@ export function App() {
               type="button"
               onClick={() => setSettingsOpen((o) => !o)}
               title="Parameters & JSON Schema"
+              aria-label="Toggle parameters drawer"
+              aria-expanded={settingsOpen}
               className={`rounded-lg p-2 transition ${
                 settingsOpen
-                  ? "bg-black/10 text-neutral-900 dark:bg-white/15 dark:text-white"
-                  : "text-neutral-500 hover:bg-black/5 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
+                  ? "bg-[#E4E1D6] text-[#141413] dark:bg-[#3A3935] dark:text-[#F4F3EE]"
+                  : "text-[#6B685E] hover:bg-black/5 hover:text-[#141413] dark:text-[#A6A39A] dark:hover:bg-white/10 dark:hover:text-[#F4F3EE]"
               }`}
             >
               <SlidersHorizontal className="h-4 w-4" />
@@ -729,18 +760,35 @@ export function App() {
           </div>
         </header>
 
-        {/* Message List or Empty Welcome */}
+        {bannerError && (
+          <div
+            role="alert"
+            className="mx-auto mb-2 flex w-full max-w-3xl items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-700 dark:text-red-300"
+          >
+            <span>{bannerError}</span>
+            <button
+              type="button"
+              onClick={() => setBannerError(null)}
+              aria-label="Dismiss error"
+              className="rounded p-0.5 hover:bg-red-500/15"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Scrollable Message Canvas or Anthropic Welcome Screen */}
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
           {!activeConv || activeConv.messages.length === 0 ? (
-            <div className="mx-auto flex h-full max-w-2xl flex-col items-center justify-center px-6 text-center">
-              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-black/5 dark:bg-white/10">
-                <Sparkles className="h-6 w-6" />
+            <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center px-6 py-8 text-center">
+              <div className="mb-4 flex items-center justify-center">
+                <WarmSparkMark className="h-10 w-10" />
               </div>
-              <h1 className="text-2xl font-semibold tracking-tight">
-                What can I help with?
+              <h1 className="font-serif-editorial text-3xl font-normal tracking-tight text-[#141413] sm:text-4xl dark:text-[#F4F3EE]">
+                {timeGreeting()}
               </h1>
-              <p className="mt-1.5 text-sm text-neutral-500 dark:text-neutral-400">
-                Local Qwen4-35B-A3B running on Apple Silicon Metal 4 NAX
+              <p className="mt-2 text-sm text-[#6B685E] dark:text-[#A6A39A]">
+                Qwen4-35B-A3B running locally on Apple Silicon Metal 4 NAX
               </p>
 
               <div className="mt-8 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -749,10 +797,12 @@ export function App() {
                     key={item.label}
                     type="button"
                     onClick={() => void handleSend(item.prompt)}
-                    className="rounded-2xl border border-black/10 p-3.5 text-left transition hover:bg-black/[0.03] dark:border-white/10 dark:hover:bg-white/[0.04]"
+                    className="rounded-2xl border border-[#E5E2D9] bg-white/75 p-3.5 text-left transition hover:border-[#D97757]/50 hover:bg-white dark:border-[#3A3935] dark:bg-[#2F2E2B]/70 dark:hover:border-[#D97757]/50 dark:hover:bg-[#34332F]"
                   >
-                    <div className="text-xs font-semibold">{item.label}</div>
-                    <div className="mt-1 line-clamp-2 text-xs text-neutral-500 dark:text-neutral-400">
+                    <div className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                      {item.label}
+                    </div>
+                    <div className="mt-1 line-clamp-2 text-xs text-[#6B685E] dark:text-[#A6A39A]">
                       {item.prompt}
                     </div>
                   </button>
@@ -760,7 +810,7 @@ export function App() {
               </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-6 px-4 py-6">
+            <div className="mx-auto max-w-3xl space-y-7 px-5 py-6">
               {activeConv.messages.map((msg, idx) => {
                 const isThisStreaming = msg.id === streamingMsgId;
                 const isLast = idx === activeConv.messages.length - 1;
@@ -768,7 +818,7 @@ export function App() {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex justify-end">
-                      <div className="max-w-[82%] rounded-3xl bg-[#f4f4f4] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap dark:bg-[#2f2f2f]">
+                      <div className="max-w-[82%] rounded-2xl bg-[#EDEBE2] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-[#141413] dark:bg-[#353430] dark:text-[#F4F3EE]">
                         {msg.content}
                       </div>
                     </div>
@@ -777,8 +827,10 @@ export function App() {
 
                 return (
                   <div key={msg.id} className="group flex gap-3.5">
-                    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-black/10 bg-white dark:border-white/15 dark:bg-[#2a2a2a]">
-                      <Cpu className="h-3.5 w-3.5" />
+                    <div className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center">
+                      <WarmSparkMark
+                        className={`h-5 w-5 ${isThisStreaming ? "animate-spin" : ""}`}
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       {msg.reasoning && (
@@ -789,28 +841,26 @@ export function App() {
                         />
                       )}
 
-                      {msg.error ? (
-                        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-500 dark:text-red-400">
+                      {msg.content ? (
+                        <MarkdownView content={msg.content} />
+                      ) : isThisStreaming && !msg.reasoning && !msg.error ? (
+                        <span className="inline-block h-4 w-2 animate-pulse rounded-xs bg-[#D97757]" />
+                      ) : null}
+
+                      {msg.error && (
+                        <div className="mt-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-600 dark:text-red-400">
                           {msg.error}
                         </div>
-                      ) : (
-                        <>
-                          {msg.content ? (
-                            <MarkdownView content={msg.content} />
-                          ) : isThisStreaming && !msg.reasoning ? (
-                            <span className="inline-block h-4 w-2 animate-pulse rounded-xs bg-neutral-400" />
-                          ) : null}
-                        </>
                       )}
 
                       {msg.toolCalls && msg.toolCalls.length > 0 && (
-                        <div className="mt-2.5 space-y-2">
+                        <div className="mt-3 space-y-2">
                           {msg.toolCalls.map((tc) => (
                             <div
                               key={tc.id}
-                              className="rounded-xl border border-black/10 bg-black/[0.03] p-3 text-xs dark:border-white/10 dark:bg-white/[0.04]"
+                              className="rounded-xl border border-[#E5E2D9] bg-[#F3F1E8] p-3 text-xs dark:border-[#3A3935] dark:bg-[#2E2D2A]"
                             >
-                              <div className="mb-1 flex items-center gap-1.5 font-mono font-semibold">
+                              <div className="mb-1 flex items-center gap-1.5 font-mono font-semibold text-[#C66647] dark:text-[#E3886A]">
                                 <Wrench className="h-3.5 w-3.5" />
                                 <span>{tc.name}</span>
                               </div>
@@ -822,17 +872,17 @@ export function App() {
                         </div>
                       )}
 
-                      {/* Telemetry + Action Row */}
+                      {/* Subtle Action & Telemetry Strip */}
                       {!isThisStreaming && (
-                        <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#7A766B] dark:text-[#9A968C]">
                           <button
                             type="button"
                             onClick={() => copyMessage(msg.id, msg.content)}
                             title="Copy response"
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition hover:bg-black/5 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition hover:bg-black/5 hover:text-[#141413] dark:hover:bg-white/10 dark:hover:text-[#F4F3EE]"
                           >
                             {copiedId === msg.id ? (
-                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                              <Check className="h-3.5 w-3.5 text-[#D97757]" />
                             ) : (
                               <Copy className="h-3.5 w-3.5" />
                             )}
@@ -841,8 +891,8 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => void handleRegenerate()}
-                              title="Regenerate"
-                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition hover:bg-black/5 hover:text-neutral-900 dark:hover:bg-white/10 dark:hover:text-white"
+                              title="Retry"
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition hover:bg-black/5 hover:text-[#141413] dark:hover:bg-white/10 dark:hover:text-[#F4F3EE]"
                             >
                               <RefreshCw className="h-3.5 w-3.5" />
                             </button>
@@ -854,7 +904,7 @@ export function App() {
                                 void handleForkBranch(idx, msg.stats!.stateId!)
                               }
                               title="Zero-prefill fork into a new branch"
-                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition hover:bg-black/5 hover:text-emerald-500 dark:hover:bg-white/10"
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 transition hover:bg-[#D97757]/15 hover:text-[#C66647] dark:hover:text-[#E3886A]"
                             >
                               <GitFork className="h-3.5 w-3.5" />
                               <span>Fork</span>
@@ -886,10 +936,10 @@ export function App() {
           )}
         </div>
 
-        {/* Bottom OpenAI-Style Composer Pill */}
+        {/* Floating Claude.ai-Style Composer Card */}
         <div className="shrink-0 px-4 pt-2 pb-4">
           <div className="mx-auto max-w-3xl">
-            <div className="rounded-3xl border border-black/15 bg-[#f4f4f4] px-4 py-2.5 shadow-xs transition focus-within:border-black/30 dark:border-white/15 dark:bg-[#2f2f2f] dark:focus-within:border-white/30">
+            <div className="rounded-2xl border border-[#DFDCD2] bg-white px-4 pt-3 pb-2.5 shadow-sm transition focus-within:border-[#D97757]/70 dark:border-[#3D3C38] dark:bg-[#30302E] dark:focus-within:border-[#D97757]/70">
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -905,29 +955,88 @@ export function App() {
                     void handleSend();
                   }
                 }}
-                placeholder="Message Qwen4..."
-                className="max-h-52 w-full resize-none bg-transparent py-1 text-[15px] leading-relaxed outline-none placeholder:text-neutral-500 dark:placeholder:text-neutral-400"
+                placeholder="How can I help you today?"
+                className="max-h-52 w-full resize-none bg-transparent text-[15px] leading-relaxed outline-none placeholder:text-[#8C887D] dark:placeholder:text-[#8E8B82]"
               />
-              <div className="mt-1.5 flex items-center justify-between">
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {/* Model Alias Selector inside Composer (Claude.ai style) */}
+                  <div className="relative">
+                    <select
+                      aria-label="Select model alias"
+                      value={activeConv?.model ?? "qwen4-instant"}
+                      disabled={isGenerating}
+                      onChange={(e) =>
+                        activeConv &&
+                        mutateConv(activeConv.id, (c) => ({
+                          ...c,
+                          model: e.target.value,
+                        }))
+                      }
+                      className="cursor-pointer appearance-none rounded-lg border border-transparent py-1 pr-6 pl-2 text-xs font-medium text-[#57544C] outline-none transition hover:bg-[#F0EEE6] dark:text-[#C4C1B8] dark:hover:bg-[#3A3935]"
+                    >
+                      {models.map((m) => (
+                        <option
+                          key={m.id}
+                          value={m.id}
+                          className="bg-[#FAF9F5] text-[#141413] dark:bg-[#262624] dark:text-[#F4F3EE]"
+                        >
+                          {m.id}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute top-1/2 right-1.5 h-3 w-3 -translate-y-1/2 opacity-60" />
+                  </div>
+
+                  {/* Protocol Switcher (Anthropic / OpenAI Chat / Responses) */}
+                  <div className="flex items-center rounded-lg bg-[#F0EEE6] p-0.5 text-[11px] dark:bg-[#252422]">
+                    {(["anthropic", "chat", "responses"] as ApiMode[]).map(
+                      (mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          disabled={isGenerating}
+                          onClick={() =>
+                            activeConv &&
+                            mutateConv(activeConv.id, (c) => ({
+                              ...c,
+                              apiMode: mode,
+                              activeStateId: undefined,
+                              stateEncodedMessageCount: undefined,
+                            }))
+                          }
+                          className={`rounded-md px-2 py-0.5 font-medium transition ${
+                            activeConv?.apiMode === mode
+                              ? "bg-white text-[#141413] shadow-2xs dark:bg-[#3A3935] dark:text-[#F4F3EE]"
+                              : "text-[#6B685E] hover:text-[#141413] dark:text-[#9A968C] dark:hover:text-[#F4F3EE]"
+                          }`}
+                        >
+                          {protocolLabel(mode)}
+                        </button>
+                      ),
+                    )}
+                  </div>
+
                   {settings.jsonSchemaEnabled && (
-                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-600 dark:text-amber-400">
-                      JSON Schema active
+                    <span className="rounded-full bg-[#D97757]/15 px-2 py-0.5 text-[11px] font-medium text-[#C66647] dark:text-[#E3886A]">
+                      JSON Schema
                     </span>
                   )}
                   {settings.reasoningEffort !== "auto" && (
-                    <span className="rounded-full bg-black/5 px-2 py-0.5 dark:bg-white/10">
-                      effort: {settings.reasoningEffort}
+                    <span className="rounded-full bg-[#F0EEE6] px-2 py-0.5 text-[11px] text-[#6B685E] dark:bg-[#3A3935] dark:text-[#A6A39A]">
+                      {settings.reasoningEffort}
                     </span>
                   )}
                 </div>
 
+                {/* Anthropic Terracotta Send / Stop Button */}
                 {isGenerating ? (
                   <button
                     type="button"
                     onClick={handleStop}
                     title="Stop generation (cancels GPU immediately)"
-                    className="flex h-8 w-8 items-center justify-center rounded-full bg-neutral-900 text-white transition hover:opacity-85 dark:bg-white dark:text-neutral-900"
+                    aria-label="Stop generation"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#D97757] text-white transition hover:bg-[#C66647]"
                   >
                     <Square className="h-3.5 w-3.5 fill-current" />
                   </button>
@@ -937,16 +1046,17 @@ export function App() {
                     onClick={() => void handleSend()}
                     disabled={!input.trim()}
                     title="Send message"
-                    className="flex h-8 w-8 items-center justify-center rounded-full bg-neutral-900 text-white transition hover:opacity-85 disabled:opacity-25 dark:bg-white dark:text-neutral-900"
+                    aria-label="Send message"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#D97757] text-white transition hover:bg-[#C66647] disabled:bg-[#D97757]/35"
                   >
                     <ArrowUp className="h-4 w-4" />
                   </button>
                 )}
               </div>
             </div>
-            <p className="mt-2 text-center text-[11px] text-neutral-400 dark:text-neutral-500">
-              Running 100% locally via qwen4-rs · Press Enter to send,
-              Shift+Enter for new line
+            <p className="mt-2 text-center text-[11px] text-[#8C887D] dark:text-[#7E7B72]">
+              Qwen4 runs 100% locally via qwen4-rs · Enter to send, Shift+Enter
+              for new line
             </p>
           </div>
         </div>
@@ -955,6 +1065,7 @@ export function App() {
       {/* Right Settings Drawer */}
       <SettingsDrawer
         open={settingsOpen}
+        apiMode={activeConv?.apiMode ?? "anthropic"}
         settings={settings}
         onChange={setSettings}
         onClose={() => setSettingsOpen(false)}

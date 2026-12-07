@@ -10,6 +10,7 @@ pub mod actor;
 pub mod metrics;
 pub mod middleware;
 pub(crate) mod routes;
+pub mod runtime;
 pub mod telemetry;
 
 use std::sync::Arc;
@@ -52,9 +53,16 @@ pub struct AppState {
     pub rate_limiter: Arc<ArcSwap<Option<Arc<ApiRateLimiter>>>>,
 }
 
-/// Builds the complete Axum HTTP router with auth, DNS-rebinding `Host` guard, body size limits,
-/// optional explicit-allowlist CORS (`clade:REV-57` H5), and tracing.
+/// Builds the complete Axum HTTP router with auth, rate limiting, DNS-rebinding `Host` guard,
+/// body size limits, optional explicit-allowlist CORS (`clade:REV-57` H5), optional disk static
+/// UI (`cfg.web_dir`), and tracing.
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_web(state, None)
+}
+
+/// Builds the complete Axum HTTP router with an optional embedded web UI fallback router (used by
+/// `qwen4 serve` when `cfg.web_dir` is unset).
+pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Router>) -> Router {
     let cfg = state.config.load();
     let max_body_bytes = cfg.max_body_bytes;
     let cors_origins: Vec<HeaderValue> = cfg
@@ -106,6 +114,8 @@ pub fn build_router(state: AppState) -> Router {
     {
         let index = web_dir.join("index.html");
         router = router.fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)));
+    } else if let Some(web_router) = embedded_web_fallback {
+        router = router.fallback_service(web_router);
     }
 
     router = router

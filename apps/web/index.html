@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Qwen4 Local Chat — qwen4-rs</title>
+    <title>Qwen4 — Local Studio</title>
+    <script>
+      try {
+        if (localStorage.getItem("qwen4_ui_theme_v1") === "dark") {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
   </head>
-  <body class="bg-white text-neutral-900 antialiased selection:bg-black/15 dark:bg-[#212121] dark:text-[#ececec] dark:selection:bg-white/20">
+  <body class="bg-[#FAF9F5] text-[#141413] antialiased selection:bg-[#D97757]/25 dark:bg-[#262624] dark:text-[#F4F3EE] dark:selection:bg-[#D97757]/35">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

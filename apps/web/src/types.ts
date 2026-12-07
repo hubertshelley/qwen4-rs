@@ -1,4 +1,4 @@
-export type ApiMode = "chat" | "responses";
+export type ApiMode = "anthropic" | "chat" | "responses";
 
 export type ReasoningEffortChoice = "auto" | "off" | "low" | "high" | "xhigh";
 

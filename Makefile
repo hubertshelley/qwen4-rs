@@ -25,6 +25,12 @@ web-dev:
 web-build:
 	@cd apps/web && pnpm build
 
+build-cli: web-build
+	@cargo build --release -p qwen4-rs-cli --bin qwen4
+
+install: web-build
+	@cargo install --path apps/cli --locked
+
 serve:
 	@cargo run --release -p qwen4-rs-server -- \
 		$(if $(CONFIG),--config $(CONFIG),) \
@@ -99,4 +105,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build m4-mxfp4 m4-batch web-install web-dev web-build serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build m4-mxfp4 m4-batch web-install web-dev web-build build-cli install serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule

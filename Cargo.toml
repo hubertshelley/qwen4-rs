@@ -22,10 +22,14 @@ config = { version = "0.15.27", default-features = false, features = ["yaml"] }
 flume = "0.12.0"
 futures-util = "0.3.32"
 governor = "0.10.4"
+indicatif = "0.18.6"
 llguidance = "1.9.1"
+mime_guess = "2.0.5"
 minijinja = { version = "3.1.0", features = ["builtins", "json", "loop_controls", "serde", "urlencode"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 mlx-rs = { version = "0.34.0", features = ["metal", "accelerate"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }
+rust-embed = "8.14.0"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
@@ -39,6 +43,7 @@ tower = { version = "0.5.3", features = ["limit", "timeout"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs", "limit", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+url = "2.5"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # workspace crates
@@ -47,6 +52,7 @@ qwen4-rs-kernels = { path = "crates/kernels" }
 qwen4-rs-loader = { path = "crates/loader" }
 qwen4-rs-mlx-bridge = { path = "crates/mlx-bridge" }
 qwen4-rs-model = { path = "crates/model" }
+qwen4-rs-server = { path = "apps/server" }
 qwen4-rs-tokenizer = { path = "crates/tokenizer" }
 
 [profile.release]
