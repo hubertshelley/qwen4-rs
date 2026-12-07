@@ -200,6 +200,25 @@ impl GrammarDriver for NoopGrammar {
     }
 }
 
+/// Outcome of prefilling a prompt and sampling the first token (`clade:REV-57` P5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FirstTokenOutcome {
+    /// Request was cancelled mid-prefill.
+    Cancelled,
+    /// First token was EOS or grammar stopped immediately (`0` emitted tokens).
+    Stopped {
+        /// Prefill latency in seconds.
+        ttft_secs: f64,
+    },
+    /// First non-EOS token ready to emit to the caller.
+    Token {
+        /// Emitted token ID (not yet fed into `HybridModelCache`).
+        token_id: u32,
+        /// Prefill + first-token latency in seconds.
+        ttft_secs: f64,
+    },
+}
+
 /// Telemetry returned by [`Qwen4Model::generate_streaming`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -230,6 +249,10 @@ pub struct StreamGenerationStats {
     pub mtp_accepted_drafts: usize,
     /// Total main-model verify steps executed (0 if MTP inactive).
     pub mtp_verify_steps: usize,
+    /// `true` when generation yielded cooperatively at a step/verify boundary so the actor
+    /// scheduler can admit another concurrent request or service a control command (`clade:REV-57`
+    /// P5).
+    pub yielded: bool,
 }
 
 impl Default for StreamGenerationStats {
@@ -247,6 +270,7 @@ impl Default for StreamGenerationStats {
             mtp_total_drafts: 0,
             mtp_accepted_drafts: 0,
             mtp_verify_steps: 0,
+            yielded: false,
         }
     }
 }
@@ -462,6 +486,7 @@ impl Qwen4Model {
         ids_arr: &Array,
         cache: &mut HybridModelCache,
     ) -> Result<Array> {
+        let b = *ids_arr.shape().first().unwrap_or(&1);
         let s = *ids_arr.shape().get(1).unwrap_or(&0);
         let (h, pending) = self.forward_hidden_deferred(ids_arr, cache, None)?;
 
@@ -490,7 +515,335 @@ impl Qwen4Model {
             mixed
         };
         let logits = self.project_lm_head(&out)?;
-        Ok(logits.reshape(&[1, self.config.text_config.vocab_size])?)
+        Ok(logits.reshape(&[b, self.config.text_config.vocab_size])?)
+    }
+
+    /// Runs a single decode step (`ids_arr` of shape `[B, 1]`) across `B` heterogeneous concurrent
+    /// requests whose individual [`HybridModelCache`] instances may sit at completely different
+    /// sequence lengths (`clade:REV-57` P5 / Decision 2).
+    ///
+    /// Shares 100% of MoE, HC, DeltaNet, PLE, QSA projection, embedding, and `lm_head` weight
+    /// reads across all `B` requests while keeping each request's KV cache unpadded and
+    /// independent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on invalid shapes/cache counts or MLX/Metal errors.
+    pub fn forward_batched_decode_step(
+        &self,
+        ids_arr: &Array,
+        caches: &mut [&mut HybridModelCache],
+    ) -> Result<Array> {
+        let b_usize = caches.len();
+        let b = i32::try_from(b_usize).unwrap_or(0);
+        if b <= 0 || ids_arr.shape() != [b, 1] {
+            return Err(ModelError::InvalidInput(format!(
+                "forward_batched_decode_step expects ids_arr [B, 1] matching \
+                 caches.len()={b_usize}, got {:?}",
+                ids_arr.shape()
+            )));
+        }
+        if b_usize == 1
+            && let Some(single) = caches.first_mut()
+        {
+            single.clear_mtp_state();
+            return self.forward_last_logits_array(ids_arr, single);
+        }
+        for c in caches.iter() {
+            if c.layers.len() != self.layers.len() {
+                return Err(ModelError::InvalidInput(format!(
+                    "cache has {} layers, model has {}",
+                    c.layers.len(),
+                    self.layers.len()
+                )));
+            }
+        }
+
+        let h0 = self.embed_tokens.forward(ids_arr)?;
+        let mut h = ops::tile(&h0, &[1, 1, self.hc])?;
+        let mut pending: Option<(Array, Array)> = None;
+
+        // Borrow one mutable `LayerCache` per request for each layer without cloning caches.
+        let mut layer_iters: Vec<_> = caches.iter_mut().map(|c| c.layers.iter_mut()).collect();
+        let mut slot_buf: Vec<&mut crate::cache::LayerCache> = Vec::with_capacity(b_usize);
+
+        for (idx, layer) in self.layers.iter().enumerate() {
+            slot_buf.clear();
+            for it in &mut layer_iters {
+                let Some(lc) = it.next() else {
+                    return Err(ModelError::InvalidInput(
+                        "unexpected short layer cache slice".to_owned(),
+                    ));
+                };
+                slot_buf.push(lc);
+            }
+            (h, pending) = layer.forward_deferred_batched(h, pending, ids_arr, &mut slot_buf)?;
+            if idx == 19 {
+                if let Some((ref px, ref pinj)) = pending {
+                    transforms::async_eval([&h, px, pinj])?;
+                } else {
+                    transforms::async_eval([&h])?;
+                }
+            }
+        }
+        drop(slot_buf);
+        drop(layer_iters);
+
+        for c in caches.iter_mut() {
+            c.processed_tokens += 1;
+            c.clear_mtp_state();
+        }
+
+        let out = if let Some((ref px, ref pinj)) = pending {
+            let (_, mixed, _) = self
+                .hyper_connection_mixer
+                .forward_with_inject(&h, px, pinj)?;
+            mixed
+        } else {
+            let (mixed, _) = self.hyper_connection_mixer.forward(&h)?;
+            mixed
+        };
+        let logits = self.project_lm_head(&out)?;
+        Ok(logits.reshape(&[b, self.config.text_config.vocab_size])?)
+    }
+
+    /// Prefills `new_prompt_ids` into `cache` in bounded 1024-token chunks with optional
+    /// mid-prefill prefix-cache checkpoints, returning final-position logits `[1, vocab]` (or
+    /// `Ok(None)` if `cancel` fired mid-prefill). Used when admitting a new request into an active
+    /// multi-request continuous batch (`clade:REV-57` P5).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX or invalid-input errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_prompt_for_decode<C>(
+        &self,
+        new_prompt_ids: &[u32],
+        cached_prefix_tokens: usize,
+        cache: &mut HybridModelCache,
+        reserve_extra: usize,
+        checkpoint_offsets: &[usize],
+        mut on_checkpoint: C,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Array>>
+    where
+        C: FnMut(&HybridModelCache, usize),
+    {
+        if new_prompt_ids.is_empty() {
+            return Err(ModelError::InvalidInput(
+                "new_prompt_ids must contain at least 1 uncached token".to_owned(),
+            ));
+        }
+        cache.clear_mtp_state();
+        let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
+        cache.reserve(
+            total_prompt.saturating_add(reserve_extra.min(512)),
+            self.config.text_config.indexer_compress_ratio,
+        );
+        const PREFILL_CHUNK: usize = 1024;
+        let p_len = new_prompt_ids.len();
+        let rel_checkpoints: Vec<usize> = checkpoint_offsets
+            .iter()
+            .filter_map(|&abs| abs.checked_sub(cached_prefix_tokens))
+            .filter(|&rel| rel > 0 && rel < p_len)
+            .collect();
+        let mut cp_idx = 0_usize;
+        let mut last_logits: Option<Array> = None;
+        let mut start = 0_usize;
+
+        while start < p_len {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let mut end = (start + PREFILL_CHUNK).min(p_len);
+            let mut hit_cp = false;
+            if let Some(&cp_rel) = rel_checkpoints.get(cp_idx)
+                && cp_rel <= end
+            {
+                end = cp_rel;
+                hit_cp = true;
+            }
+            let Some(chunk) = new_prompt_ids.get(start..end) else {
+                return Err(ModelError::InvalidInput(
+                    "prefill slice out of bounds".to_owned(),
+                ));
+            };
+            let logits = self.forward_last_logits(chunk, cache)?;
+            if end < p_len || hit_cp {
+                transforms::eval([&logits])?;
+            }
+            if hit_cp {
+                on_checkpoint(cache, cached_prefix_tokens + end);
+                cp_idx += 1;
+            }
+            last_logits = Some(logits);
+            start = end;
+        }
+        Ok(last_logits)
+    }
+
+    /// Prefills a prompt into `cache` and samples its first token, committing it to `grammar` if
+    /// non-EOS (`clade:REV-57` P5 batch admission helper).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX or grammar errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_and_sample_first<G, C>(
+        &self,
+        new_prompt_ids: &[u32],
+        cached_prefix_tokens: usize,
+        cache: &mut HybridModelCache,
+        params: &SamplingParams,
+        eos_ids: &[u32],
+        checkpoint_offsets: &[usize],
+        on_checkpoint: C,
+        mut grammar: Option<&mut G>,
+        cancel: &AtomicBool,
+    ) -> Result<FirstTokenOutcome>
+    where
+        G: GrammarDriver,
+        C: FnMut(&HybridModelCache, usize),
+    {
+        if let Some(seed) = params.seed {
+            let _ = mlx_rs::random::seed(seed);
+        }
+        let prefill_start = Instant::now();
+        let Some(first_logits) = self.prefill_prompt_for_decode(
+            new_prompt_ids,
+            cached_prefix_tokens,
+            cache,
+            params.max_tokens,
+            checkpoint_offsets,
+            on_checkpoint,
+            cancel,
+        )?
+        else {
+            return Ok(FirstTokenOutcome::Cancelled);
+        };
+
+        let first_mask = match grammar.as_deref_mut() {
+            Some(drv) => {
+                transforms::async_eval([&first_logits])?;
+                match drv.next_mask().map_err(ModelError::InvalidInput)? {
+                    MaskAction::Unconstrained => None,
+                    MaskAction::Bitmask(words) => Some(words),
+                    MaskAction::Stop => {
+                        transforms::eval([&first_logits])?;
+                        return Ok(FirstTokenOutcome::Stopped {
+                            ttft_secs: prefill_start.elapsed().as_secs_f64(),
+                        });
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let recent: Vec<u32> = new_prompt_ids
+            .iter()
+            .rev()
+            .take(REP_PENALTY_WINDOW)
+            .copied()
+            .collect();
+        let recent_fwd: Vec<u32> = recent.into_iter().rev().collect();
+        let tok_arr = sample_next_token(&first_logits, params, first_mask.as_deref(), &recent_fwd)?;
+        transforms::eval([&tok_arr])?;
+        if new_prompt_ids.len() >= 8_192 {
+            let _ = mlx_rs::memory::clear_cache();
+        }
+        let ttft_secs = prefill_start.elapsed().as_secs_f64();
+        let tok = tok_arr.item_exact::<u32>();
+        if eos_ids.contains(&tok) {
+            return Ok(FirstTokenOutcome::Stopped { ttft_secs });
+        }
+        if let Some(drv) = grammar {
+            drv.commit_token(tok).map_err(ModelError::InvalidInput)?;
+        }
+        Ok(FirstTokenOutcome::Token {
+            token_id: tok,
+            ttft_secs,
+        })
+    }
+
+    /// Executes one heterogeneous continuous-batch decode step across `B` active requests
+    /// (`clade:REV-57` P5 / Decision 2): runs all 40 layers batched via
+    /// [`Self::forward_batched_decode_step`], overlaps CPU `GrammarDriver::next_mask` behind the
+    /// GPU forward pass, samples all `B` tokens with each request's own [`SamplingParams`], and
+    /// synchronizes once for the whole batch.
+    ///
+    /// Returns `Vec<Option<u32>>` (`None` if that slot's grammar returned [`MaskAction::Stop`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX or grammar errors.
+    pub fn batched_decode_step_sample<G: GrammarDriver>(
+        &self,
+        cur_tokens: &[u32],
+        caches: &mut [&mut HybridModelCache],
+        params_list: &[&SamplingParams],
+        recent_list: &[&[u32]],
+        grammars: &mut [Option<&mut G>],
+    ) -> Result<Vec<Option<u32>>> {
+        let b = cur_tokens.len();
+        if b == 0
+            || caches.len() != b
+            || params_list.len() != b
+            || recent_list.len() != b
+            || grammars.len() != b
+        {
+            return Err(ModelError::InvalidInput(
+                "batched_decode_step_sample: mismatched slice lengths".to_owned(),
+            ));
+        }
+
+        let ids_i32: Vec<i32> = cur_tokens
+            .iter()
+            .map(|&t| i32::try_from(t).unwrap_or(0))
+            .collect();
+        let b_i32 = i32::try_from(b).unwrap_or(1);
+        let ids_arr = Array::from_slice(&ids_i32, &[b_i32, 1]);
+
+        let logits_2d = self.forward_batched_decode_step(&ids_arr, caches)?;
+
+        // If any slot has a grammar, flush GPU forward asynchronously while CPU computes masks.
+        let any_grammar = grammars.iter().any(Option::is_some);
+        if any_grammar {
+            transforms::async_eval([&logits_2d])?;
+        }
+
+        let mut sampled_arrs: Vec<Option<Array>> = Vec::with_capacity(b);
+        for i in 0..b {
+            let mask_opt = match grammars[i].as_deref_mut() {
+                Some(drv) => match drv.next_mask().map_err(ModelError::InvalidInput)? {
+                    MaskAction::Unconstrained => None,
+                    MaskAction::Bitmask(words) => Some(words),
+                    MaskAction::Stop => {
+                        sampled_arrs.push(None);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let idx = i32::try_from(i).unwrap_or(0);
+            let row = logits_2d.try_index((idx..(idx + 1), ..))?;
+            let recent_win =
+                &recent_list[i][recent_list[i].len().saturating_sub(REP_PENALTY_WINDOW)..];
+            let tok_arr = sample_next_token(&row, params_list[i], mask_opt.as_deref(), recent_win)?;
+            sampled_arrs.push(Some(tok_arr));
+        }
+
+        let eval_refs: Vec<&Array> = sampled_arrs.iter().filter_map(Option::as_ref).collect();
+        if !eval_refs.is_empty() {
+            transforms::eval(eval_refs)?;
+        } else {
+            transforms::eval([&logits_2d])?;
+        }
+
+        let mut out = Vec::with_capacity(b);
+        for slot in sampled_arrs {
+            out.push(slot.map(|a| a.item_exact::<u32>()));
+        }
+        Ok(out)
     }
 
     /// Runs one forward pass (`ids_arr` of shape `[1, S]`) returning both full-sequence logits
@@ -949,6 +1302,7 @@ impl Qwen4Model {
             self.has_mtp(),
             2,
             &cancel,
+            || false,
             &[],
             |_, _| {},
             None::<&mut NoopGrammar>,
@@ -1078,7 +1432,7 @@ impl Qwen4Model {
     ///
     /// Returns [`ModelError`] on invalid inputs, grammar mask failures, or MLX errors.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn generate_streaming<F, G, C>(
+    pub fn generate_streaming<F, G, C, Y>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
@@ -1088,6 +1442,7 @@ impl Qwen4Model {
         use_mtp: bool,
         mtp_draft_depth: usize,
         cancel: &AtomicBool,
+        mut should_yield: Y,
         checkpoint_offsets: &[usize],
         mut on_checkpoint: C,
         mut grammar: Option<&mut G>,
@@ -1097,6 +1452,7 @@ impl Qwen4Model {
         F: FnMut(u32) -> bool,
         G: GrammarDriver,
         C: FnMut(&HybridModelCache, usize),
+        Y: FnMut() -> bool,
     {
         if new_prompt_ids.is_empty() {
             return Err(ModelError::InvalidInput(
@@ -1108,10 +1464,12 @@ impl Qwen4Model {
             let _ = mlx_rs::random::seed(seed);
         }
 
-        // Universal Lightning MTP fast path (`clade:REV-57` P4): greedy, stochastic rejection
-        // sampling, AND grammar-constrained structured output (with speculative rollback), fresh
-        // OR resumed from an MTP-aligned /v1/state/fork / PrefixCache state!
-        if use_mtp && self.has_mtp() && mtp_draft_depth >= 1 && cache.is_mtp_aligned() {
+        // Universal Lightning MTP fast path (`clade:REV-57` P4 + P6): greedy, stochastic rejection
+        // sampling, AND grammar-constrained structured output (with speculative rollback). Even if
+        // `cache` came from a non-MTP / batched decode turn (`!cache.is_mtp_aligned()`), P6 cold-
+        // starts the 1-layer MTP sidecar over `new_prompt_ids` so subsequent single-request turns
+        // immediately recover full lossless MTP acceleration!
+        if use_mtp && self.has_mtp() && mtp_draft_depth >= 1 {
             return self.generate_streaming_mtp(
                 new_prompt_ids,
                 cached_prefix_tokens,
@@ -1120,6 +1478,7 @@ impl Qwen4Model {
                 eos_ids,
                 mtp_draft_depth,
                 cancel,
+                should_yield,
                 checkpoint_offsets,
                 on_checkpoint,
                 grammar,
@@ -1163,6 +1522,7 @@ impl Qwen4Model {
                     mtp_total_drafts: 0,
                     mtp_accepted_drafts: 0,
                     mtp_verify_steps: 0,
+                    yielded: false,
                 });
             }
             let mut end = (start + PREFILL_CHUNK).min(p_len);
@@ -1223,6 +1583,7 @@ impl Qwen4Model {
                         mtp_total_drafts: 0,
                         mtp_accepted_drafts: 0,
                         mtp_verify_steps: 0,
+                        yielded: false,
                     });
                 }
             },
@@ -1252,6 +1613,7 @@ impl Qwen4Model {
                 mtp_total_drafts: 0,
                 mtp_accepted_drafts: 0,
                 mtp_verify_steps: 0,
+                yielded: false,
             });
         }
         generated.push(first_tok);
@@ -1278,6 +1640,7 @@ impl Qwen4Model {
                 mtp_total_drafts: 0,
                 mtp_accepted_drafts: 0,
                 mtp_verify_steps: 0,
+                yielded: false,
             });
         }
         if params.max_tokens <= 1 {
@@ -1294,11 +1657,13 @@ impl Qwen4Model {
                 mtp_total_drafts: 0,
                 mtp_accepted_drafts: 0,
                 mtp_verify_steps: 0,
+                yielded: false,
             });
         }
 
         let decode_start = Instant::now();
         let mut finish_reason = FinishReason::Length;
+        let mut yielded = false;
 
         if let Some(drv) = grammar {
             // Grammar-constrained loop with CPU/GPU overlap (`clade:REV-57` P4):
@@ -1308,6 +1673,10 @@ impl Qwen4Model {
             for _step in 1..params.max_tokens {
                 if cancel.load(Ordering::Relaxed) {
                     finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                if should_yield() {
+                    yielded = true;
                     break;
                 }
                 let step_logits =
@@ -1382,6 +1751,10 @@ impl Qwen4Model {
                         break;
                     }
                     if has_next {
+                        if should_yield() {
+                            yielded = true;
+                            break;
+                        }
                         step_logits =
                             self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
                         fed_generated.push(emitted);
@@ -1391,7 +1764,8 @@ impl Qwen4Model {
                         transforms::async_eval([&cur_tok_arr])?;
                     }
                 } else {
-                    let next_tok_arr = if has_next {
+                    let yielding_now = has_next && should_yield();
+                    let next_tok_arr = if has_next && !yielding_now {
                         step_logits =
                             self.forward_last_logits_array(&cur_tok_arr.reshape(&[1, 1])?, cache)?;
                         let next = sample_next_token(&step_logits, params, None, &[])?;
@@ -1403,7 +1777,7 @@ impl Qwen4Model {
 
                     transforms::eval([&cur_tok_arr])?;
                     let emitted = cur_tok_arr.item_exact::<u32>();
-                    if has_next {
+                    if has_next && !yielding_now {
                         // Exact C1 tracking: `cur_tok_arr` (`emitted`) was already fed into `cache`
                         // above before we inspected whether it was EOS!
                         fed_generated.push(emitted);
@@ -1419,6 +1793,10 @@ impl Qwen4Model {
                         } else {
                             FinishReason::Stop
                         };
+                        break;
+                    }
+                    if yielding_now {
+                        yielded = true;
                         break;
                     }
                     if let Some(next) = next_tok_arr {
@@ -1442,11 +1820,12 @@ impl Qwen4Model {
             mtp_total_drafts: 0,
             mtp_accepted_drafts: 0,
             mtp_verify_steps: 0,
+            yielded,
         })
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn generate_streaming_mtp<F, G, C>(
+    fn generate_streaming_mtp<F, G, C, Y>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
@@ -1455,6 +1834,7 @@ impl Qwen4Model {
         eos_ids: &[u32],
         base_draft_depth: usize,
         cancel: &AtomicBool,
+        mut should_yield: Y,
         checkpoint_offsets: &[usize],
         mut on_checkpoint: C,
         mut grammar: Option<&mut G>,
@@ -1464,6 +1844,7 @@ impl Qwen4Model {
         F: FnMut(u32) -> bool,
         G: GrammarDriver,
         C: FnMut(&HybridModelCache, usize),
+        Y: FnMut() -> bool,
     {
         let Some(ref mtp) = self.mtp else {
             return Err(ModelError::InvalidInput(
@@ -1482,12 +1863,24 @@ impl Qwen4Model {
             self.config.text_config.indexer_compress_ratio,
         );
 
+        // P6 (`clade:REV-57`): if `cache` came from a non-MTP / batched turn, discard any stale
+        // MTP sidecar and cold-start a fresh 1-layer MTP cache primed over `new_prompt_ids` so
+        // this single-request turn immediately recovers full lossless Lightning MTP!
+        let mtp_fully_aligned = cache.is_mtp_aligned();
+        if !mtp_fully_aligned {
+            cache.clear_mtp_state();
+        }
         let mut mtp_cache = cache
             .mtp_cache
             .take()
             .unwrap_or_else(MtpDraftHead::new_cache);
         if let crate::cache::LayerCache::Qsa { kv, indexer } = &mut mtp_cache {
-            let cap = i32::try_from(reserve_total).unwrap_or(i32::MAX);
+            let mtp_reserve = if mtp_fully_aligned {
+                reserve_total
+            } else {
+                new_prompt_ids.len().saturating_add(max_new_tokens.min(512))
+            };
+            let cap = i32::try_from(mtp_reserve).unwrap_or(i32::MAX);
             kv.reserve(cap);
             indexer.reserve_tokens(cap, self.config.text_config.indexer_compress_ratio);
         }
@@ -1527,6 +1920,7 @@ impl Qwen4Model {
                     mtp_total_drafts: 0,
                     mtp_accepted_drafts: 0,
                     mtp_verify_steps: 0,
+                    yielded: false,
                 });
             }
             let mut end = (start + prefill_chunk).min(p_len);
@@ -1634,6 +2028,7 @@ impl Qwen4Model {
                             mtp_total_drafts: 0,
                             mtp_accepted_drafts: 0,
                             mtp_verify_steps: 0,
+                            yielded: false,
                         });
                     }
                 }
@@ -1677,6 +2072,7 @@ impl Qwen4Model {
                 mtp_total_drafts: 0,
                 mtp_accepted_drafts: 0,
                 mtp_verify_steps: 0,
+                yielded: false,
             });
         }
         generated.push(first_tok);
@@ -1707,6 +2103,7 @@ impl Qwen4Model {
                 mtp_total_drafts: 0,
                 mtp_accepted_drafts: 0,
                 mtp_verify_steps: 0,
+                yielded: false,
             });
         }
 
@@ -1718,6 +2115,7 @@ impl Qwen4Model {
         let mut total_drafts = 0_usize;
         let mut accepted_drafts = 0_usize;
         let mut finish_reason = FinishReason::Length;
+        let mut yielded = false;
 
         // Adaptive draft depth controller centered on `base_draft_depth`:
         // - Expands up to `(base_draft_depth + 1).min(4)` when code/JSON/templates hit >=92% acc
@@ -1732,6 +2130,10 @@ impl Qwen4Model {
         while generated.len() < max_new_tokens {
             if cancel.load(Ordering::Relaxed) {
                 finish_reason = FinishReason::Cancelled;
+                break;
+            }
+            if should_yield() {
+                yielded = true;
                 break;
             }
             let remaining = max_new_tokens - generated.len();
@@ -2184,7 +2586,10 @@ impl Qwen4Model {
             sync_toks = accepted_arr;
         }
 
-        if let Some(ph) = exit_pending_h {
+        if mtp_fully_aligned
+            && let Some(ph) = exit_pending_h
+            && MtpDraftHead::cache_offset(&mtp_cache) == cache.processed_tokens - 1
+        {
             cache.mtp_cache = Some(mtp_cache);
             cache.mtp_pending_h = Some(ph);
         } else {
@@ -2210,6 +2615,7 @@ impl Qwen4Model {
             mtp_total_drafts: total_drafts,
             mtp_accepted_drafts: accepted_drafts,
             mtp_verify_steps: verify_steps,
+            yielded,
         })
     }
 }

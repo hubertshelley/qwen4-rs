@@ -15,7 +15,7 @@ pub use cache::{
 pub use error::{ModelError, Result};
 pub use mtp::MtpDraftHead;
 pub use qwen4::{
-    GenerationReport, GrammarDriver, MaskAction, MtpGenerationReport, NoopGrammar, Qwen4Model,
-    StreamGenerationStats,
+    FirstTokenOutcome, GenerationReport, GrammarDriver, MaskAction, MtpGenerationReport,
+    NoopGrammar, Qwen4Model, StreamGenerationStats,
 };
 pub use sampler::sample_next_token;

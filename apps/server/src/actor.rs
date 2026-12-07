@@ -14,10 +14,11 @@ use std::{
     time::Instant,
 };
 
-use qwen4_rs_core::{SamplingParams, ServerConfig, StateId};
+use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_mlx_bridge::{MemorySnapshot, RuntimeConfig, init_runtime};
 use qwen4_rs_model::{
-    GrammarDriver, HybridModelCache, MaskAction, Qwen4Model, StreamGenerationStats,
+    FirstTokenOutcome, GrammarDriver, HybridModelCache, MaskAction, Qwen4Model,
+    StreamGenerationStats,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
@@ -38,6 +39,13 @@ const MAX_PREFIX_CACHE_TOKENS: usize = 131_072;
 /// 64 GB M5 Pro, preventing 32 long-context snapshots from exhausting unified RAM per
 /// `clade:REV-57` P7).
 const MAX_STATE_POOL_TOKENS: usize = 262_144;
+
+/// Maximum concurrent requests decoded together in one heterogeneous continuous batch
+/// (`clade:REV-57` P5 / Decision 2 + `clade:RES-161` B=8 -> 158.2 tok/s aggregate).
+const MAX_ACTIVE_BATCH: usize = 8;
+
+/// Trailing token history retained per active request for `repetition_penalty` (`clade:REV-57` C6).
+const REP_PENALTY_WINDOW: usize = 64;
 
 /// Streaming event pushed from the Metal actor back to a Tokio HTTP/SSE handler.
 #[derive(Debug)]
@@ -181,6 +189,7 @@ pub struct EngineInfo {
 pub struct ActorHandle {
     tx: flume::Sender<ActorCommand>,
     info: Arc<EngineInfo>,
+    alive: Arc<AtomicBool>,
 }
 
 impl ActorHandle {
@@ -191,6 +200,7 @@ impl ActorHandle {
         Self {
             tx,
             info: Arc::new(info),
+            alive: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -198,6 +208,13 @@ impl ActorHandle {
     #[must_use]
     pub fn info(&self) -> &EngineInfo {
         &self.info
+    }
+
+    /// Returns `true` while the dedicated `qwen4-metal` OS thread is alive and its command channel
+    /// is open (`clade:REV-57` N4).
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.tx.is_disconnected()
     }
 
     /// Submits a command to the Metal actor queue asynchronously.
@@ -240,6 +257,8 @@ impl MetalActor {
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<EngineInfo>>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_thread = Arc::clone(&alive);
 
         let join = thread::Builder::new()
             .name("qwen4-metal".to_owned())
@@ -250,6 +269,7 @@ impl MetalActor {
                     message_end_tokens,
                     cmd_rx,
                     shutdown_thread,
+                    alive_thread,
                     ready_tx,
                 );
             })?;
@@ -259,7 +279,11 @@ impl MetalActor {
         })??;
 
         Ok(Self {
-            handle: ActorHandle::from_parts(cmd_tx, info),
+            handle: ActorHandle {
+                tx: cmd_tx,
+                info: Arc::new(info),
+                alive,
+            },
             shutdown,
             join: Some(join),
         })
@@ -477,14 +501,27 @@ impl PrefixCache {
     }
 }
 
+/// RAII guard marking the `qwen4-metal` actor thread dead on exit or panic (`clade:REV-57` N4).
+struct LivenessGuard(Arc<AtomicBool>);
+
+impl Drop for LivenessGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_metal_thread(
     cfg: ServerConfig,
     metrics: Arc<ServerMetrics>,
     message_end_tokens: Vec<u32>,
     rx: flume::Receiver<ActorCommand>,
     shutdown: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     ready_tx: oneshot::Sender<anyhow::Result<EngineInfo>>,
 ) {
+    let _liveness = LivenessGuard(alive);
+
     let mut rt_cfg = RuntimeConfig::default();
     rt_cfg.allow_missing_nax = cfg.allow_missing_nax;
     if cfg.wired_limit_gib > 0 {
@@ -554,15 +591,47 @@ fn run_metal_thread(
 
     let mut state_pool = StatePool::new(cfg.max_states);
     let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache);
+    let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
+    let mut active_batch: Vec<ActiveGen> = Vec::new();
 
+    // P5 (`clade:REV-57` Decision 2): Adaptive Scheduler.
+    // - 1 active request: full-speed Lightning MTP (K=2, 92–100 tok/s) yielding within <20 ms if
+    //   another request or control command arrives.
+    // - >=2 active requests: heterogeneous continuous batched decode (up to 8 slots, zero KV
+    //   padding, 91–158 tok/s aggregate per `clade:RES-161`).
+    // - Control-plane commands (`List`, `Fork`, `Delete`, `Snapshot`) are always serviced
+    //   immediately between decode steps without head-of-line blocking.
     while !shutdown.load(Ordering::Relaxed) {
-        let Ok(cmd) = rx.recv() else {
-            break;
-        };
         let mut capture_mem = false;
-        match cmd {
-            ActorCommand::Generate(req) => {
-                handle_generate(
+
+        if active_batch.is_empty() && pending_gens.is_empty() {
+            let Ok(first) = rx.recv() else {
+                break;
+            };
+            let _ = dispatch_or_enqueue(
+                first,
+                &model,
+                &metrics,
+                &mut state_pool,
+                &mut pending_gens,
+                &mut capture_mem,
+            );
+        }
+        while let Ok(cmd) = rx.try_recv() {
+            let _ = dispatch_or_enqueue(
+                cmd,
+                &model,
+                &metrics,
+                &mut state_pool,
+                &mut pending_gens,
+                &mut capture_mem,
+            );
+        }
+
+        // Single-request Lightning MTP fast path when idle and exactly 1 Generate is pending.
+        if active_batch.is_empty() && pending_gens.len() == 1 {
+            if let Some(req) = pending_gens.pop_front()
+                && let Some(yielded_gen) = run_single_generate(
                     &model,
                     &cfg,
                     &eos_ids,
@@ -570,85 +639,94 @@ fn run_metal_thread(
                     &metrics,
                     &mut state_pool,
                     &mut prefix_cache,
-                    *req,
+                    &rx,
+                    req,
+                )
+            {
+                active_batch.push(yielded_gen);
+            }
+            continue;
+        }
+
+        // Admit pending Generate requests into `active_batch` (up to `MAX_ACTIVE_BATCH`).
+        while active_batch.len() < MAX_ACTIVE_BATCH {
+            let Some(req) = pending_gens.pop_front() else {
+                break;
+            };
+            if let Some(ag) = admit_into_batch(
+                &model,
+                &cfg,
+                &eos_ids,
+                &message_end_tokens,
+                &metrics,
+                &mut state_pool,
+                &mut prefix_cache,
+                req,
+            ) {
+                active_batch.push(ag);
+            }
+            while let Ok(cmd) = rx.try_recv() {
+                let _ = dispatch_or_enqueue(
+                    cmd,
+                    &model,
+                    &metrics,
+                    &mut state_pool,
+                    &mut pending_gens,
+                    &mut capture_mem,
                 );
-                capture_mem = true;
-            }
-            ActorCommand::Snapshot {
-                requested_id,
-                token_ids,
-                cancel,
-                reply,
-            } => {
-                let start = Instant::now();
-                let res = (|| {
-                    let mut cache = model.new_cache().map_err(|e| e.to_string())?;
-                    let completed = model
-                        .prefill_only(&token_ids, &mut cache, &cancel)
-                        .map_err(|e| e.to_string())?;
-                    if !completed {
-                        return Err("snapshot cancelled".to_owned());
-                    }
-                    let id = requested_id.unwrap_or_else(StateId::generate);
-                    let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
-                    state_pool.insert(id.clone(), cache, tokens);
-                    metrics.set_active_states(state_pool.len());
-                    Ok(SnapshotResult {
-                        state_id: id,
-                        tokens,
-                        prefill_ms: start.elapsed().as_secs_f64() * 1e3,
-                    })
-                })();
-                let _ = reply.send(res);
-                capture_mem = true;
-            }
-            ActorCommand::Fork {
-                source_id,
-                count,
-                reply,
-            } => {
-                let start = Instant::now();
-                let res = if let Some((base_cache, tokens)) = state_pool.fork_one(&source_id) {
-                    let mut forked_ids = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let c = if i + 1 == count {
-                            base_cache.clone()
-                        } else {
-                            base_cache.fork()
-                        };
-                        let new_id = StateId::generate();
-                        state_pool.insert(new_id.clone(), c, tokens);
-                        forked_ids.push(new_id);
-                    }
-                    metrics.record_state_fork(count);
-                    metrics.set_active_states(state_pool.len());
-                    Ok(ForkResult {
-                        source_state_id: source_id,
-                        forked_state_ids: forked_ids,
-                        tokens,
-                        fork_ms: start.elapsed().as_secs_f64() * 1e3,
-                    })
-                } else {
-                    Err(format!("state `{source_id}` not found"))
-                };
-                let _ = reply.send(res);
-            }
-            ActorCommand::ListStates { reply } => {
-                let _ = reply.send(state_pool.list());
-            }
-            ActorCommand::DeleteState { state_id, reply } => {
-                let removed = state_pool.remove(&state_id);
-                metrics.set_active_states(state_pool.len());
-                let _ = reply.send(removed);
-                capture_mem = removed;
             }
         }
 
-        if capture_mem && let Ok(mem) = MemorySnapshot::capture() {
-            metrics.set_gpu_memory(mem.active_bytes, mem.peak_bytes);
+        if active_batch.is_empty() {
+            if capture_mem && let Ok(mem) = MemorySnapshot::capture() {
+                metrics.set_gpu_memory(mem.active_bytes, mem.peak_bytes);
+            }
+            continue;
         }
+
+        // If batch dropped back to a single active request with no others queued, seamlessly
+        // resume Lightning MTP (`P5 + P6` cold-start recovery) for peak single-stream speed!
+        if active_batch.len() == 1 && pending_gens.is_empty() && cfg.mtp_enabled && model.has_mtp()
+        {
+            let single = active_batch.remove(0);
+            let remaining = single
+                .req
+                .params
+                .max_tokens
+                .saturating_sub(single.generated_ids.len());
+            if remaining > 4 && !single.req.cancel.load(Ordering::Relaxed) {
+                if let Some(still_active) = resume_single_in_mtp(
+                    &model,
+                    &cfg,
+                    &eos_ids,
+                    &message_end_tokens,
+                    &metrics,
+                    &mut state_pool,
+                    &mut prefix_cache,
+                    &rx,
+                    single,
+                ) {
+                    active_batch.push(still_active);
+                }
+                continue;
+            }
+            active_batch.push(single);
+        }
+
+        // Execute one heterogeneous continuous-batch decode step across all active requests!
+        step_active_batch(
+            &model,
+            &eos_ids,
+            &message_end_tokens,
+            &metrics,
+            &mut state_pool,
+            &mut prefix_cache,
+            &mut active_batch,
+        );
     }
 
+    drop(active_batch);
+    drop(pending_gens);
     drop(state_pool);
     drop(prefix_cache);
     drop(model);
@@ -656,21 +734,112 @@ fn run_metal_thread(
     tracing::info!("qwen4-metal actor shut down cleanly");
 }
 
-/// Stateful `llguidance` driver implementing [`GrammarDriver`] with optional delayed activation
-/// (e.g. unconstrained `<think>...</think>` until `</think>`, then constrained JSON) AND exact
-/// speculative rollback across Lightning MTP draft verification (`clade:REV-57` P4 + H2).
-struct ServerGrammarDriver<'a> {
-    matcher: &'a mut GuidanceMatcher,
+/// Immediately executes control-plane commands (`Snapshot`, `Fork`, `ListStates`, `DeleteState`),
+/// or pushes `Generate` commands into `pending_gens`. Returns `true` if a control command ran.
+fn dispatch_or_enqueue(
+    cmd: ActorCommand,
+    model: &Qwen4Model,
+    metrics: &ServerMetrics,
+    state_pool: &mut StatePool,
+    pending_gens: &mut VecDeque<GenerateCommand>,
+    capture_mem: &mut bool,
+) -> bool {
+    match cmd {
+        ActorCommand::Generate(req) => {
+            pending_gens.push_back(*req);
+            false
+        }
+        ActorCommand::Snapshot {
+            requested_id,
+            token_ids,
+            cancel,
+            reply,
+        } => {
+            let start = Instant::now();
+            let res = (|| {
+                let mut cache = model.new_cache().map_err(|e| e.to_string())?;
+                let completed = model
+                    .prefill_only(&token_ids, &mut cache, &cancel)
+                    .map_err(|e| e.to_string())?;
+                if !completed {
+                    return Err("snapshot cancelled".to_owned());
+                }
+                if let Ok(mem) = MemorySnapshot::capture() {
+                    metrics.set_gpu_memory(mem.active_bytes, mem.peak_bytes);
+                }
+                let id = requested_id.unwrap_or_else(StateId::generate);
+                let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
+                state_pool.insert(id.clone(), cache, tokens);
+                metrics.set_active_states(state_pool.len());
+                Ok(SnapshotResult {
+                    state_id: id,
+                    tokens,
+                    prefill_ms: start.elapsed().as_secs_f64() * 1e3,
+                })
+            })();
+            let _ = reply.send(res);
+            *capture_mem = true;
+            true
+        }
+        ActorCommand::Fork {
+            source_id,
+            count,
+            reply,
+        } => {
+            let start = Instant::now();
+            let res = if let Some((base_cache, tokens)) = state_pool.fork_one(&source_id) {
+                let mut forked_ids = Vec::with_capacity(count);
+                for i in 0..count {
+                    let c = if i + 1 == count {
+                        base_cache.clone()
+                    } else {
+                        base_cache.fork()
+                    };
+                    let new_id = StateId::generate();
+                    state_pool.insert(new_id.clone(), c, tokens);
+                    forked_ids.push(new_id);
+                }
+                metrics.record_state_fork(count);
+                metrics.set_active_states(state_pool.len());
+                Ok(ForkResult {
+                    source_state_id: source_id,
+                    forked_state_ids: forked_ids,
+                    tokens,
+                    fork_ms: start.elapsed().as_secs_f64() * 1e3,
+                })
+            } else {
+                Err(format!("state `{source_id}` not found"))
+            };
+            let _ = reply.send(res);
+            true
+        }
+        ActorCommand::ListStates { reply } => {
+            let _ = reply.send(state_pool.list());
+            true
+        }
+        ActorCommand::DeleteState { state_id, reply } => {
+            let removed = state_pool.remove(&state_id);
+            metrics.set_active_states(state_pool.len());
+            let _ = reply.send(removed);
+            *capture_mem = removed;
+            true
+        }
+    }
+}
+
+/// Owned stateful `llguidance` driver implementing [`GrammarDriver`] with optional delayed
+/// activation (`</think>`) AND exact speculative rollback across Lightning MTP (`clade:REV-57`
+/// P4 + H2 + P5).
+struct OwnedGrammarDriver {
+    matcher: GuidanceMatcher,
     activate_after: Option<u32>,
     active: bool,
     activated_at_depth: Option<usize>,
-    /// Per-committed-token flag: `true` if forwarded to `llguidance::Matcher`, `false` if
-    /// unconstrained (including the `</think>` trigger token itself).
     committed_to_matcher: Vec<bool>,
 }
 
-impl<'a> ServerGrammarDriver<'a> {
-    fn new(matcher: &'a mut GuidanceMatcher, activate_after: Option<u32>) -> Self {
+impl OwnedGrammarDriver {
+    fn new(matcher: GuidanceMatcher, activate_after: Option<u32>) -> Self {
         Self {
             matcher,
             activate_after,
@@ -681,7 +850,7 @@ impl<'a> ServerGrammarDriver<'a> {
     }
 }
 
-impl GrammarDriver for ServerGrammarDriver<'_> {
+impl GrammarDriver for OwnedGrammarDriver {
     fn next_mask(&mut self) -> std::result::Result<MaskAction, String> {
         if !self.active {
             return Ok(MaskAction::Unconstrained);
@@ -734,8 +903,164 @@ impl GrammarDriver for ServerGrammarDriver<'_> {
     }
 }
 
+/// Live in-flight generation managed by the P5 adaptive continuous-batching scheduler.
+struct ActiveGen {
+    req: GenerateCommand,
+    cache: HybridModelCache,
+    cached_prefix_tokens: usize,
+    total_prompt: usize,
+    generated_ids: Vec<u32>,
+    cached_generated_ids: Vec<u32>,
+    recent: Vec<u32>,
+    /// Most recently emitted token (not yet fed into `cache`).
+    cur_tok: u32,
+    grammar: Option<OwnedGrammarDriver>,
+    ttft_secs: f64,
+    decode_secs: f64,
+    mtp_used: bool,
+    mtp_total_drafts: usize,
+    mtp_accepted_drafts: usize,
+    mtp_verify_steps: usize,
+}
+
+fn resolve_initial_cache(
+    model: &Qwen4Model,
+    cfg: &ServerConfig,
+    metrics: &ServerMetrics,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    req: &GenerateCommand,
+) -> Option<(HybridModelCache, usize, usize)> {
+    if let Some(ref base_id) = req.base_state_id {
+        match state_pool.fork_one(base_id) {
+            Some((forked, base_tokens)) => {
+                let projected = base_tokens
+                    .saturating_add(req.prompt_ids.len())
+                    .saturating_add(req.params.max_tokens);
+                if projected > cfg.max_context_tokens {
+                    metrics.record_failure();
+                    let _ = req.tx.send(TokenEvent::Error(format!(
+                        "total context ({projected} tokens) exceeds max_context_tokens ({})",
+                        cfg.max_context_tokens
+                    )));
+                    return None;
+                }
+                Some((forked, base_tokens, 0))
+            }
+            None => {
+                metrics.record_failure();
+                let _ = req
+                    .tx
+                    .send(TokenEvent::Error(format!("state `{base_id}` not found")));
+                None
+            }
+        }
+    } else if let Some((forked, hit_len)) = prefix_cache.match_longest(&req.prompt_ids) {
+        Some((forked, hit_len, hit_len))
+    } else {
+        prefix_cache.make_room_for(req.prompt_ids.len());
+        match model.new_cache() {
+            Ok(c) => Some((c, 0, 0)),
+            Err(e) => {
+                metrics.record_failure();
+                let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+                None
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn handle_generate(
+fn finalize_generation(
+    model: &Qwen4Model,
+    message_end_tokens: &[u32],
+    metrics: &ServerMetrics,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    req: GenerateCommand,
+    mut cache: HybridModelCache,
+    stats: StreamGenerationStats,
+) {
+    metrics.record_generation(&stats);
+    if let Ok(mem) = MemorySnapshot::capture() {
+        metrics.set_gpu_memory(mem.active_bytes, mem.peak_bytes);
+    }
+
+    let cached_len = usize::try_from(cache.processed_tokens).unwrap_or(0);
+    let exact_prefix_len = req
+        .prompt_ids
+        .len()
+        .saturating_add(stats.cached_generated_ids.len());
+    let should_prefix_cache = req.base_state_id.is_none()
+        && stats.finish_reason != FinishReason::Cancelled
+        && cached_len >= MIN_AUTO_PREFIX_HIT
+        && exact_prefix_len == cached_len;
+
+    if should_prefix_cache {
+        let mut full_ids = Vec::with_capacity(exact_prefix_len);
+        full_ids.extend_from_slice(&req.prompt_ids);
+        full_ids.extend_from_slice(&stats.cached_generated_ids);
+        if req.save_state {
+            prefix_cache.insert(full_ids, cache.fork());
+        } else {
+            prefix_cache.insert(full_ids, cache);
+            let _ = req.tx.send(TokenEvent::Done {
+                stats,
+                saved_state_id: None,
+            });
+            return;
+        }
+    }
+
+    let saved_state_id = if req.save_state && stats.finish_reason != FinishReason::Cancelled {
+        let mut tail_to_feed = Vec::new();
+        let last_cached_is_im_end = message_end_tokens
+            .first()
+            .is_some_and(|im_end| stats.cached_generated_ids.last() == Some(im_end));
+        if last_cached_is_im_end {
+            if let Some(rest) = message_end_tokens.get(1..) {
+                tail_to_feed.extend_from_slice(rest);
+            }
+        } else {
+            if let Some(unfed) = stats.generated_ids.get(stats.cached_generated_ids.len()..) {
+                tail_to_feed.extend_from_slice(unfed);
+            }
+            tail_to_feed.extend_from_slice(message_end_tokens);
+        }
+
+        let finalized_ok = if tail_to_feed.is_empty() {
+            true
+        } else {
+            match model.prefill_only(&tail_to_feed, &mut cache, &req.cancel) {
+                Ok(completed) => completed,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to finalize saved state tail");
+                    false
+                }
+            }
+        };
+
+        if finalized_ok {
+            let final_tokens = usize::try_from(cache.processed_tokens).unwrap_or(0);
+            let id = StateId::generate();
+            state_pool.insert(id.clone(), cache, final_tokens);
+            metrics.set_active_states(state_pool.len());
+            Some(id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let _ = req.tx.send(TokenEvent::Done {
+        stats,
+        saved_state_id,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_generate(
     model: &Qwen4Model,
     cfg: &ServerConfig,
     eos_ids: &[u32],
@@ -743,63 +1068,26 @@ fn handle_generate(
     metrics: &ServerMetrics,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
+    rx: &flume::Receiver<ActorCommand>,
     mut req: GenerateCommand,
-) {
-    let (mut cache, cached_prefix_tokens, new_prompt_slice): (HybridModelCache, usize, &[u32]) =
-        if let Some(ref base_id) = req.base_state_id {
-            match state_pool.fork_one(base_id) {
-                Some((forked, base_tokens)) => {
-                    let projected = base_tokens
-                        .saturating_add(req.prompt_ids.len())
-                        .saturating_add(req.params.max_tokens);
-                    if projected > cfg.max_context_tokens {
-                        metrics.record_failure();
-                        let _ = req.tx.send(TokenEvent::Error(format!(
-                            "total context ({projected} tokens) exceeds max_context_tokens ({})",
-                            cfg.max_context_tokens
-                        )));
-                        return;
-                    }
-                    (forked, base_tokens, &req.prompt_ids)
-                }
-                None => {
-                    metrics.record_failure();
-                    let _ = req
-                        .tx
-                        .send(TokenEvent::Error(format!("state `{base_id}` not found")));
-                    return;
-                }
-            }
-        } else if let Some((forked, hit_len)) = prefix_cache.match_longest(&req.prompt_ids) {
-            (forked, hit_len, &req.prompt_ids[hit_len..])
-        } else {
-            prefix_cache.make_room_for(req.prompt_ids.len());
-            match model.new_cache() {
-                Ok(c) => (c, 0, &req.prompt_ids),
-                Err(e) => {
-                    metrics.record_failure();
-                    let _ = req.tx.send(TokenEvent::Error(e.to_string()));
-                    return;
-                }
-            }
-        };
-
-    let mut grammar_driver = req
+) -> Option<ActiveGen> {
+    let (mut cache, cached_prefix_tokens, slice_start) =
+        resolve_initial_cache(model, cfg, metrics, state_pool, prefix_cache, &req)?;
+    let mut grammar = req
         .matcher
-        .as_mut()
-        .map(|matcher| ServerGrammarDriver::new(matcher, req.matcher_activate_after));
+        .take()
+        .map(|m| OwnedGrammarDriver::new(m, req.matcher_activate_after));
 
-    // Only emit mid-prefill prefix-cache checkpoints for normal full-prompt requests (not
-    // `/v1/state/*` continuations, which hold only incremental turn tokens).
     let checkpoints: &[usize] = if req.base_state_id.is_none() {
         &req.checkpoint_offsets
     } else {
         &[]
     };
+    let new_prompt_slice = &req.prompt_ids[slice_start..];
     let prompt_for_cp = &req.prompt_ids;
-
     let tx = &req.tx;
     let cancel = &req.cancel;
+
     let res = model.generate_streaming(
         new_prompt_slice,
         cached_prefix_tokens,
@@ -809,6 +1097,7 @@ fn handle_generate(
         cfg.mtp_enabled,
         cfg.mtp_draft_depth,
         cancel,
+        || !rx.is_empty(),
         checkpoints,
         |cp_cache, cp_len| {
             if cp_len >= MIN_AUTO_PREFIX_HIT
@@ -818,99 +1107,468 @@ fn handle_generate(
                 prefix_cache.insert(prefix_slice.to_vec(), cp_cache.fork());
             }
         },
-        grammar_driver.as_mut(),
+        grammar.as_mut(),
         |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
     );
 
     match res {
-        Ok(stats) => {
-            metrics.record_generation(&stats);
-
-            // C1 (`clade:REV-57`): construct the exact token vector fed into `cache` using
-            // `stats.cached_generated_ids` (never blindly truncating `prompt + generated_ids`,
-            // which could drop or misalign EOS tokens in the double-buffered non-MTP path).
-            let cached_len = usize::try_from(cache.processed_tokens).unwrap_or(0);
-            let exact_prefix_len = req
-                .prompt_ids
-                .len()
-                .saturating_add(stats.cached_generated_ids.len());
-            let should_prefix_cache = req.base_state_id.is_none()
-                && stats.finish_reason != qwen4_rs_core::FinishReason::Cancelled
-                && cached_len >= MIN_AUTO_PREFIX_HIT
-                && exact_prefix_len == cached_len;
-
-            if should_prefix_cache {
-                let mut full_ids = Vec::with_capacity(exact_prefix_len);
-                full_ids.extend_from_slice(&req.prompt_ids);
-                full_ids.extend_from_slice(&stats.cached_generated_ids);
-                if req.save_state {
-                    prefix_cache.insert(full_ids, cache.fork());
-                } else {
-                    prefix_cache.insert(full_ids, cache);
-                    let _ = req.tx.send(TokenEvent::Done {
-                        stats,
-                        saved_state_id: None,
-                    });
-                    return;
-                }
-            }
-
-            let saved_state_id = if req.save_state
-                && stats.finish_reason != qwen4_rs_core::FinishReason::Cancelled
-            {
-                // C3 / Owner Decision 1 (`clade:REV-57`): finalize saved state to an exact
-                // assistant message boundary (`...<|im_end|>\n`) by feeding any unfed trailing
-                // generated token(s) plus the remaining message-end delimiter so subsequent
-                // `state_id` continuations can append `<|im_start|>user\n...` directly.
-                let mut tail_to_feed = Vec::new();
-                let last_cached_is_im_end = message_end_tokens
-                    .first()
-                    .is_some_and(|im_end| stats.cached_generated_ids.last() == Some(im_end));
-                if last_cached_is_im_end {
-                    if let Some(rest) = message_end_tokens.get(1..) {
-                        tail_to_feed.extend_from_slice(rest);
-                    }
-                } else {
-                    if let Some(unfed) = stats.generated_ids.get(stats.cached_generated_ids.len()..)
-                    {
-                        tail_to_feed.extend_from_slice(unfed);
-                    }
-                    tail_to_feed.extend_from_slice(message_end_tokens);
-                }
-
-                let finalized_ok = if tail_to_feed.is_empty() {
-                    true
-                } else {
-                    match model.prefill_only(&tail_to_feed, &mut cache, &req.cancel) {
-                        Ok(completed) => completed,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to finalize saved state tail");
-                            false
-                        }
-                    }
-                };
-
-                if finalized_ok {
-                    let final_tokens = usize::try_from(cache.processed_tokens).unwrap_or(0);
-                    let id = StateId::generate();
-                    state_pool.insert(id.clone(), cache, final_tokens);
-                    metrics.set_active_states(state_pool.len());
-                    Some(id)
-                } else {
-                    None
-                }
-            } else {
-                None
+        Ok(stats) if stats.yielded => {
+            let Some(&cur_tok) = stats.generated_ids.last() else {
+                finalize_generation(
+                    model,
+                    message_end_tokens,
+                    metrics,
+                    state_pool,
+                    prefix_cache,
+                    req,
+                    cache,
+                    stats,
+                );
+                return None;
             };
-
-            let _ = req.tx.send(TokenEvent::Done {
+            let mut recent: Vec<u32> = new_prompt_slice
+                .iter()
+                .rev()
+                .take(REP_PENALTY_WINDOW)
+                .copied()
+                .collect();
+            recent.reverse();
+            recent.extend_from_slice(&stats.generated_ids);
+            if recent.len() > REP_PENALTY_WINDOW {
+                recent.drain(..recent.len() - REP_PENALTY_WINDOW);
+            }
+            Some(ActiveGen {
+                req,
+                cache,
+                cached_prefix_tokens,
+                total_prompt: stats.prompt_tokens,
+                generated_ids: stats.generated_ids,
+                cached_generated_ids: stats.cached_generated_ids,
+                recent,
+                cur_tok,
+                grammar,
+                ttft_secs: stats.ttft_secs,
+                decode_secs: stats.decode_secs,
+                mtp_used: stats.mtp_used,
+                mtp_total_drafts: stats.mtp_total_drafts,
+                mtp_accepted_drafts: stats.mtp_accepted_drafts,
+                mtp_verify_steps: stats.mtp_verify_steps,
+            })
+        }
+        Ok(stats) => {
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                state_pool,
+                prefix_cache,
+                req,
+                cache,
                 stats,
-                saved_state_id,
-            });
+            );
+            None
         }
         Err(e) => {
             metrics.record_failure();
             let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+            None
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_into_batch(
+    model: &Qwen4Model,
+    cfg: &ServerConfig,
+    eos_ids: &[u32],
+    message_end_tokens: &[u32],
+    metrics: &ServerMetrics,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    mut req: GenerateCommand,
+) -> Option<ActiveGen> {
+    let (mut cache, cached_prefix_tokens, slice_start) =
+        resolve_initial_cache(model, cfg, metrics, state_pool, prefix_cache, &req)?;
+    let mut grammar = req
+        .matcher
+        .take()
+        .map(|m| OwnedGrammarDriver::new(m, req.matcher_activate_after));
+
+    let checkpoints: &[usize] = if req.base_state_id.is_none() {
+        &req.checkpoint_offsets
+    } else {
+        &[]
+    };
+    let new_prompt_slice = &req.prompt_ids[slice_start..];
+    let total_prompt = cached_prefix_tokens + new_prompt_slice.len();
+    let prompt_for_cp = &req.prompt_ids;
+
+    let outcome = model.prefill_and_sample_first(
+        new_prompt_slice,
+        cached_prefix_tokens,
+        &mut cache,
+        &req.params,
+        eos_ids,
+        checkpoints,
+        |cp_cache, cp_len| {
+            if cp_len >= MIN_AUTO_PREFIX_HIT
+                && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
+                && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
+            {
+                prefix_cache.insert(prefix_slice.to_vec(), cp_cache.fork());
+            }
+        },
+        grammar.as_mut(),
+        &req.cancel,
+    );
+
+    match outcome {
+        Ok(FirstTokenOutcome::Cancelled) => {
+            let mut stats = StreamGenerationStats::default();
+            stats.prompt_tokens = total_prompt;
+            stats.cached_prefix_tokens = cached_prefix_tokens;
+            stats.finish_reason = FinishReason::Cancelled;
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                state_pool,
+                prefix_cache,
+                req,
+                cache,
+                stats,
+            );
+            None
+        }
+        Ok(FirstTokenOutcome::Stopped { ttft_secs }) => {
+            let mut stats = StreamGenerationStats::default();
+            stats.prompt_tokens = total_prompt;
+            stats.cached_prefix_tokens = cached_prefix_tokens;
+            stats.ttft_secs = ttft_secs;
+            stats.finish_reason = FinishReason::Stop;
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                state_pool,
+                prefix_cache,
+                req,
+                cache,
+                stats,
+            );
+            None
+        }
+        Ok(FirstTokenOutcome::Token {
+            token_id,
+            ttft_secs,
+        }) => {
+            let receiver_ok = req.tx.send(TokenEvent::Token(token_id)).is_ok();
+            let generated_ids = vec![token_id];
+            if !receiver_ok || req.params.max_tokens <= 1 {
+                let mut stats = StreamGenerationStats::default();
+                stats.prompt_tokens = total_prompt;
+                stats.cached_prefix_tokens = cached_prefix_tokens;
+                stats.generated_tokens = 1;
+                stats.generated_ids = generated_ids;
+                stats.ttft_secs = ttft_secs;
+                stats.finish_reason = if req.cancel.load(Ordering::Relaxed) {
+                    FinishReason::Cancelled
+                } else if req.params.max_tokens <= 1 {
+                    FinishReason::Length
+                } else {
+                    FinishReason::Stop
+                };
+                finalize_generation(
+                    model,
+                    message_end_tokens,
+                    metrics,
+                    state_pool,
+                    prefix_cache,
+                    req,
+                    cache,
+                    stats,
+                );
+                return None;
+            }
+            let mut recent: Vec<u32> = new_prompt_slice
+                .iter()
+                .rev()
+                .take(REP_PENALTY_WINDOW)
+                .copied()
+                .collect();
+            recent.reverse();
+            recent.push(token_id);
+            Some(ActiveGen {
+                req,
+                cache,
+                cached_prefix_tokens,
+                total_prompt,
+                generated_ids,
+                cached_generated_ids: Vec::new(),
+                recent,
+                cur_tok: token_id,
+                grammar,
+                ttft_secs,
+                decode_secs: 0.0,
+                mtp_used: false,
+                mtp_total_drafts: 0,
+                mtp_accepted_drafts: 0,
+                mtp_verify_steps: 0,
+            })
+        }
+        Err(e) => {
+            metrics.record_failure();
+            let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_single_in_mtp(
+    model: &Qwen4Model,
+    cfg: &ServerConfig,
+    eos_ids: &[u32],
+    message_end_tokens: &[u32],
+    metrics: &ServerMetrics,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    rx: &flume::Receiver<ActorCommand>,
+    mut ag: ActiveGen,
+) -> Option<ActiveGen> {
+    let remaining = ag
+        .req
+        .params
+        .max_tokens
+        .saturating_sub(ag.generated_ids.len());
+    let mut resume_params = ag.req.params.clone();
+    resume_params.max_tokens = remaining;
+
+    let pre_cached = usize::try_from(ag.cache.processed_tokens).unwrap_or(0);
+    let fed_cur = ag.cur_tok;
+    let tx = &ag.req.tx;
+    let cancel = &ag.req.cancel;
+    let step_start = Instant::now();
+
+    let res = model.generate_streaming(
+        &[fed_cur],
+        pre_cached,
+        &mut ag.cache,
+        &resume_params,
+        eos_ids,
+        cfg.mtp_enabled,
+        cfg.mtp_draft_depth,
+        cancel,
+        || !rx.is_empty(),
+        &[],
+        |_, _| {},
+        ag.grammar.as_mut(),
+        |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
+    );
+
+    match res {
+        Ok(sub) => {
+            ag.decode_secs += step_start.elapsed().as_secs_f64();
+            ag.cached_generated_ids.push(fed_cur);
+            ag.cached_generated_ids
+                .extend_from_slice(&sub.cached_generated_ids);
+            ag.generated_ids.extend_from_slice(&sub.generated_ids);
+            ag.recent.extend_from_slice(&sub.generated_ids);
+            if ag.recent.len() > REP_PENALTY_WINDOW {
+                ag.recent.drain(..ag.recent.len() - REP_PENALTY_WINDOW);
+            }
+            ag.mtp_used |= sub.mtp_used;
+            ag.mtp_total_drafts += sub.mtp_total_drafts;
+            ag.mtp_accepted_drafts += sub.mtp_accepted_drafts;
+            ag.mtp_verify_steps += sub.mtp_verify_steps;
+
+            if sub.yielded
+                && let Some(&last_tok) = ag.generated_ids.last()
+            {
+                ag.cur_tok = last_tok;
+                return Some(ag);
+            }
+
+            let mut final_stats = StreamGenerationStats::default();
+            final_stats.prompt_tokens = ag.total_prompt;
+            final_stats.cached_prefix_tokens = ag.cached_prefix_tokens;
+            final_stats.generated_tokens = ag.generated_ids.len();
+            final_stats.generated_ids = ag.generated_ids;
+            final_stats.cached_generated_ids = ag.cached_generated_ids;
+            final_stats.ttft_secs = ag.ttft_secs;
+            final_stats.decode_secs = ag.decode_secs;
+            final_stats.finish_reason = sub.finish_reason;
+            final_stats.mtp_used = ag.mtp_used;
+            final_stats.mtp_total_drafts = ag.mtp_total_drafts;
+            final_stats.mtp_accepted_drafts = ag.mtp_accepted_drafts;
+            final_stats.mtp_verify_steps = ag.mtp_verify_steps;
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                state_pool,
+                prefix_cache,
+                ag.req,
+                ag.cache,
+                final_stats,
+            );
+            None
+        }
+        Err(e) => {
+            metrics.record_failure();
+            let _ = ag.req.tx.send(TokenEvent::Error(e.to_string()));
+            None
+        }
+    }
+}
+
+fn step_active_batch(
+    model: &Qwen4Model,
+    eos_ids: &[u32],
+    message_end_tokens: &[u32],
+    metrics: &ServerMetrics,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    active_batch: &mut Vec<ActiveGen>,
+) {
+    let mut i = 0;
+    while i < active_batch.len() {
+        if active_batch[i].req.cancel.load(Ordering::Relaxed) {
+            let ag = active_batch.remove(i);
+            let mut stats = StreamGenerationStats::default();
+            stats.prompt_tokens = ag.total_prompt;
+            stats.cached_prefix_tokens = ag.cached_prefix_tokens;
+            stats.generated_tokens = ag.generated_ids.len();
+            stats.generated_ids = ag.generated_ids;
+            stats.cached_generated_ids = ag.cached_generated_ids;
+            stats.ttft_secs = ag.ttft_secs;
+            stats.decode_secs = ag.decode_secs;
+            stats.finish_reason = FinishReason::Cancelled;
+            stats.mtp_used = ag.mtp_used;
+            stats.mtp_total_drafts = ag.mtp_total_drafts;
+            stats.mtp_accepted_drafts = ag.mtp_accepted_drafts;
+            stats.mtp_verify_steps = ag.mtp_verify_steps;
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                state_pool,
+                prefix_cache,
+                ag.req,
+                ag.cache,
+                stats,
+            );
+        } else {
+            i += 1;
+        }
+    }
+    if active_batch.is_empty() {
+        return;
+    }
+
+    let step_start = Instant::now();
+    let cur_tokens: Vec<u32> = active_batch.iter().map(|ag| ag.cur_tok).collect();
+
+    let mut params_list: Vec<&SamplingParams> = Vec::with_capacity(active_batch.len());
+    let mut recent_list: Vec<&[u32]> = Vec::with_capacity(active_batch.len());
+    let mut caches: Vec<&mut HybridModelCache> = Vec::with_capacity(active_batch.len());
+    let mut grammars: Vec<Option<&mut OwnedGrammarDriver>> = Vec::with_capacity(active_batch.len());
+    for ag in active_batch.iter_mut() {
+        params_list.push(&ag.req.params);
+        recent_list.push(ag.recent.as_slice());
+        caches.push(&mut ag.cache);
+        grammars.push(ag.grammar.as_mut());
+    }
+
+    let step_res = model.batched_decode_step_sample(
+        &cur_tokens,
+        &mut caches,
+        &params_list,
+        &recent_list,
+        &mut grammars,
+    );
+    drop(caches);
+    drop(grammars);
+    drop(params_list);
+    drop(recent_list);
+    let step_secs = step_start.elapsed().as_secs_f64();
+
+    let next_tokens = match step_res {
+        Ok(toks) => toks,
+        Err(e) => {
+            let msg = e.to_string();
+            for ag in active_batch.drain(..) {
+                metrics.record_failure();
+                let _ = ag.req.tx.send(TokenEvent::Error(msg.clone()));
+            }
+            return;
+        }
+    };
+
+    let mut finished_indices: Vec<(usize, FinishReason)> = Vec::new();
+    for (idx, (ag, next_opt)) in active_batch.iter_mut().zip(next_tokens).enumerate() {
+        ag.decode_secs += step_secs;
+        ag.cached_generated_ids.push(ag.cur_tok);
+
+        let Some(tok) = next_opt else {
+            finished_indices.push((idx, FinishReason::Stop));
+            continue;
+        };
+        if eos_ids.contains(&tok) {
+            finished_indices.push((idx, FinishReason::Stop));
+            continue;
+        }
+        if let Some(ref mut drv) = ag.grammar
+            && let Err(e) = drv.commit_token(tok)
+        {
+            metrics.record_failure();
+            let _ = ag.req.tx.send(TokenEvent::Error(e));
+            finished_indices.push((idx, FinishReason::Cancelled));
+            continue;
+        }
+        ag.generated_ids.push(tok);
+        ag.recent.push(tok);
+        if ag.recent.len() > REP_PENALTY_WINDOW {
+            ag.recent.drain(..ag.recent.len() - REP_PENALTY_WINDOW);
+        }
+        ag.cur_tok = tok;
+
+        if ag.req.tx.send(TokenEvent::Token(tok)).is_err() {
+            let reason = if ag.req.cancel.load(Ordering::Relaxed) {
+                FinishReason::Cancelled
+            } else {
+                FinishReason::Stop
+            };
+            finished_indices.push((idx, reason));
+        } else if ag.generated_ids.len() >= ag.req.params.max_tokens {
+            finished_indices.push((idx, FinishReason::Length));
+        }
+    }
+
+    for (idx, reason) in finished_indices.into_iter().rev() {
+        let ag = active_batch.remove(idx);
+        let mut stats = StreamGenerationStats::default();
+        stats.prompt_tokens = ag.total_prompt;
+        stats.cached_prefix_tokens = ag.cached_prefix_tokens;
+        stats.generated_tokens = ag.generated_ids.len();
+        stats.generated_ids = ag.generated_ids;
+        stats.cached_generated_ids = ag.cached_generated_ids;
+        stats.ttft_secs = ag.ttft_secs;
+        stats.decode_secs = ag.decode_secs;
+        stats.finish_reason = reason;
+        stats.mtp_used = ag.mtp_used;
+        stats.mtp_total_drafts = ag.mtp_total_drafts;
+        stats.mtp_accepted_drafts = ag.mtp_accepted_drafts;
+        stats.mtp_verify_steps = ag.mtp_verify_steps;
+        finalize_generation(
+            model,
+            message_end_tokens,
+            metrics,
+            state_pool,
+            prefix_cache,
+            ag.req,
+            ag.cache,
+            stats,
+        );
     }
 }

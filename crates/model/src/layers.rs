@@ -798,6 +798,126 @@ impl QsaAttention {
         self.o_proj.forward(&gated)
     }
 
+    /// Runs a single decode step (`S == 1`) across `B` heterogeneous requests whose individual KV
+    /// and indexer caches may sit at completely different sequence offsets (`clade:REV-57` P5).
+    ///
+    /// All heavy linear projections (`in_proj`, `q_norm`, `k_norm`, `mul_sigmoid`, `o_proj`) run
+    /// batched across `[B, 1, D]`, sharing 100% of weight memory bandwidth; only the lightweight
+    /// per-request RoPE + cache update + sparse SDPA runs per slot without any KV padding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates MLX or Metal kernel errors.
+    pub fn forward_heterogeneous_batch(
+        &self,
+        x: &Array,
+        caches: &mut [&mut LayerCache],
+    ) -> Result<Array> {
+        let shape = x.shape();
+        let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
+        if s != 1 || usize::try_from(b).unwrap_or(0) != caches.len() {
+            return Err(ModelError::InvalidInput(format!(
+                "forward_heterogeneous_batch requires s=1 and caches.len()==B; got \
+                 shape={shape:?} caches={}",
+                caches.len()
+            )));
+        }
+
+        let (q_and_gate_flat, k_raw, v_raw, idx_qk) = match &self.in_proj {
+            QsaInProj::Fused { proj, splits } => {
+                let all = proj.forward(x)?;
+                let parts = all.split_at_indices(splits, -1)?;
+                let (Some(qf), Some(kf), Some(vf), Some(iqk)) =
+                    (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+                else {
+                    return Err(ModelError::InvalidInput(
+                        "fused QSA qkv_idx split failed".to_owned(),
+                    ));
+                };
+                (qf.clone(), kf.clone(), vf.clone(), iqk.clone())
+            }
+            QsaInProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => {
+                let Some(ref idx_proj) = self.indexer.index_qk_proj else {
+                    return Err(ModelError::InvalidInput(
+                        "missing QSA indexer projection".to_owned(),
+                    ));
+                };
+                (
+                    q_proj.forward(x)?,
+                    k_proj.forward(x)?,
+                    v_proj.forward(x)?,
+                    idx_proj.forward(x)?,
+                )
+            }
+        };
+
+        let q_and_gate = q_and_gate_flat.reshape(&[b, 1, self.n_heads, 2 * self.head_dim])?;
+        let parts = q_and_gate.split_equal(2, -1)?;
+        let (Some(q_raw), Some(gate_raw)) = (parts.first(), parts.get(1)) else {
+            return Err(ModelError::InvalidInput("q_proj split failed".to_owned()));
+        };
+        let gate = gate_raw.reshape(&[b, 1, self.n_heads * self.head_dim])?;
+
+        let q_all = self.q_norm.forward(q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
+        let k_all = self
+            .k_norm
+            .forward(&k_raw.reshape(&[b, 1, self.n_kv_heads, self.head_dim])?)?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let v_all = v_raw
+            .reshape(&[b, 1, self.n_kv_heads, self.head_dim])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+
+        let mut per_req_out = Vec::with_capacity(caches.len());
+        for (i, slot) in caches.iter_mut().enumerate() {
+            let LayerCache::Qsa { kv, indexer } = slot else {
+                return Err(ModelError::InvalidInput(
+                    "QSA layer requires Qsa cache slot".to_owned(),
+                ));
+            };
+            let idx = i32::try_from(i).unwrap_or(0);
+            let offset = kv.offset();
+            let qi = fast::rope(
+                &q_all.try_index((idx..(idx + 1), .., .., ..))?,
+                self.rotary_dim,
+                false,
+                self.rope_theta,
+                1.0,
+                offset,
+                None,
+            )?;
+            let ki = fast::rope(
+                &k_all.try_index((idx..(idx + 1), .., .., ..))?,
+                self.rotary_dim,
+                false,
+                self.rope_theta,
+                1.0,
+                offset,
+                None,
+            )?;
+            let vi = v_all.try_index((idx..(idx + 1), .., .., ..))?;
+            let (k_full, v_full) = kv.update_and_fetch(&ki, &vi)?;
+            let idx_qk_i = idx_qk.try_index((idx..(idx + 1), .., ..))?;
+            let selection = self.indexer.forward_from_qk(&idx_qk_i, indexer)?;
+            let oi = if let Some((tok, valid)) = selection {
+                self.sparse_attention(&qi, kv, &k_full, &v_full, &tok, &valid)?
+            } else {
+                scaled_dot_product_attention(&qi, &k_full, &v_full, self.scale, None, None)?
+            };
+            per_req_out.push(oi);
+        }
+
+        let refs: Vec<&Array> = per_req_out.iter().collect();
+        let out = ops::concatenate(&refs, 0)?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, 1, self.n_heads * self.head_dim])?;
+        let gated = mul_sigmoid(&out, &gate)?;
+        self.o_proj.forward(&gated)
+    }
+
     fn sparse_attention(
         &self,
         q: &Array,
@@ -954,9 +1074,10 @@ impl NGramEmbedding {
     ) -> Result<Array> {
         let prev_len = self.ngram_size - 1;
         let ids_i32 = ids.as_dtype(Dtype::Int32)?;
+        let batch = *ids_i32.shape().first().unwrap_or(&1);
         let prev = match &cache.ple_ngram_tail {
             Some(tail) => tail.clone(),
-            None => ops::full::<i32>(&[1, prev_len], Array::from_int(self.eos_token_id))?,
+            None => ops::full::<i32>(&[batch, prev_len], Array::from_int(self.eos_token_id))?,
         };
         let history = ops::concatenate(&[&prev, &ids_i32], 1)?;
         let hist_len = *history.shape().get(1).unwrap_or(&prev_len);
@@ -1078,6 +1199,7 @@ impl PleLayer {
         cache: &mut DeltaNetLayerCache,
         trace_out: Option<&mut Option<PleVerifyTrace>>,
     ) -> Result<Array> {
+        let b = *ids.shape().first().unwrap_or(&1);
         let s = *ids.shape().get(1).unwrap_or(&1);
         let mut ngram_trace = None;
         let emb =
@@ -1087,12 +1209,12 @@ impl PleLayer {
         let key = self
             .norm_key
             .forward(&self.key_proj.forward(&emb)?)?
-            .reshape(&[1, s, self.hc, self.d])?;
-        let value = self.value_proj.forward(&emb)?.reshape(&[1, s, 1, self.d])?;
+            .reshape(&[b, s, self.hc, self.d])?;
+        let value = self.value_proj.forward(&emb)?.reshape(&[b, s, 1, self.d])?;
         let query = self
             .norm_query
             .forward(hidden)?
-            .reshape(&[1, s, self.hc, self.d])?;
+            .reshape(&[b, s, self.hc, self.d])?;
 
         let inv_sqrt_d = Array::from_f32((self.d as f32).sqrt().recip()).as_dtype(key.dtype())?;
         let gate = key
@@ -1105,13 +1227,13 @@ impl PleLayer {
             .multiply(&ops::sign(&gate)?)?;
         let gated = ops::sigmoid(&gate)?
             .multiply(&value)?
-            .reshape(&[1, s, self.hc * self.d])?;
+            .reshape(&[b, s, self.hc * self.d])?;
 
         let conv_in = self.norm_conv.forward(&gated)?;
         let n = self.short_conv_state_len;
         let state = match &cache.ple_conv_state {
             Some(st) => st.clone(),
-            None => ops::zeros_dtype(&[1, n, self.hc * self.d], gated.dtype())?,
+            None => ops::zeros_dtype(&[b, n, self.hc * self.d], gated.dtype())?,
         };
         let full = ops::concatenate(&[&state, &conv_in], 1)?;
         let full_len = *full.shape().get(1).unwrap_or(&n);
@@ -1515,6 +1637,119 @@ impl DecoderLayer {
         let mlp_out = self.mlp.forward(&x_mlp)?;
         let next_pending = mlp_inject.map(|inj| (mlp_out, inj));
         Ok((h, next_pending))
+    }
+
+    /// Runs one Qwen4 decoder layer across `B` heterogeneous concurrent requests (`S == 1`)
+    /// sharing 100% of MoE, HC, DeltaNet, PLE, and QSA projection weights (`clade:REV-57` P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on mismatched cache variant or MLX errors.
+    pub fn forward_deferred_batched(
+        &self,
+        mut h: Array,
+        pending: Option<(Array, Array)>,
+        ids: &Array,
+        caches: &mut [&mut LayerCache],
+    ) -> Result<(Array, Option<(Array, Array)>)> {
+        match &self.mixer {
+            LayerMixer::Linear(_) => {
+                // Gather fixed-size DeltaNet (and optional Layer 2 PLE) states across all B slots.
+                let mut conv_parts = Vec::with_capacity(caches.len());
+                let mut rec_parts = Vec::with_capacity(caches.len());
+                let mut ple_conv_parts = Vec::with_capacity(caches.len());
+                let mut ple_tail_parts = Vec::with_capacity(caches.len());
+                for slot in caches.iter() {
+                    let LayerCache::DeltaNet(dn) = slot else {
+                        return Err(ModelError::InvalidInput(
+                            "DeltaNet layer requires DeltaNet cache slot".to_owned(),
+                        ));
+                    };
+                    let Some(ref cs) = dn.conv_state else {
+                        return Err(ModelError::InvalidInput(
+                            "batched decode requires prefilled DeltaNet conv_state".to_owned(),
+                        ));
+                    };
+                    let Some(ref rs) = dn.recurrent_state else {
+                        return Err(ModelError::InvalidInput(
+                            "batched decode requires prefilled DeltaNet recurrent_state".to_owned(),
+                        ));
+                    };
+                    conv_parts.push(cs);
+                    rec_parts.push(rs);
+                    if self.ple.is_some() {
+                        if let Some(ref pcs) = dn.ple_conv_state {
+                            ple_conv_parts.push(pcs);
+                        }
+                        if let Some(ref pnt) = dn.ple_ngram_tail {
+                            ple_tail_parts.push(pnt);
+                        }
+                    }
+                }
+                let mut batched = LayerCache::DeltaNet(DeltaNetLayerCache {
+                    conv_state: Some(ops::concatenate(&conv_parts, 0)?),
+                    recurrent_state: Some(ops::concatenate(&rec_parts, 0)?),
+                    ple_conv_state: if self.ple.is_some() && ple_conv_parts.len() == caches.len() {
+                        Some(ops::concatenate(&ple_conv_parts, 0)?)
+                    } else {
+                        None
+                    },
+                    ple_ngram_tail: if self.ple.is_some() && ple_tail_parts.len() == caches.len() {
+                        Some(ops::concatenate(&ple_tail_parts, 0)?)
+                    } else {
+                        None
+                    },
+                });
+                let out = self.forward_deferred(h, pending, ids, &mut batched, None)?;
+                let LayerCache::DeltaNet(updated) = batched else {
+                    return Err(ModelError::InvalidInput(
+                        "unexpected cache variant".to_owned(),
+                    ));
+                };
+                for (i, slot) in caches.iter_mut().enumerate() {
+                    let LayerCache::DeltaNet(dn) = slot else {
+                        continue;
+                    };
+                    let idx = i32::try_from(i).unwrap_or(0);
+                    if let Some(ref cs) = updated.conv_state {
+                        dn.conv_state = Some(cs.try_index((idx..(idx + 1), .., ..))?.contiguous()?);
+                    }
+                    if let Some(ref rs) = updated.recurrent_state {
+                        dn.recurrent_state =
+                            Some(rs.try_index((idx..(idx + 1), .., .., ..))?.contiguous()?);
+                    }
+                    if let Some(ref pcs) = updated.ple_conv_state {
+                        dn.ple_conv_state =
+                            Some(pcs.try_index((idx..(idx + 1), .., ..))?.contiguous()?);
+                    }
+                    if let Some(ref pnt) = updated.ple_ngram_tail {
+                        dn.ple_ngram_tail =
+                            Some(pnt.try_index((idx..(idx + 1), ..))?.contiguous()?);
+                    }
+                }
+                Ok(out)
+            }
+            LayerMixer::Full(qsa) => {
+                let (x, attn_inject) = if let Some((ref px, ref pinj)) = pending {
+                    let (h_new, x_attn, inj) = self.attn_hc.forward_with_inject(&h, px, pinj)?;
+                    h = h_new;
+                    (x_attn, inj)
+                } else {
+                    self.attn_hc.forward(&h)?
+                };
+                let mixed = qsa.forward_heterogeneous_batch(&x, caches)?;
+                let (x_mlp, mlp_inject) = if let Some(ref inj) = attn_inject {
+                    let (h_new, xm, minj) = self.mlp_hc.forward_with_inject(&h, &mixed, inj)?;
+                    h = h_new;
+                    (xm, minj)
+                } else {
+                    self.mlp_hc.forward(&h)?
+                };
+                let mlp_out = self.mlp.forward(&x_mlp)?;
+                let next_pending = mlp_inject.map(|inj| (mlp_out, inj));
+                Ok((h, next_pending))
+            }
+        }
     }
 
     /// Runs one Qwen4 decoder layer over the 4-stream residual state `h` (materializing the final
