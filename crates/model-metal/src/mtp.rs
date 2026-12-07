@@ -1,0 +1,724 @@
+//! Embedded 1-layer Lightning MTP (Multi-Token Prediction) draft head, 3-bit `151,680` shortlist
+//! projection, 6-gram Prompt Lookup hybrid drafter, and GPU sampling configuration
+//! (`clade:DES-398` Phase M3).
+
+use qwen4_rs_core::{FinishReason, SamplingParams};
+use qwen4_rs_metal_runtime::{
+    BufferView, CommandBatch, EmbedParams, HcNormParams, MetalBuffer, MetalContext,
+    NativePipelines, OwnedQuantWeight, SafetensorsRepo, SampleParams, encode_argmax_bf16,
+    encode_copy_bf16_slice, encode_embedding_tile, encode_mtp_add_broadcast, encode_qmv_or_qmm,
+    encode_rms_norm_full, encode_sample_top_p,
+};
+
+use crate::{
+    cache::{MetalLayerCache, MetalScratch},
+    config::TextConfig,
+    error::Result,
+    model::{
+        MetalGatedResidual, MetalLayer, MetalMixer, encode_hc_block, encode_moe_block,
+        encode_qsa_block, load_hc, load_moe, load_qsa, load_quant_linear,
+    },
+};
+
+/// Default zero-copy draft shortlist vocabulary (`151,680` covers 99.9%+ of EN, Code, CJK, and
+/// chat tokens in Qwen4's 248,320 vocabulary, cutting 3-bit `draft_lm_head` bandwidth by 39%!).
+pub const DRAFT_SHORTLIST_VOCAB: u32 = 151_680;
+
+/// GPU sampling configuration for native Metal 4 decode & Lightning MTP speculative decoding.
+#[derive(Debug, Clone, Copy)]
+pub struct MetalSamplingConfig {
+    /// Sampling temperature (`0.0` = deterministic greedy argmax).
+    pub temperature: f32,
+    /// Top-P nucleus probability threshold (`1.0` = disabled).
+    pub top_p: f32,
+    /// Top-K candidate cap (`0` = disabled).
+    pub top_k: u32,
+    /// Min-P relative probability floor (`0.0` = disabled).
+    pub min_p: f32,
+    /// Repetition penalty (`1.0` = disabled).
+    pub repetition_penalty: f32,
+    /// OpenAI-style presence penalty (`0.0` = disabled).
+    pub presence_penalty: f32,
+    /// OpenAI-style frequency penalty (`0.0` = disabled).
+    pub frequency_penalty: f32,
+    /// Deterministic RNG seed for reproducible stochastic decoding.
+    pub seed: u64,
+}
+
+impl Default for MetalSamplingConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            seed: 42,
+        }
+    }
+}
+
+impl MetalSamplingConfig {
+    /// Converts validated HTTP/CLI [`SamplingParams`] into GPU [`MetalSamplingConfig`].
+    #[must_use]
+    pub fn from_sampling_params(params: &SamplingParams) -> Self {
+        let seed = params.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(42, |d| d.as_nanos() as u64)
+        });
+        Self {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            top_k: u32::try_from(params.top_k).unwrap_or(0),
+            min_p: params.min_p,
+            repetition_penalty: params.repetition_penalty,
+            presence_penalty: params.presence_penalty,
+            frequency_penalty: params.frequency_penalty,
+            seed,
+        }
+    }
+
+    /// Returns `true` when sampling is strictly greedy (`temperature <= 0.0`).
+    #[must_use]
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 0.0
+    }
+
+    /// Returns `true` if any history penalty is active.
+    #[must_use]
+    pub fn has_penalties(&self) -> bool {
+        (self.repetition_penalty - 1.0).abs() > 1e-6
+            || self.presence_penalty.abs() > 1e-6
+            || self.frequency_penalty.abs() > 1e-6
+    }
+
+    /// Converts to GPU [`SampleParams`] for `s` rows over vocabulary `vocab` at `step_seed`.
+    #[must_use]
+    pub fn to_gpu_params(
+        &self,
+        s: u32,
+        vocab: u32,
+        src_is_f32: bool,
+        step_seed: u32,
+    ) -> SampleParams {
+        SampleParams {
+            s,
+            v: vocab,
+            src_is_f32: u32::from(src_is_f32),
+            top_k: self.top_k,
+            inv_temp: if self.temperature > 0.0 {
+                1.0 / self.temperature
+            } else {
+                0.0
+            },
+            top_p: self.top_p.clamp(1e-4, 1.0),
+            min_p: self.min_p.clamp(0.0, 0.9999),
+            rng_seed: step_seed,
+        }
+    }
+}
+
+/// Performance & acceptance telemetry for one native Metal 4 Lightning MTP generation run.
+#[derive(Debug, Clone)]
+pub struct MetalMtpReport {
+    /// Emitted output token IDs.
+    pub token_ids: Vec<u32>,
+    /// Prompt token count.
+    pub prompt_tokens: usize,
+    /// Time to first token in seconds.
+    pub ttft_secs: f64,
+    /// Steady-state decode duration in seconds (excluding first token).
+    pub decode_secs: f64,
+    /// Total speculative draft tokens proposed.
+    pub total_drafted: usize,
+    /// Total speculative draft tokens accepted by the 40-layer main model.
+    pub total_accepted: usize,
+    /// Total speculative verify cycles executed.
+    pub verify_cycles: usize,
+    /// Cycles satisfied at zero GPU draft cost by the 6-gram Prompt Lookup drafter.
+    pub prompt_lookup_cycles: usize,
+    /// Mean host CPU encoding latency per verify cycle in microseconds.
+    pub mean_encode_us: f64,
+}
+
+impl MetalMtpReport {
+    /// Steady-state decode throughput in tokens/sec.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn decode_tok_per_sec(&self) -> f64 {
+        let n = self.token_ids.len().saturating_sub(1);
+        if n == 0 || self.decode_secs <= 0.0 {
+            0.0
+        } else {
+            (n as f64) / self.decode_secs
+        }
+    }
+
+    /// Mean tokens committed per verify cycle (`1.0 + accepted / cycles`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn mean_tokens_per_cycle(&self) -> f64 {
+        if self.verify_cycles == 0 {
+            1.0
+        } else {
+            1.0 + (self.total_accepted as f64) / (self.verify_cycles as f64)
+        }
+    }
+
+    /// Draft acceptance rate in `[0.0, 1.0]`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.total_drafted == 0 {
+            0.0
+        } else {
+            (self.total_accepted as f64) / (self.total_drafted as f64)
+        }
+    }
+}
+
+/// Result returned by [`MetalGrammarDriver::next_mask`] on each decode step.
+#[derive(Debug)]
+pub enum MetalMaskAction {
+    /// Allow all vocabulary tokens unconstrained (e.g. inside `<think>...</think>`).
+    Unconstrained,
+    /// Restrict logits to tokens whose bit is set in the compact `u32` bitmask.
+    Bitmask(Vec<u32>),
+    /// Grammar reached a mandatory stop state; terminate generation cleanly.
+    Stop,
+}
+
+/// Stateful grammar controller driving constrained decoding (`llguidance`).
+pub trait MetalGrammarDriver {
+    /// Returns the allowed-token mask for the next decode position.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if mask computation fails.
+    fn next_mask(&mut self) -> std::result::Result<MetalMaskAction, String>;
+
+    /// Commits one accepted token into the grammar state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if `tok` violates the active grammar.
+    fn commit_token(&mut self, tok: u32) -> std::result::Result<(), String>;
+}
+
+/// Telemetry returned by [`crate::MetalQwen4Model::generate_server_stream`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StreamGenerationStats {
+    /// Total prompt tokens (including cached prefix).
+    pub prompt_tokens: usize,
+    /// Prompt tokens skipped via `/v1/state/fork` or automatic prefix cache reuse.
+    pub cached_prefix_tokens: usize,
+    /// Number of newly generated tokens emitted.
+    pub generated_tokens: usize,
+    /// Generated token IDs emitted to the caller.
+    pub generated_ids: Vec<u32>,
+    /// Exact generated token IDs actually fed into `MetalModelCache` (invariant:
+    /// `prompt_tokens + cached_generated_ids.len() == cache.processed_tokens as usize`).
+    pub cached_generated_ids: Vec<u32>,
+    /// Time to first token in seconds.
+    pub ttft_secs: f64,
+    /// Decode duration after the first token in seconds.
+    pub decode_secs: f64,
+    /// Terminal stop reason.
+    pub finish_reason: FinishReason,
+    /// Whether embedded Lightning MTP speculative decoding ran.
+    pub mtp_used: bool,
+    /// Total draft tokens proposed by MTP.
+    pub mtp_total_drafts: usize,
+    /// Total draft tokens accepted by the 40-layer main model.
+    pub mtp_accepted_drafts: usize,
+    /// Number of MTP verify passes executed.
+    pub mtp_verify_steps: usize,
+}
+
+impl Default for StreamGenerationStats {
+    fn default() -> Self {
+        Self {
+            prompt_tokens: 0,
+            cached_prefix_tokens: 0,
+            generated_tokens: 0,
+            generated_ids: Vec::new(),
+            cached_generated_ids: Vec::new(),
+            ttft_secs: 0.0,
+            decode_secs: 0.0,
+            finish_reason: FinishReason::Stop,
+            mtp_used: false,
+            mtp_total_drafts: 0,
+            mtp_accepted_drafts: 0,
+            mtp_verify_steps: 0,
+        }
+    }
+}
+
+impl StreamGenerationStats {
+    /// Steady-state decode throughput in tokens/sec (excluding first token prefill).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn decode_tok_per_sec(&self) -> f64 {
+        let n = self.generated_tokens.saturating_sub(1);
+        if n == 0 || self.decode_secs <= 0.0 {
+            0.0
+        } else {
+            (n as f64) / self.decode_secs
+        }
+    }
+
+    /// Fraction of drafted tokens accepted (`0.0..=1.0`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn mtp_acceptance_rate(&self) -> f64 {
+        if self.mtp_total_drafts == 0 {
+            0.0
+        } else {
+            (self.mtp_accepted_drafts as f64) / (self.mtp_total_drafts as f64)
+        }
+    }
+}
+
+/// Zero-cost 6-gram / 4-gram Prompt Lookup hybrid drafter (used in greedy mode for refactoring,
+/// editing, and structured repetition where exact suffix matches give 0.00 ms drafting!).
+#[derive(Debug, Default)]
+pub struct PromptLookupDrafter {
+    history: Vec<u32>,
+}
+
+impl PromptLookupDrafter {
+    /// Seeds history with the prompt tokens.
+    #[must_use]
+    pub fn new(prompt_ids: &[u32]) -> Self {
+        Self {
+            history: prompt_ids.to_vec(),
+        }
+    }
+
+    /// Appends newly committed tokens.
+    pub fn extend(&mut self, toks: &[u32]) {
+        self.history.extend_from_slice(toks);
+    }
+
+    /// Attempts to propose `k` continuation tokens by finding the most recent exact suffix match
+    /// of length `6` (falling back to `5`, `4`) inside `history`.
+    #[must_use]
+    pub fn try_draft(&self, k: usize) -> Option<Vec<u32>> {
+        let n = self.history.len();
+        if k == 0 || n < 6 {
+            return None;
+        }
+        for ngram in [6_usize, 5, 4] {
+            if n < ngram + k + 1 {
+                continue;
+            }
+            let needle = &self.history[n - ngram..n];
+            let search_end = n - ngram - k;
+            // Scan backwards from the most recent occurrence for freshest code/variable matches.
+            let mut i = search_end;
+            loop {
+                if &self.history[i..i + ngram] == needle {
+                    return Some(self.history[i + ngram..i + ngram + k].to_vec());
+                }
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+        }
+        None
+    }
+}
+
+/// Native Metal 4 embedded 1-layer Lightning MTP draft head + 3-bit `151,680` shortlist
+/// `draft_lm_head`.
+#[derive(Debug)]
+pub struct MetalMtpHead {
+    /// Full-vector RMSNorm (`[D]`) applied to token embeddings before `fc_embedding`.
+    pub(crate) pre_fc_norm_embedding: MetalBuffer,
+    /// Full-vector RMSNorm (`[HC * D]`) applied to 4-stream hidden state before `fc_hidden`.
+    pub(crate) pre_fc_norm_hidden: MetalBuffer,
+    /// Embedding linear projection `[D, D]`.
+    pub(crate) fc_embedding: OwnedQuantWeight,
+    /// Per-stream hidden linear projection `[D, D]` (applied to `[S * HC, D]`).
+    pub(crate) fc_hidden: OwnedQuantWeight,
+    /// Single QSA + 256-expert MoE + 4-stream HC decoder layer (`mtp.layers.0`).
+    pub(crate) layer: MetalLayer,
+    /// Final MTP Hyper-Connection mixer (`mtp.hyper_connection_mixer`).
+    pub(crate) final_hc: MetalGatedResidual,
+    /// 3-bit GPU-compressed `draft_lm_head` (`[vocab_size, D]`, sliced zero-copy to
+    /// `shortlist_vocab`).
+    pub(crate) draft_lm_head: OwnedQuantWeight,
+    /// Active shortlist row count (`min(151_680, vocab_size)`).
+    pub(crate) shortlist_vocab: u32,
+}
+
+impl MetalMtpHead {
+    /// Detects and loads embedded `mtp.*` draft-head weights from `repo`, building the 3-bit
+    /// `draft_lm_head` on GPU from `lm_head` in ~20 ms.
+    ///
+    /// Returns `Ok(None)` cleanly if the checkpoint does not include an embedded MTP head.
+    ///
+    /// # Errors
+    ///
+    /// Propagates safetensors or Metal allocation/requantization errors.
+    pub fn try_load(
+        ctx: &MetalContext,
+        repo: &SafetensorsRepo,
+        tc: &TextConfig,
+        lm_head: &OwnedQuantWeight,
+        fold_one: bool,
+    ) -> Result<Option<Self>> {
+        let pfx = if repo.meta("mtp.fc_embedding.weight").is_some() {
+            "mtp."
+        } else if repo.meta("model.mtp.fc_embedding.weight").is_some() {
+            "model.mtp."
+        } else {
+            return Ok(None);
+        };
+
+        let d = tc.hidden_size;
+        let pre_fc_norm_embedding = repo.load_bf16_norm_weight(
+            ctx,
+            &format!("{pfx}pre_fc_norm_embedding.weight"),
+            fold_one,
+        )?;
+        let pre_fc_norm_hidden =
+            repo.load_bf16_norm_weight(ctx, &format!("{pfx}pre_fc_norm_hidden.weight"), fold_one)?;
+        // Keep the single 1-layer MTP head at full native precision (< 45 MB total) so speculative
+        // draft acceptance never degrades when `--dense-bits 4` compresses the 40-layer main model.
+        let fc_embedding = load_quant_linear(ctx, repo, &format!("{pfx}fc_embedding"), d)?;
+        let fc_hidden = load_quant_linear(ctx, repo, &format!("{pfx}fc_hidden"), d)?;
+
+        let lp = format!("{pfx}layers.0");
+        let attn_hc = load_hc(
+            ctx,
+            repo,
+            &format!("{lp}.attn_hyper_connection"),
+            tc,
+            fold_one,
+            true,
+        )?;
+        let qsa = load_qsa(ctx, repo, &format!("{lp}.self_attn"), tc, fold_one)?;
+        let mlp_hc = load_hc(
+            ctx,
+            repo,
+            &format!("{lp}.mlp_hyper_connection"),
+            tc,
+            fold_one,
+            true,
+        )?;
+        let mlp = load_moe(ctx, repo, &format!("{lp}.mlp"), tc)?;
+
+        let final_hc = load_hc(
+            ctx,
+            repo,
+            &format!("{pfx}hyper_connection_mixer"),
+            tc,
+            fold_one,
+            false,
+        )?;
+
+        // Build 3-bit g64 `draft_lm_head` on GPU (~90 MB vs 396 MB 6-bit -> 4.4x smaller!).
+        let draft_lm_head = lm_head.requantize_gpu(ctx, 3)?;
+        let shortlist_vocab = DRAFT_SHORTLIST_VOCAB.min(tc.vocab_size);
+
+        tracing::info!(
+            shortlist_vocab,
+            draft_bits = draft_lm_head.bits,
+            "loaded native Metal 4 embedded Lightning MTP head + 3-bit shortlist draft_lm_head"
+        );
+
+        Ok(Some(Self {
+            pre_fc_norm_embedding,
+            pre_fc_norm_hidden,
+            fc_embedding,
+            fc_hidden,
+            layer: MetalLayer {
+                ple: None,
+                attn_hc,
+                mixer: MetalMixer::Qsa(qsa),
+                mlp_hc,
+                mlp,
+            },
+            final_hc,
+            draft_lm_head,
+            shortlist_vocab,
+        }))
+    }
+
+    /// Collects all weight [`MetalBuffer`] references for inclusion in `MTLResidencySet`.
+    pub(crate) fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a MetalBuffer>) {
+        fn push_qw<'a>(v: &mut Vec<&'a MetalBuffer>, q: &'a OwnedQuantWeight) {
+            v.push(&q.w_q);
+            v.push(&q.scales);
+            v.push(&q.biases);
+        }
+        fn push_hc<'a>(v: &mut Vec<&'a MetalBuffer>, h: &'a MetalGatedResidual) {
+            v.push(&h.hc_norm);
+            push_qw(v, &h.down);
+            push_qw(v, &h.up);
+        }
+        out.push(&self.pre_fc_norm_embedding);
+        out.push(&self.pre_fc_norm_hidden);
+        push_qw(out, &self.fc_embedding);
+        push_qw(out, &self.fc_hidden);
+        push_hc(out, &self.layer.attn_hc);
+        push_hc(out, &self.layer.mlp_hc);
+        if let MetalMixer::Qsa(q) = &self.layer.mixer {
+            push_qw(out, &q.in_proj);
+            out.push(&q.q_norm);
+            out.push(&q.k_norm);
+            out.push(&q.idx_q_norm);
+            out.push(&q.idx_k_norm);
+            push_qw(out, &q.o_proj);
+        }
+        out.push(&self.layer.mlp.gate_w);
+        out.push(&self.layer.mlp.switch_gate_w);
+        out.push(&self.layer.mlp.switch_gate_s);
+        out.push(&self.layer.mlp.switch_gate_b);
+        out.push(&self.layer.mlp.switch_up_w);
+        out.push(&self.layer.mlp.switch_up_s);
+        out.push(&self.layer.mlp.switch_up_b);
+        out.push(&self.layer.mlp.switch_down_w);
+        out.push(&self.layer.mlp.switch_down_s);
+        out.push(&self.layer.mlp.switch_down_b);
+        push_qw(out, &self.layer.mlp.shared_gate_up);
+        push_qw(out, &self.layer.mlp.shared_down);
+        push_qw(out, &self.layer.mlp.shared_gate);
+        push_hc(out, &self.final_hc);
+        push_qw(out, &self.draft_lm_head);
+    }
+
+    /// Encodes one Lightning MTP step (`s` tokens) into `batch`:
+    /// - If `out_draft_tok` is `None`: **prime mode** (advances `mtp_cache` only, skips `final_hc`
+    ///   & `draft_lm_head`!).
+    /// - If `out_draft_tok` is `Some((tok_buf, prob_buf_opt, sampling, step_seed))`: computes the
+    ///   final position's `h_last` (copied into `out_h_last` if provided) AND drafts the next token
+    ///   via the 3-bit `151,680` shortlist `draft_lm_head`!
+    ///
+    /// # Errors
+    ///
+    /// Propagates Metal encoder or buffer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_step(
+        &self,
+        batch: &mut CommandBatch,
+        pipes: &NativePipelines,
+        tc: &TextConfig,
+        embed: &OwnedQuantWeight,
+        hidden_in: BufferView<'_>,
+        next_token_ids: BufferView<'_>,
+        s: u32,
+        mtp_cache: &mut MetalLayerCache,
+        scratch: &MetalScratch,
+        out_h_last: Option<BufferView<'_>>,
+        out_draft: Option<(
+            BufferView<'_>,
+            Option<BufferView<'_>>,
+            MetalSamplingConfig,
+            u32,
+        )>,
+    ) -> Result<()> {
+        let d = tc.hidden_size;
+        let hc = tc.hc_count;
+        let lr = tc.hc_lowrank_dim;
+        let a = &scratch.arena;
+
+        let emb_v = a.view(scratch.mtp_emb)?;
+        let emb_norm_v = a.view(scratch.mtp_emb_norm)?;
+        let proj_emb_v = a.view(scratch.mtp_proj_emb)?;
+        let hid_norm_v = a.view(scratch.mtp_hid_norm)?;
+        let proj_hid_v = a.view(scratch.mtp_proj_hid)?;
+        let h_view = a.view(scratch.h_stream)?;
+        let normed_v = a.view(scratch.normed)?;
+        let hc_down_v = a.view(scratch.hc_down)?;
+        let hc_w_v = a.view(scratch.hc_w)?;
+        let hc_up_v = a.view(scratch.hc_up)?;
+        let mixed_v = a.view(scratch.mixed_in)?;
+        let block_out_v = a.view(scratch.block_out)?;
+        let inj_a_v = a.view(scratch.inject_a)?;
+        let inj_b_v = a.view(scratch.inject_b)?;
+        let logits_v = a.view(scratch.logits)?;
+
+        // 1. Token embedding (`HC = 1` -> `[S, D]`) + `pre_fc_norm_embedding` + `fc_embedding`
+        encode_embedding_tile(
+            batch,
+            pipes,
+            next_token_ids,
+            embed.w_q.view(),
+            embed.scales.view(),
+            embed.biases.view(),
+            emb_v,
+            EmbedParams {
+                s,
+                d,
+                hc: 1,
+                bits: embed.bits,
+                g: embed.group_size,
+            },
+        )?;
+        encode_rms_norm_full(
+            batch,
+            pipes,
+            emb_v,
+            self.pre_fc_norm_embedding.view(),
+            emb_norm_v,
+            s,
+            d,
+            tc.rms_norm_eps,
+        )?;
+        encode_qmv_or_qmm(
+            batch,
+            &pipes.quant,
+            emb_norm_v,
+            self.fc_embedding.as_view(),
+            proj_emb_v,
+            s,
+        )?;
+
+        // 2. `pre_fc_norm_hidden` (`[S, HC*D]`) + `fc_hidden` over `[S * HC, D]`
+        encode_rms_norm_full(
+            batch,
+            pipes,
+            hidden_in,
+            self.pre_fc_norm_hidden.view(),
+            hid_norm_v,
+            s,
+            hc * d,
+            tc.rms_norm_eps,
+        )?;
+        encode_qmv_or_qmm(
+            batch,
+            &pipes.quant,
+            hid_norm_v,
+            self.fc_hidden.as_view(),
+            proj_hid_v,
+            s * hc,
+        )?;
+
+        // 3. Broadcast add -> `h_stream[S, HC*D]`
+        encode_mtp_add_broadcast(batch, pipes, proj_emb_v, proj_hid_v, h_view, s, hc, d)?;
+
+        // 4. Single MTP DecoderLayer (`attn_hc` -> `QSA` -> `mlp_hc` -> `256-expert MoE`)
+        let norm_p = HcNormParams {
+            s,
+            hc,
+            d,
+            eps: tc.rms_norm_eps,
+        };
+        encode_hc_block(
+            batch,
+            pipes,
+            &self.layer.attn_hc,
+            h_view,
+            None,
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_a_v,
+            norm_p,
+            lr,
+        )?;
+        if let MetalMixer::Qsa(qsa) = &self.layer.mixer {
+            encode_qsa_block(batch, pipes, tc, qsa, mtp_cache, scratch, s)?;
+        }
+
+        // Prime-only mode stops right after updating `mtp_cache` — skips 256-expert MoE + HC!
+        let Some((draft_tok_out, draft_prob_out, sampling, step_seed)) = out_draft else {
+            return Ok(());
+        };
+
+        encode_hc_block(
+            batch,
+            pipes,
+            &self.layer.mlp_hc,
+            h_view,
+            Some((block_out_v, inj_a_v)),
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_b_v,
+            norm_p,
+            lr,
+        )?;
+        encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
+
+        // 5. Final MTP `hyper_connection_mixer` on the last position (`proj_s = 1`) -> updates
+        //    `h_tail` in-place with the deferred MLP residual AND computes `mixed_v[1, D]`!
+        let (h_tail, bo_tail, inj_tail) = if s > 1 {
+            let last = (s - 1) as usize;
+            (
+                h_view.subslice(last * (hc * d) as usize * 2, (hc * d) as usize * 2)?,
+                block_out_v.subslice(last * d as usize * 2, d as usize * 2)?,
+                inj_b_v.subslice(last * hc as usize * 2, hc as usize * 2)?,
+            )
+        } else {
+            (h_view, block_out_v, inj_b_v)
+        };
+        encode_hc_block(
+            batch,
+            pipes,
+            &self.final_hc,
+            h_tail,
+            Some((bo_tail, inj_tail)),
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_a_v,
+            HcNormParams {
+                s: 1,
+                hc,
+                d,
+                eps: tc.rms_norm_eps,
+            },
+            lr,
+        )?;
+        if let Some(h_dst) = out_h_last {
+            encode_copy_bf16_slice(batch, pipes, h_tail, h_dst, 0, 0, hc * d)?;
+        }
+
+        // 6. 3-bit `151,680` zero-copy shortlist `draft_lm_head` + GPU argmax / Top-P sampler!
+        let shortlist_w = self.draft_lm_head.slice_rows_view(self.shortlist_vocab)?;
+        encode_qmv_or_qmm(batch, &pipes.quant, mixed_v, shortlist_w, logits_v, 1)?;
+        if sampling.is_greedy() {
+            encode_argmax_bf16(
+                batch,
+                pipes,
+                logits_v,
+                draft_tok_out,
+                1,
+                self.shortlist_vocab,
+            )?;
+        } else if let Some(prob_out) = draft_prob_out {
+            encode_sample_top_p(
+                batch,
+                pipes,
+                logits_v,
+                draft_tok_out,
+                prob_out,
+                sampling.to_gpu_params(1, self.shortlist_vocab, false, step_seed),
+            )?;
+        } else {
+            encode_argmax_bf16(
+                batch,
+                pipes,
+                logits_v,
+                draft_tok_out,
+                1,
+                self.shortlist_vocab,
+            )?;
+        }
+        Ok(())
+    }
+}

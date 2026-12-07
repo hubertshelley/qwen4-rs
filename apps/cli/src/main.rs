@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use qwen4_rs_core::{ServerConfig, VERSION, default_aliases};
-use qwen4_rs_mlx_bridge::{HostHardware, audit_nax};
+use qwen4_rs_metal_runtime::HostSystemInfo;
 use qwen4_rs_server::{
     runtime::{ServeOptions, run_server},
     store::{default_db_path, inspect_saved_conversation_count},
@@ -496,26 +496,27 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "qwen4 doctor (v{VERSION})\n")?;
 
-    let hw = HostHardware::detect();
     writeln!(out, "Hardware:")?;
-    writeln!(out, "  Chip          : {}", hw.chip_brand)?;
-    writeln!(
-        out,
-        "  Unified RAM   : {:.1} GiB",
-        hw.unified_memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-    )?;
-    if let Some(ref macos) = hw.macos_version {
-        writeln!(out, "  macOS         : {macos}")?;
-    }
-    match audit_nax(&hw) {
-        Ok(report) => {
-            writeln!(out, "  Metal 4 NAX   : {:?}", report.status)?;
-            if let Some(ref p) = report.metallib_path {
-                writeln!(out, "  mlx.metallib  : {}", p.display())?;
+    match HostSystemInfo::detect() {
+        Ok(hw) => {
+            writeln!(out, "  Chip          : {}", hw.chip_brand)?;
+            writeln!(
+                out,
+                "  Unified RAM   : {:.1} GiB (GPU working set {:.1} GiB)",
+                hw.unified_memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                hw.recommended_working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            )?;
+            if let Some(ref macos) = hw.macos_version {
+                writeln!(out, "  macOS         : {macos}")?;
             }
+            writeln!(
+                out,
+                "  Engine        : Native Metal 4 AOT (Zero-MLX, {} KB embedded metallib)",
+                hw.aot_metallib_bytes / 1024
+            )?;
         }
         Err(err) => {
-            writeln!(out, "  Metal 4 NAX   : audit failed ({err})")?;
+            writeln!(out, "  Metal 4       : unavailable ({err})")?;
         }
     }
 
