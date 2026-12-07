@@ -47,6 +47,56 @@ const MAX_ACTIVE_BATCH: usize = 8;
 /// Trailing token history retained per active request for `repetition_penalty` (`clade:REV-57` C6).
 const REP_PENALTY_WINDOW: usize = 64;
 
+/// Categorized error returned by the Metal inference actor so HTTP routes map client errors
+/// (`400`/`404`) accurately instead of turning them into `500 Internal Server Error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorErrorKind {
+    /// Invalid request parameter or continuation context limit exceeded (`400`).
+    BadRequest,
+    /// Referenced `state_id` / `previous_response_id` was not found or evicted (`404`).
+    NotFound,
+    /// Unexpected engine / Metal failure (`500`).
+    Internal,
+}
+
+/// Structured actor error emitted on [`TokenEvent::Error`].
+#[derive(Debug, Clone)]
+pub struct ActorError {
+    /// HTTP-mappable error category.
+    pub kind: ActorErrorKind,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+impl ActorError {
+    /// Creates a `BadRequest` actor error.
+    #[must_use]
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            kind: ActorErrorKind::BadRequest,
+            message: message.into(),
+        }
+    }
+
+    /// Creates a `NotFound` actor error.
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            kind: ActorErrorKind::NotFound,
+            message: message.into(),
+        }
+    }
+
+    /// Creates an `Internal` actor error.
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: ActorErrorKind::Internal,
+            message: message.into(),
+        }
+    }
+}
+
 /// Streaming event pushed from the Metal actor back to a Tokio HTTP/SSE handler.
 #[derive(Debug)]
 pub enum TokenEvent {
@@ -59,8 +109,8 @@ pub enum TokenEvent {
         /// Newly saved `state_id` when `save_state == true`.
         saved_state_id: Option<StateId>,
     },
-    /// Unrecoverable runtime error during prefill or decode.
-    Error(String),
+    /// Fatal error during prefill or decode.
+    Error(ActorError),
 }
 
 /// Public summary of a resident hybrid state handle returned by `GET /v1/state`.
@@ -114,6 +164,9 @@ pub struct GenerateCommand {
     pub base_state_id: Option<StateId>,
     /// When `true`, saves the post-generation `HybridModelCache` into the state pool.
     pub save_state: bool,
+    /// Optional explicit [`StateId`] used when `save_state` is `true` (e.g. `resp_<uuid>` for
+    /// OpenAI Responses API `previous_response_id` zero-copy continuation).
+    pub requested_state_id: Option<StateId>,
     /// Validated sampling parameters.
     pub params: SamplingParams,
     /// Optional compiled `llguidance` structured output matcher.
@@ -939,19 +992,21 @@ fn resolve_initial_cache(
                     .saturating_add(req.params.max_tokens);
                 if projected > cfg.max_context_tokens {
                     metrics.record_failure();
-                    let _ = req.tx.send(TokenEvent::Error(format!(
-                        "total context ({projected} tokens) exceeds max_context_tokens ({})",
-                        cfg.max_context_tokens
-                    )));
+                    let _ = req
+                        .tx
+                        .send(TokenEvent::Error(ActorError::bad_request(format!(
+                            "total context ({projected} tokens) exceeds max_context_tokens ({})",
+                            cfg.max_context_tokens
+                        ))));
                     return None;
                 }
                 Some((forked, base_tokens, 0))
             }
             None => {
                 metrics.record_failure();
-                let _ = req
-                    .tx
-                    .send(TokenEvent::Error(format!("state `{base_id}` not found")));
+                let _ = req.tx.send(TokenEvent::Error(ActorError::not_found(format!(
+                    "state `{base_id}` not found"
+                ))));
                 None
             }
         }
@@ -963,7 +1018,9 @@ fn resolve_initial_cache(
             Ok(c) => Some((c, 0, 0)),
             Err(e) => {
                 metrics.record_failure();
-                let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+                let _ = req
+                    .tx
+                    .send(TokenEvent::Error(ActorError::internal(e.to_string())));
                 None
             }
         }
@@ -1042,7 +1099,7 @@ fn finalize_generation(
 
         if finalized_ok {
             let final_tokens = usize::try_from(cache.processed_tokens).unwrap_or(0);
-            let id = StateId::generate();
+            let id = req.requested_state_id.unwrap_or_else(StateId::generate);
             state_pool.insert(id.clone(), cache, final_tokens);
             metrics.set_active_states(state_pool.len());
             Some(id)
@@ -1083,7 +1140,7 @@ fn run_single_generate(
     } else {
         &[]
     };
-    let new_prompt_slice = &req.prompt_ids[slice_start..];
+    let new_prompt_slice = req.prompt_ids.get(slice_start..).unwrap_or_default();
     let prompt_for_cp = &req.prompt_ids;
     let tx = &req.tx;
     let cancel = &req.cancel;
@@ -1170,7 +1227,9 @@ fn run_single_generate(
         }
         Err(e) => {
             metrics.record_failure();
-            let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+            let _ = req
+                .tx
+                .send(TokenEvent::Error(ActorError::internal(e.to_string())));
             None
         }
     }
@@ -1199,7 +1258,7 @@ fn admit_into_batch(
     } else {
         &[]
     };
-    let new_prompt_slice = &req.prompt_ids[slice_start..];
+    let new_prompt_slice = req.prompt_ids.get(slice_start..).unwrap_or_default();
     let total_prompt = cached_prefix_tokens + new_prompt_slice.len();
     let prompt_for_cp = &req.prompt_ids;
 
@@ -1318,7 +1377,9 @@ fn admit_into_batch(
         }
         Err(e) => {
             metrics.record_failure();
-            let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+            let _ = req
+                .tx
+                .send(TokenEvent::Error(ActorError::internal(e.to_string())));
             None
         }
     }
@@ -1416,7 +1477,10 @@ fn resume_single_in_mtp(
         }
         Err(e) => {
             metrics.record_failure();
-            let _ = ag.req.tx.send(TokenEvent::Error(e.to_string()));
+            let _ = ag
+                .req
+                .tx
+                .send(TokenEvent::Error(ActorError::internal(e.to_string())));
             None
         }
     }
@@ -1433,7 +1497,10 @@ fn step_active_batch(
 ) {
     let mut i = 0;
     while i < active_batch.len() {
-        if active_batch[i].req.cancel.load(Ordering::Relaxed) {
+        if active_batch
+            .get(i)
+            .is_some_and(|ag| ag.req.cancel.load(Ordering::Relaxed))
+        {
             let ag = active_batch.remove(i);
             let mut stats = StreamGenerationStats::default();
             stats.prompt_tokens = ag.total_prompt;
@@ -1499,7 +1566,10 @@ fn step_active_batch(
             let msg = e.to_string();
             for ag in active_batch.drain(..) {
                 metrics.record_failure();
-                let _ = ag.req.tx.send(TokenEvent::Error(msg.clone()));
+                let _ = ag
+                    .req
+                    .tx
+                    .send(TokenEvent::Error(ActorError::internal(msg.clone())));
             }
             return;
         }
@@ -1522,7 +1592,7 @@ fn step_active_batch(
             && let Err(e) = drv.commit_token(tok)
         {
             metrics.record_failure();
-            let _ = ag.req.tx.send(TokenEvent::Error(e));
+            let _ = ag.req.tx.send(TokenEvent::Error(ActorError::internal(e)));
             finished_indices.push((idx, FinishReason::Cancelled));
             continue;
         }

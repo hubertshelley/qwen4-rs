@@ -6,7 +6,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 /// Filter used when `RUST_LOG` is not set.
 const DEFAULT_FILTER: &str = "info,tower_http=info";
 
-/// Installs the global tracing subscriber. `RUST_LOG` overrides [`DEFAULT_FILTER`].
+/// Installs the global tracing subscriber. `RUST_LOG` overrides the default filter.
 ///
 /// When `json_format` is `true`, emits structured JSON log lines suitable for production
 /// collectors; otherwise emits human-readable logs for local development.

@@ -1,15 +1,42 @@
-//! HTTP authentication middleware and structured JSON error responses.
+//! HTTP authentication, GCRA rate limiting, DNS-rebinding Host guard, and structured JSON errors.
+
+use std::{num::NonZeroU32, sync::Arc};
 
 use axum::{
     Json,
     extract::Request,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use governor::{
+    Quota, RateLimiter,
+    clock::{Clock, DefaultClock},
+    state::{InMemoryState, NotKeyed},
+};
+use qwen4_rs_core::ServerConfig;
 use serde_json::json;
 
-use crate::AppState;
+use crate::{
+    AppState,
+    actor::{ActorError, ActorErrorKind},
+};
+
+/// Lock-free GCRA token-bucket rate limiter backed by `governor`.
+pub type ApiRateLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
+
+/// Builds an optional [`ApiRateLimiter`] from [`ServerConfig::rate_limit_rpm`] and
+/// [`ServerConfig::rate_limit_burst`]. Returns `None` when rate limiting is disabled.
+#[must_use]
+pub fn build_rate_limiter(cfg: &ServerConfig) -> Option<Arc<ApiRateLimiter>> {
+    let rpm = cfg.rate_limit_rpm.and_then(NonZeroU32::new)?;
+    let burst_val = cfg
+        .rate_limit_burst
+        .unwrap_or_else(|| (rpm.get() / 6).max(1));
+    let burst = NonZeroU32::new(burst_val).unwrap_or(NonZeroU32::MIN);
+    let quota = Quota::per_minute(rpm).allow_burst(burst);
+    Some(Arc::new(RateLimiter::direct(quota)))
+}
 
 /// Structured API error convertible directly into an HTTP JSON error response.
 #[derive(Debug)]
@@ -20,6 +47,8 @@ pub struct ApiError {
     pub kind: &'static str,
     /// Safe human-readable message.
     pub message: String,
+    /// Optional `Retry-After` delay in seconds for `429` responses.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -30,6 +59,7 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             kind: "invalid_request_error",
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -40,6 +70,7 @@ impl ApiError {
             status: StatusCode::UNAUTHORIZED,
             kind: "authentication_error",
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -50,6 +81,7 @@ impl ApiError {
             status: StatusCode::FORBIDDEN,
             kind: "permission_error",
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -60,16 +92,29 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             kind: "not_found_error",
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
-    /// `429 Too Many Requests` / server overloaded.
+    /// `429 Too Many Requests` / server concurrency overloaded.
     #[must_use]
     pub fn overloaded(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             kind: "overloaded_error",
             message: msg.into(),
+            retry_after_secs: Some(1),
+        }
+    }
+
+    /// `429 Too Many Requests` / rate limit exceeded.
+    #[must_use]
+    pub fn rate_limited(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            kind: "rate_limit_error",
+            message: msg.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
         }
     }
 
@@ -80,6 +125,17 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             kind: "internal_error",
             message: msg.into(),
+            retry_after_secs: None,
+        }
+    }
+}
+
+impl From<ActorError> for ApiError {
+    fn from(err: ActorError) -> Self {
+        match err.kind {
+            ActorErrorKind::BadRequest => Self::bad_request(err.message),
+            ActorErrorKind::NotFound => Self::not_found(err.message),
+            ActorErrorKind::Internal => Self::internal(err.message),
         }
     }
 }
@@ -91,9 +147,16 @@ impl IntoResponse for ApiError {
             "error": {
                 "type": self.kind,
                 "message": self.message,
+                "code": self.kind,
             }
         });
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 
@@ -118,10 +181,43 @@ pub async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
-    let cfg = state.config.load();
-    let provided = extract_api_key(req.headers());
-    if !cfg.verify_api_key(provided) {
+    let authorized = {
+        let cfg = state.config.load();
+        let provided = extract_api_key(req.headers());
+        cfg.verify_api_key(provided)
+    };
+    if !authorized {
         return Err(ApiError::unauthorized("invalid or missing API key"));
+    }
+    Ok(next.run(req).await)
+}
+
+/// Axum middleware enforcing optional lock-free GCRA request rate limiting (`rate_limit_rpm`).
+pub async fn rate_limit_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, ApiError> {
+    let wait_secs = {
+        let limiter_guard = state.rate_limiter.load();
+        if let Some(ref limiter) = **limiter_guard
+            && let Err(not_until) = limiter.check()
+        {
+            Some(
+                not_until
+                    .wait_time_from(DefaultClock::default().now())
+                    .as_secs()
+                    .saturating_add(1),
+            )
+        } else {
+            None
+        }
+    };
+    if let Some(wait) = wait_secs {
+        return Err(ApiError::rate_limited(
+            "rate limit exceeded; retry after backoff",
+            wait,
+        ));
     }
     Ok(next.run(req).await)
 }
@@ -158,11 +254,11 @@ pub async fn host_validation_middleware(
     req: Request,
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
-    let cfg = state.config.load();
-    if cfg.api_key.is_none()
-        && cfg.listen_addr.ip().is_loopback()
-        && let Some(raw_host) = req.headers().get(header::HOST)
-    {
+    let should_check = {
+        let cfg = state.config.load();
+        cfg.api_key.is_none() && cfg.listen_addr.ip().is_loopback()
+    };
+    if should_check && let Some(raw_host) = req.headers().get(header::HOST) {
         let Ok(host_str) = raw_host.to_str() else {
             return Err(ApiError::forbidden("invalid Host header"));
         };

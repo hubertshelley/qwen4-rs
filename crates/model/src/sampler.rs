@@ -17,37 +17,64 @@ use crate::error::Result;
 /// 248K vocab while enforcing exact `top_p` truncation at any entropy, precision `max_p / 2^14`).
 const TOPP_BISECT_ITERS: usize = 14;
 
-/// Applies repetition penalty in-place-style to `[B, V]` Float32 logits over `recent_tokens`.
-pub(crate) fn apply_repetition_penalty(
+/// Applies repetition, presence, and frequency penalties to `[B, V]` Float32 logits over
+/// `recent_tokens` (zero-cost no-op when all penalties are inactive or `recent_tokens` is empty).
+pub(crate) fn apply_token_penalties(
     scores: &Array,
-    penalty: f32,
+    params: &SamplingParams,
     recent_tokens: &[u32],
 ) -> Result<Array> {
-    if (penalty - 1.0).abs() < f32::EPSILON || recent_tokens.is_empty() {
+    if !params.has_penalties() || recent_tokens.is_empty() {
         return Ok(scores.clone());
     }
-    let mut unique: Vec<i32> = recent_tokens
+    let mut sorted: Vec<i32> = recent_tokens
         .iter()
         .filter_map(|&t| i32::try_from(t).ok())
         .collect();
-    unique.sort_unstable();
-    unique.dedup();
-    if unique.is_empty() {
+    if sorted.is_empty() {
         return Ok(scores.clone());
+    }
+    sorted.sort_unstable();
+
+    let mut unique: Vec<i32> = Vec::with_capacity(sorted.len());
+    let mut counts: Vec<f32> = Vec::with_capacity(sorted.len());
+    for id in sorted {
+        if unique.last().copied() == Some(id) {
+            if let Some(c) = counts.last_mut() {
+                *c += 1.0;
+            }
+        } else {
+            unique.push(id);
+            counts.push(1.0);
+        }
     }
 
     let b = *scores.shape().first().unwrap_or(&1);
     let n = i32::try_from(unique.len()).unwrap_or(1);
     let idx_1d = Array::from_slice(&unique, &[n]);
     let idx_2d = ops::broadcast_to(&idx_1d.reshape(&[1, n])?, &[b, n])?;
-    let selected = take_along_axis(scores, &idx_2d, -1)?;
-    let pen = Array::from_f32(penalty);
-    let zero = Array::from_f32(0.0);
-    let adjusted = ops::select(
-        &selected.lt(&zero)?,
-        &selected.multiply(&pen)?,
-        &selected.divide(&pen)?,
-    )?;
+    let mut adjusted = take_along_axis(scores, &idx_2d, -1)?;
+
+    if (params.repetition_penalty - 1.0).abs() >= f32::EPSILON {
+        let pen = Array::from_f32(params.repetition_penalty);
+        let zero = Array::from_f32(0.0);
+        adjusted = ops::select(
+            &adjusted.lt(&zero)?,
+            &adjusted.multiply(&pen)?,
+            &adjusted.divide(&pen)?,
+        )?;
+    }
+
+    if params.presence_penalty.abs() >= f32::EPSILON
+        || params.frequency_penalty.abs() >= f32::EPSILON
+    {
+        let offsets: Vec<f32> = counts
+            .iter()
+            .map(|&c| params.presence_penalty + params.frequency_penalty * c)
+            .collect();
+        let off_arr = Array::from_slice(&offsets, &[1, n]);
+        adjusted = adjusted.subtract(&off_arr)?;
+    }
 
     let mut updated = scores.clone();
     updated.index_mut((.., &idx_1d), &adjusted);
@@ -69,7 +96,7 @@ pub fn filtered_probabilities(
     apply_top_p: bool,
 ) -> Result<Array> {
     let mut scores = logits.as_dtype(Dtype::Float32)?;
-    scores = apply_repetition_penalty(&scores, params.repetition_penalty, recent_tokens)?;
+    scores = apply_token_penalties(&scores, params, recent_tokens)?;
 
     let mut scaled = scores.divide(Array::from_f32(params.temperature.max(1e-6)))?;
     let neg_inf = Array::from_f32(f32::NEG_INFINITY);
@@ -164,7 +191,7 @@ pub fn sample_next_token(
 ) -> Result<Array> {
     let scores = if let Some(words) = mask_words {
         apply_logit_bitmask(logits, words)?
-    } else if params.temperature <= 0.0 && (params.repetition_penalty - 1.0).abs() < f32::EPSILON {
+    } else if params.is_greedy() {
         // Pure greedy fast path: zero dtype conversion or copy.
         return Ok(argmax_axis(logits, -1, false)?);
     } else {
@@ -172,8 +199,7 @@ pub fn sample_next_token(
     };
 
     if params.temperature <= 0.0 {
-        let penalized =
-            apply_repetition_penalty(&scores, params.repetition_penalty, recent_tokens)?;
+        let penalized = apply_token_penalties(&scores, params, recent_tokens)?;
         return Ok(argmax_axis(&penalized, -1, false)?);
     }
 
@@ -260,6 +286,20 @@ mod tests {
             0.0,
             "lowest-probability tail token must be truncated even when nucleus > 256 tokens"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_apply_presence_and_frequency_penalties() -> Result<()> {
+        let logits = Array::from_slice(&[5.0_f32, 4.5, 4.0], &[1, 3]);
+        // Token 0 appeared 3 times, token 1 appeared 1 time, token 2 never appeared.
+        let mut params = SamplingParams::default();
+        params.presence_penalty = 0.5;
+        params.frequency_penalty = 0.5;
+        // Effective logits: [5.0 - (0.5 + 1.5) = 3.0, 4.5 - (0.5 + 0.5) = 3.5, 4.0] => token 2!
+        let tok = sample_next_token(&logits, &params, None, &[0, 0, 1, 0])?;
+        transforms::eval([&tok])?;
+        assert_eq!(tok.item_exact::<u32>(), 2);
         Ok(())
     }
 }

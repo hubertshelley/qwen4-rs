@@ -22,7 +22,7 @@ use crate::{
     linear::{EmbeddingLayer, LinearLayer},
     mtp::MtpDraftHead,
     sampler::{
-        apply_repetition_penalty, filtered_probabilities, sample_from_probs, sample_next_token,
+        apply_token_penalties, filtered_probabilities, sample_from_probs, sample_next_token,
         sample_residual_token,
     },
 };
@@ -1731,7 +1731,7 @@ impl Qwen4Model {
                     break;
                 }
                 let has_next = step + 1 < params.max_tokens;
-                let use_rep_pen = (params.repetition_penalty - 1.0).abs() >= f32::EPSILON;
+                let use_rep_pen = params.has_penalties();
 
                 if use_rep_pen {
                     transforms::eval([&cur_tok_arr])?;
@@ -1853,7 +1853,7 @@ impl Qwen4Model {
         };
 
         let is_deterministic = params.temperature <= 0.0;
-        let use_rep_pen = (params.repetition_penalty - 1.0).abs() >= f32::EPSILON;
+        let use_rep_pen = params.has_penalties();
         let is_pure_greedy = params.is_greedy() && grammar.is_none();
         let max_new_tokens = params.max_tokens;
         let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
@@ -2268,9 +2268,9 @@ impl Qwen4Model {
 
                 let dt = if is_deterministic {
                     let scored = if use_rep_pen {
-                        apply_repetition_penalty(
+                        apply_token_penalties(
                             &masked_d.as_dtype(Dtype::Float32)?,
-                            params.repetition_penalty,
+                            params,
                             step_recent,
                         )?
                     } else {
@@ -2384,7 +2384,7 @@ impl Qwen4Model {
                     if use_rep_pen {
                         let win =
                             &row_recent[row_recent.len().saturating_sub(REP_PENALTY_WINDOW)..];
-                        masked = apply_repetition_penalty(&masked, params.repetition_penalty, win)?;
+                        masked = apply_token_penalties(&masked, params, win)?;
                     }
                     rows.push(masked);
                 }

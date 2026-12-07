@@ -21,6 +21,9 @@ mtpDraftDepth: 2
 maxBodyBytes: 8388608
 maxConcurrency: 8
 requestTimeoutSecs: 300
+# Optional token-bucket request rate limit (requests/minute)
+# rateLimitRpm: 120
+# rateLimitBurst: 20
 
 # Resident hybrid state pools (DeltaNet recurrent state + PLE + QSA sparse KV)
 maxStates: 32

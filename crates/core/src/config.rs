@@ -100,6 +100,12 @@ pub struct ServerConfig {
     /// P7).
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
+    /// Optional sustained API rate limit in requests per minute (`None` disables rate limiting).
+    #[serde(default)]
+    pub rate_limit_rpm: Option<u32>,
+    /// Optional burst allowance when `rate_limit_rpm` is enabled (defaults to `max(1, rpm / 6)`).
+    #[serde(default)]
+    pub rate_limit_burst: Option<u32>,
     /// Explicit CORS allowlist of origins (empty by default: no cross-origin browser access,
     /// fixing `clade:REV-57` H5).
     #[serde(default)]
@@ -133,6 +139,8 @@ impl fmt::Debug for ServerConfig {
             .field("max_states", &self.max_states)
             .field("max_prefix_cache", &self.max_prefix_cache)
             .field("max_context_tokens", &self.max_context_tokens)
+            .field("rate_limit_rpm", &self.rate_limit_rpm)
+            .field("rate_limit_burst", &self.rate_limit_burst)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field(
@@ -237,6 +245,8 @@ impl Default for ServerConfig {
             max_states: default_max_states(),
             max_prefix_cache: default_max_prefix_cache(),
             max_context_tokens: default_max_context_tokens(),
+            rate_limit_rpm: None,
+            rate_limit_burst: None,
             cors_allowed_origins: Vec::new(),
             api_key: None,
             allow_unauthenticated_remote: false,
@@ -345,6 +355,50 @@ impl ServerConfig {
                 field: "max_context_tokens",
                 reason: "must be within 1..=262144".to_owned(),
             });
+        }
+        if matches!(self.rate_limit_rpm, Some(0)) {
+            return Err(CoreError::Validation {
+                field: "rate_limit_rpm",
+                reason: "must be >= 1 when specified".to_owned(),
+            });
+        }
+        if matches!(self.rate_limit_burst, Some(0)) {
+            return Err(CoreError::Validation {
+                field: "rate_limit_burst",
+                reason: "must be >= 1 when specified".to_owned(),
+            });
+        }
+        for (name, alias) in &self.aliases {
+            if !alias.default_temperature.is_finite()
+                || !(0.0..=2.0).contains(&alias.default_temperature)
+            {
+                return Err(CoreError::Validation {
+                    field: "aliases.default_temperature",
+                    reason: format!(
+                        "alias `{name}` temperature must be finite and within 0.0..=2.0"
+                    ),
+                });
+            }
+            if !alias.default_top_p.is_finite()
+                || alias.default_top_p <= 0.0
+                || alias.default_top_p > 1.0
+            {
+                return Err(CoreError::Validation {
+                    field: "aliases.default_top_p",
+                    reason: format!("alias `{name}` top_p must be finite and within (0.0, 1.0]"),
+                });
+            }
+            if alias.default_max_tokens == 0
+                || alias.default_max_tokens > crate::types::MAX_GENERATION_TOKENS
+            {
+                return Err(CoreError::Validation {
+                    field: "aliases.default_max_tokens",
+                    reason: format!(
+                        "alias `{name}` max_tokens must be within 1..={}",
+                        crate::types::MAX_GENERATION_TOKENS
+                    ),
+                });
+            }
         }
         let is_loopback = match self.listen_addr.ip() {
             IpAddr::V4(v4) => v4.is_loopback(),

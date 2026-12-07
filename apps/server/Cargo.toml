@@ -16,6 +16,7 @@ axum.workspace = true
 clap.workspace = true
 flume.workspace = true
 futures-util.workspace = true
+governor.workspace = true
 qwen4-rs-core.workspace = true
 qwen4-rs-mlx-bridge.workspace = true
 qwen4-rs-model.workspace = true

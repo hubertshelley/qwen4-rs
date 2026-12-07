@@ -8,7 +8,7 @@ use axum::serve::Listener;
 use clap::Parser;
 use qwen4_rs_core::{ServerConfig, VERSION};
 use qwen4_rs_server::{
-    AppState, actor::MetalActor, build_router, metrics::ServerMetrics, telemetry,
+    AppState, actor::MetalActor, build_router, metrics::ServerMetrics, middleware, telemetry,
 };
 use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
 use secrecy::SecretString;
@@ -91,6 +91,10 @@ struct Cli {
     #[arg(long, env = "QWEN4_API_KEY")]
     api_key: Option<String>,
 
+    /// Optional API request rate limit (requests per minute; omitted = unlimited).
+    #[arg(long, env = "QWEN4_RATE_LIMIT_RPM")]
+    rate_limit_rpm: Option<u32>,
+
     /// Allow binding a non-loopback address without an API key (unsafe on untrusted networks).
     #[arg(long)]
     allow_unauthenticated_remote: bool,
@@ -157,14 +161,30 @@ async fn main() -> Result<()> {
     let mut alias_names: Vec<String> = cfg.aliases.keys().cloned().collect();
     alias_names.sort();
 
+    let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
+    let config_arc = Arc::new(ArcSwap::from_pointee(cfg));
     let state = AppState {
-        config: Arc::new(ArcSwap::from_pointee(cfg)),
+        config: Arc::clone(&config_arc),
         actor: actor.handle(),
         tokenizer,
         guidance,
         metrics,
         concurrency: Arc::new(Semaphore::new(max_concurrency)),
+        rate_limiter: Arc::clone(&rate_limiter),
     };
+
+    #[cfg(unix)]
+    let reload_handle = cli.config.clone().map(|cfg_path| {
+        let cli_api_key = cli.api_key.clone();
+        let cli_rpm = cli.rate_limit_rpm;
+        tokio::spawn(run_sighup_reloader(
+            cfg_path,
+            cli_api_key,
+            cli_rpm,
+            config_arc,
+            rate_limiter,
+        ))
+    });
 
     let router = build_router(state);
     let listener = TcpListener::bind(listen_addr)
@@ -186,6 +206,11 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("HTTP server exited with error")?;
+
+    #[cfg(unix)]
+    if let Some(handle) = reload_handle {
+        handle.abort();
+    }
 
     tracing::info!("shutting down Metal inference actor...");
     let _ = task::spawn_blocking(move || actor.shutdown()).await;
@@ -218,6 +243,9 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, cli: &Cli) {
     if let Some(ref key) = cli.api_key {
         cfg.api_key = Some(SecretString::from(key.clone()));
     }
+    if let Some(rpm) = cli.rate_limit_rpm {
+        cfg.rate_limit_rpm = Some(rpm);
+    }
     if cli.allow_unauthenticated_remote {
         cfg.allow_unauthenticated_remote = true;
     }
@@ -244,5 +272,84 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => tracing::info!("received SIGINT"),
         () = terminate => tracing::info!("received SIGTERM"),
+    }
+}
+
+/// Hot-reloads runtime-mutable YAML config fields (`aliases`, `api_key`, `request_timeout_secs`,
+/// `max_context_tokens`, `rate_limit_rpm`, `rate_limit_burst`) on `SIGHUP` without disturbing
+/// the resident Metal weights (`clade:RFC-62` §5.2).
+#[cfg(unix)]
+async fn run_sighup_reloader(
+    config_path: PathBuf,
+    cli_api_key: Option<String>,
+    cli_rpm: Option<u32>,
+    config_arc: Arc<ArcSwap<ServerConfig>>,
+    rate_limiter: Arc<ArcSwap<Option<Arc<middleware::ApiRateLimiter>>>>,
+) {
+    let Ok(mut sighup) = signal::unix::signal(signal::unix::SignalKind::hangup()) else {
+        tracing::warn!("failed to register SIGHUP handler for live config reload");
+        return;
+    };
+    while sighup.recv().await.is_some() {
+        let path_clone = config_path.clone();
+        let loaded = task::spawn_blocking(move || ServerConfig::load(Some(&path_clone))).await;
+        match loaded {
+            Ok(Ok(mut next_cfg)) => {
+                let current = config_arc.load();
+                // Preserve immutable startup fields bound to listener / Metal actor.
+                next_cfg.listen_addr = current.listen_addr;
+                next_cfg.model_dir.clone_from(&current.model_dir);
+                next_cfg.tokenizer_path.clone_from(&current.tokenizer_path);
+                next_cfg
+                    .chat_template_path
+                    .clone_from(&current.chat_template_path);
+                next_cfg.wired_limit_gib = current.wired_limit_gib;
+                next_cfg.mtp_enabled = current.mtp_enabled;
+                next_cfg.mtp_draft_depth = current.mtp_draft_depth;
+                next_cfg.max_concurrency = current.max_concurrency;
+                next_cfg.max_states = current.max_states;
+                next_cfg.max_prefix_cache = current.max_prefix_cache;
+                next_cfg.allow_unauthenticated_remote = current.allow_unauthenticated_remote;
+                if let Some(ref key) = cli_api_key {
+                    next_cfg.api_key = Some(SecretString::from(key.clone()));
+                }
+                if let Some(rpm) = cli_rpm {
+                    next_cfg.rate_limit_rpm = Some(rpm);
+                }
+                if let Err(err) = next_cfg.validate() {
+                    tracing::warn!(
+                        error = %err,
+                        path = %config_path.display(),
+                        "ignoring invalid SIGHUP config reload"
+                    );
+                    continue;
+                }
+                let rate_limit_changed = next_cfg.rate_limit_rpm != current.rate_limit_rpm
+                    || next_cfg.rate_limit_burst != current.rate_limit_burst;
+                let next_limiter =
+                    rate_limit_changed.then(|| middleware::build_rate_limiter(&next_cfg));
+                let mut aliases: Vec<String> = next_cfg.aliases.keys().cloned().collect();
+                aliases.sort();
+                config_arc.store(Arc::new(next_cfg));
+                if let Some(limiter) = next_limiter {
+                    rate_limiter.store(Arc::new(limiter));
+                }
+                tracing::info!(
+                    path = %config_path.display(),
+                    models = ?aliases,
+                    "hot-reloaded server configuration via SIGHUP"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %config_path.display(),
+                    "failed to parse YAML during SIGHUP config reload"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "SIGHUP config reload task panicked");
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ use axum::{
 use futures_util::stream;
 use qwen4_rs_core::{
     ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
-    ReasoningEffort, SamplingParams, StateId, ToolCall, ToolDefinition,
+    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
 };
 use qwen4_rs_tokenizer::{
     IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas, extract_tool_param_types,
@@ -36,7 +36,10 @@ use crate::{
     AppState,
     actor::{ActorCommand, GenerateCommand, TokenEvent},
     middleware::ApiError,
-    routes::{RequestGuard, prepare_prompt_and_guidance},
+    routes::{
+        MAX_CONTENT_PARTS, MAX_TOOLS, RequestGuard, ResolvedToolChoice, apply_tool_choice,
+        prepare_prompt_and_guidance,
+    },
 };
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +71,7 @@ enum AnthropicContentBlock {
     Thinking {
         thinking: String,
     },
+    RedactedThinking {},
     ToolUse {
         id: String,
         name: String,
@@ -78,7 +82,11 @@ enum AnthropicContentBlock {
         tool_use_id: String,
         #[serde(default)]
         content: Option<AnthropicToolResultContent>,
+        #[serde(default)]
+        is_error: bool,
     },
+    #[serde(other)]
+    Unsupported,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +115,30 @@ struct AnthropicTool {
 struct AnthropicThinkingConfig {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    budget_tokens: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicToolChoice {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicOutputConfig {
+    #[serde(default)]
+    format: Option<AnthropicOutputFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicOutputFormat {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    schema: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +149,8 @@ pub(crate) struct AnthropicMessagesRequest {
     system: Option<AnthropicSystem>,
     #[serde(default)]
     tools: Vec<AnthropicTool>,
+    #[serde(default)]
+    tool_choice: Option<AnthropicToolChoice>,
     max_tokens: usize,
     #[serde(default)]
     temperature: Option<f32>,
@@ -130,6 +164,8 @@ pub(crate) struct AnthropicMessagesRequest {
     stream: bool,
     #[serde(default)]
     thinking: Option<AnthropicThinkingConfig>,
+    #[serde(default)]
+    output_config: Option<AnthropicOutputConfig>,
     /// Private extension: continue directly from a `/v1/state/snapshot` or `/v1/state/fork`
     /// handle.
     #[serde(default)]
@@ -137,6 +173,57 @@ pub(crate) struct AnthropicMessagesRequest {
     /// Private extension: save the post-generation hybrid state and return its handle.
     #[serde(default)]
     save_state: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnthropicCountTokensRequest {
+    model: String,
+    messages: Vec<AnthropicMessage>,
+    #[serde(default)]
+    system: Option<AnthropicSystem>,
+    #[serde(default)]
+    tools: Vec<AnthropicTool>,
+    #[serde(default)]
+    tool_choice: Option<AnthropicToolChoice>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinkingConfig>,
+}
+
+/// `POST /v1/messages/count_tokens`: computes exact Qwen4 BPE + chat-template token count for
+/// Claude Code and Anthropic SDK context-window accounting.
+pub(crate) async fn count_tokens(
+    State(state): State<AppState>,
+    Json(req): Json<AnthropicCountTokensRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.messages.is_empty() || req.messages.len() > MAX_CHAT_MESSAGES {
+        return Err(ApiError::bad_request(format!(
+            "messages length must be 1..={MAX_CHAT_MESSAGES}"
+        )));
+    }
+    let cfg = state.config.load();
+    let alias = cfg
+        .resolve_alias(&req.model)
+        .ok_or_else(|| ApiError::not_found(format!("unknown model `{}`", req.model)))?;
+
+    let effort = resolve_anthropic_effort(alias, req.thinking.as_ref())?;
+    let tool_choice = parse_anthropic_tool_choice(req.tool_choice)?;
+    let mut chat_messages = convert_anthropic_messages(req.system, req.messages)?;
+    let mut tools = convert_anthropic_tools(req.tools)?;
+    apply_tool_choice(&tool_choice, &mut tools, &mut chat_messages, false)?;
+
+    let (encoded, _) = prepare_prompt_and_guidance(
+        &state.tokenizer,
+        None,
+        chat_messages,
+        tools,
+        effort,
+        true,
+        false,
+        None,
+    )
+    .await?;
+
+    Ok(Json(json!({ "input_tokens": encoded.token_ids.len() })))
 }
 
 /// `POST /v1/messages` handler (Anthropic SSE + non-streaming JSON).
@@ -155,20 +242,22 @@ pub(crate) async fn create_message(
         .resolve_alias(&req.model)
         .ok_or_else(|| ApiError::not_found(format!("unknown model `{}`", req.model)))?;
 
-    let effort = if alias.allow_effort_override {
-        match req.thinking.as_ref().map(|t| t.kind.as_str()) {
-            Some("enabled") => {
-                if alias.reasoning_effort == ReasoningEffort::Off {
-                    ReasoningEffort::High
-                } else {
-                    alias.reasoning_effort
-                }
-            }
-            Some("disabled") => ReasoningEffort::Off,
-            _ => alias.reasoning_effort,
-        }
+    let constraint = parse_anthropic_output_config(req.output_config)?;
+    let explicit_thinking_enabled = matches!(
+        req.thinking.as_ref().map(|t| t.kind.as_str()),
+        Some("enabled" | "adaptive")
+    );
+    let effort = if constraint.is_some() && !explicit_thinking_enabled {
+        // Still validate thinking.type even when constrained output disables thinking by default.
+        let _ = resolve_anthropic_effort(alias, req.thinking.as_ref())?;
+        ReasoningEffort::Off
     } else {
-        alias.reasoning_effort
+        resolve_anthropic_effort(alias, req.thinking.as_ref())?
+    };
+    let matcher_activate_after = if constraint.is_some() && effort.thinking_enabled() {
+        state.tokenizer.token_id("</think>")
+    } else {
+        None
     };
 
     let mut params = SamplingParams::default();
@@ -181,6 +270,16 @@ pub(crate) async fn create_message(
         .validate()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    let tool_choice = parse_anthropic_tool_choice(req.tool_choice)?;
+    let mut chat_messages = convert_anthropic_messages(req.system, req.messages)?;
+    let mut tools = convert_anthropic_tools(req.tools)?;
+    apply_tool_choice(
+        &tool_choice,
+        &mut tools,
+        &mut chat_messages,
+        req.state_id.is_some(),
+    )?;
+
     // N2 (`clade:REV-57`): acquire concurrency permit BEFORE tokenization so burst traffic cannot
     // exhaust CPU/RAM behind the semaphore gate.
     let permit = state
@@ -191,30 +290,16 @@ pub(crate) async fn create_message(
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
-    let chat_messages = convert_anthropic_messages(req.system, req.messages);
-    let tools: Vec<ToolDefinition> = req
-        .tools
-        .into_iter()
-        .map(|t| ToolDefinition {
-            kind: "function".to_owned(),
-            function: json!({
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.input_schema,
-            }),
-        })
-        .collect();
     let tool_schemas = extract_tool_param_types(&tools);
-
-    let (encoded, _) = prepare_prompt_and_guidance(
+    let (encoded, matcher) = prepare_prompt_and_guidance(
         &state.tokenizer,
-        None,
+        state.guidance.as_ref(),
         chat_messages,
         tools,
         effort,
         true,
         req.state_id.is_some(),
-        None,
+        constraint,
     )
     .await?;
     let input_tokens_est = encoded.token_ids.len();
@@ -235,9 +320,10 @@ pub(crate) async fn create_message(
             checkpoint_offsets: encoded.checkpoint_offsets,
             base_state_id: req.state_id,
             save_state: req.save_state,
+            requested_state_id: None,
             params,
-            matcher: None,
-            matcher_activate_after: None,
+            matcher,
+            matcher_activate_after,
             cancel,
             tx,
         })))
@@ -487,7 +573,9 @@ fn build_anthropic_sse(
                             "stop_sequence": matched_stop,
                         },
                         "usage": {
+                            "input_tokens": stats.prompt_tokens,
                             "output_tokens": stats.generated_tokens,
+                            "cache_read_input_tokens": stats.cached_prefix_tokens,
                         }
                     });
                     if let Some(ref sid) = saved_state_id
@@ -508,11 +596,12 @@ fn build_anthropic_sse(
                     st.finished = true;
                 }
                 TokenEvent::Error(err) => {
+                    let api_err = ApiError::from(err);
                     st.pending.push_back(
                         Event::default().event("error").data(
                             json!({
                                 "type": "error",
-                                "error": { "type": "api_error", "message": err }
+                                "error": { "type": api_err.kind, "message": api_err.message }
                             })
                             .to_string(),
                         ),
@@ -529,7 +618,17 @@ fn build_anthropic_sse(
 fn close_active_block(pending: &mut VecDeque<Event>, active: &mut ActiveBlock) {
     let idx = match *active {
         ActiveBlock::None => return,
-        ActiveBlock::Thinking(i) | ActiveBlock::Text(i) => i,
+        ActiveBlock::Thinking(i) => {
+            // Emit a signature_delta before closing thinking blocks so Claude Code / Anthropic
+            // SDKs can round-trip multi-turn thinking blocks cleanly.
+            pending.push_back(
+                Event::default().event("content_block_delta").data(format!(
+                    r#"{{"type":"content_block_delta","index":{i},"delta":{{"type":"signature_delta","signature":"qwen4_rs_local"}}}}"#
+                )),
+            );
+            i
+        }
+        ActiveBlock::Text(i) => i,
     };
     *active = ActiveBlock::None;
     pending.push_back(
@@ -721,7 +820,11 @@ async fn collect_anthropic_json(
 
                 let mut blocks = Vec::new();
                 if !thinking.is_empty() {
-                    blocks.push(json!({ "type": "thinking", "thinking": thinking }));
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": "qwen4_rs_local",
+                    }));
                 }
                 if !text.is_empty() {
                     blocks.push(json!({ "type": "text", "text": text }));
@@ -763,7 +866,7 @@ async fn collect_anthropic_json(
                 }
                 return Ok(resp);
             }
-            TokenEvent::Error(err) => return Err(ApiError::internal(err)),
+            TokenEvent::Error(err) => return Err(ApiError::from(err)),
         }
     }
 
@@ -772,10 +875,117 @@ async fn collect_anthropic_json(
     ))
 }
 
+fn resolve_anthropic_effort(
+    alias: &qwen4_rs_core::VirtualModelAlias,
+    thinking: Option<&AnthropicThinkingConfig>,
+) -> Result<ReasoningEffort, ApiError> {
+    let Some(cfg) = thinking else {
+        return Ok(alias.reasoning_effort);
+    };
+    let resolved = match cfg.kind.as_str() {
+        "disabled" => ReasoningEffort::Off,
+        "enabled" | "adaptive" => match cfg.budget_tokens {
+            Some(b) if b <= 2048 => ReasoningEffort::Low,
+            Some(b) if b <= 8192 => ReasoningEffort::High,
+            Some(_) => ReasoningEffort::Xhigh,
+            None => {
+                if alias.reasoning_effort == ReasoningEffort::Off {
+                    ReasoningEffort::High
+                } else {
+                    alias.reasoning_effort
+                }
+            }
+        },
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported thinking.type `{other}` (expected `enabled`, `disabled`, or \
+                 `adaptive`)"
+            )));
+        }
+    };
+    if alias.allow_effort_override {
+        Ok(resolved)
+    } else {
+        Ok(alias.reasoning_effort)
+    }
+}
+
+fn convert_anthropic_tools(raw: Vec<AnthropicTool>) -> Result<Vec<ToolDefinition>, ApiError> {
+    if raw.len() > MAX_TOOLS {
+        return Err(ApiError::bad_request(format!(
+            "tools length must be <= {MAX_TOOLS}"
+        )));
+    }
+    Ok(raw
+        .into_iter()
+        .map(|t| {
+            let params = if t.input_schema.is_object() {
+                t.input_schema
+            } else {
+                json!({ "type": "object", "properties": {} })
+            };
+            ToolDefinition {
+                kind: "function".to_owned(),
+                function: json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": params,
+                }),
+            }
+        })
+        .collect())
+}
+
+fn parse_anthropic_tool_choice(
+    choice: Option<AnthropicToolChoice>,
+) -> Result<ResolvedToolChoice, ApiError> {
+    let Some(c) = choice else {
+        return Ok(ResolvedToolChoice::Auto);
+    };
+    match c.kind.as_str() {
+        "auto" => Ok(ResolvedToolChoice::Auto),
+        "none" => Ok(ResolvedToolChoice::None),
+        "any" => Ok(ResolvedToolChoice::Required),
+        "tool" => {
+            let name = c
+                .name
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| ApiError::bad_request("tool_choice.name is required for `tool`"))?;
+            Ok(ResolvedToolChoice::Named(name))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unsupported tool_choice.type `{other}` (expected `auto`, `any`, `none`, or `tool`)"
+        ))),
+    }
+}
+
+fn parse_anthropic_output_config(
+    cfg: Option<AnthropicOutputConfig>,
+) -> Result<Option<ResponseConstraint>, ApiError> {
+    let Some(fmt) = cfg.and_then(|c| c.format) else {
+        return Ok(None);
+    };
+    match fmt.kind.as_str() {
+        "json_schema" => {
+            let schema = fmt.schema.ok_or_else(|| {
+                ApiError::bad_request("output_config.format.schema is required for `json_schema`")
+            })?;
+            Ok(Some(ResponseConstraint::JsonSchema {
+                name: "anthropic_output".to_owned(),
+                schema,
+            }))
+        }
+        "text" => Ok(None),
+        other => Err(ApiError::bad_request(format!(
+            "unsupported output_config.format.type `{other}`"
+        ))),
+    }
+}
+
 fn convert_anthropic_messages(
     system: Option<AnthropicSystem>,
     messages: Vec<AnthropicMessage>,
-) -> Vec<ChatMessage> {
+) -> Result<Vec<ChatMessage>, ApiError> {
     let mut out = Vec::with_capacity(messages.len() + 1);
     if let Some(sys) = system {
         let sys_text = match sys {
@@ -798,6 +1008,12 @@ fn convert_anthropic_messages(
     }
 
     for msg in messages {
+        if msg.role != "user" && msg.role != "assistant" {
+            return Err(ApiError::bad_request(format!(
+                "unsupported message role `{}` (Anthropic Messages accepts `user` or `assistant`)",
+                msg.role
+            )));
+        }
         match msg.content {
             AnthropicContent::Text(s) => {
                 out.push(ChatMessage {
@@ -809,6 +1025,11 @@ fn convert_anthropic_messages(
                 });
             }
             AnthropicContent::Blocks(blocks) => {
+                if blocks.len() > MAX_CONTENT_PARTS {
+                    return Err(ApiError::bad_request(format!(
+                        "message content blocks length must be <= {MAX_CONTENT_PARTS}"
+                    )));
+                }
                 // H6 (`clade:REV-57`): preserve exact content-block order so `tool_result` blocks
                 // stay immediately adjacent to the preceding assistant `tool_calls` instead of
                 // being pushed behind interleaved text blocks.
@@ -839,6 +1060,9 @@ fn convert_anthropic_messages(
                     match b {
                         AnthropicContentBlock::Text { text: t } => text.push_str(&t),
                         AnthropicContentBlock::Thinking { thinking: th } => thinking.push_str(&th),
+                        AnthropicContentBlock::RedactedThinking {} => {
+                            // Accepted cleanly on multi-turn replay without triggering 422.
+                        }
                         AnthropicContentBlock::ToolUse { id, name, input } => {
                             let arguments = if input.is_object() { input } else { json!({}) };
                             tool_calls.push(ChatToolCallMessage {
@@ -849,6 +1073,7 @@ fn convert_anthropic_messages(
                         AnthropicContentBlock::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                         } => {
                             flush_segment(
                                 &mut out,
@@ -857,7 +1082,7 @@ fn convert_anthropic_messages(
                                 &mut thinking,
                                 &mut tool_calls,
                             );
-                            let tr_text = match content {
+                            let mut tr_text = match content {
                                 None => String::new(),
                                 Some(AnthropicToolResultContent::Text(s)) => s,
                                 Some(AnthropicToolResultContent::Blocks(bs)) => bs
@@ -866,6 +1091,9 @@ fn convert_anthropic_messages(
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                             };
+                            if is_error && !tr_text.starts_with("[Tool Error]") {
+                                tr_text = format!("[Tool Error]\n{tr_text}");
+                            }
                             out.push(ChatMessage {
                                 role: "tool".to_owned(),
                                 content: tr_text,
@@ -873,6 +1101,12 @@ fn convert_anthropic_messages(
                                 tool_calls: Vec::new(),
                                 tool_call_id: Some(tool_use_id),
                             });
+                        }
+                        AnthropicContentBlock::Unsupported => {
+                            return Err(ApiError::bad_request(
+                                "unsupported content block type in text-only mode (multimodal \
+                                 image/document blocks planned for M5)",
+                            ));
                         }
                     }
                 }
@@ -882,5 +1116,5 @@ fn convert_anthropic_messages(
         }
     }
 
-    out
+    Ok(out)
 }
