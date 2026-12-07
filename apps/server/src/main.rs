@@ -101,6 +101,7 @@ async fn main() -> Result<()> {
             config_path: cli.config,
             cli_api_key,
             cli_rate_limit_rpm: cli.rate_limit_rpm,
+            fallback_random_port: cli.listen.is_none(),
             ..Default::default()
         },
     )
