@@ -406,6 +406,14 @@ impl ServerConfig {
                 });
             }
         }
+        if let Some(ref key) = self.api_key
+            && key.expose_secret().trim().is_empty()
+        {
+            return Err(CoreError::Validation {
+                field: "api_key",
+                reason: "api_key must be non-empty when set".to_owned(),
+            });
+        }
         let is_loopback = match self.listen_addr.ip() {
             IpAddr::V4(v4) => v4.is_loopback(),
             IpAddr::V6(v6) => v6.is_loopback(),

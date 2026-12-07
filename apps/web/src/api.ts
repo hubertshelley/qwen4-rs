@@ -113,8 +113,23 @@ export async function streamInference(args: {
     ? history.slice(stateEncodedMessageCount ?? Math.max(0, history.length - 1))
     : history;
   const effectiveMessages = rawSlice.filter(
-    (m) => !m.error && (m.role === "user" || m.content.length > 0 || (m.toolCalls?.length ?? 0) > 0),
+    (m) =>
+      !m.error &&
+      (m.role === "user" ||
+        m.content.length > 0 ||
+        Boolean(m.reasoning) ||
+        (m.toolCalls?.length ?? 0) > 0),
   );
+
+  const parseSseJson = (raw: string): Record<string, unknown> => {
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch (err) {
+      throw new Error(
+        `Malformed SSE JSON frame: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
 
   const tStart = performance.now();
   let tFirstToken: number | null = null;
@@ -126,6 +141,219 @@ export async function streamInference(args: {
       tFirstToken = performance.now();
     }
   };
+
+  if (apiMode === "anthropic") {
+    const messages = effectiveMessages.map((m) => {
+      if (
+        m.role === "assistant" &&
+        (Boolean(m.reasoning) || (m.toolCalls?.length ?? 0) > 0)
+      ) {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (m.reasoning) {
+          blocks.push({ type: "thinking", thinking: m.reasoning });
+        }
+        if (m.content) {
+          blocks.push({ type: "text", text: m.content });
+        }
+        if (m.toolCalls) {
+          for (const tc of m.toolCalls) {
+            let inputObj: unknown = {};
+            try {
+              inputObj = JSON.parse(tc.arguments);
+            } catch {
+              inputObj = { raw: tc.arguments };
+            }
+            blocks.push({
+              type: "tool_use",
+              id: tc.id,
+              name: tc.name,
+              input: inputObj,
+            });
+          }
+        }
+        return { role: m.role, content: blocks };
+      }
+      return {
+        role: m.role,
+        content: m.content,
+      };
+    });
+    const payload: Record<string, unknown> = {
+      model,
+      messages,
+      max_tokens: settings.maxTokens,
+      temperature: settings.temperature,
+      top_p: settings.topP,
+      stream: true,
+      save_state: settings.saveState,
+    };
+    if (!isContinuation && settings.systemPrompt.trim()) {
+      payload.system = settings.systemPrompt.trim();
+    }
+    if (settings.reasoningEffort === "off") {
+      payload.thinking = { type: "disabled" };
+    } else if (settings.reasoningEffort !== "auto") {
+      const budgetMap: Record<string, number> = {
+        low: 2048,
+        high: 8192,
+        xhigh: 16384,
+      };
+      payload.thinking = {
+        type: "enabled",
+        budget_tokens: budgetMap[settings.reasoningEffort] ?? 4096,
+      };
+    }
+    if (parsedSchema) {
+      payload.output_config = {
+        format: { type: "json_schema", schema: parsedSchema },
+      };
+    }
+    if (baseStateId) {
+      payload.state_id = baseStateId;
+    }
+
+    const headers: Record<string, string> = {
+      ...authHeaders(settings.apiKey),
+      "anthropic-version": "2023-06-01",
+    };
+    if (settings.apiKey.trim()) {
+      headers["x-api-key"] = settings.apiKey.trim();
+    }
+
+    const res = await fetch("/v1/messages", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res));
+    }
+
+    let promptTokens = 0;
+    let cachedTokens = 0;
+    let completionTokens = 0;
+    let finishReason: string | undefined;
+    let savedStateId: string | undefined;
+    let sawTerminalEvent = false;
+    const activeTools = new Map<number, { id: string; name: string; json: string }>();
+
+    await consumeSse(res, (evName, data) => {
+      if (data === "[DONE]") {
+        sawTerminalEvent = true;
+        return;
+      }
+      const ev = parseSseJson(data);
+      const kind = (ev.type as string) || evName;
+
+      if (kind === "error") {
+        const err = ev.error as { message?: string } | undefined;
+        throw new Error(err?.message ?? "Anthropic stream error");
+      } else if (kind === "message_stop") {
+        sawTerminalEvent = true;
+      } else if (kind === "message_start") {
+        const msg = ev.message as
+          | { usage?: { input_tokens?: number; cache_read_input_tokens?: number } }
+          | undefined;
+        promptTokens = msg?.usage?.input_tokens ?? promptTokens;
+        cachedTokens = msg?.usage?.cache_read_input_tokens ?? cachedTokens;
+      } else if (kind === "content_block_start") {
+        const idx = typeof ev.index === "number" ? ev.index : 0;
+        const cb = ev.content_block as
+          | { type?: string; id?: string; name?: string }
+          | undefined;
+        if (cb?.type === "tool_use" && cb.name) {
+          activeTools.set(idx, {
+            id: cb.id ?? `toolu_${Date.now()}`,
+            name: cb.name,
+            json: "",
+          });
+        }
+      } else if (kind === "content_block_delta") {
+        const idx = typeof ev.index === "number" ? ev.index : 0;
+        const delta = ev.delta as
+          | {
+              type?: string;
+              text?: string;
+              thinking?: string;
+              partial_json?: string;
+            }
+          | undefined;
+        if (delta?.type === "thinking_delta" && delta.thinking) {
+          markFirst();
+          if (tThinkingStart === null) tThinkingStart = performance.now();
+          callbacks.onReasoningDelta(delta.thinking);
+        } else if (delta?.type === "text_delta" && delta.text) {
+          markFirst();
+          if (tThinkingStart !== null && tThinkingEnd === null) {
+            tThinkingEnd = performance.now();
+          }
+          callbacks.onContentDelta(delta.text);
+        } else if (delta?.type === "input_json_delta" && delta.partial_json) {
+          markFirst();
+          const tool = activeTools.get(idx);
+          if (tool) tool.json += delta.partial_json;
+        }
+      } else if (kind === "content_block_stop") {
+        const idx = typeof ev.index === "number" ? ev.index : 0;
+        const tool = activeTools.get(idx);
+        if (tool) {
+          callbacks.onToolCall({
+            id: tool.id,
+            name: tool.name,
+            arguments: tool.json || "{}",
+          });
+          activeTools.delete(idx);
+        }
+      } else if (kind === "message_delta") {
+        sawTerminalEvent = true;
+        const delta = ev.delta as { stop_reason?: string } | undefined;
+        if (delta?.stop_reason) finishReason = delta.stop_reason;
+        const usage = ev.usage as
+          | {
+              input_tokens?: number;
+              output_tokens?: number;
+              cache_read_input_tokens?: number;
+            }
+          | undefined;
+        if (usage) {
+          promptTokens = usage.input_tokens ?? promptTokens;
+          completionTokens = usage.output_tokens ?? completionTokens;
+          cachedTokens = usage.cache_read_input_tokens ?? cachedTokens;
+        }
+        if (typeof ev.state_id === "string") {
+          savedStateId = ev.state_id;
+        }
+      }
+    });
+
+    if (!sawTerminalEvent && !signal.aborted) {
+      throw new Error("Stream terminated unexpectedly before message completion");
+    }
+
+    const tEnd = performance.now();
+    const ttftMs = (tFirstToken ?? tEnd) - tStart;
+    const decodeSecs = Math.max((tEnd - (tFirstToken ?? tStart)) / 1000, 1e-4);
+    const tokPerSec =
+      completionTokens > 1
+        ? (completionTokens - 1) / decodeSecs
+        : completionTokens / Math.max((tEnd - tStart) / 1000, 1e-4);
+
+    callbacks.onDone({
+      ttftMs,
+      tokPerSec,
+      promptTokens,
+      cachedTokens,
+      completionTokens,
+      thinkingDurationMs:
+        tThinkingStart !== null
+          ? (tThinkingEnd ?? tEnd) - tThinkingStart
+          : undefined,
+      finishReason,
+      stateId: savedStateId,
+    });
+    return;
+  }
 
   if (apiMode === "chat") {
     const messages: Array<Record<string, unknown>> = [];
@@ -183,10 +411,14 @@ export async function streamInference(args: {
     let completionTokens = 0;
     let finishReason: string | undefined;
     let savedStateId: string | undefined;
+    let sawTerminalEvent = false;
 
     await consumeSse(res, (_evName, data) => {
-      if (data === "[DONE]") return;
-      const chunk = JSON.parse(data) as {
+      if (data === "[DONE]") {
+        sawTerminalEvent = true;
+        return;
+      }
+      const chunk = parseSseJson(data) as {
         error?: { message?: string };
         choices?: Array<{
           delta?: {
@@ -223,6 +455,7 @@ export async function streamInference(args: {
       if (!choice) return;
       if (choice.finish_reason) {
         finishReason = choice.finish_reason;
+        sawTerminalEvent = true;
       }
       const delta = choice.delta;
       if (!delta) return;
@@ -251,6 +484,10 @@ export async function streamInference(args: {
         }
       }
     });
+
+    if (!sawTerminalEvent && !signal.aborted) {
+      throw new Error("Stream terminated unexpectedly before completion");
+    }
 
     const tEnd = performance.now();
     const ttftMs = (tFirstToken ?? tEnd) - tStart;
@@ -328,10 +565,14 @@ export async function streamInference(args: {
   let finishReason: string | undefined;
   let responseId: string | undefined;
   let savedStateId: string | undefined;
+  let sawTerminalEvent = false;
 
   await consumeSse(res, (evName, data) => {
-    if (data === "[DONE]") return;
-    const body = JSON.parse(data) as Record<string, unknown>;
+    if (data === "[DONE]") {
+      sawTerminalEvent = true;
+      return;
+    }
+    const body = parseSseJson(data);
     const type = (body.type as string) || evName;
 
     if (type === "response.reasoning_text.delta") {
@@ -360,6 +601,7 @@ export async function streamInference(args: {
         });
       }
     } else if (type === "response.completed" || type === "response.incomplete") {
+      sawTerminalEvent = true;
       const r = body.response as
         | {
             id?: string;
@@ -385,6 +627,10 @@ export async function streamInference(args: {
       throw new Error(r?.error?.message ?? "Response failed");
     }
   });
+
+  if (!sawTerminalEvent && !signal.aborted) {
+    throw new Error("Response stream terminated unexpectedly before completion");
+  }
 
   const tEnd = performance.now();
   const ttftMs = (tFirstToken ?? tEnd) - tStart;
