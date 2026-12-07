@@ -17,7 +17,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   deleteConversationFromDb,
   fetchConversationsFromDb,
@@ -116,7 +116,7 @@ function WarmSparkMark({ className = "h-6 w-6" }: { className?: string }) {
   );
 }
 
-function ThinkingBlock({
+const ThinkingBlock = memo(function ThinkingBlock({
   reasoning,
   isStreaming,
   durationMs,
@@ -166,7 +166,7 @@ function ThinkingBlock({
       )}
     </div>
   );
-}
+});
 
 export function App() {
   // Default to Anthropic's warm cream light mode unless user toggled dark.
@@ -352,14 +352,21 @@ export function App() {
 
   const refreshServerInfo = useCallback(async () => {
     const h = await fetchHealth();
-    setHealth(h);
+    setHealth((prev) =>
+      JSON.stringify(prev) === JSON.stringify(h) ? prev : h,
+    );
     try {
       const list = await fetchModels(settings.apiKey);
-      if (list.length > 0) setModels(list);
+      if (list.length > 0) {
+        setModels((prev) =>
+          JSON.stringify(prev) === JSON.stringify(list) ? prev : list,
+        );
+      }
     } catch {
       // keep fallback list
     }
-    setStateCount(await fetchStateCount(settings.apiKey));
+    const nextCount = await fetchStateCount(settings.apiKey);
+    setStateCount((prev) => (prev === nextCount ? prev : nextCount));
   }, [settings.apiKey]);
 
   useEffect(() => {

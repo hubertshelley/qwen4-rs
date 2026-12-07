@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { copyTextToClipboard } from "../clipboard";
 import {
   buildPreviewSrcDoc,
@@ -32,7 +32,7 @@ interface ConsoleEntry {
   text: string;
 }
 
-export function CodeArtifact({
+export const CodeArtifact = memo(function CodeArtifact({
   lang,
   code,
   apiKey,
@@ -62,10 +62,11 @@ export function CodeArtifact({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [copied, setCopied] = useState(false);
 
-  // Iframe console capture
+  // Iframe console capture & loading state
   const channelId = useId();
   const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [iframeLoading, setIframeLoading] = useState(true);
 
   // Script runner state
   const [runTarget, setRunTarget] = useState<"browser" | "server">(
@@ -80,9 +81,18 @@ export function CodeArtifact({
     if (!previewable) return;
     const onMsg = (ev: MessageEvent) => {
       const data = ev.data as
-        | { __qwen4Artifact?: string; level?: string; text?: string }
+        | {
+            __qwen4Artifact?: string;
+            level?: string;
+            text?: string;
+            phase?: string;
+          }
         | null;
       if (!data || data.__qwen4Artifact !== channelId) return;
+      if (data.phase === "dom" || data.phase === "load") {
+        setIframeLoading(false);
+        return;
+      }
       const level = data.level ?? "log";
       const text = String(data.text ?? "");
       setConsoleLogs((prev) => [...prev.slice(-99), { level, text }]);
@@ -94,17 +104,21 @@ export function CodeArtifact({
     return () => window.removeEventListener("message", onMsg);
   }, [channelId, previewable]);
 
-  // Reset captured console logs whenever code or reloadNonce changes.
-  useEffect(() => {
-    setConsoleLogs([]);
-  }, [code, reloadNonce, activeView]);
-
+  const needsPreview = previewable && (activeView === "preview" || expanded);
   const previewDoc = useMemo(() => {
-    if (!previewable || (activeView !== "preview" && !expanded)) {
+    if (!needsPreview) {
       return null;
     }
     return buildPreviewSrcDoc(normLang, code, channelId);
-  }, [previewable, activeView, expanded, normLang, code, channelId]);
+  }, [needsPreview, normLang, code, channelId]);
+
+  // Reset captured console logs and loading badge whenever preview content reloads.
+  useEffect(() => {
+    setConsoleLogs([]);
+    if (previewDoc) {
+      setIframeLoading(true);
+    }
+  }, [previewDoc, reloadNonce, activeView]);
 
   const handleCopy = () => {
     void copyTextToClipboard(code).then((ok) => {
@@ -333,14 +347,23 @@ export function CodeArtifact({
                 </button>
               </div>
             )}
-            <iframe
-              key={`${channelId}-${reloadNonce}`}
-              title={`Preview (${normLang})`}
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              srcDoc={previewDoc.srcDoc}
-              className="h-[380px] w-full border-0 bg-[#FAF9F5]"
-            />
+            <div className="relative">
+              {iframeLoading && (
+                <div className="pointer-events-none absolute top-2.5 right-2.5 z-10 inline-flex items-center gap-1.5 rounded-full border border-[#E5E2D9] bg-[#FAF9F5]/90 px-2.5 py-1 font-sans text-[11px] font-medium text-[#57544C] shadow-xs backdrop-blur-xs">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#D97757]" />
+                  <span>Loading preview...</span>
+                </div>
+              )}
+              <iframe
+                key={`${channelId}-${reloadNonce}`}
+                title={`Preview (${normLang})`}
+                sandbox="allow-scripts allow-forms allow-modals"
+                referrerPolicy="no-referrer"
+                srcDoc={previewDoc.srcDoc}
+                onLoad={() => setIframeLoading(false)}
+                className="h-[380px] w-full border-0 bg-[#FAF9F5]"
+              />
+            </div>
             {consoleLogs.length > 0 && (
               <div className="border-t border-[#E5E2D9] bg-[#1C1B19] font-mono text-[11.5px] text-[#E5E2D9]">
                 <button
@@ -555,7 +578,7 @@ export function CodeArtifact({
                   <iframe
                     key={`exp-${channelId}-${reloadNonce}`}
                     title={`Expanded Preview (${normLang})`}
-                    sandbox="allow-scripts"
+                    sandbox="allow-scripts allow-forms allow-modals"
                     referrerPolicy="no-referrer"
                     srcDoc={previewDoc.srcDoc}
                     className="h-full w-full border-0 bg-[#FAF9F5]"
@@ -568,4 +591,4 @@ export function CodeArtifact({
       )}
     </>
   );
-}
+});
