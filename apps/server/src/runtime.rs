@@ -1,6 +1,6 @@
 //! Reusable HTTP/Metal server runtime shared by `qwen4-rs-server` and `qwen4 serve`.
 
-use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -32,6 +32,9 @@ pub struct ServeOptions {
     pub embedded_web_fallback: Option<Router>,
     /// Human-readable description of the active web UI source (for startup logging).
     pub web_ui_label: Option<String>,
+    /// When `true`, automatically binds an OS-assigned random free port on the same IP if the
+    /// configured default port is already in use (`EADDRINUSE`).
+    pub fallback_random_port: bool,
     /// Optional callback invoked once the Metal actor is warm and the TCP listener is bound.
     pub on_ready: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
 }
@@ -47,6 +50,7 @@ impl fmt::Debug for ServeOptions {
             .field("cli_rate_limit_rpm", &self.cli_rate_limit_rpm)
             .field("has_embedded_web", &self.embedded_web_fallback.is_some())
             .field("web_ui_label", &self.web_ui_label)
+            .field("fallback_random_port", &self.fallback_random_port)
             .field("has_on_ready", &self.on_ready.is_some())
             .finish()
     }
@@ -87,8 +91,14 @@ impl Listener for NoDelayListener {
 /// # Errors
 ///
 /// Propagates configuration, tokenizer, Metal runtime, or TCP bind/serve errors.
-pub async fn run_server(cfg: ServerConfig, opts: ServeOptions) -> Result<()> {
+pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()> {
     cfg.validate().context("invalid server configuration")?;
+
+    // Bind TCP listener up front before loading 30+ GiB of weights so port conflicts either fall
+    // back to a random free port immediately or fail fast without wasting GPU warm-up time.
+    let (listener, bound_addr) =
+        bind_listener_with_fallback(cfg.listen_addr, opts.fallback_random_port).await?;
+    cfg.listen_addr = bound_addr;
 
     let tok_path = cfg.resolved_tokenizer_path();
     let tmpl_path = cfg.resolved_chat_template_path();
@@ -128,7 +138,6 @@ pub async fn run_server(cfg: ServerConfig, opts: ServeOptions) -> Result<()> {
     .context("Metal actor startup task panicked")??;
 
     let info = actor.handle().info().clone();
-    let listen_addr = cfg.listen_addr;
     let max_concurrency = cfg.max_concurrency;
     let mut alias_names: Vec<String> = cfg.aliases.keys().cloned().collect();
     alias_names.sort();
@@ -173,10 +182,6 @@ pub async fn run_server(cfg: ServerConfig, opts: ServeOptions) -> Result<()> {
     });
 
     let router = build_router_with_web(state, opts.embedded_web_fallback);
-    let listener = TcpListener::bind(listen_addr)
-        .await
-        .with_context(|| format!("failed to bind HTTP listener on {listen_addr}"))?;
-    let bound_addr = listener.local_addr().unwrap_or(listen_addr);
 
     tracing::info!(
         version = VERSION,
@@ -208,6 +213,40 @@ pub async fn run_server(cfg: ServerConfig, opts: ServeOptions) -> Result<()> {
     let _ = task::spawn_blocking(move || actor.shutdown()).await;
     tracing::info!("qwen4-rs-server stopped cleanly");
     Ok(())
+}
+
+/// Binds `listen_addr`, falling back to an OS-assigned ephemeral port (`:0`) on the same IP when
+/// `fallback_random_port` is enabled and `listen_addr` is already in use.
+async fn bind_listener_with_fallback(
+    listen_addr: SocketAddr,
+    fallback_random_port: bool,
+) -> Result<(TcpListener, SocketAddr)> {
+    match TcpListener::bind(listen_addr).await {
+        Ok(listener) => {
+            let bound = listener.local_addr().unwrap_or(listen_addr);
+            Ok((listener, bound))
+        }
+        Err(err) if err.kind() == ErrorKind::AddrInUse && fallback_random_port => {
+            let fallback_addr = SocketAddr::new(listen_addr.ip(), 0);
+            let listener = TcpListener::bind(fallback_addr).await.with_context(|| {
+                format!(
+                    "port {listen_addr} is already in use and binding a random fallback port on \
+                     {} failed",
+                    listen_addr.ip()
+                )
+            })?;
+            let bound = listener.local_addr().unwrap_or(fallback_addr);
+            tracing::warn!(
+                requested = %listen_addr,
+                bound = %bound,
+                "default port is already in use; selected random free port"
+            );
+            Ok((listener, bound))
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to bind HTTP listener on {listen_addr}"))
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -306,6 +345,36 @@ async fn run_sighup_reloader(
             Err(err) => {
                 tracing::warn!(error = %err, "SIGHUP config reload task panicked");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::bind_listener_with_fallback;
+
+    #[tokio::test]
+    async fn test_should_fallback_to_random_port_when_default_port_in_use() {
+        let Ok(occupier) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(occupied_addr) = occupier.local_addr() else {
+            return;
+        };
+
+        // Explicit port (`fallback_random_port = false`) must fail fast.
+        let strict = bind_listener_with_fallback(occupied_addr, false).await;
+        assert!(strict.is_err());
+
+        // Default port (`fallback_random_port = true`) must automatically pick another free port.
+        let fallback = bind_listener_with_fallback(occupied_addr, true).await;
+        assert!(fallback.is_ok(), "random fallback failed: {fallback:?}");
+        if let Ok((_listener, bound)) = fallback {
+            assert_eq!(bound.ip(), occupied_addr.ip());
+            assert_ne!(bound.port(), occupied_addr.port());
+            assert_ne!(bound.port(), 0);
         }
     }
 }

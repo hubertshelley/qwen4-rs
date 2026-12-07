@@ -369,6 +369,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             cli_rate_limit_rpm: args.rate_limit_rpm,
             embedded_web_fallback,
             web_ui_label,
+            fallback_random_port: args.listen.is_none(),
             on_ready,
         },
     )
