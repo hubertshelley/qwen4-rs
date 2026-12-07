@@ -5,7 +5,8 @@ pub mod error;
 pub mod types;
 
 pub use config::{
-    DenseBits, LmHeadBits, PleBits, ServerConfig, VirtualModelAlias, VocabFilter, default_aliases,
+    DenseBits, LmHeadBits, PleBits, RuntimeProfile, ServerConfig, VirtualModelAlias, VocabFilter,
+    default_aliases,
 };
 pub use error::{CoreError, Result};
 pub use types::{

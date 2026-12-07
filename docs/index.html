@@ -619,7 +619,7 @@
     <main>
       <div class="container hero">
         <div class="badge" data-i18n="hero_badge">
-          v0.4.0 · Zero-MLX Metal 4 AOT · 19.6 GiB Wired RAM · 1,135 tok/s Prefill
+          v0.4.1 · Zero-MLX Metal 4 AOT · One-Flag Profiles · 19.6 GiB Wired RAM
         </div>
         <h1 class="serif" data-i18n="hero_title">
           Squeeze every token out of Qwen4-35B-A3B on Apple Silicon.
@@ -1039,17 +1039,16 @@
     <script>
       const SNIPPETS = {
         release: `# Download & extract single standalone ~8.6 MB binary (Zero-MLX, embedded 522 KB Metal 4 metallib + Web UI)
-tar -xzf qwen4-v0.4.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.4.0-aarch64-apple-darwin
+tar -xzf qwen4-v0.4.1-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.4.1-aarch64-apple-darwin
 
 # Verify Apple Silicon hardware, Native Metal 4 AOT engine & embedded Web UI
 ./qwen4 doctor
 
-# Start API + Anthropic-style Web UI (recommended EN+ZH+Code compact flags: 19.6 GiB wired RAM!)
-./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open
-
-# Optional: add --ple-bits 3 on 36 GB Macs (saves another 3.58 GiB RAM, 7.14 s cold load)
-./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-bits 3 --ple-resident false --open`,
+# Start API + Web UI with one-flag profiles (balanced | fast | compact | native)
+./qwen4 serve --profile balanced --open   # near-lossless daily driver (~20 GiB wired)
+./qwen4 serve --profile fast --open       # max speed EN+ZH (-49% lm_head, 19.6 GiB wired)
+./qwen4 serve --profile compact --open    # 36 GB Macs (-3.58 GiB RAM, 7.14 s cold load)`,
         source: `git clone https://github.com/tyrchen/qwen4-rs.git
 cd qwen4-rs
 
@@ -1114,7 +1113,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \\
           nav_benchmarks: "性能实测",
           nav_quickstart: "快速开始",
           nav_arch: "系统架构",
-          hero_badge: "v0.4.0 · 零 MLX Metal 4 AOT · 19.6 GiB Wired 显存 · 1,135 tok/s Prefill",
+          hero_badge: "v0.4.1 · 零 MLX Metal 4 AOT · 一键运行时 Profile · 19.6 GiB Wired 显存",
           hero_title: "在 Apple Silicon 上把 Qwen4-35B-A3B 榨到极致。",
           hero_lead:
             "零 MLX、零 Python 依赖的纯 Rust 原生 Metal 4 推理引擎（内嵌 522 KB AOT 着色器库，含 M5 NAX 分组 MoE、GQA-8 共享 KV、加载期中英词表裁剪与 3-bit PLE）、完整 OpenAI & Anthropic 协议服务、自动 Hugging Face 下载 CLI 与内嵌 Anthropic 风格 Web UI——全部浓缩进仅 ~8.6 MB 的单一发行包。",

@@ -90,7 +90,7 @@ All `qwen4-rs` numbers below were measured on an **Apple M5 Pro (64 GB unified m
 | **`+ --ple-resident false`** *(-12.2 GiB wired)* | **`183,075`** | **`201 MiB`** | `12,207 MiB` | **`19,630 MiB`** | **`8.48 s`** | `104.8 tok/s` | **`103.5 tok/s`** (`58.1%`) | **`121.1 tok/s`** | **PASS** |
 | **Full Compact (`+ --ple-bits 3`)** *(-3.6 GiB RAM)* | **`183,075`** | **`201 MiB`** | **`8,545 MiB`** | **`19,630 MiB`** | **`7.14 s`** | **`119.4 tok/s`** | **`105.5 tok/s`** (`60.2%`) | **`117.7 tok/s`** | **PASS** |
 
-> Recommended for EN+ZH+Code daily use: `qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open` (or add `--ple-bits 3` on 36 GB Macs to save another 3.58 GiB physical RAM).
+> Recommended one-flag profiles: `qwen4 serve --open --profile balanced` (near-lossless daily driver, ~20 GiB wired), `--profile fast` (max speed, 19.6 GiB wired, -49% `lm_head`), or `--profile compact` (36 GB Macs, -3.58 GiB RAM, 7.14 s cold load). Individual flags override any profile setting (e.g., `--profile fast --vocab-filter all`).
 
 ---
 
@@ -102,14 +102,14 @@ Download the latest self-contained release tarball from [GitHub Releases](https:
 
 ```bash
 # 1. Extract the single standalone `qwen4` binary (Zero-MLX, embedded 522 KB Metal 4 metallib + Web UI)
-tar -xzf qwen4-v0.4.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.4.0-aarch64-apple-darwin
+tar -xzf qwen4-v0.4.1-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.4.1-aarch64-apple-darwin
 
 # 2. Verify Apple Silicon hardware, Native Metal 4 AOT engine, and embedded Web UI
 ./qwen4 doctor
 
-# 3. Start server + Anthropic-style Web UI (auto-downloads `oq4e-mtp` on first run)
-./qwen4 serve --dense-bits 4 --vocab-filter zh-en --lm-head-bits 4 --ple-resident false --open
+# 3. Start server + Anthropic-style Web UI (pick profile: balanced | fast | compact | native)
+./qwen4 serve --profile fast --open
 ```
 
 > Completely self-contained: copy `./qwen4` anywhere on your `PATH` (e.g. `~/.local/bin/qwen4`). Zero external `.metallib` or dylib files required.
@@ -136,7 +136,10 @@ qwen4 serve --dense-bits 4 --open
 
 ```bash
 # Auto-download default preset (`oq4e-mtp`) if missing, start API + embedded Web UI, and open browser
-qwen4 serve --open
+qwen4 serve --open --profile balanced   # near-lossless daily driver (~20 GiB wired)
+qwen4 serve --open --profile fast       # max speed EN+ZH (-49% lm_head, 19.6 GiB wired)
+qwen4 serve --open --profile compact    # 36 GB Macs (-3.58 GiB RAM, 7.1 s cold load)
+qwen4 serve --open --profile fast --vocab-filter all   # override any single flag
 
 # Use a Hugging Face mirror (e.g., China mainland) or private token
 HF_ENDPOINT=https://hf-mirror.com qwen4 serve --open
