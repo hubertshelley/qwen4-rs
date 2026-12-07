@@ -2,6 +2,21 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- **Zero-MLX Native Apple Metal 4 AOT Engine (`clade:DES-398` M0–M4, `clade:RES-164`)**:
+  - `crates/metal-runtime`: 466 KB embedded AOT Metal 4.0 compute shader library (with automatic Metal 3.2 portable fallback), direct-`pread` parallel SafeTensors loader (**5.1–5.7 s** cold 35B load), `MTLResidencySet` weight wiring, single-encoder `CommandBatch`, 3/4/6/8-bit QMV/QMM + Apple M5 NAX GEMM, on-GPU requantization, mega-fused `S=1` Hyper-Connections & MoE kernels, 4-kernel Gated DeltaNet, single-pass 8-simdgroup/head Flash-Decoding QSA dense/sparse attention, Layer-1 PLE n-gram lookup, and GPU Top-P / Leviathan samplers.
+  - `crates/model-metal` (`#![forbid(unsafe_code)]`): complete 40-layer `Qwen4-35B-A3B` inference engine with double-buffered async `S=1` decode, single-`MTLCommandBuffer` Lightning MTP (`K=2` + native 8-bit 1-layer MTP draft head + 3-bit `151,680` shortlist + `~0.35 ms` GPU partial rollback + 6-gram Prompt Lookup), long-context QSA sparse indexer (`kv_len > 2048`), dynamic KV capacity growth, bitwise-exact `ushort4` GPU state cloning, and native GPU `llguidance` bitmasking.
+- **Standalone Zero-MLX `qwen4` Server & CLI (`apps/server`, `apps/cli`)**:
+  - Removed all `mlx-rs`, `libmlx`, and `mlx.metallib` runtime dependencies from `qwen4-rs-server` and `qwen4-rs-cli` — release tarball shrunk to **8.6 MB** linking Apple system frameworks only.
+  - Apple M5 Pro 64 GB HTTP/SSE throughput (`oQ4e-mtp`, `--dense-bits 4`): **132.2 tok/s** Greedy Code (+33.0% vs MLX), **122.2 tok/s** Anthropic `/v1/messages` + `<think>` (+58.7%), **117.8 tok/s** Stochastic (`temp=0.6, top_p=0.95`), **81.6 tok/s** JSON Schema (`llguidance`), **6.51 ms** GPU `/v1/state/fork`, and **7.00 s** cold boot to `/health`.
+- **Web Studio Upgrades (`apps/web`, `apps/server`)**:
+  - Claude Artifacts live HTML/React/Mermaid preview with stable iframe rendering + sandboxed Python/Rust script runner.
+  - Bundled SQLite conversation persistence, up to 128K output limit, and seamless auto-continue.
+- **`--dense-bits` Load-Time GPU Compression (`native` | `6` | `4`)**:
+  - On-GPU affine requantization of 8-bit dense projections while preserving 4-bit routed MoE, 6-bit `lm_head`, and full native-precision 1-layer MTP head.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

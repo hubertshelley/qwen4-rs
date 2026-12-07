@@ -78,8 +78,8 @@
 
 ```bash
 # 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 466 KB Metal 4 metallib 与 Web UI）
-tar -xzf qwen4-v0.1.0-aarch64-apple-darwin.tar.gz
-cd qwen4-v0.1.0-aarch64-apple-darwin
+tar -xzf qwen4-v0.2.0-aarch64-apple-darwin.tar.gz
+cd qwen4-v0.2.0-aarch64-apple-darwin
 
 # 2. 检查芯片、原生 Metal 4 AOT 引擎、内嵌前端与本地缓存
 ./qwen4 doctor
