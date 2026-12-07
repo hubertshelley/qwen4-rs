@@ -290,16 +290,31 @@ function bridgeScript(channelId: string): string {
       window.parent.postMessage({ __qwen4Artifact: CID, level, text }, "*");
     } catch {}
   };
+  const notifyPhase = (phase) => {
+    try {
+      window.parent.postMessage({ __qwen4Artifact: CID, phase }, "*");
+    } catch {}
+  };
   ["log","info","warn","error"].forEach((lvl) => {
     const orig = console[lvl];
     console[lvl] = function(...a){ send(lvl, a); if (orig) orig.apply(console, a); };
   });
   window.addEventListener("error", (e) => {
+    if (e.target && e.target !== window) {
+      const tag = e.target.tagName;
+      const url = e.target.src || e.target.href;
+      if (tag === "SCRIPT" && url) {
+        send("warn", ["Failed to load external script: " + url]);
+      }
+      return;
+    }
     send("error", [e.message + (e.lineno ? " (line " + e.lineno + ")" : "")]);
-  });
+  }, true);
   window.addEventListener("unhandledrejection", (e) => {
     send("error", ["Unhandled rejection:", e.reason]);
   });
+  document.addEventListener("DOMContentLoaded", () => notifyPhase("dom"));
+  window.addEventListener("load", () => notifyPhase("load"));
 })();
 </script>`;
 }
@@ -585,7 +600,10 @@ export function buildPreviewSrcDoc(
     if (isFullDoc) {
       if (/<head[\s>]/i.test(trimmed)) {
         return {
-          srcDoc: trimmed.replace(/<head([^>]*)>/i, `<head$1>${bridge}`),
+          srcDoc: trimmed.replace(
+            /<head([^>]*)>/i,
+            (_match, attrs: string) => `<head${attrs}>${bridge}`,
+          ),
         };
       }
       return { srcDoc: `${bridge}${trimmed}` };
