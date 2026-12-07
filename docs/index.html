@@ -619,15 +619,15 @@
     <main>
       <div class="container hero">
         <div class="badge" data-i18n="hero_badge">
-          v0.1.0 · Apple Silicon Metal 4 NAX · Pure Rust
+          v0.1.0 · Zero-MLX Native Metal 4 AOT · 8.6 MB Single Binary
         </div>
         <h1 class="serif" data-i18n="hero_title">
           Squeeze every token out of Qwen4-35B-A3B on Apple Silicon.
         </h1>
         <p class="lead" data-i18n="hero_lead">
-          A zero-Python Rust inference engine, OpenAI &amp; Anthropic API server, unified CLI with
-          automatic Hugging Face downloads, and an embedded Anthropic-style Web UI — all in one
-          native binary.
+          A Zero-MLX, zero-Python Rust inference engine with an embedded 466 KB AOT Metal 4 shader
+          library, OpenAI &amp; Anthropic API server, automatic Hugging Face downloads, and an
+          embedded Anthropic-style Web UI — all in one 8.6 MB release archive.
         </p>
         <div class="cta-row">
           <a
@@ -650,24 +650,24 @@
 
         <div class="kpi-grid">
           <div class="kpi">
-            <div class="val"><span>100.1</span> tok/s</div>
-            <div class="label" data-i18n="kpi1_label">Single-Stream Lightning MTP</div>
-            <div class="sub" data-i18n="kpi1_sub">M5 Pro 64 GB · 92.2 tok/s @ top_p=0.9</div>
+            <div class="val"><span>132.2</span> tok/s</div>
+            <div class="label" data-i18n="kpi1_label">HTTP/SSE Lightning MTP</div>
+            <div class="sub" data-i18n="kpi1_sub">M5 Pro 64 GB · +33% vs MLX · 122.2 tok/s &lt;think&gt;</div>
           </div>
           <div class="kpi">
-            <div class="val"><span>158.2</span> tok/s</div>
-            <div class="label" data-i18n="kpi2_label">Heterogeneous Batching (B=8)</div>
-            <div class="sub" data-i18n="kpi2_sub">Adaptive MTP ↔ Batch · +0.52 GB RAM</div>
+            <div class="val"><span>8.6</span> MB</div>
+            <div class="label" data-i18n="kpi2_label">Zero-MLX Release Bundle</div>
+            <div class="sub" data-i18n="kpi2_sub">466 KB embedded Metal 4 metallib · 0 external dylibs</div>
           </div>
           <div class="kpi">
-            <div class="val"><span>14.9</span> ms</div>
-            <div class="label" data-i18n="kpi3_label">128K GPU State Fork</div>
-            <div class="sub" data-i18n="kpi3_sub">Zero-prefill /v1/state/fork · 484 ms TTFT</div>
+            <div class="val"><span>6.51</span> ms</div>
+            <div class="label" data-i18n="kpi3_label">GPU Hybrid State Fork</div>
+            <div class="sub" data-i18n="kpi3_sub">Lossless ushort4 /v1/state/fork · 7.0 s cold boot</div>
           </div>
           <div class="kpi">
-            <div class="val"><span>66.4</span> tok/s</div>
-            <div class="label" data-i18n="kpi4_label">JSON Schema + MTP</div>
-            <div class="sub" data-i18n="kpi4_sub">llguidance constrained + think-then-JSON</div>
+            <div class="val"><span>81.6</span> tok/s</div>
+            <div class="label" data-i18n="kpi4_label">JSON Schema (llguidance)</div>
+            <div class="sub" data-i18n="kpi4_sub">Native GPU bitmask · 117.8 tok/s @ top_p=0.95</div>
           </div>
         </div>
       </div>
@@ -702,27 +702,27 @@
               </p>
             </div>
             <div class="card">
-              <h3 data-i18n="f3_t">Custom Metal 4 NAX Kernels</h3>
+              <h3 data-i18n="f3_t">Zero-MLX Native Metal 4 AOT</h3>
               <p data-i18n="f3_d">
-                Fused <code>qk_norm_rope.metal</code>, <code>gated_delta_step.metal</code>,
-                <code>ple_ngram_hash.metal</code>, sort-free GPU bisection <code>top_p</code>, and
-                zero-copy batched DeltaNet scatter cut kernel launches by 30–170 per step.
+                All 40 layers + Lightning MTP draft &amp; verify encode into one
+                <code>MTLCommandBuffer</code> (~265 µs CPU) via a 466 KB embedded Metal 4 library
+                (M5 NAX + Metal 3.2 fallback), <code>MTLResidencySet</code>, and 5.1 s direct-<code>pread</code> load.
               </p>
             </div>
             <div class="card">
               <h3 data-i18n="f4_t">Drop-In OpenAI + Anthropic APIs</h3>
               <p data-i18n="f4_d">
                 Point Claude Code or any OpenAI SDK straight at <code>127.0.0.1:8080</code>. Supports
-                <code>/v1/messages</code>, <code>count_tokens</code>, <code>/v1/responses</code>
-                with <code>previous_response_id</code>, and virtual model aliases.
+                <code>/v1/messages</code> (122.2 tok/s with <code>&lt;think&gt;</code>), <code>count_tokens</code>,
+                <code>/v1/responses</code>, and virtual model aliases.
               </p>
             </div>
             <div class="card">
-              <h3 data-i18n="f5_t">128K CoW State Forking</h3>
+              <h3 data-i18n="f5_t">6.5 ms GPU State Forking &amp; Sparse QSA</h3>
               <p data-i18n="f5_d">
-                Snapshot the complete hybrid DeltaNet + QSA KV + PLE state once, then fork parallel
-                agent trajectories in 14.9 ms with zero redundant prefill — 100% Needle-in-a-Haystack
-                recall up to 128K.
+                Snapshot the complete hybrid DeltaNet + QSA KV + PLE + MTP state once, then fork
+                parallel agent branches in 6.51 ms via lossless <code>ushort4</code> GPU copies with
+                O(1) QSA sparse indexing (123.3 tok/s @ 6.4K).
               </p>
             </div>
             <div class="card">
@@ -746,41 +746,49 @@
               How qwen4-rs compares to Ollama, LM Studio, llama.cpp &amp; mlx-lm
             </h2>
             <p data-i18n="bench_desc">
-              End-to-end HTTP/SSE measurements on Apple M5 Pro (64 GB unified memory, macOS 26.2,
-              Metal 4 NAX verified) running <code>Qwen4-35B-A3B-oQ4e-mtp</code>, alongside published
-              Apple Silicon Pro-class reference ranges for mainstream runtimes.
+              End-to-end HTTP/SSE and engine measurements on Apple M5 Pro (64 GB unified memory,
+              macOS 27.0.1, Zero-MLX Native Metal 4 AOT) running <code>Qwen4-35B-A3B-oQ4e-mtp</code>,
+              compared against our prior MLX backend and published Apple Silicon Pro-class ranges.
             </p>
           </div>
 
           <div class="bench-grid">
             <div class="panel">
-              <h3 data-i18n="chart1_title">Decode Throughput (tok/s, higher is better)</h3>
+              <h3 data-i18n="chart1_title">Single-Stream Decode (tok/s, higher is better)</h3>
               <p class="panel-sub" data-i18n="chart1_sub">
-                Qwen4-35B-A3B 4-bit / oQ4e-mtp on Apple Silicon Pro-class hardware
+                Qwen4-35B-A3B oQ4e-mtp on Apple M5 Pro 64 GB (HTTP/SSE &amp; Engine K=2)
               </p>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">qwen4-rs (B=8 Adaptive Batch)</span>
-                  <span class="bar-val">158.2 tok/s</span>
+                  <span class="bar-name">qwen4-rs Native Metal 4 (HTTP/SSE Greedy, --dense-bits 4)</span>
+                  <span class="bar-val">132.2 tok/s</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
               </div>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">qwen4-rs (B=1 Lightning MTP K=2, Code)</span>
-                  <span class="bar-val">100.1 tok/s</span>
+                  <span class="bar-name">qwen4-rs Native Metal 4 (Anthropic /v1/messages + &lt;think&gt;)</span>
+                  <span class="bar-val">122.2 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 63.3%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 92.4%"></div></div>
               </div>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">qwen4-rs (B=1 MTP, temp=0.2 top_p=0.9)</span>
-                  <span class="bar-val">92.2 tok/s</span>
+                  <span class="bar-name">qwen4-rs Native Metal 4 (Stoch t=0.6, top_p=0.95)</span>
+                  <span class="bar-val">117.8 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 58.3%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 89.1%"></div></div>
+              </div>
+
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">qwen4-rs Prior MLX 0.32.5 (HTTP/SSE Greedy)</span>
+                  <span class="bar-val">99.4 tok/s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width: 75.2%"></div></div>
               </div>
 
               <div class="bar-row">
@@ -788,80 +796,72 @@
                   <span class="bar-name">mlx-lm / oMLX (Python MLX, ref.)</span>
                   <span class="bar-val">~55–95 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 52%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 64%"></div></div>
               </div>
 
               <div class="bar-row">
                 <div class="bar-meta">
-                  <span class="bar-name">Ollama (M4/M5 Pro 4-bit, ref.)</span>
-                  <span class="bar-val">~58–77 tok/s</span>
+                  <span class="bar-name">Ollama / LM Studio / llama.cpp (4-bit, ref.)</span>
+                  <span class="bar-val">~40–77 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 44%"></div></div>
-              </div>
-
-              <div class="bar-row">
-                <div class="bar-meta">
-                  <span class="bar-name">LM Studio / llama.cpp (4-bit GGUF, ref.)</span>
-                  <span class="bar-val">~40–65 tok/s</span>
-                </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 37%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 50%"></div></div>
               </div>
 
               <p class="footnote" data-i18n="chart1_note">
-                qwen4-rs bars are directly measured over HTTP/SSE on M5 Pro 64 GB. Competitor bars
-                show typical published Apple Silicon Pro-class reference ranges.
+                qwen4-rs bars are directly measured over HTTP/SSE on M5 Pro 64 GB (clade:RES-164).
+                Zero MLX, zero external metallib.
               </p>
             </div>
 
             <div class="panel">
-              <h3 data-i18n="chart2_title">1K → 128K Context Window (HTTP/SSE)</h3>
+              <h3 data-i18n="chart2_title">Precision &amp; Workload Breakdown (Native Metal 4)</h3>
               <p class="panel-sub" data-i18n="chart2_sub">
-                Measured Prefill throughput &amp; 100% Needle-in-a-Haystack recall
+                m3_mtp_shootout (K=2) across native, 6-bit, and 4-bit dense projections
               </p>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">8K Prompt (8,770 tok)</span>
-                  <span class="bar-val">1,851 tok/s · 74.9 dec</span>
+                  <span class="bar-name">Refactor 384t Greedy (--dense-bits 4, Prompt Lookup + MTP)</span>
+                  <span class="bar-val">130.9 tok/s</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill" style="width: 100%"></div></div>
               </div>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">32K Prompt (34,979 tok)</span>
-                  <span class="bar-val">1,629 tok/s · 83.0 peak</span>
+                  <span class="bar-name">LongCtx 6.4K QSA-Sparse (--dense-bits 4, 100% Needle)</span>
+                  <span class="bar-val">123.3 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 88%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 94.2%"></div></div>
               </div>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">64K Prompt (69,875 tok)</span>
-                  <span class="bar-val">1,565 tok/s · 52.7 dec</span>
+                  <span class="bar-name">Refactor 384t Greedy (--dense-bits 6, near-lossless)</span>
+                  <span class="bar-val">119.1 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 84.5%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 91.0%"></div></div>
               </div>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">1K Prompt (1,137 tok)</span>
-                  <span class="bar-val">1,534 tok/s · 80.6 dec</span>
+                  <span class="bar-name">Refactor 384t Greedy (native 8-bit dense)</span>
+                  <span class="bar-val">111.7 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 82.9%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 85.3%"></div></div>
               </div>
 
               <div class="bar-row highlight">
                 <div class="bar-meta">
-                  <span class="bar-name">128K Prompt (122,243 tok)</span>
-                  <span class="bar-val">1,312 tok/s · 71.6 dec</span>
+                  <span class="bar-name">Non-MTP Base S=1 Decode (--dense-bits 4 / native)</span>
+                  <span class="bar-val">89.5 / 73.4 tok/s</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill" style="width: 70.9%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width: 68.4%"></div></div>
               </div>
 
               <p class="footnote" data-i18n="chart2_note">
-                128K /v1/state/fork creates a CoW branch in 14.9 ms with 483.8 ms warm TTFT (vs 93.2
-                s full prefill) and 34.9–37.8 GB active GPU memory.
+                Cold 35B load takes 5.1–5.7 s (7.0 s to /health ready) with 265 µs host CPU encode
+                per speculative cycle and 6.51 ms GPU /v1/state/fork.
               </p>
             </div>
           </div>
@@ -872,59 +872,68 @@
               <thead>
                 <tr>
                   <th data-i18n="tbl_runtime">Runtime</th>
-                  <th data-i18n="tbl_decode">Single-Stream</th>
-                  <th data-i18n="tbl_batch">Batching (B=8)</th>
+                  <th data-i18n="tbl_decode">Single-Stream SSE</th>
+                  <th data-i18n="tbl_batch">Cold 35B Load</th>
                   <th data-i18n="tbl_mtp">Lightning MTP</th>
-                  <th data-i18n="tbl_schema">JSON Schema + MTP</th>
-                  <th data-i18n="tbl_fork">128K State Fork</th>
-                  <th data-i18n="tbl_api">Anthropic + Responses</th>
+                  <th data-i18n="tbl_schema">JSON Schema</th>
+                  <th data-i18n="tbl_fork">GPU State Fork</th>
+                  <th data-i18n="tbl_api">Distribution</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>qwen4-rs</strong></td>
-                  <td><span class="tag-accent">92.2–100.1 tok/s</span></td>
-                  <td><span class="tag-accent">158.2 tok/s</span></td>
-                  <td><span class="tag-yes">Built-in K=2</span></td>
-                  <td><span class="tag-yes">66.4 tok/s</span></td>
-                  <td><span class="tag-yes">14.9 ms CoW</span></td>
-                  <td><span class="tag-yes">Full Native</span></td>
+                  <td><strong>qwen4-rs (Native Metal 4)</strong></td>
+                  <td><span class="tag-accent">117.8–132.2 tok/s</span></td>
+                  <td><span class="tag-accent">5.1–5.7 s</span></td>
+                  <td><span class="tag-yes">Single-CB K=2</span></td>
+                  <td><span class="tag-yes">81.6 tok/s</span></td>
+                  <td><span class="tag-yes">6.51 ms GPU</span></td>
+                  <td><span class="tag-yes">8.6 MB Zero-MLX</span></td>
+                </tr>
+                <tr>
+                  <td>qwen4-rs (Prior MLX)</td>
+                  <td>92.2–100.1 tok/s</td>
+                  <td>~14–16 s</td>
+                  <td>Built-in K=2</td>
+                  <td>65.8 tok/s</td>
+                  <td>14.9 ms CoW</td>
+                  <td>55 MB + 215 MB metallib</td>
                 </tr>
                 <tr>
                   <td>Ollama</td>
                   <td>~58–77 tok/s</td>
-                  <td>Limited</td>
+                  <td>~10–15 s</td>
                   <td>Partial</td>
-                  <td>No MTP fusion</td>
+                  <td>Grammar only</td>
                   <td>No</td>
-                  <td>Partial</td>
+                  <td>Go binary (no UI)</td>
                 </tr>
                 <tr>
                   <td>LM Studio</td>
                   <td>~40–65 tok/s</td>
-                  <td>Single-user</td>
+                  <td>~10–20 s</td>
                   <td>Backend-dep.</td>
                   <td>GBNF only</td>
                   <td>No</td>
-                  <td>Partial</td>
+                  <td>Electron desktop app</td>
                 </tr>
                 <tr>
                   <td>llama.cpp</td>
                   <td>~43–65 tok/s</td>
-                  <td>Static slots</td>
+                  <td>~8–15 s</td>
                   <td>External draft</td>
                   <td>GBNF only</td>
                   <td>File slot save</td>
-                  <td>Partial</td>
+                  <td>C++ binary</td>
                 </tr>
                 <tr>
                   <td>mlx-lm / oMLX</td>
                   <td>~55–95+ tok/s</td>
-                  <td>oMLX batch</td>
+                  <td>~12–18 s</td>
                   <td>Version-dep.</td>
                   <td>Python logits</td>
                   <td>Prefix cache</td>
-                  <td>Partial</td>
+                  <td>Python + 215 MB metallib</td>
                 </tr>
               </tbody>
             </table>
@@ -990,11 +999,11 @@
               </p>
             </div>
             <div class="card">
-              <h3 class="mono">crates/model &amp; kernels</h3>
+              <h3 class="mono">crates/metal-runtime &amp; model-metal</h3>
               <p data-i18n="a3_d">
-                40-layer Qwen4-35B-A3B, Lightning MTP, adaptive continuous batcher, hybrid
-                <code>StatePool</code>, custom Metal kernels, and <code>llguidance</code> grammar
-                driver.
+                Zero-MLX 40-layer Qwen4-35B-A3B (<code>#![forbid(unsafe_code)]</code>), 466 KB
+                embedded AOT Metal 4 library, single-CommandBuffer Lightning MTP, QSA sparse
+                indexer, direct-<code>pread</code> loader, and GPU <code>llguidance</code> masking.
               </p>
             </div>
           </div>
@@ -1018,29 +1027,26 @@
 
     <script>
       const SNIPPETS = {
-        release: `# Download & extract macOS Apple Silicon release bundle (qwen4 + mlx.metallib)
+        release: `# Download & extract single standalone 8.6 MB binary (Zero-MLX, embedded Metal 4 metallib + Web UI)
 tar -xzf qwen4-v0.1.0-aarch64-apple-darwin.tar.gz
 cd qwen4-v0.1.0-aarch64-apple-darwin
 
-# Verify Apple M5 Metal 4 NAX kernels & embedded Web UI
+# Verify Apple Silicon hardware, Native Metal 4 AOT engine & embedded Web UI
 ./qwen4 doctor
 
 # Start API + Anthropic-style Web UI (auto-downloads oq4e-mtp on first run)
-./qwen4 serve --open
+./qwen4 serve --dense-bits 4 --open
 
 # Optional: use a Hugging Face mirror
-HF_ENDPOINT=https://hf-mirror.com ./qwen4 serve --open`,
+HF_ENDPOINT=https://hf-mirror.com ./qwen4 serve --dense-bits 4 --open`,
         source: `git clone https://github.com/tyrchen/qwen4-rs.git
 cd qwen4-rs
 
-# Fetch & patch MLX 0.32.5 (Metal 4 NAX + sorted gather_qmm)
-make setup-mlx-0325
-
-# Build embedded React UI & install \`qwen4\` to ~/.cargo/bin
+# Build embedded React UI & install Zero-MLX \`qwen4\` to ~/.cargo/bin (no CMake / MLX needed!)
 make web-install
 make install
 
-qwen4 serve --open`,
+qwen4 serve --dense-bits 4 --open`,
         claude: `# Point Claude Code directly at local qwen4-rs
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \\
 ANTHROPIC_AUTH_TOKEN=local \\
@@ -1097,62 +1103,62 @@ curl http://127.0.0.1:8080/v1/chat/completions \\
           nav_benchmarks: "性能实测",
           nav_quickstart: "快速开始",
           nav_arch: "系统架构",
-          hero_badge: "v0.1.0 · Apple Silicon Metal 4 NAX · 纯 Rust",
+          hero_badge: "v0.1.0 · 零 MLX 原生 Metal 4 AOT · 8.6 MB 单文件",
           hero_title: "在 Apple Silicon 上把 Qwen4-35B-A3B 榨到极致。",
           hero_lead:
-            "零 Python 依赖的纯 Rust 本地推理引擎、完整 OpenAI & Anthropic 协议服务、支持自动下载 Hugging Face 模型的统一 CLI，以及直接内嵌的 Anthropic 风格 Web UI——全部浓缩进一个原生二进制文件。",
+            "零 MLX、零 Python 依赖的纯 Rust 原生 Metal 4 推理引擎（内嵌 466 KB AOT 着色器库）、完整 OpenAI & Anthropic 协议服务、自动 Hugging Face 下载 CLI 与内嵌 Anthropic 风格 Web UI——全部浓缩进仅 8.6 MB 的单一发行包。",
           cta_download: "下载 macOS 发布版",
           cta_quickstart: "快速开始",
-          kpi1_label: "单流 Lightning MTP 解码",
-          kpi1_sub: "M5 Pro 64 GB 实测 · top_p=0.9 达 92.2 tok/s",
-          kpi2_label: "8 路异构连续批处理",
-          kpi2_sub: "自适应 MTP ↔ Batch · 显存仅增 0.52 GB",
-          kpi3_label: "128K GPU 状态分叉",
-          kpi3_sub: "零重算 /v1/state/fork · 热 TTFT 484 ms",
-          kpi4_label: "JSON Schema + MTP",
-          kpi4_sub: "llguidance 语法受控 + 先思考后 JSON",
+          kpi1_label: "HTTP/SSE Lightning MTP 解码",
+          kpi1_sub: "M5 Pro 64 GB 实测 · 相对 MLX +33% · 思考模式 122.2 tok/s",
+          kpi2_label: "零 MLX 单文件发行包",
+          kpi2_sub: "内嵌 466 KB Metal 4 metallib · 零外部动态库",
+          kpi3_label: "GPU 混合状态分叉",
+          kpi3_sub: "无损 ushort4 /v1/state/fork · 7.0 秒冷启动就绪",
+          kpi4_label: "JSON Schema (llguidance)",
+          kpi4_sub: "GPU 原生位掩码 · top_p=0.95 达 117.8 tok/s",
           feat_eyebrow: "为速度与优雅而生",
           feat_title: "单个二进制，零 Python，完整本地工作台。",
           feat_desc:
             "从底层针对 Qwen4-35B-A3B 的 40 层混合架构（30 Gated DeltaNet + 10 QSA + Layer 2 PLE + 256 专家 MoE + Lightning MTP）与 Apple M5 Pro Metal 4 神经网络加速器深度定制。",
           f1_t: "自动从 Hugging Face 下载模型",
-          f1_d: "直接运行 qwen4 serve --open：自动拉取缺失权重与 companion tokenizer 到标准 ~/.cache/huggingface/hub（零重复下载），支持 Range 断点续传、完整性校验与 HF_ENDPOINT 国内镜像。",
+          f1_d: "直接运行 qwen4 serve --dense-bits 4 --open：自动拉取缺失权重与 companion tokenizer 到标准 ~/.cache/huggingface/hub（零重复下载），支持 Range 断点续传、完整性校验与 HF_ENDPOINT 国内镜像。",
           f2_t: "内嵌 Anthropic 风格 Web 界面",
-          f2_d: "通过 rust-embed 直接打入二进制。温暖羊皮纸浅色 + 暖炭黑深色切换，原生支持 Anthropic /v1/messages、OpenAI Chat 与 Responses，内置思考折叠与一键分叉。",
-          f3_t: "自研 Metal 4 NAX 融合核",
-          f3_d: "融合 qk_norm_rope.metal、gated_delta_step.metal、ple_ngram_hash.metal、无排序 GPU 二分 top_p 与零拷贝批处理 DeltaNet 散射，每步削减 30–170 次核发射。",
+          f2_d: "通过 rust-embed 直接打入二进制。温暖羊皮纸浅色 + 暖炭黑深色切换，原生支持 Anthropic /v1/messages、OpenAI Chat 与 Responses，内置思考折叠、Artifacts 实时预览、SQLite 持久化与一键分叉。",
+          f3_t: "零 MLX 原生 Metal 4 AOT 引擎",
+          f3_d: "全 40 层与 Lightning MTP 草稿/验证编入单一 MTLCommandBuffer（CPU 编码仅 ~265 µs），内嵌 466 KB Metal 4 着色器库（M5 NAX + Metal 3.2 回退）、MTLResidencySet 常驻与 5.1 秒并行直读加载。",
           f4_t: "完整兼容 OpenAI / Anthropic / Claude Code",
-          f4_d: "直接将 Claude Code 或任意 OpenAI SDK 指向 127.0.0.1:8080。原生支持 /v1/messages、count_tokens、/v1/responses（previous_response_id）与多虚拟模型别名。",
-          f5_t: "128K 零重算状态分叉",
-          f5_d: "一次 Prefill 固化 DeltaNet + QSA KV + PLE 混合 GPU 状态，14.9 ms Copy-on-Write 分叉并行 Agent 轨迹，1K–128K 大海捞针 100% 召回。",
+          f4_d: "直接将 Claude Code 或任意 OpenAI SDK 指向 127.0.0.1:8080。原生支持 /v1/messages（含 <think> 达 122.2 tok/s）、count_tokens、/v1/responses 与多虚拟模型别名。",
+          f5_t: "6.5 ms GPU 状态分叉与稀疏 QSA",
+          f5_d: "一次 Prefill 固化 DeltaNet + QSA KV + PLE + MTP 完整状态，通过无损 ushort4 切片在 6.51 ms 内分叉并行轨迹，6.4K 稀疏注意力达 123.3 tok/s 且 100% 召回。",
           f6_t: "生产级安全与运维能力",
-          f6_d: "全仓 #![forbid(unsafe_code)]、GCRA 限流、SIGHUP 热重载 YAML、DNS 重绑定 Host 防护、Prometheus /metrics 与存活探针 /health。",
+          f6_d: "模型层与服务层全仓 #![forbid(unsafe_code)]、GCRA 限流、SIGHUP 热重载 YAML、DNS 重绑定 Host 防护、Prometheus /metrics 与存活探针 /health。",
           bench_eyebrow: "Apple M5 Pro 64 GB 端到端实测",
-          bench_title: "qwen4-rs 对比 Ollama、LM Studio、llama.cpp 与 mlx-lm",
+          bench_title: "qwen4-rs 原生 Metal 4 对比原 MLX、Ollama、LM Studio 与 llama.cpp",
           bench_desc:
-            "以下 qwen4-rs 数据均在 64 GB Apple M5 Pro（macOS 26.2，Metal 4 NAX 已验证）上运行 Qwen4-35B-A3B-oQ4e-mtp 通过 HTTP/SSE 实测获得，并附上主流工具在 Apple Silicon Pro 级芯片上的公开参考区间。",
-          chart1_title: "生成吞吐对比（tok/s，越高越好）",
-          chart1_sub: "Apple Silicon Pro 级芯片运行 Qwen4-35B-A3B 4-bit / oQ4e-mtp",
-          chart1_note: "qwen4-rs 数据为 M5 Pro 64 GB 端到端 HTTP/SSE 实测；其余工具为社区公开 Apple Silicon Pro 级参考区间。",
-          chart2_title: "1K → 128K 上下文窗口实测（HTTP/SSE）",
-          chart2_sub: "实测 Prefill 吞吐与 100% Needle-in-a-Haystack 召回",
-          chart2_note: "128K /v1/state/fork 仅需 14.9 ms 完成 CoW 分叉，热 TTFT 483.8 ms（对比完整 Prefill 93.2 s），Active 显存仅 34.9–37.8 GB。",
+            "以下 qwen4-rs 数据均在 64 GB Apple M5 Pro（macOS 27.0.1，零 MLX 原生 Metal 4 AOT）上运行 Qwen4-35B-A3B-oQ4e-mtp 实测获得，对比旧版 MLX 后端及主流引擎社区公开参考区间。",
+          chart1_title: "单流生成吞吐对比（tok/s，越高越好）",
+          chart1_sub: "Apple M5 Pro 64 GB 运行 Qwen4-35B-A3B oQ4e-mtp（HTTP/SSE 与引擎 K=2）",
+          chart1_note: "qwen4-rs 数据为 M5 Pro 64 GB 端到端 HTTP/SSE 实测（clade:RES-164），零 MLX、零外部 metallib。",
+          chart2_title: "多精度与多场景实测分解（原生 Metal 4）",
+          chart2_sub: "m3_mtp_shootout (K=2) 覆盖 native、6-bit 与 4-bit 稠密层精度",
+          chart2_note: "35B 冷加载仅需 5.1–5.7 秒（7.0 秒 /health 就绪），CPU 编码 265 µs/周期，GPU /v1/state/fork 仅 6.51 ms。",
           tbl_runtime: "工具 / 引擎",
-          tbl_decode: "单流 Decode",
-          tbl_batch: "并发批处理 (B=8)",
+          tbl_decode: "单流 SSE",
+          tbl_batch: "35B 冷加载",
           tbl_mtp: "Lightning MTP",
-          tbl_schema: "JSON Schema + MTP",
-          tbl_fork: "128K 状态分叉",
-          tbl_api: "Anthropic + Responses",
+          tbl_schema: "JSON Schema",
+          tbl_fork: "GPU 状态分叉",
+          tbl_api: "发行包与依赖",
           qs_eyebrow: "60 秒上手",
           qs_title: "零折腾开箱即用。",
-          qs_desc: "下载预编译 Apple Silicon 发布包或从源码安装，首次启动自动从 Hugging Face 拉取模型。",
+          qs_desc: "下载 8.6 MB 预编译单文件发布包或零 MLX 从源码安装，首次启动自动从 Hugging Face 拉取模型。",
           arch_eyebrow: "Rust Workspace 架构",
-          arch_title: "从 Metal 内核到 Web 界面的清晰分层。",
-          arch_desc: "独立 Metal 推理 Actor 独占 GPU 状态，通过无锁通道与 Tokio Axum 服务层通信，零共享锁竞争。",
-          a1_d: "统一 qwen4 CLI（serve/pull/models/chat/doctor），内置支持断点续传的 HF 下载器与 rust-embed Anthropic 风格 React 19 前端。",
-          a2_d: "可复用 Axum HTTP/SSE 服务端运行时，支持 OpenAI + Anthropic 路由、TCP_NODELAY、GCRA 限流、SIGHUP 热重载与 Prometheus 指标。",
-          a3_d: "40 层 Qwen4-35B-A3B 模型、Lightning MTP、自适应连续批处理调度器、混合 StatePool、自研 Metal 核与 llguidance 语法引擎。",
+          arch_title: "从原生 Metal 4 内核到 Web 界面的清晰分层。",
+          arch_desc: "独立 Metal 4 推理 Actor 独占 GPU 状态，通过无锁通道与 Tokio Axum 服务层通信，零 MLX、零共享锁竞争。",
+          a1_d: "独立零 MLX qwen4 CLI（serve/pull/models/chat/doctor），内置支持断点续传的 HF 下载器与 rust-embed Anthropic 风格 React 19 前端。",
+          a2_d: "可复用 Axum HTTP/SSE 服务端运行时，支持 OpenAI + Anthropic 路由、SQLite 持久化、沙箱执行、GCRA 限流与 Prometheus 指标。",
+          a3_d: "零 MLX 40 层 Qwen4-35B-A3B（#![forbid(unsafe_code)]）、466 KB 内嵌 AOT Metal 4 库、单 CommandBuffer Lightning MTP、QSA 稀疏索引与 GPU 语法掩码。",
         },
       };
 

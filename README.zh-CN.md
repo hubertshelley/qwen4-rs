@@ -9,21 +9,20 @@
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20NAX-141413)](https://tyrchen.github.io/qwen4-rs/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
-**专为 Apple Silicon（Metal 4 NAX）打造的纯 Rust、零 Python 依赖 `Qwen4-35B-A3B` 本地推理引擎、HTTP/SSE 服务、统一 CLI 与内嵌 Anthropic 风格 Web UI。**
+**专为 Apple Silicon（原生 Metal 4 AOT）打造的纯 Rust、零 MLX、零 Python `Qwen4-35B-A3B` 本地推理引擎、HTTP/SSE 服务、统一 CLI 与内嵌 Anthropic 风格 Web UI。**
 
-`qwen4-rs` 编译为单一原生可执行文件 `qwen4`：首次启动自动从 Hugging Face Hub 下载 `Qwen4-35B-A3B` 权重与配套分词器，同时提供完整的 **OpenAI** 与 **Anthropic** 协议接口、**128K 零重算 GPU 状态分叉（`/v1/state/fork`）**，并在二进制内部直接嵌入 **Anthropic / Claude.ai 风格 React 聊天前端**——在 64 GB Apple M5 Pro 上实测单流生成达 **100.1 tok/s**、8 路异构并发聚合吞吐达 **158.2 tok/s**。
+`qwen4-rs` 打包为仅 **`8.6 MB`** 的单个自包含原生发行压缩包（内嵌 **466 KB AOT Metal 4 着色器库**，仅链接 Apple 系统框架——**零 MLX、零 `mlx.metallib`、零 Python**）。首次启动自动从 Hugging Face Hub 下载 `Qwen4-35B-A3B` 权重，**7.0 秒**冷启动就绪，同时提供完整的 **OpenAI** 与 **Anthropic** 协议接口、**6.5 ms GPU 混合状态分叉（`/v1/state/fork`）**，并在二进制内部直接嵌入 **Anthropic 风格 React 聊天前端**——在 64 GB Apple M5 Pro 上实测端到端 HTTP/SSE 达 **132.2 tok/s**（Anthropic `<think>` 达 **122.2 tok/s**、随机采样 `top_p` 达 **117.8 tok/s**、代码重构达 **130.9 tok/s**）。
 
 ---
 
 ## 核心特性
 
-- **单二进制 `qwen4` CLI + 自动 Hugging Face 下载**：执行 `qwen4 serve --open` 即可开箱使用。若本地尚未下载权重（支持预设 `oq4e-mtp`、`4bit`、`oq6e-mtp` 或任意 `org/repo`），自动拉取模型及 companion tokenizer 至标准 `~/.cache/huggingface/hub` 目录，直接复用 `hf` / `mlx-lm` / `oMLX` 已有缓存（0 字节重复下载），支持 HTTP `Range` 断点续传、`Content-Range` 与字节长度完整性校验、`.part` 原子落盘以及 `HF_ENDPOINT` 国内镜像。
-- **内嵌 Anthropic 风格 Web 聊天界面**：基于 React 19 + Tailwind CSS v4 构建并通过 `rust-embed` 直接打入 `qwen4` 单文件（默认温暖羊皮纸浅色 + 暖炭黑深色切换；原生切换 **Anthropic `/v1/messages`**、**OpenAI Chat** 与 **OpenAI Responses** 三协议；支持可折叠 `<think>` 思考过程、实时 TTFT / tok/s / 缓存命中率遥测、JSON Schema 受控解码面板与一键 `/v1/state/fork` 分支续写）。
-- **深度定制 Qwen4-35B-A3B 混合架构**：为全部 40 层（30 层 Gated DeltaNet + 10 层 QSA + Layer 2 PLE N-gram + 256 专家 Top-8 MoE）编写专用 Metal 核（`gated_delta_step`、`ple_ngram_hash`、融合 `qk_norm_rope`），启动时强制校验 M5+ **Metal 4 NAX**（`steel_gemm_fused_nax`）加速内核。
-- **无损 Lightning MTP 投机解码**：内置 1 层多 Token 预测草稿头（M5 Pro 最优草稿深度 `K=2`），端到端 HTTP/SSE 单流达 **92.2–100.1 tok/s**（72–74% 接受率），采样分布与目标模型严格等价。
-- **自适应连续批处理（Adaptive Continuous Batching）**：单路请求走全速 Lightning MTP（92–100 tok/s），2–8 路并发自动切换零拷贝异构连续批处理（聚合吞吐 **158.2 tok/s**），控制面命令 `<20 ms` 协作抢占无队头阻塞，并发回落至 1 路时自动冷启动恢复 Lightning MTP。
-- **语法感知 Lightning MTP（`llguidance`）**：JSON Schema 受控解码全程叠加 Lightning MTP（**66.4 tok/s**），并支持思考模式先自由 `<think>` 再自动激活 JSON 约束（**63.9 tok/s**）。
-- **128K 零重算 GPU 状态分叉（`/v1/state/fork`）**：一次 Prefill 保存完整 DeltaNet + QSA KV + PLE 混合状态，**14.9 ms** Copy-on-Write 分叉出多条并行 Agent 推理轨迹（热 TTFT **483.8 ms**，对比 93.2 s 完整 128K Prefill 加速近 **200×**）。
+- **零 MLX 原生 Apple Metal 4 静态重放引擎（内嵌 `466 KB` AOT Metallib）**：自研 Metal 4.0 计算着色器全套（含 M5 NAX `mpp::tensor_ops::matmul2d` 与 Metal 3.2 便携回退的 `qmv_affine.metal`、超融合 `hc_ops.metal` 与 `moe_ops.metal`、4 核 `gdn_ops.metal`、单遍 Flash-Decoding `qsa_ops.metal`、`qsa_indexer.metal`、`ple_and_sample.metal`、`sampler.metal`），全 40 层编入单一 `MTLCommandBuffer`（CPU 编码仅 `~265 µs/周期`），配合 `MTLResidencySet` 权重常驻与并行直读 `pread` 加载（35B 冷加载仅 **5.1–5.7 秒**）。
+- **单 CommandBuffer 无损 Lightning MTP + 6-gram Prompt Lookup**：保留 1 层原生精度 MTP 草稿头（`K=2` 为 M5 Pro 最优）+ 3-bit `151,680` 短表 `draft_lm_head` + `~0.35 ms` GPU 局部回滚，实测 `--dense-bits 4` 达 **116.0–132.2 tok/s**、`native` 达 **96.6–111.7 tok/s**，支持贪婪精确一致与无损 Leviathan 随机采样校验。
+- **8.6 MB 纯净单文件分发 + 自动 Hugging Face 下载**：彻底告别 215 MB `mlx.metallib`、C++ 运行时与 Python。执行 `qwen4 serve --dense-bits 4 --open` 即可开箱使用，自动拉取缺失权重与 companion tokenizer 至 `~/.cache/huggingface/hub`（支持 Range 断点续传、完整性校验与 `HF_ENDPOINT` 国内镜像）。
+- **内嵌 Anthropic 风格 Web 工作室 + 本地 SQLite 持久化**：React 19 + Tailwind CSS v4 前端通过 `rust-embed` 直接打入单文件，支持原生切换 Anthropic `/v1/messages`、OpenAI Chat 与 Responses，内置可折叠 `<think>`、Claude Artifacts HTML/React/Mermaid 实时预览与沙箱 Python/Rust 运行器、最高 128K 输出与自动续写、实时 TTFT/tok/s 遥测与一键 `/v1/state/fork`。
+- **GPU 原生语法受控解码（`llguidance`）**：通过 `logits_bf16_to_f32_mask_native` 在 GPU 侧直接掩码，严格 JSON Schema 端到端 HTTP/SSE 达 **81.6 tok/s**，并支持思考模式下 `</think>` 后延迟激活约束。
+- **毫秒级 GPU 混合状态分叉（`/v1/state/fork`）**：一次 Prefill 保存 DeltaNet + QSA KV + PLE + MTP 完整状态，通过无损 `ushort4` GPU 切片在 **6.51 ms** 内分叉并行 Agent 轨迹，支持动态 KV 容量扩展至 128K 与 O(1) QSA 稀疏索引（`kv_len > 2048`）。
 - **完整双生态兼容（OpenAI / Anthropic / Claude Code）**：
   - OpenAI：`/v1/chat/completions`、`/v1/responses`（`store=true` + `previous_response_id`）、`/v1/completions`、`/v1/models`、`/v1/models/{id}`
   - Anthropic：`/v1/messages`（`thinking`、`redacted_thinking`、`signature_delta`、`output_config`、`stop_sequences`）、`/v1/messages/count_tokens`
@@ -33,107 +32,78 @@
 
 ## 性能基准测试（Performance Benchmarks）
 
-以下所有 `qwen4-rs` 数据均在 **Apple M5 Pro（64 GB 统一内存，macOS 26.2，Metal 4 NAX 已验证）** 上使用 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`（`--wired-limit-gib 48`）通过 **HTTP/SSE 端到端实测** 获得。
+以下所有 `qwen4-rs` 数据均在 **Apple M5 Pro（64 GB 统一内存，307 GB/s LPDDR5X，macOS 27.0.1，原生 Metal 4 AOT）** 上使用 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` 实测获得（完整报告见 `clade:RES-164`）。
 
-### 1. 与 Ollama、LM Studio、llama.cpp、mlx-lm / oMLX 对比
+### 1. 原生 Metal 4 对比原 MLX 及主流 Apple Silicon 推理引擎
 
-| 工具 / 引擎 | 技术栈与后端 | 单流 Decode 速度（Apple Silicon Pro 级，4-bit / oQ4e） | 多路并发批处理（`B=8`） | 无损 Lightning MTP | JSON Schema + 投机解码 | 128K 混合状态分叉（`/v1/state/fork`） | 原生 Anthropic `/v1/messages` + `thinking` | OpenAI `/v1/responses` | 零 Python 单文件 + 内嵌 Web UI |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qwen4-rs`（本项目）** | 纯 Rust + MLX 0.32.5 Metal 4 NAX + 自研 Qwen4 Metal 核 | **92.2–100.1 tok/s** *(M5 Pro 64 GB 实测，MTP `K=2`；关闭 MTP 为 54.9 tok/s)* | **158.2 tok/s** *(异构 8 路混批，M4 零拷贝优化后 3.74× 扩展)* | **支持**（内置 `K=2`，74% 接受率） | **支持**（`llguidance` **66.4 tok/s**） | **支持**（**14.9 ms** CoW 分叉，热 TTFT 484 ms） | **完整支持**（原生 SSE + `thinking` + `count_tokens`） | **完整支持**（`store` + `previous_response_id`） | **单文件 `qwen4` + Anthropic 风格 Web UI** |
-| **Ollama** | Go + llama.cpp / MLX 运行时 | ~58–77 tok/s *(M4/M5 Pro 社区实测参考)* | 有限槽位批处理 | 部分 / 依赖后端 | 仅基础语法约束（无 MTP 融合） | 不支持 | 部分兼容层 | 不支持 | Go 二进制（无内置聊天前端） |
-| **LM Studio** | Electron 桌面应用 + llama.cpp / MLX | ~40–65 tok/s *(4-bit GGUF/MLX 社区参考)* | 偏单用户交互 | 依赖底层后端 | 仅 GBNF 语法约束 | 不支持 | 部分支持 | 部分支持 | 闭源桌面客户端 |
-| **llama.cpp (`llama-server`)** | C++ + GGUF Metal | ~43–65 tok/s *(M 系列 Pro/Max 4-bit GGUF 参考)* | 静态槽位（无自适应 MTP 切换） | 需外挂草稿模型 | GBNF（无原生 MTP） | 仅文件级槽位保存 | 部分支持 | 不支持 | C++ 二进制 + 基础前端 |
-| **`mlx-lm` / `oMLX`** | Python + MLX Metal | ~55–95+ tok/s *(视 MTP 与量化版本而定，含 Python 事件循环开销)* | `oMLX` 批处理 | 视版本支持 | Outlines / Python logits 处理器 | 仅前缀缓存 | `oMLX` 部分支持 | 部分支持 | 依赖 Python + venv 环境 |
+| 工具 / 引擎 | 技术栈与后端 | 单流 Decode 速度（Apple Silicon Pro 级，4-bit / oQ4e） | 35B 冷加载耗时 | 无损 Lightning MTP | JSON Schema（`llguidance`） | GPU 混合状态分叉（`/v1/state/fork`） | 原生 Anthropic `/v1/messages` + `thinking` | 发行包体积与外部依赖 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-rs`（原生 Metal 4）** | **纯 Rust + 原生 Metal 4 AOT（零 MLX，模型层 `#![forbid(unsafe_code)]`）** | **117.8–132.2 tok/s** *(HTTP/SSE `--dense-bits 4`；`native` **96.6–111.7 tok/s**；关 MTP **89.5 tok/s**)* | **5.1–5.7 s** *(7.0 s `/health` 就绪)* | **支持**（单 CB `K=2` + Prompt Lookup） | **支持**（**81.6 tok/s** GPU 掩码） | **支持**（**6.51 ms** 双分支 GPU 分叉） | **完整支持**（**122.2 tok/s** SSE + `<think>`） | **8.6 MB** 单文件（内嵌 466 KB metallib） |
+| `qwen4-rs` *(旧版 MLX 0.32.5)* | 纯 Rust + MLX Metal 4 NAX | 92.2–100.1 tok/s *(关 MTP `4b` 79.2 tok/s)* | ~14–16 s | 支持（`K=2`） | 支持（65.8 tok/s） | 支持（14.9 ms） | 支持（77.0 tok/s） | ~55 MB + 215 MB `mlx.metallib` |
+| **Ollama** | Go + llama.cpp / MLX 运行时 | ~58–77 tok/s *(M4/M5 Pro 社区实测参考)* | ~10–15 s | 部分 / 依赖后端 | 仅基础语法约束 | 不支持 | 部分兼容层 | Go 二进制（无内置聊天前端） |
+| **LM Studio** | Electron 桌面应用 + llama.cpp / MLX | ~40–65 tok/s *(4-bit GGUF/MLX 社区参考)* | ~10–20 s | 依赖底层后端 | 仅 GBNF | 不支持 | 部分支持 | 闭源桌面客户端 |
+| **llama.cpp (`llama-server`)** | C++ + GGUF Metal | ~43–65 tok/s *(M 系列 Pro/Max 4-bit GGUF 参考)* | ~8–15 s | 需外挂草稿模型 | GBNF | 仅文件级槽位保存 | 部分支持 | C++ 二进制 + 基础前端 |
+| **`mlx-lm` / `oMLX`** | Python + MLX Metal | ~55–95+ tok/s *(视 MTP 与量化而定，含 Python 开销)* | ~12–18 s | 视版本支持 | Outlines / Python | 仅前缀缓存 | `oMLX` 部分支持 | 需 Python + venv + 215 MB `mlx.metallib` |
 
-> **数据透明度说明**：`qwen4-rs` 所有数据均为本机 Apple M5 Pro 64 GB 端到端 HTTP/SSE 实测值。Ollama、LM Studio、`llama.cpp` 与 `mlx-lm` 栏位取自社区公开的 Apple Silicon Pro/Max 级别 Qwen4-35B-A3B / Qwen3.5-35B-A3B 4-bit 实测参考区间，实际速度会随芯片显存带宽、量化格式（GGUF `Q4_K_M` vs MLX `oQ4e-mtp`）及是否启用 MTP 投机解码而有所波动。
+> **数据透明度说明**：`qwen4-rs` 所有数据均为本机 Apple M5 Pro 64 GB 端到端实测值（完整原始日志归档于 `clade:RES-164`）。Ollama、LM Studio、`llama.cpp` 与 `mlx-lm` 栏位取自社区公开的 Apple Silicon Pro/Max 级别 Qwen4-35B-A3B / Qwen3.5-35B-A3B 4-bit 参考区间。
 
-### 2. 全场景端到端实测（Apple M5 Pro 64 GB，HTTP/SSE）
+### 2. 独立单文件 `qwen4 serve` 端到端 HTTP/SSE 实测（`--dense-bits 4`，Apple M5 Pro 64 GB）
 
-| 场景 | 模型别名 / 采样配置 | TTFT | 引擎 Decode 吞吐 | HTTP/SSE 端到端 | 关键验证点 |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **冷启动首请求（代码）** | `qwen4-instant`, `temp=0.0` | **122.8 ms** | **100.1 tok/s** | **99.4 tok/s** | MTP 接受率 74.1%，Active GPU 32.36 GB |
-| **低温度随机采样（`top_p`）** | `qwen4-instant`, `temp=0.2, top_p=0.9` | **29.4 ms** | **92.2 tok/s** | **91.5 tok/s** | 无排序 14 步 GPU 二分 `top_p`（提速 +9.6%） |
-| **深度思考模式（`<think>`）** | `qwen4-reasoner`, `temp=0.6, top_p=0.95` | 112.5 ms | **77.5 tok/s** | **77.0 tok/s** | 含 `<think>` 完整推理链，MTP 接受率 72.2% |
-| **思考模式多轮缓存** | `qwen4-reasoner` 第 1 轮 → 第 2 轮 | 157.1 → **95.4 ms** | 54.5 tok/s | 54.5 tok/s | `223 / 247` token 命中（**90.3% 前缀缓存命中**） |
-| **GPU 状态保存与续写** | `save_state=true` → `state_id` | **57.3 ms** | **91.4 tok/s** | **91.4 tok/s** | 零重复系统提示词 Prefill |
-| **JSON Schema + MTP** | `qwen4-reasoner` + `json_schema` | 154.3 ms | **66.4 tok/s** | **65.8 tok/s** | 100% 合规 JSON，`llguidance` 叠加 MTP |
-| **先思考后 JSON + MTP** | `enable_thinking=true` + `json_schema` | 138.8 ms | **63.9 tok/s** | **63.1 tok/s** | `<think>` 自由推理后延迟激活 Schema 约束 |
+| 场景 | 协议 / 接口 | TTFT | 端到端 HTTP/SSE | 原 MLX SSE | 相对 MLX 提升 | 验证结果 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **冷启动就绪** | `GET /health` | **7.00 s** | — | ~20+ s | **提速 ~3×** | 35B `pread` 并行加载 + GPU 重量化 + 预热 |
+| **贪婪代码生成（256t）** | `POST /v1/chat/completions` | 220.2 ms | **132.2 tok/s** | 99.4 tok/s | **+33.0%** | `qwen4-instant`, `temp=0.0`, `K=2` |
+| **随机采样代码（256t）** | `POST /v1/chat/completions` | **35.1 ms** *(前缀缓存命中)* | **117.8 tok/s** | 91.5 tok/s | **+28.7%** | `temp=0.6, top_p=0.95`, 无损 Leviathan MTP |
+| **Anthropic 深度思考（`<think>`）** | `POST /v1/messages` | 190.7 ms | **122.2 tok/s** | 77.0 tok/s | **+58.7%** | `qwen4-reasoner`, 原生 `thinking` 块 |
+| **JSON Schema（`llguidance`）** | `POST /v1/chat/completions` | 211.7 ms | **81.6 tok/s** | 65.8 tok/s | **+24.0%** | 100% 严格合规 JSON |
+| **GPU 状态分叉与续写** | `POST /v1/state/fork` | **6.51 ms** *(2 分支)* | **288.2 ms** *(20t 回复)* | 14.9 ms | **提速 2.3×** | 100% 精确召回（`cached_tokens=45`） |
 
-### 3. 长上下文窗口实测（1K → 128K + 128K `/v1/state/fork`）
+### 3. 多精度与多场景引擎基准对比（`m3_mtp_shootout`, `K=2`, Apple M5 Pro 64 GB）
 
-使用 `qwen4-instant`（`temp=0.0`），在每个文档正中埋入唯一检索标识进行端到端 Needle-in-a-Haystack 验证：
+| 引擎与精度模式 | 冷加载 | 基础 `S=1` 解码 | LRU 256t Greedy (`K=2`) | 代码重构 384t (`K=2`) | LRU 256t 随机 (`t=0.6, p=0.95`) | 6.4K 长上下文 QSA 稀疏 (`K=2`) | CPU 编码耗时 / 周期 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **原生 Metal 4 (`native`)** | **5.10 s** | **73.4 tok/s** *(MLX 63.6, +15.4%)* | **96.6 tok/s** *(MLX 88.0, +9.8%)* | **111.7 tok/s** | **89.4 tok/s** *(MLX 84.6, +5.7%)* | **104.1 tok/s** (PASS) | **269 µs** |
+| **原生 Metal 4 (`--dense-bits 6`)** | **5.70 s** | **78.6 tok/s** *(+11.5%)* | **109.0 tok/s** | **119.1 tok/s** | **111.1 tok/s** | **104.6 tok/s** (PASS) | **259 µs** |
+| **原生 Metal 4 (`--dense-bits 4`)** | **5.22 s** | **89.5 tok/s** *(MLX 79.2, +13.0%)* | **116.0 tok/s** *(MLX 102.4, +13.3%)* | **130.9 tok/s** *(MLX 111.9, +17.0%)* | **120.2 tok/s** *(MLX 97.2, +23.7%)* | **123.3 tok/s** (PASS) | **265 µs** |
 
-| 上下文窗口 | 实测 Prompt Tokens | Prefill 耗时 | Prefill 吞吐 | Decode 吞吐（引擎 / SSE） | Active GPU 内存 | 大海捞针召回 |
-| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| **1K** | 1,137 | 0.74 s | **1,534.1 tok/s** | **80.6 / 79.9 tok/s** | 32.92 GB | PASS |
-| **8K** | 8,770 | 4.74 s | **1,851.3 tok/s** | **74.9 / 74.3 tok/s** | 33.44 GB | PASS |
-| **32K** | 34,979 | 21.47 s | **1,629.0 tok/s** | 46.3–**83.0 tok/s** | 35.09 GB | PASS |
-| **64K** | 69,875 | 44.66 s | **1,564.5 tok/s** | **52.7 / 51.9 tok/s** | 33.76 GB | PASS |
-| **128K** | 122,243 | 93.18 s | **1,311.8 tok/s** | **71.6 / 71.6 tok/s** | 34.89 GB | PASS |
-| **128K `/v1/state/fork`** | 122,199 基线 + 续写 | **分叉 14.9 ms** | **热 TTFT 483.8 ms** | **73.0 tok/s** *(冷机)* / 31.4 *(连续满载热节流)* | 37.77 GB | PASS |
-
-### 4. 自适应异构连续批处理（`B = 1..8`）
-
-8 个互不相关领域并发请求实测（批处理模式关闭 MTP；当并发回落至 1 时自动无缝切回 92–100 tok/s 的 Lightning MTP）：
-
-| 并发批次 `B` | 单步延迟 | 单请求吞吐 | 系统聚合吞吐 | 相对 `B=1` 加速 | Active GPU 内存 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| **1** | 18.21 ms | 54.9 tok/s | 54.9 tok/s | 1.00× | 31.57 GB |
-| **2** | 21.96 ms | 45.5 tok/s | **91.1 tok/s** | 1.66× | 31.64 GB |
-| **4** | 28.70 ms | 34.8 tok/s | **139.4 tok/s** | 2.54× | 31.79 GB |
-| **6** | 41.93 ms | 23.9 tok/s | **143.1 tok/s** | 2.61× | 31.94 GB |
-| **8** | 50.58 ms | 19.8 tok/s | **158.2 tok/s** | **2.88×** *(M4 零拷贝优化后达 3.74×)* | 32.09 GB |
-
-### 5. Apple M5 Pro NAX 量化内核专项对比（`make m4-mxfp4`）
-
-| 量化格式 | 重尾余弦相似度 | Dense QSA `B=1` (us) | 256 专家 MoE `gather_qmm` `B=1` (us) | MoE Prefill `S=512` (TFLOP/s) | 字节/参数 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `affine_4b_g64` *(oQ4e-mtp MoE 权重)* | 0.990898 | **27.4** | **55.3** | **6.21** | 0.562 |
-| `mxfp4_g32` | 0.986346 | 27.6 | 57.3 | 6.05 | **0.531** |
-| `affine_6b_g64` *(oQ4e-mtp 稠密/嵌入层)* | 0.999419 | 36.9 | 75.2 | 4.87 | 0.812 |
-| `mxfp8_g32` | **0.999644** | 57.5 | 111.6 | 4.53 | 1.031 |
-
-数据实证了 `oQ4e-mtp`（路由 MoE 用 4-bit `g64` + 稠密/嵌入层用 6-bit `g64` + 内置 1 层 MTP）是 64 GB Apple M5 Pro 上的帕累托最优配方。
+> 通过 `qwen4 serve --dense-bits 6`（近无损）或 `--dense-bits 4`（极限速度），可在加载时于 GPU 原地压缩 8-bit 稠密线性层，同时完整保留 4-bit 路由 MoE、6-bit `lm_head` 与 1 层原生精度 MTP 草稿头。
 
 ---
 
 ## 快速开始
 
-### 方式 A：直接下载预编译 Release（Apple Silicon，macOS 26.2+）
+### 方式 A：直接下载预编译 Release（Apple Silicon，仅 8.6 MB 单文件包）
 
-从 [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases) 下载最新版本压缩包：
+从 [GitHub Releases](https://github.com/tyrchen/qwen4-rs/releases) 下载最新版本自包含压缩包：
 
 ```bash
-# 1. 解压发布包（包含单文件 `qwen4` 与同目录 Metal 4 NAX `mlx.metallib`）
+# 1. 解压单一独立可执行文件 `qwen4`（零 MLX，内嵌 466 KB Metal 4 metallib 与 Web UI）
 tar -xzf qwen4-v0.1.0-aarch64-apple-darwin.tar.gz
 cd qwen4-v0.1.0-aarch64-apple-darwin
 
-# 2. 检查芯片、Metal 4 NAX 内核、内嵌前端与本地缓存
+# 2. 检查芯片、原生 Metal 4 AOT 引擎、内嵌前端与本地缓存
 ./qwen4 doctor
 
 # 3. 启动服务并打开 Anthropic 风格 Web 界面（首次运行自动从 HF 下载模型）
-./qwen4 serve --open
+./qwen4 serve --dense-bits 4 --open
 ```
 
-> 请保持 `mlx.metallib` 与 `qwen4` 位于同一目录下（例如同时放入 `~/.local/bin/`）。
+> 完全自包含：可将 `./qwen4` 直接复制到 `~/.local/bin/qwen4`，无需任何外部 `.metallib` 或动态库。
 
 ### 方式 B：从源码编译安装
 
-环境依赖：Apple Silicon Mac（推荐 48–64 GB 统一内存，M5 Metal 4 NAX 需 macOS 26.2+）、Rust 工具链（`rustup`）、CMake、以及 `pnpm`（用于构建内嵌前端）。
+环境依赖：Apple Silicon Mac（推荐 48–64 GB 统一内存，带 Xcode CLI 工具 `xcrun metal`）、Rust 工具链（`rustup`）以及 `pnpm`（用于构建内嵌前端）。无需 CMake，无需拉取 MLX！
 
 ```bash
 git clone https://github.com/tyrchen/qwen4-rs.git
 cd qwen4-rs
 
-# 1. 拉取并打补丁配置 MLX 0.32.5（开启 M5 Metal 4 NAX 与排序 gather_qmm）
-make setup-mlx-0325
-
-# 2. 安装前端依赖并编译安装带内嵌 Web UI 的 `qwen4` 到 ~/.cargo/bin
+# 1. 构建内嵌前端并编译安装独立 `qwen4` 到 ~/.cargo/bin
 make web-install
 make install
 
-# 3. 一键启动服务与浏览器聊天界面（缺权重自动拉取）
-qwen4 serve --open
+# 2. 一键启动服务与浏览器聊天界面（缺权重自动拉取）
+qwen4 serve --dense-bits 4 --open
 ```
 
 ---
@@ -241,17 +211,14 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```text
 qwen4-rs/
 ├── apps/
-│   ├── cli/          # 统一 `qwen4` 单文件 CLI（serve/pull/models/chat/doctor、HF 自动下载、内嵌前端）
-│   ├── server/       # 可复用 Axum HTTP/SSE 服务端运行时（OpenAI + Anthropic + /v1/state + SIGHUP）
-│   └── web/          # Anthropic 风格 React 19 + Vite + Tailwind CSS v4 本地工作室界面
+│   ├── cli/            # 零 MLX 单文件 `qwen4` CLI（serve/pull/models/chat/doctor、HF 自动下载、内嵌前端）
+│   ├── server/         # 零 MLX Axum HTTP/SSE 服务端运行时（OpenAI + Anthropic + /v1/state + SQLite + 沙箱）
+│   └── web/            # Anthropic 风格 React 19 + Vite + Tailwind CSS v4 工作室前端（Artifacts 预览 + 128K 自动续写）
 ├── crates/
-│   ├── core/         # 配置管理、强类型错误、采样参数、虚拟模型别名与输入校验
-│   ├── mlx-bridge/   # Apple Silicon 硬件检测、Metal 4 NAX metallib 审计与单进程 Metal 锁
-│   ├── kernels/      # 自研 Metal 核：gated_delta_step、ple_ngram_hash、融合 qk_norm_rope
-│   ├── loader/       # 分片 SafeTensors 加载器与 Affine/MXFP 量化规格
-│   ├── tokenizer/    # HF 分词器、Qwen4 MiniJinja 对话模板与 llguidance 语法引擎
-│   └── model/        # 40 层 Qwen4-35B-A3B、Lightning MTP、自适应连续批处理与 StatePool
-└── patches/          # 面向 mlx-rs 的 MLX 0.32.5 Metal 4 NAX 补丁
+│   ├── metal-runtime/  # 原生 Apple Metal 4 AOT 运行时（内嵌 466 KB metallib、并行直读 pread、MTLResidencySet、全套自研内核）
+│   ├── model-metal/    # #![forbid(unsafe_code)] 零 MLX 40 层 Qwen4-35B-A3B 引擎、单 CB Lightning MTP、QSA 稀疏索引与 GPU 状态克隆
+│   ├── core/           # 配置管理、强类型错误、采样参数、DenseBits、虚拟模型别名与输入校验
+│   └── tokenizer/      # HF 分词器、Qwen4 MiniJinja 对话模板与 llguidance 语法引擎
 ```
 
 ---
