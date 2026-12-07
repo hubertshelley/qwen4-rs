@@ -95,6 +95,10 @@ struct Cli {
     #[arg(long, env = "QWEN4_RATE_LIMIT_RPM")]
     rate_limit_rpm: Option<u32>,
 
+    /// Optional directory containing built React chat UI static assets (`apps/web/dist`).
+    #[arg(long, env = "QWEN4_WEB_DIR")]
+    web_dir: Option<PathBuf>,
+
     /// Allow binding a non-loopback address without an API key (unsafe on untrusted networks).
     #[arg(long)]
     allow_unauthenticated_remote: bool,
@@ -116,6 +120,12 @@ async fn main() -> Result<()> {
     let mut cfg =
         ServerConfig::load(cli.config.as_deref()).context("failed to load server configuration")?;
     apply_cli_overrides(&mut cfg, &cli);
+    if cfg.web_dir.is_none() {
+        let default_dist = PathBuf::from("apps/web/dist");
+        if default_dist.join("index.html").is_file() {
+            cfg.web_dir = Some(default_dist);
+        }
+    }
     cfg.validate().context("invalid server configuration")?;
 
     let tok_path = cfg.resolved_tokenizer_path();
@@ -161,6 +171,17 @@ async fn main() -> Result<()> {
     let mut alias_names: Vec<String> = cfg.aliases.keys().cloned().collect();
     alias_names.sort();
 
+    let web_ui = match cfg.web_dir.as_ref() {
+        Some(dir) if dir.join("index.html").is_file() => Some(dir.display().to_string()),
+        Some(dir) => {
+            tracing::warn!(
+                path = %dir.display(),
+                "configured web_dir does not contain index.html; static UI hosting disabled"
+            );
+            None
+        }
+        None => None,
+    };
     let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
     let config_arc = Arc::new(ArcSwap::from_pointee(cfg));
     let state = AppState {
@@ -199,6 +220,7 @@ async fn main() -> Result<()> {
         mtp_available = info.mtp_available,
         mtp_draft_depth = info.mtp_draft_depth,
         models = ?alias_names,
+        web_ui = ?web_ui,
         "qwen4-rs-server listening"
     );
 
@@ -245,6 +267,9 @@ fn apply_cli_overrides(cfg: &mut ServerConfig, cli: &Cli) {
     }
     if let Some(rpm) = cli.rate_limit_rpm {
         cfg.rate_limit_rpm = Some(rpm);
+    }
+    if let Some(ref web_dir) = cli.web_dir {
+        cfg.web_dir = Some(web_dir.clone());
     }
     if cli.allow_unauthenticated_remote {
         cfg.allow_unauthenticated_remote = true;
@@ -309,6 +334,7 @@ async fn run_sighup_reloader(
                 next_cfg.max_concurrency = current.max_concurrency;
                 next_cfg.max_states = current.max_states;
                 next_cfg.max_prefix_cache = current.max_prefix_cache;
+                next_cfg.web_dir.clone_from(&current.web_dir);
                 next_cfg.allow_unauthenticated_remote = current.allow_unauthenticated_remote;
                 if let Some(ref key) = cli_api_key {
                     next_cfg.api_key = Some(SecretString::from(key.clone()));

@@ -29,6 +29,9 @@ requestTimeoutSecs: 300
 maxStates: 32
 maxPrefixCache: 8
 
+# Optional built React chat UI static directory (auto-detected if apps/web/dist exists)
+# webDir: "apps/web/dist"
+
 # Optional Bearer / x-api-key authentication (mandatory for non-loopback listenAddr)
 # apiKey: "replace-with-strong-secret"
 allowUnauthenticatedRemote: false

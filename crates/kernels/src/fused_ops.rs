@@ -28,6 +28,7 @@ const SWIGLU_SRC: &str = include_str!("../metal/swiglu_fused.metal");
 const SWIGLU_SPLIT_SRC: &str = include_str!("../metal/swiglu_split_last.metal");
 const MUL_SIGMOID_SRC: &str = include_str!("../metal/mul_sigmoid.metal");
 const APPLY_BITMASK_SRC: &str = include_str!("../metal/apply_bitmask.metal");
+const QK_NORM_ROPE_SRC: &str = include_str!("../metal/qk_norm_rope.metal");
 
 thread_local! {
     static HC_NORM_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
@@ -41,6 +42,7 @@ thread_local! {
     static SWIGLU_SPLIT_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static MUL_SIGMOID_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     static APPLY_BITMASK_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    static QK_NORM_ROPE_KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
 }
 
 fn get_or_init<R>(
@@ -926,15 +928,181 @@ pub fn apply_logit_bitmask(logits: &Array, mask_words: &[u32]) -> Result<Array> 
     )
 }
 
+/// Fused Q/K RMSNorm + `[B, S, H, D] -> [B, H, S, D]` transpose + partial NeoX RoPE with
+/// per-batch heterogeneous KV offsets (`clade:RFC-62` P2 `qk_norm_rope.metal`).
+///
+/// Replaces 4 separate Metal kernels (`q_norm`, `k_norm`, `rope(q)`, `rope(k)`) on single-stream
+/// decode and `2 + 2*B` kernels on heterogeneous continuous-batch decode with a single Metal
+/// launch per QSA layer (10x/token).
+///
+/// # Errors
+///
+/// Returns [`KernelError::InvalidArgs`] on shape/parameter mismatch or propagates MLX errors.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope(
+    q_in: &Array,
+    k_in: &Array,
+    q_weight: &Array,
+    k_weight: &Array,
+    offsets: &[i32],
+    rotary_dim: i32,
+    rope_theta: f32,
+    eps: f32,
+) -> Result<(Array, Array)> {
+    const NAME: &str = "qk_norm_rope";
+    let q_shape = q_in.shape();
+    let k_shape = k_in.shape();
+    if q_shape.len() != 4 || k_shape.len() != 4 {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("expected 4D [B, S, H, D] inputs, got q={q_shape:?} k={k_shape:?}"),
+        });
+    }
+    let (b, s, hq, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (kb, ks, hk, kd) = (k_shape[0], k_shape[1], k_shape[2], k_shape[3]);
+    if b != kb || s != ks || d != kd || b <= 0 || s <= 0 || hq <= 0 || hk <= 0 || d <= 0 {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("mismatched Q/K shapes: q={q_shape:?} k={k_shape:?}"),
+        });
+    }
+    if usize::try_from(b).unwrap_or(0) != offsets.len() {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("offsets len {} != batch {b}", offsets.len()),
+        });
+    }
+    let d_usize = usize::try_from(d).unwrap_or(0);
+    if q_weight.size() != d_usize || k_weight.size() != d_usize {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!(
+                "weight len mismatch: q_w={} k_w={} expected {d}",
+                q_weight.size(),
+                k_weight.size()
+            ),
+        });
+    }
+    if rotary_dim <= 0
+        || rotary_dim > d
+        || rotary_dim % 2 != 0
+        || !rope_theta.is_finite()
+        || rope_theta <= 0.0
+        || !eps.is_finite()
+        || eps < 0.0
+    {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!(
+                "invalid rotary_dim={rotary_dim} for d={d}, theta={rope_theta}, eps={eps}"
+            ),
+        });
+    }
+
+    let dtype = q_in.dtype();
+    if !matches!(dtype, Dtype::Float16 | Dtype::Bfloat16 | Dtype::Float32) {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("qk_norm_rope requires floating-point dtype, got {dtype:?}"),
+        });
+    }
+    let Some(total_heads) = hq.checked_add(hk) else {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("head count overflow: hq={hq} hk={hk}"),
+        });
+    };
+    let Some(grid_y) = s.checked_mul(total_heads) else {
+        return Err(KernelError::InvalidArgs {
+            kernel: NAME,
+            reason: format!("grid_y overflow: s={s} total_heads={total_heads}"),
+        });
+    };
+    let q_c = q_in.contiguous()?;
+    let k_c = k_in.as_dtype(dtype)?.contiguous()?;
+    let qw_c = q_weight.as_dtype(dtype)?.contiguous()?;
+    let kw_c = k_weight.as_dtype(dtype)?.contiguous()?;
+    let offsets_arr = Array::from_slice(offsets, &[b]);
+    let log_theta_inv = -2.0_f32 * rope_theta.log2() / (rotary_dim as f32);
+    let params_arr = Array::from_slice(&[eps, log_theta_inv], &[2]);
+    let dims_arr = Array::from_slice(&[b, s], &[2]);
+
+    let outputs = [
+        MetalKernelOutput {
+            shape: vec![b, hq, s, d],
+            dtype,
+        },
+        MetalKernelOutput {
+            shape: vec![b, hk, s, d],
+            dtype,
+        },
+    ];
+    let options = MetalKernelApplyOptions {
+        template_args: vec![
+            ("T".to_owned(), TemplateArg::Dtype(dtype)),
+            ("HQ".to_owned(), TemplateArg::Int(hq)),
+            ("HK".to_owned(), TemplateArg::Int(hk)),
+            ("D".to_owned(), TemplateArg::Int(d)),
+            ("ROTARY_DIM".to_owned(), TemplateArg::Int(rotary_dim)),
+        ],
+        init_value: None,
+        verbose: false,
+    };
+    let grid = (32, grid_y, b);
+    let tg = (32, 1, 1);
+
+    get_or_init(
+        &QK_NORM_ROPE_KERNEL,
+        || {
+            Ok(MetalKernel::new(
+                NAME,
+                &["q_in", "k_in", "q_w", "k_w", "offsets", "params", "dims"],
+                &["q_out", "k_out"],
+                QK_NORM_ROPE_SRC,
+                default_opts(),
+            )?)
+        },
+        |kernel| {
+            let inputs = [
+                &q_c,
+                &k_c,
+                &qw_c,
+                &kw_c,
+                &offsets_arr,
+                &params_arr,
+                &dims_arr,
+            ];
+            // SAFETY:
+            // - All inputs are row-contiguous with exact validated shapes (`q_c: [B, S, HQ, D]`,
+            //   `k_c: [B, S, HK, D]`, `qw_c/kw_c: [D]`, `offsets_arr: [B]`, `params_arr: [2]`,
+            //   `dims_arr: [2]`).
+            // - Each simdgroup `(row_idx, b_idx)` processes a unique `(b, s, head)` slice and
+            //   writes strictly disjoint elements in `q_out: [B, HQ, S, D]` or `k_out: [B, HK, S,
+            //   D]`.
+            #[allow(unsafe_code)]
+            let mut res = unsafe { kernel.apply(&inputs, &outputs, grid, tg, options)? };
+            let k_out = res.pop().ok_or_else(|| KernelError::InvalidArgs {
+                kernel: NAME,
+                reason: "missing k_out".to_owned(),
+            })?;
+            let q_out = res.pop().ok_or_else(|| KernelError::InvalidArgs {
+                kernel: NAME,
+                reason: "missing q_out".to_owned(),
+            })?;
+            Ok((q_out, k_out))
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use mlx_rs::{Array, Dtype, fast, nn, ops, random, transforms};
+    use mlx_rs::{Array, Dtype, fast, nn, ops, ops::indexing::TryIndexOp, random, transforms};
 
     use super::{
         apply_logit_bitmask, compute_g_beta, hc_grouped_rms_norm, hc_inject_add,
-        hc_inject_and_norm, hc_post_mix, hc_scale_silu, mul_sigmoid, rms_norm_gated, swiglu_fused,
-        swiglu_split_last,
+        hc_inject_and_norm, hc_post_mix, hc_scale_silu, mul_sigmoid, qk_norm_rope, rms_norm_gated,
+        swiglu_fused, swiglu_split_last,
     };
 
     #[test]
@@ -1207,6 +1375,113 @@ mod tests {
         assert!(compute_g_beta(&a, &bv, &a_log, &bad_w).is_err());
 
         let _ = Array::from_int(0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_qk_norm_rope_reference_for_single_and_heterogeneous_batch() -> Result<()> {
+        let eps = 1e-6_f32;
+        let theta = 10_000_000.0_f32;
+        let (hq, hk, d, rotary_dim) = (16_i32, 2_i32, 256_i32, 64_i32);
+
+        // 1. Single-request multi-token prefill/MTP (B=1, S=5, offset=37) in Float32 & Bfloat16
+        for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+            let q_raw = random::normal::<f32>(&[1, 5, hq, d], None, None, None)?.as_dtype(dtype)?;
+            let k_raw = random::normal::<f32>(&[1, 5, hk, d], None, None, None)?.as_dtype(dtype)?;
+            let qw = random::normal::<f32>(&[d], None, None, None)?.as_dtype(dtype)?;
+            let kw = random::normal::<f32>(&[d], None, None, None)?.as_dtype(dtype)?;
+
+            let q_ref = fast::rope(
+                &fast::rms_norm(&q_raw, Some(&qw), eps)?.transpose_axes(&[0, 2, 1, 3])?,
+                rotary_dim,
+                false,
+                theta,
+                1.0,
+                37,
+                None,
+            )?;
+            let k_ref = fast::rope(
+                &fast::rms_norm(&k_raw, Some(&kw), eps)?.transpose_axes(&[0, 2, 1, 3])?,
+                rotary_dim,
+                false,
+                theta,
+                1.0,
+                37,
+                None,
+            )?;
+            let (q_got, k_got) =
+                qk_norm_rope(&q_raw, &k_raw, &qw, &kw, &[37], rotary_dim, theta, eps)?;
+
+            let q_diff = q_ref
+                .as_dtype(Dtype::Float32)?
+                .subtract(&q_got.as_dtype(Dtype::Float32)?)?
+                .abs()?
+                .max(false)?;
+            let k_diff = k_ref
+                .as_dtype(Dtype::Float32)?
+                .subtract(&k_got.as_dtype(Dtype::Float32)?)?
+                .abs()?
+                .max(false)?;
+            transforms::eval([&q_diff, &k_diff])?;
+            // Fused f32 norm->rope avoids intermediate bf16 rounding (~1-2 bf16 ULP at |v|~8).
+            let tol = if dtype == Dtype::Float32 { 2e-5 } else { 0.1 };
+            assert!(
+                q_diff.item_exact::<f32>() < tol,
+                "q_diff ({dtype:?}) = {}",
+                q_diff.item_exact::<f32>()
+            );
+            assert!(
+                k_diff.item_exact::<f32>() < tol,
+                "k_diff ({dtype:?}) = {}",
+                k_diff.item_exact::<f32>()
+            );
+        }
+
+        // 2. Heterogeneous batch (B=4, S=1) with completely different per-request KV offsets
+        let offsets = [0_i32, 17, 513, 4096];
+        let q_b = random::normal::<f32>(&[4, 1, hq, d], None, None, None)?;
+        let k_b = random::normal::<f32>(&[4, 1, hk, d], None, None, None)?;
+        let qw = random::normal::<f32>(&[d], None, None, None)?;
+        let kw = random::normal::<f32>(&[d], None, None, None)?;
+        let (q_got, k_got) = qk_norm_rope(&q_b, &k_b, &qw, &kw, &offsets, rotary_dim, theta, eps)?;
+        let q_normed = fast::rms_norm(&q_b, Some(&qw), eps)?.transpose_axes(&[0, 2, 1, 3])?;
+        let k_normed = fast::rms_norm(&k_b, Some(&kw), eps)?.transpose_axes(&[0, 2, 1, 3])?;
+        for (i, &off) in offsets.iter().enumerate() {
+            let idx = i32::try_from(i)?;
+            let qi_ref = fast::rope(
+                &q_normed.try_index((idx..(idx + 1), .., .., ..))?,
+                rotary_dim,
+                false,
+                theta,
+                1.0,
+                off,
+                None,
+            )?;
+            let ki_ref = fast::rope(
+                &k_normed.try_index((idx..(idx + 1), .., .., ..))?,
+                rotary_dim,
+                false,
+                theta,
+                1.0,
+                off,
+                None,
+            )?;
+            let qi_got = q_got.try_index((idx..(idx + 1), .., .., ..))?;
+            let ki_got = k_got.try_index((idx..(idx + 1), .., .., ..))?;
+            let qd = qi_ref.subtract(&qi_got)?.abs()?.max(false)?;
+            let kd = ki_ref.subtract(&ki_got)?.abs()?.max(false)?;
+            transforms::eval([&qd, &kd])?;
+            assert!(
+                qd.item_exact::<f32>() < 5e-5,
+                "slot {i} q_diff={}",
+                qd.item_exact::<f32>()
+            );
+            assert!(
+                kd.item_exact::<f32>() < 5e-5,
+                "slot {i} k_diff={}",
+                kd.item_exact::<f32>()
+            );
+        }
         Ok(())
     }
 }

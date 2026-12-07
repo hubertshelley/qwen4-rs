@@ -17,8 +17,8 @@ use mlx_rs::{
 };
 use qwen4_rs_kernels::{
     SparseAttnVariant, compute_g_beta, gated_delta_step, hc_inject_add, hc_inject_and_norm,
-    hc_post_mix, hc_scale_silu, mul_sigmoid, ple_ngram_hash, qsa_indexed_attention, swiglu_fused,
-    swiglu_split_last,
+    hc_post_mix, hc_scale_silu, mul_sigmoid, ple_ngram_hash, qk_norm_rope, qsa_indexed_attention,
+    swiglu_fused, swiglu_split_last,
 };
 use qwen4_rs_loader::{LayerKind, NgramLayout, QuantizationConfig, TextConfig};
 
@@ -745,33 +745,28 @@ impl QsaAttention {
         };
         let gate = gate_raw.reshape(&[b, s, self.n_heads * self.head_dim])?;
 
-        let q = self.q_norm.forward(q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
-        let k = self
-            .k_norm
-            .forward(&k_raw.reshape(&[b, s, self.n_kv_heads, self.head_dim])?)?
-            .transpose_axes(&[0, 2, 1, 3])?;
+        let k_reshaped = k_raw.reshape(&[b, s, self.n_kv_heads, self.head_dim])?;
+        let single_offset = [offset];
+        let batch_offsets: Vec<i32>;
+        let offsets: &[i32] = if b == 1 {
+            &single_offset
+        } else {
+            batch_offsets = vec![offset; usize::try_from(b).unwrap_or(1)];
+            &batch_offsets
+        };
+        let (q, k) = qk_norm_rope(
+            q_raw,
+            &k_reshaped,
+            self.q_norm.weight(),
+            self.k_norm.weight(),
+            offsets,
+            self.rotary_dim,
+            self.rope_theta,
+            self.q_norm.eps(),
+        )?;
         let v = v_raw
             .reshape(&[b, s, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
-
-        let q = fast::rope(
-            &q,
-            self.rotary_dim,
-            false,
-            self.rope_theta,
-            1.0,
-            offset,
-            None,
-        )?;
-        let k = fast::rope(
-            &k,
-            self.rotary_dim,
-            false,
-            self.rope_theta,
-            1.0,
-            offset,
-            None,
-        )?;
 
         let (k_full, v_full) = kv_cache.update_and_fetch(&k, &v)?;
         let selection = self.indexer.forward_from_qk(&idx_qk, idx_cache)?;
@@ -801,9 +796,10 @@ impl QsaAttention {
     /// Runs a single decode step (`S == 1`) across `B` heterogeneous requests whose individual KV
     /// and indexer caches may sit at completely different sequence offsets (`clade:REV-57` P5).
     ///
-    /// All heavy linear projections (`in_proj`, `q_norm`, `k_norm`, `mul_sigmoid`, `o_proj`) run
-    /// batched across `[B, 1, D]`, sharing 100% of weight memory bandwidth; only the lightweight
-    /// per-request RoPE + cache update + sparse SDPA runs per slot without any KV padding.
+    /// All heavy linear projections (`in_proj`, `mul_sigmoid`, `o_proj`) and fused `qk_norm_rope`
+    /// (with per-slot heterogeneous KV offsets) run batched across `[B, 1, D]`, sharing 100% of
+    /// weight memory bandwidth; only the lightweight per-request cache update + sparse SDPA runs
+    /// per slot without any KV padding.
     ///
     /// # Errors
     ///
@@ -862,11 +858,26 @@ impl QsaAttention {
         };
         let gate = gate_raw.reshape(&[b, 1, self.n_heads * self.head_dim])?;
 
-        let q_all = self.q_norm.forward(q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
-        let k_all = self
-            .k_norm
-            .forward(&k_raw.reshape(&[b, 1, self.n_kv_heads, self.head_dim])?)?
-            .transpose_axes(&[0, 2, 1, 3])?;
+        let mut offsets = Vec::with_capacity(caches.len());
+        for slot in caches.iter() {
+            let LayerCache::Qsa { kv, .. } = slot else {
+                return Err(ModelError::InvalidInput(
+                    "QSA layer requires Qsa cache slot".to_owned(),
+                ));
+            };
+            offsets.push(kv.offset());
+        }
+        let k_reshaped = k_raw.reshape(&[b, 1, self.n_kv_heads, self.head_dim])?;
+        let (q_all, k_all) = qk_norm_rope(
+            q_raw,
+            &k_reshaped,
+            self.q_norm.weight(),
+            self.k_norm.weight(),
+            &offsets,
+            self.rotary_dim,
+            self.rope_theta,
+            self.q_norm.eps(),
+        )?;
         let v_all = v_raw
             .reshape(&[b, 1, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
@@ -879,25 +890,8 @@ impl QsaAttention {
                 ));
             };
             let idx = i32::try_from(i).unwrap_or(0);
-            let offset = kv.offset();
-            let qi = fast::rope(
-                &q_all.try_index((idx..(idx + 1), .., .., ..))?,
-                self.rotary_dim,
-                false,
-                self.rope_theta,
-                1.0,
-                offset,
-                None,
-            )?;
-            let ki = fast::rope(
-                &k_all.try_index((idx..(idx + 1), .., .., ..))?,
-                self.rotary_dim,
-                false,
-                self.rope_theta,
-                1.0,
-                offset,
-                None,
-            )?;
+            let qi = q_all.try_index((idx..(idx + 1), .., .., ..))?;
+            let ki = k_all.try_index((idx..(idx + 1), .., .., ..))?;
             let vi = v_all.try_index((idx..(idx + 1), .., .., ..))?;
             let (k_full, v_full) = kv.update_and_fetch(&ki, &vi)?;
             let idx_qk_i = idx_qk.try_index((idx..(idx + 1), .., ..))?;
@@ -1706,25 +1700,24 @@ impl DecoderLayer {
                         "unexpected cache variant".to_owned(),
                     ));
                 };
+                // Axis-0 slices of row-contiguous [B, ...] buffers are already row-contiguous
+                // zero-copy views; avoiding `.contiguous()` saves 60*B GPU copy launches/step.
                 for (i, slot) in caches.iter_mut().enumerate() {
                     let LayerCache::DeltaNet(dn) = slot else {
                         continue;
                     };
                     let idx = i32::try_from(i).unwrap_or(0);
                     if let Some(ref cs) = updated.conv_state {
-                        dn.conv_state = Some(cs.try_index((idx..(idx + 1), .., ..))?.contiguous()?);
+                        dn.conv_state = Some(cs.try_index((idx..(idx + 1), .., ..))?);
                     }
                     if let Some(ref rs) = updated.recurrent_state {
-                        dn.recurrent_state =
-                            Some(rs.try_index((idx..(idx + 1), .., .., ..))?.contiguous()?);
+                        dn.recurrent_state = Some(rs.try_index((idx..(idx + 1), .., .., ..))?);
                     }
                     if let Some(ref pcs) = updated.ple_conv_state {
-                        dn.ple_conv_state =
-                            Some(pcs.try_index((idx..(idx + 1), .., ..))?.contiguous()?);
+                        dn.ple_conv_state = Some(pcs.try_index((idx..(idx + 1), .., ..))?);
                     }
                     if let Some(ref pnt) = updated.ple_ngram_tail {
-                        dn.ple_ngram_tail =
-                            Some(pnt.try_index((idx..(idx + 1), ..))?.contiguous()?);
+                        dn.ple_ngram_tail = Some(pnt.try_index((idx..(idx + 1), ..))?);
                     }
                 }
                 Ok(out)

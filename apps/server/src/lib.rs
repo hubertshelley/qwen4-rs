@@ -27,6 +27,7 @@ use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
 use tokio::sync::Semaphore;
 use tower_http::{
     cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer},
+    services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
 
@@ -63,28 +64,26 @@ pub fn build_router(state: AppState) -> Router {
         .collect();
 
     let api_v1 = Router::new()
-        .route("/v1/models", get(routes::openai::list_models))
-        .route("/v1/models/{id}", get(routes::openai::get_model))
+        .route("/models", get(routes::openai::list_models))
+        .route("/models/{id}", get(routes::openai::get_model))
+        .route("/chat/completions", post(routes::openai::chat_completions))
+        .route("/completions", post(routes::openai::completions))
+        .route("/responses", post(routes::responses::create_response))
+        .route("/messages", post(routes::anthropic::create_message))
         .route(
-            "/v1/chat/completions",
-            post(routes::openai::chat_completions),
-        )
-        .route("/v1/completions", post(routes::openai::completions))
-        .route("/v1/responses", post(routes::responses::create_response))
-        .route("/v1/messages", post(routes::anthropic::create_message))
-        .route(
-            "/v1/messages/count_tokens",
+            "/messages/count_tokens",
             post(routes::anthropic::count_tokens),
         )
-        .route("/v1/state/snapshot", post(routes::state::snapshot_state))
-        .route("/v1/state/fork", post(routes::state::fork_state))
-        .route("/v1/state", get(routes::state::list_states))
-        .route("/v1/state/{id}", delete(routes::state::delete_state))
-        .route_layer(axum_mw::from_fn_with_state(
+        .route("/state/snapshot", post(routes::state::snapshot_state))
+        .route("/state/fork", post(routes::state::fork_state))
+        .route("/state", get(routes::state::list_states))
+        .route("/state/{id}", delete(routes::state::delete_state))
+        .fallback(|| async { middleware::ApiError::not_found("unknown API endpoint") })
+        .layer(axum_mw::from_fn_with_state(
             state.clone(),
             middleware::rate_limit_middleware,
         ))
-        .route_layer(axum_mw::from_fn_with_state(
+        .layer(axum_mw::from_fn_with_state(
             state.clone(),
             middleware::auth_middleware,
         ));
@@ -100,7 +99,16 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/health", get(routes::health))
         .route("/metrics", get(routes::metrics))
-        .merge(api_v1)
+        .nest("/v1", api_v1);
+
+    if let Some(ref web_dir) = cfg.web_dir
+        && web_dir.join("index.html").is_file()
+    {
+        let index = web_dir.join("index.html");
+        router = router.fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)));
+    }
+
+    router = router
         .layer(axum_mw::from_fn_with_state(
             state.clone(),
             middleware::host_validation_middleware,
