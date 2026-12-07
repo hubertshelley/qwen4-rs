@@ -8,6 +8,8 @@ license.workspace = true
 documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme.workspace = true
+include = ["Cargo.toml", "build.rs", "src/**", "web-dist/**"]
 
 [[bin]]
 name = "qwen4"

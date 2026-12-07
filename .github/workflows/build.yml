@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   web:
     runs-on: ubuntu-latest
@@ -56,16 +60,25 @@ jobs:
         run: rustup toolchain install nightly --profile minimal --component rustfmt
       - name: Install nextest
         uses: taiki-e/install-action@nextest
+      - name: Cache MLX compiled metallib
+        uses: actions/cache@v4
+        with:
+          path: ~/.mlx
+          key: mlx-0325-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/mlx-rs-0.32.5.patch', 'Makefile') }}
       - uses: Swatinem/rust-cache@v2
       - name: Check code format
         run: cargo +nightly fmt --all -- --check
-      - name: Check the package for errors
-        run: cargo check --workspace --all-targets --all-features
-      - name: Lint rust sources
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Execute rust tests
-        run: cargo nextest run --workspace --all-features
+      - name: Lint and typecheck workspace (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Execute CPU-safe Rust tests (headless macOS VM has no Metal GPU)
+        run: >-
+          cargo nextest run
+          -p qwen4-rs-core
+          -p qwen4-rs-mlx-bridge
+          -p qwen4-rs-tokenizer
+          -p qwen4-rs-server
+          -p qwen4-rs-cli
       - name: Execute doc tests
-        run: cargo test --workspace --all-features --doc
+        run: cargo test -p qwen4-rs-core --doc
       - name: Check dependencies (advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@v2

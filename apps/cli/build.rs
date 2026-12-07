@@ -7,6 +7,16 @@ use std::{fs, path::Path};
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(qwen4_embedded_web)");
+    println!("cargo::rustc-check-cfg=cfg(qwen4_embedded_web_local)");
+
+    let local_dist = Path::new("web-dist");
+    println!("cargo::rerun-if-changed=web-dist");
+    if local_dist.join("index.html").is_file() {
+        watch_tree(local_dist);
+        println!("cargo::rustc-cfg=qwen4_embedded_web_local");
+        return;
+    }
+
     let dist_dir = Path::new("../web/dist");
     println!("cargo::rerun-if-changed=../web/dist");
     println!("cargo::rerun-if-changed=../web/dist/index.html");

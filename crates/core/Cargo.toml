@@ -1,10 +1,8 @@
 [package]
 name = "qwen4-rs-core"
-description = """
-
-"""
-categories = ["development-tools"]
-keywords = []
+description = "Core types, YAML server configuration, sampling parameters, and virtual model aliases for qwen4-rs"
+categories = ["science", "command-line-utilities"]
+keywords = ["qwen4", "llm", "apple-silicon", "mlx", "inference"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

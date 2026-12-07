@@ -4,3 +4,4 @@
 apps/web/node_modules
 apps/web/dist
 apps/web/tsconfig.tsbuildinfo
+apps/cli/web-dist
