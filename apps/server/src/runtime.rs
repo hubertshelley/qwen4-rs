@@ -16,7 +16,12 @@ use tokio::{
 };
 
 use crate::{
-    AppState, actor::MetalActor, build_router_with_web, metrics::ServerMetrics, middleware,
+    AppState,
+    actor::MetalActor,
+    build_router_with_web,
+    metrics::ServerMetrics,
+    middleware,
+    store::{ConversationStore, default_db_path},
 };
 
 /// Optional hooks and reload metadata passed to [`run_server`].
@@ -158,6 +163,21 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
             .then(|| opts.web_ui_label.clone())
             .flatten(),
     };
+    let db_path = default_db_path();
+    let store = match ConversationStore::open(&db_path) {
+        Ok(s) => {
+            tracing::info!(path = %db_path.display(), "SQLite conversation store ready");
+            Some(s)
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %db_path.display(),
+                error = %err,
+                "failed to open SQLite conversation store; falling back to browser-only storage"
+            );
+            None
+        }
+    };
     let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
     let config_arc = Arc::new(ArcSwap::from_pointee(cfg));
     let state = AppState {
@@ -168,6 +188,7 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
         metrics,
         concurrency: Arc::new(Semaphore::new(max_concurrency)),
         rate_limiter: Arc::clone(&rate_limiter),
+        store,
     };
 
     #[cfg(unix)]

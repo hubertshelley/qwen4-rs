@@ -57,6 +57,31 @@ impl fmt::Debug for Qwen4Tokenizer {
     }
 }
 
+/// Returns `true` when the trailing message is an assistant prefill (Anthropic / OpenAI
+/// `continue_final_message` pattern: last message has `role == "assistant"`, no tool calls, and
+/// non-empty `content` or `reasoning_content`).
+#[must_use]
+pub fn is_assistant_prefill(messages: &[ChatMessage]) -> bool {
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    last.role == "assistant"
+        && last.tool_calls.is_empty()
+        && (!last.content.is_empty()
+            || last
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|r| !r.is_empty()))
+}
+
+/// Returns `true` when the trailing message is an assistant prefill that already includes final
+/// response `content` (meaning `<think>...</think>` has already closed and the stream parser
+/// should emit subsequent tokens directly as visible text).
+#[must_use]
+pub fn assistant_prefill_has_content(messages: &[ChatMessage]) -> bool {
+    is_assistant_prefill(messages) && messages.last().is_some_and(|last| !last.content.is_empty())
+}
+
 impl Qwen4Tokenizer {
     /// Loads `tokenizer.json` and an optional `chat_template.jinja` file from disk.
     ///
@@ -230,6 +255,36 @@ impl Qwen4Tokenizer {
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) -> Result<EncodedChatPrompt> {
+        // Native Assistant Message Prefill: when the trailing message is an assistant turn without
+        // tool calls and `add_generation_prompt` is requested, render `messages[..n-1]` with the
+        // assistant opening tag and append the partial assistant text literally WITHOUT
+        // `<|im_end|>`. This preserves PrefixCache alignment and lets the model continue
+        // byte-for-byte.
+        if add_generation_prompt && is_assistant_prefill(messages) {
+            let split = messages.len().saturating_sub(1);
+            let prefix_msgs = messages.get(..split).unwrap_or_default();
+            let last = messages.get(split);
+            let mut base = self.encode_chat_with_checkpoints(prefix_msgs, tools, effort, true)?;
+            if let Some(prefill) = last {
+                if effort.thinking_enabled() {
+                    if let Some(ref reasoning) = prefill.reasoning_content
+                        && !reasoning.is_empty()
+                    {
+                        base.token_ids.extend(self.encode_literal(reasoning)?);
+                    }
+                    if !prefill.content.is_empty() {
+                        base.token_ids.extend(self.encode("</think>\n\n")?);
+                        base.token_ids
+                            .extend(self.encode_literal(&prefill.content)?);
+                    }
+                } else if !prefill.content.is_empty() {
+                    base.token_ids
+                        .extend(self.encode_literal(&prefill.content)?);
+                }
+            }
+            return Ok(base);
+        }
+
         let (sanitized, prefix, payloads) = if self.literal_inner.is_some() && !messages.is_empty()
         {
             let (s, p, m) = substitute_message_sentinels(messages);
@@ -626,5 +681,42 @@ mod tests {
             .expect("render high");
         assert!(high.contains("Reasoning effort is set to high."));
         assert!(high.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn test_should_detect_assistant_prefill_states() {
+        use super::{assistant_prefill_has_content, is_assistant_prefill};
+
+        let mk = |role: &str, content: &str| ChatMessage {
+            role: role.to_owned(),
+            content: content.to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+
+        let user_only = vec![mk("user", "Build a page")];
+        assert!(!is_assistant_prefill(&user_only));
+        assert!(!assistant_prefill_has_content(&user_only));
+
+        let mid_thinking = vec![
+            mk("user", "Build a page"),
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                reasoning_content: Some("Let me plan the CSS...".to_owned()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ];
+        assert!(is_assistant_prefill(&mid_thinking));
+        assert!(!assistant_prefill_has_content(&mid_thinking));
+
+        let mid_html = vec![
+            mk("user", "Build a page"),
+            mk("assistant", "<html><body><div>"),
+        ];
+        assert!(is_assistant_prefill(&mid_html));
+        assert!(assistant_prefill_has_content(&mid_html));
     }
 }

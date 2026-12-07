@@ -19,10 +19,15 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  deleteConversationFromDb,
+  fetchConversationsFromDb,
   fetchHealth,
   fetchModels,
   fetchStateCount,
+  fetchStudioSettingsFromDb,
   forkState,
+  saveConversationToDb,
+  saveStudioSettingsToDb,
   streamInference,
 } from "./api";
 import { copyTextToClipboard } from "./clipboard";
@@ -35,6 +40,7 @@ import {
   type ChatSettings,
   type Conversation,
   type EngineHealth,
+  type MessageStats,
   type ModelAliasInfo,
 } from "./types";
 
@@ -185,14 +191,22 @@ export function App() {
     { id: "qwen4-35b-a3b", description: "Balanced Qwen4-35B-A3B alias" },
   ]);
   const [stateCount, setStateCount] = useState(0);
+  const [sqliteEnabled, setSqliteEnabled] = useState(false);
+  const dbHydratedRef = useRef(false);
 
   const [settings, setSettings] = useState<ChatSettings>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
       if (raw) {
+        const parsed = JSON.parse(raw) as Partial<ChatSettings>;
         return {
           ...DEFAULT_SETTINGS,
-          ...(JSON.parse(raw) as Partial<ChatSettings>),
+          ...parsed,
+          // Smoothly upgrade legacy default 2048 so HTML/code outputs don't get truncated.
+          maxTokens:
+            parsed.maxTokens === 2048 || parsed.maxTokens === undefined
+              ? DEFAULT_SETTINGS.maxTokens
+              : parsed.maxTokens,
           apiKey: "",
         };
       }
@@ -267,7 +281,74 @@ export function App() {
     } catch {
       // ignore
     }
+    if (dbHydratedRef.current) {
+      const timer = setTimeout(() => {
+        void saveStudioSettingsToDb(settings, settings.apiKey);
+      }, 300);
+      return () => clearTimeout(timer);
+    }
   }, [settings]);
+
+  // Hydrate conversations & studio settings from server-side SQLite so history survives
+  // random-port restarts and browser switches.
+  useEffect(() => {
+    let cancelled = false;
+    const hydrate = async () => {
+      const [dbConvs, dbSettings] = await Promise.all([
+        fetchConversationsFromDb(settings.apiKey),
+        fetchStudioSettingsFromDb(settings.apiKey),
+      ]);
+      if (cancelled) return;
+      if (dbSettings) {
+        setSettings((prev) => ({
+          ...prev,
+          ...dbSettings,
+          apiKey: prev.apiKey,
+        }));
+      }
+      if (dbConvs?.persistent) {
+        setSqliteEnabled(true);
+        if (dbConvs.conversations.length > 0) {
+          const loaded = dbConvs.conversations.map((c) => ({
+            ...c,
+            activeStateId: undefined,
+            stateEncodedMessageCount: undefined,
+          }));
+          setConversations(loaded);
+          setActiveId(loaded[0].id);
+        } else {
+          // One-time migration of any existing localStorage chats into SQLite.
+          setConversations((current) => {
+            for (const c of current) {
+              if (c.messages.length > 0) {
+                void saveConversationToDb(c, settings.apiKey);
+              }
+            }
+            return current;
+          });
+        }
+      }
+      dbHydratedRef.current = true;
+    };
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+    // Re-hydrate when API key is updated (e.g. auth-protected servers).
+  }, [settings.apiKey]);
+
+  // Persist the active conversation to SQLite once streaming settles.
+  useEffect(() => {
+    if (!dbHydratedRef.current || !sqliteEnabled || streamingMsgId !== null) {
+      return;
+    }
+    const conv = conversations.find((c) => c.id === activeId);
+    if (!conv || conv.messages.length === 0) return;
+    const timer = setTimeout(() => {
+      void saveConversationToDb(conv, settings.apiKey);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [conversations, activeId, streamingMsgId, sqliteEnabled, settings.apiKey]);
 
   const refreshServerInfo = useCallback(async () => {
     const h = await fetchHealth();
@@ -336,6 +417,9 @@ export function App() {
     if (streamingMsgId && id === currentActiveId) {
       abortRef.current?.abort();
     }
+    if (sqliteEnabled) {
+      void deleteConversationFromDb(id, settings.apiKey);
+    }
     const remaining = conversations.filter((c) => c.id !== id);
     if (remaining.length === 0) {
       const fresh = createEmptyConversation("qwen4-instant", "anthropic");
@@ -356,92 +440,184 @@ export function App() {
   const runCompletion = async (
     conv: Conversation,
     historyWithUser: ChatItem[],
+    continueExisting?: {
+      assistantId: string;
+      initialContent: string;
+      initialReasoning: string;
+      initialCompletionTokens: number;
+    },
   ) => {
-    const assistantId = makeId("msg");
-    const placeholder: ChatItem = {
-      id: assistantId,
-      role: "assistant",
-      content: "",
-      reasoning: "",
-      createdAt: Date.now(),
-    };
+    const assistantId = continueExisting?.assistantId ?? makeId("msg");
+    if (!continueExisting) {
+      const placeholder: ChatItem = {
+        id: assistantId,
+        role: "assistant",
+        content: "",
+        reasoning: "",
+        createdAt: Date.now(),
+      };
 
-    const nextTitle =
-      conv.messages.length === 0
-        ? historyWithUser[0]?.content.slice(0, 42) || "New conversation"
-        : conv.title;
+      const nextTitle =
+        conv.messages.length === 0
+          ? historyWithUser[0]?.content.slice(0, 42) || "New conversation"
+          : conv.title;
 
-    mutateConv(conv.id, (c) => ({
-      ...c,
-      title: nextTitle,
-      messages: [...historyWithUser, placeholder],
-      updatedAt: Date.now(),
-    }));
+      mutateConv(conv.id, (c) => ({
+        ...c,
+        title: nextTitle,
+        messages: [...historyWithUser, placeholder],
+        updatedAt: Date.now(),
+      }));
+    }
 
     const controller = new AbortController();
     abortRef.current = controller;
     setStreamingMsgId(assistantId);
 
+    // Automatically stitch up to 3 continuation segments (4 x maxTokens, e.g. 32,768 tokens)
+    // via native Assistant Message Prefill whenever a turn hits `max_tokens`/`length`, so large
+    // interactive HTML/React artifacts finish cleanly inside a single message & Preview card.
+    const MAX_AUTO_CONTINUES = 3;
+    let accContent = continueExisting?.initialContent ?? "";
+    let accReasoning = continueExisting?.initialReasoning ?? "";
+    let totalCompletionTokens = continueExisting?.initialCompletionTokens ?? 0;
+    let firstSegmentTtftMs: number | null = null;
+    let firstPromptTokens = 0;
+    let firstCachedTokens = 0;
+    let totalThinkingMs = 0;
+    const totalStartMs = performance.now();
+
+    const isTruncatedReason = (reason?: string) =>
+      reason === "length" || reason === "max_tokens" || reason === "incomplete";
+
     try {
-      await streamInference({
-        apiMode: conv.apiMode,
-        model: conv.model,
-        history: historyWithUser,
-        settings,
-        baseStateId: conv.activeStateId,
-        stateEncodedMessageCount: conv.stateEncodedMessageCount,
-        signal: controller.signal,
-        callbacks: {
-          onContentDelta: (chunk) => {
-            mutateConv(conv.id, (c) => ({
-              ...c,
-              messages: c.messages.map((m) =>
-                m.id === assistantId ? { ...m, content: m.content + chunk } : m,
-              ),
-            }));
-          },
-          onReasoningDelta: (chunk) => {
-            mutateConv(conv.id, (c) => ({
-              ...c,
-              messages: c.messages.map((m) =>
-                m.id === assistantId
-                  ? { ...m, reasoning: (m.reasoning ?? "") + chunk }
-                  : m,
-              ),
-            }));
-          },
-          onToolCall: (tc) => {
-            mutateConv(conv.id, (c) => ({
-              ...c,
-              messages: c.messages.map((m) =>
-                m.id === assistantId
-                  ? { ...m, toolCalls: [...(m.toolCalls ?? []), tc] }
-                  : m,
-              ),
-            }));
-          },
-          onDone: (stats) => {
-            mutateConv(conv.id, (c) => {
-              const updatedMsgs = c.messages.map((m) =>
-                m.id === assistantId ? { ...m, stats } : m,
-              );
-              const newHandle =
-                conv.apiMode === "responses"
-                  ? (stats.stateId ?? stats.responseId)
-                  : stats.stateId;
-              return {
+      for (let seg = 0; seg <= MAX_AUTO_CONTINUES; seg++) {
+        const isPrefillContinuation = seg > 0 || Boolean(continueExisting);
+        const segHistory: ChatItem[] = isPrefillContinuation
+          ? [
+              ...historyWithUser,
+              {
+                id: assistantId,
+                role: "assistant",
+                content: accContent,
+                reasoning: accReasoning,
+                createdAt: Date.now(),
+              },
+            ]
+          : historyWithUser;
+
+        let segNewChars = 0;
+        let segStats: MessageStats | null = null;
+
+        await streamInference({
+          apiMode: conv.apiMode,
+          model: conv.model,
+          history: segHistory,
+          settings,
+          // Assistant prefill sends full history to leverage PrefixCache seamlessly.
+          baseStateId: isPrefillContinuation ? undefined : conv.activeStateId,
+          stateEncodedMessageCount: isPrefillContinuation
+            ? undefined
+            : conv.stateEncodedMessageCount,
+          signal: controller.signal,
+          callbacks: {
+            onContentDelta: (chunk) => {
+              accContent += chunk;
+              segNewChars += chunk.length;
+              mutateConv(conv.id, (c) => ({
                 ...c,
-                messages: updatedMsgs,
-                activeStateId: newHandle ?? c.activeStateId,
-                stateEncodedMessageCount: newHandle
-                  ? updatedMsgs.length
-                  : c.stateEncodedMessageCount,
-                updatedAt: Date.now(),
-              };
-            });
+                messages: c.messages.map((m) =>
+                  m.id === assistantId ? { ...m, content: accContent } : m,
+                ),
+              }));
+            },
+            onReasoningDelta: (chunk) => {
+              accReasoning += chunk;
+              segNewChars += chunk.length;
+              mutateConv(conv.id, (c) => ({
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantId ? { ...m, reasoning: accReasoning } : m,
+                ),
+              }));
+            },
+            onToolCall: (tc) => {
+              mutateConv(conv.id, (c) => ({
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantId
+                    ? { ...m, toolCalls: [...(m.toolCalls ?? []), tc] }
+                    : m,
+                ),
+              }));
+            },
+            onDone: (stats) => {
+              segStats = stats;
+            },
           },
-        },
-      });
+        });
+
+        const doneStats = segStats as MessageStats | null;
+        if (doneStats) {
+          if (firstSegmentTtftMs === null) {
+            firstSegmentTtftMs = doneStats.ttftMs;
+            firstPromptTokens = doneStats.promptTokens;
+            firstCachedTokens = doneStats.cachedTokens;
+          }
+          totalCompletionTokens += doneStats.completionTokens;
+          if (doneStats.thinkingDurationMs) {
+            totalThinkingMs += doneStats.thinkingDurationMs;
+          }
+          const elapsedSecs = Math.max(
+            (performance.now() - totalStartMs - (firstSegmentTtftMs ?? 0)) / 1000,
+            1e-4,
+          );
+          const mergedStats: MessageStats = {
+            ...doneStats,
+            ttftMs: firstSegmentTtftMs ?? doneStats.ttftMs,
+            promptTokens: firstPromptTokens || doneStats.promptTokens,
+            cachedTokens: firstCachedTokens,
+            completionTokens: totalCompletionTokens,
+            tokPerSec:
+              seg === 0 && !continueExisting
+                ? doneStats.tokPerSec
+                : totalCompletionTokens / elapsedSecs,
+            thinkingDurationMs:
+              totalThinkingMs > 0 ? totalThinkingMs : undefined,
+          };
+
+          mutateConv(conv.id, (c) => {
+            const updatedMsgs = c.messages.map((m) =>
+              m.id === assistantId ? { ...m, stats: mergedStats } : m,
+            );
+            const newHandle =
+              conv.apiMode === "responses"
+                ? (doneStats.stateId ?? doneStats.responseId)
+                : doneStats.stateId;
+            return {
+              ...c,
+              messages: updatedMsgs,
+              activeStateId: newHandle ?? c.activeStateId,
+              stateEncodedMessageCount: newHandle
+                ? updatedMsgs.length
+                : c.stateEncodedMessageCount,
+              updatedAt: Date.now(),
+            };
+          });
+
+          const shouldContinue =
+            !controller.signal.aborted &&
+            seg < MAX_AUTO_CONTINUES &&
+            segNewChars > 0 &&
+            !settings.jsonSchemaEnabled &&
+            isTruncatedReason(doneStats.finishReason);
+          if (!shouldContinue) {
+            break;
+          }
+        } else {
+          break;
+        }
+      }
     } catch (err) {
       if ((err as Error).name === "AbortError") {
         mutateConv(conv.id, (c) => ({
@@ -473,6 +649,19 @@ export function App() {
       setStreamingMsgId(null);
       void fetchStateCount(settings.apiKey).then(setStateCount);
     }
+  };
+
+  const handleContinueInPlace = async (msg: ChatItem) => {
+    if (!activeConv || streamingMsgId) return;
+    const idx = activeConv.messages.findIndex((m) => m.id === msg.id);
+    if (idx < 0) return;
+    const historyBeforeAssistant = activeConv.messages.slice(0, idx);
+    await runCompletion(activeConv, historyBeforeAssistant, {
+      assistantId: msg.id,
+      initialContent: msg.content,
+      initialReasoning: msg.reasoning ?? "",
+      initialCompletionTokens: msg.stats?.completionTokens ?? 0,
+    });
   };
 
   const handleSend = async (overrideText?: string) => {
@@ -525,6 +714,9 @@ export function App() {
       setConversations((prev) => [branched, ...prev]);
       setActiveId(branched.id);
       setBannerError(null);
+      if (sqliteEnabled) {
+        void saveConversationToDb(branched, settings.apiKey);
+      }
       void fetchStateCount(settings.apiKey).then(setStateCount);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
@@ -667,6 +859,14 @@ export function App() {
                 <span className="rounded-md bg-[#E4E1D6] px-1.5 py-0.5 dark:bg-[#2E2D2A]">
                   {stateCount} states
                 </span>
+                {sqliteEnabled && (
+                  <span
+                    title="Conversations persisted to local SQLite database"
+                    className="rounded-md bg-[#D97757]/15 px-1.5 py-0.5 font-medium text-[#C66647] dark:text-[#E3886A]"
+                  >
+                    SQLite
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -856,6 +1056,28 @@ export function App() {
                           {msg.error}
                         </div>
                       )}
+
+                      {!isThisStreaming &&
+                        isLast &&
+                        (msg.stats?.finishReason === "length" ||
+                          msg.stats?.finishReason === "max_tokens" ||
+                          msg.stats?.finishReason === "incomplete") && (
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200">
+                            <span>
+                              Reached Max Tokens ({settings.maxTokens}). You can
+                              continue generating or raise Max Tokens in
+                              Parameters.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isGenerating}
+                              onClick={() => void handleContinueInPlace(msg)}
+                              className="rounded-lg bg-[#D97757] px-2.5 py-1 font-medium text-white transition hover:bg-[#C66647] disabled:opacity-40"
+                            >
+                              Continue generating
+                            </button>
+                          </div>
+                        )}
 
                       {msg.toolCalls && msg.toolCalls.length > 0 && (
                         <div className="mt-3 space-y-2">

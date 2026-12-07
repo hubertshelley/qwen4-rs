@@ -1,6 +1,7 @@
 //! HTTP route handlers for OpenAI, Anthropic, `/v1/state/*`, health, and Prometheus metrics.
 
 pub mod anthropic;
+pub mod conversations;
 pub mod openai;
 pub mod responses;
 pub mod sandbox;

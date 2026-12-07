@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod middleware;
 pub(crate) mod routes;
 pub mod runtime;
+pub mod store;
 pub mod telemetry;
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderName, HeaderValue, Method, header},
     middleware as axum_mw,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use qwen4_rs_core::ServerConfig;
 use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
@@ -32,7 +33,10 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{actor::ActorHandle, metrics::ServerMetrics, middleware::ApiRateLimiter};
+use crate::{
+    actor::ActorHandle, metrics::ServerMetrics, middleware::ApiRateLimiter,
+    store::ConversationStore,
+};
 
 /// Shared lock-free state cloned into every Axum route handler.
 #[derive(Debug, Clone)]
@@ -51,6 +55,8 @@ pub struct AppState {
     pub concurrency: Arc<Semaphore>,
     /// Optional hot-reloadable GCRA request rate limiter (`rate_limit_rpm`).
     pub rate_limiter: Arc<ArcSwap<Option<Arc<ApiRateLimiter>>>>,
+    /// Optional actor-isolated SQLite persistence store for Web Studio conversations & settings.
+    pub store: Option<ConversationStore>,
 }
 
 /// Builds the complete Axum HTTP router with auth, rate limiting, DNS-rebinding `Host` guard,
@@ -87,6 +93,20 @@ pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Rout
         .route("/state", get(routes::state::list_states))
         .route("/state/{id}", delete(routes::state::delete_state))
         .route("/sandbox/run", post(routes::sandbox::run_sandbox))
+        .route(
+            "/conversations",
+            get(routes::conversations::list_conversations),
+        )
+        .route(
+            "/conversations/{id}",
+            put(routes::conversations::upsert_conversation)
+                .delete(routes::conversations::delete_conversation),
+        )
+        .route(
+            "/studio/settings",
+            get(routes::conversations::get_studio_settings)
+                .put(routes::conversations::put_studio_settings),
+        )
         .fallback(|| async { middleware::ApiError::not_found("unknown API endpoint") })
         .layer(axum_mw::from_fn_with_state(
             state.clone(),

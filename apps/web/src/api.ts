@@ -2,6 +2,7 @@ import type {
   ApiMode,
   ChatItem,
   ChatSettings,
+  Conversation,
   EngineHealth,
   MessageStats,
   ModelAliasInfo,
@@ -69,6 +70,99 @@ export async function forkState(
   return ids[0];
 }
 
+export async function fetchConversationsFromDb(
+  apiKey: string,
+): Promise<{ conversations: Conversation[]; persistent: boolean } | null> {
+  try {
+    const res = await fetch("/v1/conversations", {
+      headers: authHeaders(apiKey),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      conversations?: Conversation[];
+      persistent?: boolean;
+    };
+    return {
+      conversations: Array.isArray(body.conversations)
+        ? body.conversations
+        : [],
+      persistent: Boolean(body.persistent),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveConversationToDb(
+  conv: Conversation,
+  apiKey: string,
+): Promise<void> {
+  try {
+    await fetch(`/v1/conversations/${encodeURIComponent(conv.id)}`, {
+      method: "PUT",
+      headers: authHeaders(apiKey),
+      body: JSON.stringify({
+        id: conv.id,
+        title: conv.title,
+        model: conv.model,
+        apiMode: conv.apiMode,
+        messages: conv.messages,
+        activeStateId: conv.activeStateId,
+        stateEncodedMessageCount: conv.stateEncodedMessageCount,
+        updatedAt: conv.updatedAt,
+      }),
+    });
+  } catch {
+    // Non-fatal: localStorage backup still holds state
+  }
+}
+
+export async function deleteConversationFromDb(
+  id: string,
+  apiKey: string,
+): Promise<void> {
+  try {
+    await fetch(`/v1/conversations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: authHeaders(apiKey),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function fetchStudioSettingsFromDb(
+  apiKey: string,
+): Promise<Partial<ChatSettings> | null> {
+  try {
+    const res = await fetch("/v1/studio/settings", {
+      headers: authHeaders(apiKey),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { settings?: Partial<ChatSettings> | null };
+    return body.settings ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveStudioSettingsToDb(
+  settings: ChatSettings,
+  apiKey: string,
+): Promise<void> {
+  try {
+    const { apiKey: _secret, ...persistable } = settings;
+    void _secret;
+    await fetch("/v1/studio/settings", {
+      method: "PUT",
+      headers: authHeaders(apiKey),
+      body: JSON.stringify(persistable),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
 export interface StreamCallbacks {
   onContentDelta: (text: string) => void;
   onReasoningDelta: (text: string) => void;
@@ -119,6 +213,20 @@ export async function streamInference(args: {
         m.content.length > 0 ||
         Boolean(m.reasoning) ||
         (m.toolCalls?.length ?? 0) > 0),
+  );
+
+  // Clamp requested max_tokens so selecting 64K/128K in the UI never triggers
+  // server-side `prompt + max_tokens > 131072` rejection.
+  const estPromptChars =
+    settings.systemPrompt.length +
+    effectiveMessages.reduce(
+      (sum, m) => sum + m.content.length + (m.reasoning?.length ?? 0) + 32,
+      0,
+    );
+  const estPromptTokens = Math.ceil(estPromptChars / 2) + 512;
+  const effectiveMaxTokens = Math.max(
+    1024,
+    Math.min(settings.maxTokens, Math.max(1024, 131072 - estPromptTokens)),
   );
 
   const parseSseJson = (raw: string): Record<string, unknown> => {
@@ -181,7 +289,7 @@ export async function streamInference(args: {
     const payload: Record<string, unknown> = {
       model,
       messages,
-      max_tokens: settings.maxTokens,
+      max_tokens: effectiveMaxTokens,
       temperature: settings.temperature,
       top_p: settings.topP,
       stream: true,
@@ -376,7 +484,7 @@ export async function streamInference(args: {
       messages,
       temperature: settings.temperature,
       top_p: settings.topP,
-      max_tokens: settings.maxTokens,
+      max_tokens: effectiveMaxTokens,
       presence_penalty: settings.presencePenalty,
       frequency_penalty: settings.frequencyPenalty,
       stream: true,
@@ -524,7 +632,7 @@ export async function streamInference(args: {
     input: inputItems,
     temperature: settings.temperature,
     top_p: settings.topP,
-    max_output_tokens: settings.maxTokens,
+    max_output_tokens: effectiveMaxTokens,
     presence_penalty: settings.presencePenalty,
     frequency_penalty: settings.frequencyPenalty,
     stream: true,

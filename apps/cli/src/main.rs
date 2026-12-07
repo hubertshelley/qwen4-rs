@@ -21,6 +21,7 @@ use qwen4_rs_core::{ServerConfig, VERSION, default_aliases};
 use qwen4_rs_mlx_bridge::{HostHardware, audit_nax};
 use qwen4_rs_server::{
     runtime::{ServeOptions, run_server},
+    store::{default_db_path, inspect_saved_conversation_count},
     telemetry,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -529,6 +530,17 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
             "apps/web/dist"
         } else {
             "not found"
+        }
+    )?;
+    let db_path = default_db_path();
+    let saved_chats = inspect_saved_conversation_count(&db_path);
+    writeln!(
+        out,
+        "  SQLite DB     : {} ({})",
+        db_path.display(),
+        match saved_chats {
+            Some(n) => format!("{n} saved chats"),
+            None => "will be created on first `qwen4 serve`".to_owned(),
         }
     )?;
 

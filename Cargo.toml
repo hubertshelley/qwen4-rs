@@ -29,6 +29,7 @@ minijinja = { version = "3.1.0", features = ["builtins", "json", "loop_controls"
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 mlx-rs = { version = "0.34.0", features = ["metal", "accelerate"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rust-embed = "8.14.0"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }

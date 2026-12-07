@@ -22,6 +22,7 @@ qwen4-rs-core.workspace = true
 qwen4-rs-mlx-bridge.workspace = true
 qwen4-rs-model.workspace = true
 qwen4-rs-tokenizer.workspace = true
+rusqlite.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

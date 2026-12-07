@@ -159,6 +159,19 @@ export function CodeArtifact({
 
   const errorCount = consoleLogs.filter((l) => l.level === "error").length;
 
+  const htmlLooksTruncated = useMemo(() => {
+    if (isStreaming || (normLang !== "html" && normLang !== "htm")) {
+      return false;
+    }
+    const lower = code.toLowerCase();
+    const unclosedHtml = lower.includes("<html") && !lower.includes("</html>");
+    const unclosedStyle =
+      lower.includes("<style") && !lower.includes("</style>");
+    const unclosedScript =
+      lower.includes("<script") && !lower.includes("</script>");
+    return unclosedHtml || unclosedStyle || unclosedScript;
+  }, [code, isStreaming, normLang]);
+
   return (
     <>
       <div className="my-3.5 overflow-hidden rounded-xl border border-[#E5E2D9] bg-[#1C1B19] text-[#F4F3EE] dark:border-[#3D3C38]">
@@ -304,6 +317,22 @@ export function CodeArtifact({
         {/* Body: Live Preview iframe OR Source Code */}
         {previewable && activeView === "preview" && previewDoc ? (
           <div className="bg-[#FAF9F5]">
+            {htmlLooksTruncated && (
+              <div className="flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/15 px-3 py-1.5 font-sans text-[11.5px] text-amber-900 dark:text-amber-200">
+                <span>
+                  HTML appears incomplete (truncated before closing tags).
+                  Increase <strong>Max Tokens</strong> or click{" "}
+                  <strong>Continue</strong> below.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setUserView("code")}
+                  className="shrink-0 rounded-md bg-amber-600/20 px-2 py-0.5 font-medium hover:bg-amber-600/30"
+                >
+                  View Code
+                </button>
+              </div>
+            )}
             <iframe
               key={`${channelId}-${reloadNonce}`}
               title={`Preview (${normLang})`}
