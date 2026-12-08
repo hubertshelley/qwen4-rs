@@ -75,6 +75,16 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function omitKey<T>(
+  record: Record<string, T>,
+  key: string,
+): Record<string, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
 function timeGreeting(): string {
   const hour = new Date().getHours();
   if (hour < 12) return "Good morning";
@@ -237,19 +247,72 @@ export function App() {
   const [activeId, setActiveId] = useState<string>(
     () => conversations[0]?.id ?? "",
   );
-  const [input, setInput] = useState("");
-  const [streamingMsgId, setStreamingMsgId] = useState<string | null>(null);
+  const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({});
+  const [streamingByConv, setStreamingByConv] = useState<
+    Record<string, string>
+  >({});
+  const [unreadDoneIds, setUnreadDoneIds] = useState<Record<string, true>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const abortByConvRef = useRef<Map<string, AbortController>>(new Map());
+  const dirtyConvIdsRef = useRef<Set<string>>(new Set());
+  const deletedConvIdsRef = useRef<Set<string>>(new Set());
+  const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map(),
+  );
+  const conversationsRef = useRef<Conversation[]>(conversations);
+  const activeIdRef = useRef<string>(activeId);
+  const apiKeyRef = useRef<string>(settings.apiKey);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const activeConv =
     conversations.find((c) => c.id === activeId) ?? conversations[0];
+  const activeStreamingMsgId = activeConv
+    ? (streamingByConv[activeConv.id] ?? null)
+    : null;
+  const isActiveGenerating = activeStreamingMsgId !== null;
+  const activeStreamCount = Object.keys(streamingByConv).length;
+  const input = activeConv ? (draftsByConv[activeConv.id] ?? "") : "";
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  const setActiveInput = useCallback(
+    (value: string) => {
+      const targetId = activeConv?.id;
+      if (!targetId) return;
+      setDraftsByConv((prev) =>
+        value ? { ...prev, [targetId]: value } : omitKey(prev, targetId),
+      );
+    },
+    [activeConv?.id],
+  );
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  useEffect(() => {
+    apiKeyRef.current = settings.apiKey;
+  }, [settings.apiKey]);
+
+  useEffect(() => {
+    const controllers = abortByConvRef.current;
+    const saveTimers = saveTimersRef.current;
+    return () => {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+      for (const timer of saveTimers.values()) {
+        clearTimeout(timer);
+      }
+      saveTimers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -260,9 +323,9 @@ export function App() {
     }
   }, [dark]);
 
-  useEffect(() => {
+  const persistConvsToLocalStorage = useCallback((convs: Conversation[]) => {
     try {
-      const serializable = conversations.slice(0, 40).map((c) => ({
+      const serializable = convs.slice(0, 40).map((c) => ({
         ...c,
         activeStateId: undefined,
         stateEncodedMessageCount: undefined,
@@ -271,7 +334,22 @@ export function App() {
     } catch {
       // ignore
     }
-  }, [conversations]);
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      persistConvsToLocalStorage(conversations);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [conversations, persistConvsToLocalStorage]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      persistConvsToLocalStorage(conversationsRef.current);
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [persistConvsToLocalStorage]);
 
   useEffect(() => {
     try {
@@ -314,8 +392,20 @@ export function App() {
             activeStateId: undefined,
             stateEncodedMessageCount: undefined,
           }));
-          setConversations(loaded);
-          setActiveId(loaded[0].id);
+          if (abortByConvRef.current.size === 0) {
+            setConversations(loaded);
+            activeIdRef.current = loaded[0].id;
+            setActiveId(loaded[0].id);
+          } else {
+            setConversations((prev) => {
+              const existingIds = new Set(prev.map((c) => c.id));
+              const merged = [
+                ...prev,
+                ...loaded.filter((c) => !existingIds.has(c.id)),
+              ];
+              return merged;
+            });
+          }
         } else {
           // One-time migration of any existing localStorage chats into SQLite.
           setConversations((current) => {
@@ -337,18 +427,40 @@ export function App() {
     // Re-hydrate when API key is updated (e.g. auth-protected servers).
   }, [settings.apiKey]);
 
-  // Persist the active conversation to SQLite once streaming settles.
+  // Persist every mutated conversation to SQLite once its own stream settles,
+  // including background conversations finishing while the user works in another tab.
   useEffect(() => {
-    if (!dbHydratedRef.current || !sqliteEnabled || streamingMsgId !== null) {
+    if (!dbHydratedRef.current || !sqliteEnabled) {
       return;
     }
-    const conv = conversations.find((c) => c.id === activeId);
-    if (!conv || conv.messages.length === 0) return;
-    const timer = setTimeout(() => {
-      void saveConversationToDb(conv, settings.apiKey);
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [conversations, activeId, streamingMsgId, sqliteEnabled, settings.apiKey]);
+    const byId = new Map(conversations.map((c) => [c.id, c]));
+    for (const convId of Array.from(dirtyConvIdsRef.current)) {
+      if (deletedConvIdsRef.current.has(convId)) {
+        dirtyConvIdsRef.current.delete(convId);
+        continue;
+      }
+      if (streamingByConv[convId]) {
+        continue;
+      }
+      dirtyConvIdsRef.current.delete(convId);
+      const conv = byId.get(convId);
+      if (!conv || conv.messages.length === 0) {
+        continue;
+      }
+      const existingTimer = saveTimersRef.current.get(convId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+      }
+      const apiKey = settings.apiKey;
+      const timer = setTimeout(() => {
+        saveTimersRef.current.delete(convId);
+        if (!deletedConvIdsRef.current.has(convId)) {
+          void saveConversationToDb(conv, apiKey);
+        }
+      }, 250);
+      saveTimersRef.current.set(convId, timer);
+    }
+  }, [conversations, streamingByConv, sqliteEnabled, settings.apiKey]);
 
   const refreshServerInfo = useCallback(async () => {
     const h = await fetchHealth();
@@ -375,6 +487,13 @@ export function App() {
     return () => clearInterval(timer);
   }, [refreshServerInfo]);
 
+  useEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (scroller) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }, [activeId]);
+
   const lastMsg = activeConv?.messages[activeConv.messages.length - 1];
   const streamTick = lastMsg
     ? lastMsg.content.length + (lastMsg.reasoning?.length ?? 0)
@@ -386,20 +505,22 @@ export function App() {
       scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     if (distFromBottom < 180) {
       bottomRef.current?.scrollIntoView({
-        behavior: streamingMsgId ? "auto" : "smooth",
+        behavior: isActiveGenerating ? "auto" : "smooth",
       });
     }
-  }, [activeConv?.messages.length, streamingMsgId, streamTick]);
+  }, [activeConv?.messages.length, isActiveGenerating, streamTick]);
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [input]);
+  }, [input, activeConv?.id]);
 
   const mutateConv = useCallback(
     (convId: string, updater: (c: Conversation) => Conversation) => {
+      if (deletedConvIdsRef.current.has(convId)) return;
+      dirtyConvIdsRef.current.add(convId);
       setConversations((prev) =>
         prev.map((c) => (c.id === convId ? updater(c) : c)),
       );
@@ -407,41 +528,85 @@ export function App() {
     [],
   );
 
+  const selectConversation = useCallback((id: string) => {
+    activeIdRef.current = id;
+    setActiveId(id);
+    setUnreadDoneIds((prev) => omitKey(prev, id));
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setSidebarOpen(false);
+    }
+    if (typeof window !== "undefined" && window.innerWidth >= 1024) {
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }
+  }, []);
+
   const handleNewChat = () => {
-    if (streamingMsgId) return;
+    if (activeConv && activeConv.messages.length === 0 && !isActiveGenerating) {
+      textareaRef.current?.focus();
+      return;
+    }
     const conv = createEmptyConversation(
       activeConv?.model ?? "qwen4-instant",
       activeConv?.apiMode ?? "anthropic",
     );
     setConversations((prev) => [conv, ...prev]);
+    activeIdRef.current = conv.id;
     setActiveId(conv.id);
-    setInput("");
-    textareaRef.current?.focus();
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setSidebarOpen(false);
+    }
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
   };
 
   const handleDeleteConv = (id: string) => {
-    const currentActiveId = activeConv?.id;
-    if (streamingMsgId && id === currentActiveId) {
-      abortRef.current?.abort();
+    deletedConvIdsRef.current.add(id);
+    dirtyConvIdsRef.current.delete(id);
+    const pendingTimer = saveTimersRef.current.get(id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      saveTimersRef.current.delete(id);
     }
+    const controller = abortByConvRef.current.get(id);
+    if (controller) {
+      controller.abort();
+      abortByConvRef.current.delete(id);
+    }
+    setStreamingByConv((prev) => omitKey(prev, id));
+    setDraftsByConv((prev) => omitKey(prev, id));
+    setUnreadDoneIds((prev) => omitKey(prev, id));
     if (sqliteEnabled) {
       void deleteConversationFromDb(id, settings.apiKey);
     }
-    const remaining = conversations.filter((c) => c.id !== id);
+    const currentActiveId = activeConv?.id;
+    const remaining = conversationsRef.current.filter((c) => c.id !== id);
     if (remaining.length === 0) {
       const fresh = createEmptyConversation("qwen4-instant", "anthropic");
       setConversations([fresh]);
+      activeIdRef.current = fresh.id;
       setActiveId(fresh.id);
       return;
     }
-    setConversations(remaining);
+    setConversations((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      return next.length > 0
+        ? next
+        : [createEmptyConversation("qwen4-instant", "anthropic")];
+    });
     if (id === currentActiveId) {
+      activeIdRef.current = remaining[0].id;
       setActiveId(remaining[0].id);
+      setUnreadDoneIds((prev) => omitKey(prev, remaining[0].id));
     }
   };
 
-  const handleStop = () => {
-    abortRef.current?.abort();
+  const handleStop = (convId?: string) => {
+    const targetId = convId ?? activeConv?.id;
+    if (!targetId) return;
+    abortByConvRef.current.get(targetId)?.abort();
   };
 
   const runCompletion = async (
@@ -454,6 +619,9 @@ export function App() {
       initialCompletionTokens: number;
     },
   ) => {
+    if (abortByConvRef.current.has(conv.id)) return;
+
+    const reqSettings: ChatSettings = { ...settings };
     const assistantId = continueExisting?.assistantId ?? makeId("msg");
     if (!continueExisting) {
       const placeholder: ChatItem = {
@@ -478,8 +646,9 @@ export function App() {
     }
 
     const controller = new AbortController();
-    abortRef.current = controller;
-    setStreamingMsgId(assistantId);
+    abortByConvRef.current.set(conv.id, controller);
+    setStreamingByConv((prev) => ({ ...prev, [conv.id]: assistantId }));
+    setUnreadDoneIds((prev) => omitKey(prev, conv.id));
 
     // Automatically stitch up to 3 continuation segments (4 x maxTokens, e.g. 32,768 tokens)
     // via native Assistant Message Prefill whenever a turn hits `max_tokens`/`length`, so large
@@ -520,7 +689,7 @@ export function App() {
           apiMode: conv.apiMode,
           model: conv.model,
           history: segHistory,
-          settings,
+          settings: reqSettings,
           // Assistant prefill sends full history to leverage PrefixCache seamlessly.
           baseStateId: isPrefillContinuation ? undefined : conv.activeStateId,
           stateEncodedMessageCount: isPrefillContinuation
@@ -616,7 +785,7 @@ export function App() {
             !controller.signal.aborted &&
             seg < MAX_AUTO_CONTINUES &&
             segNewChars > 0 &&
-            !settings.jsonSchemaEnabled &&
+            !reqSettings.jsonSchemaEnabled &&
             isTruncatedReason(doneStats.finishReason);
           if (!shouldContinue) {
             break;
@@ -652,14 +821,25 @@ export function App() {
         }));
       }
     } finally {
-      abortRef.current = null;
-      setStreamingMsgId(null);
-      void fetchStateCount(settings.apiKey).then(setStateCount);
+      if (abortByConvRef.current.get(conv.id) === controller) {
+        abortByConvRef.current.delete(conv.id);
+      }
+      setStreamingByConv((prev) =>
+        prev[conv.id] === assistantId ? omitKey(prev, conv.id) : prev,
+      );
+      if (
+        !controller.signal.aborted &&
+        !deletedConvIdsRef.current.has(conv.id) &&
+        activeIdRef.current !== conv.id
+      ) {
+        setUnreadDoneIds((prev) => ({ ...prev, [conv.id]: true }));
+      }
+      void fetchStateCount(apiKeyRef.current).then(setStateCount);
     }
   };
 
   const handleContinueInPlace = async (msg: ChatItem) => {
-    if (!activeConv || streamingMsgId) return;
+    if (!activeConv || abortByConvRef.current.has(activeConv.id)) return;
     const idx = activeConv.messages.findIndex((m) => m.id === msg.id);
     if (idx < 0) return;
     const historyBeforeAssistant = activeConv.messages.slice(0, idx);
@@ -673,20 +853,29 @@ export function App() {
 
   const handleSend = async (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
-    if (!text || !activeConv || streamingMsgId) return;
-    setInput("");
+    if (!text || !activeConv || abortByConvRef.current.has(activeConv.id)) {
+      return;
+    }
+    const targetConv = activeConv;
+    if (overrideText === undefined) {
+      setDraftsByConv((prev) => omitKey(prev, targetConv.id));
+    }
     const userMsg: ChatItem = {
       id: makeId("usr"),
       role: "user",
       content: text,
       createdAt: Date.now(),
     };
-    const nextHistory = [...activeConv.messages, userMsg];
-    await runCompletion(activeConv, nextHistory);
+    const nextHistory = [...targetConv.messages, userMsg];
+    await runCompletion(targetConv, nextHistory);
   };
 
   const handleRegenerate = async () => {
-    if (!activeConv || streamingMsgId || activeConv.messages.length === 0) {
+    if (
+      !activeConv ||
+      abortByConvRef.current.has(activeConv.id) ||
+      activeConv.messages.length === 0
+    ) {
       return;
     }
     const msgs = [...activeConv.messages];
@@ -704,7 +893,7 @@ export function App() {
   };
 
   const handleForkBranch = async (msgIndex: number, stateId: string) => {
-    if (!activeConv || streamingMsgId) return;
+    if (!activeConv || abortByConvRef.current.has(activeConv.id)) return;
     try {
       const forkedId = await forkState(stateId, settings.apiKey);
       const sliced = activeConv.messages.slice(0, msgIndex + 1);
@@ -719,6 +908,7 @@ export function App() {
         updatedAt: Date.now(),
       };
       setConversations((prev) => [branched, ...prev]);
+      activeIdRef.current = branched.id;
       setActiveId(branched.id);
       setBannerError(null);
       if (sqliteEnabled) {
@@ -741,7 +931,6 @@ export function App() {
     });
   };
 
-  const isGenerating = streamingMsgId !== null;
   const online = health?.status === "ok";
 
   const protocolLabel = (mode: ApiMode) => {
@@ -783,21 +972,28 @@ export function App() {
             <button
               type="button"
               onClick={handleNewChat}
-              disabled={isGenerating}
-              className="flex w-full items-center gap-2 rounded-xl border border-[#DFDCD2] bg-[#FAF9F5] px-3 py-2 text-xs font-medium text-[#141413] shadow-2xs transition hover:border-[#D97757]/60 hover:bg-white disabled:opacity-40 dark:border-[#3D3C38] dark:bg-[#2A2926] dark:text-[#F4F3EE] dark:hover:border-[#D97757]/60"
+              className="flex w-full items-center gap-2 rounded-xl border border-[#DFDCD2] bg-[#FAF9F5] px-3 py-2 text-xs font-medium text-[#141413] shadow-2xs transition hover:border-[#D97757]/60 hover:bg-white dark:border-[#3D3C38] dark:bg-[#2A2926] dark:text-[#F4F3EE] dark:hover:border-[#D97757]/60"
             >
               <Plus className="h-3.5 w-3.5 text-[#D97757]" />
               <span>New chat</span>
             </button>
           </div>
 
-          <div className="px-3.5 pt-1 pb-1 text-[10px] font-medium tracking-wider text-[#8C887D] uppercase dark:text-[#7E7B72]">
-            Recents
+          <div className="flex items-center justify-between px-3.5 pt-1 pb-1 text-[10px] font-medium tracking-wider text-[#8C887D] uppercase dark:text-[#7E7B72]">
+            <span>Recents</span>
+            {activeStreamCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#D97757]/15 px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-[#C66647] normal-case dark:text-[#E3886A]">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#D97757]" />
+                {activeStreamCount} active
+              </span>
+            )}
           </div>
 
           <div className="flex-1 space-y-0.5 overflow-y-auto px-2 py-1">
             {conversations.map((c) => {
               const selected = c.id === activeConv?.id;
+              const convStreaming = Boolean(streamingByConv[c.id]);
+              const convUnreadDone = Boolean(unreadDoneIds[c.id]) && !selected;
               return (
                 <div
                   key={c.id}
@@ -809,15 +1005,22 @@ export function App() {
                 >
                   <button
                     type="button"
-                    disabled={isGenerating}
-                    onClick={() => {
-                      setActiveId(c.id);
-                      if (window.innerWidth < 1024) setSidebarOpen(false);
-                    }}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-[#D97757]/60 disabled:opacity-60"
+                    onClick={() => selectConversation(c.id)}
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-[#D97757]/60"
                   >
-                    <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-55" />
+                    {convStreaming ? (
+                      <WarmSparkMark className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : (
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-55" />
+                    )}
                     <span className="flex-1 truncate">{c.title}</span>
+                    {convUnreadDone && (
+                      <span
+                        title="Finished generating"
+                        aria-label="Finished generating"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                      />
+                    )}
                     {c.activeStateId && (
                       <GitFork
                         className="h-3 w-3 shrink-0 text-[#D97757]"
@@ -825,6 +1028,17 @@ export function App() {
                       />
                     )}
                   </button>
+                  {convStreaming && (
+                    <button
+                      type="button"
+                      onClick={() => handleStop(c.id)}
+                      title="Stop generation in this conversation"
+                      aria-label={`Stop generation in ${c.title}`}
+                      className="rounded p-1 text-[#C66647] transition hover:bg-[#D97757]/15 dark:text-[#E3886A]"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleDeleteConv(c.id)}
@@ -900,10 +1114,9 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleNewChat}
-                  disabled={isGenerating}
                   title="New chat"
                   aria-label="New chat"
-                  className="rounded-lg p-2 text-[#D97757] transition hover:bg-[#D97757]/10 disabled:opacity-40"
+                  className="rounded-lg p-2 text-[#D97757] transition hover:bg-[#D97757]/10"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -919,7 +1132,7 @@ export function App() {
             {activeConv?.activeStateId && (
               <button
                 type="button"
-                disabled={isGenerating}
+                disabled={isActiveGenerating}
                 title="Click to unpin GPU state and send full conversation history"
                 onClick={() =>
                   mutateConv(activeConv.id, (c) => ({
@@ -1019,7 +1232,7 @@ export function App() {
           ) : (
             <div className="mx-auto max-w-3xl space-y-7 px-5 py-6">
               {activeConv.messages.map((msg, idx) => {
-                const isThisStreaming = msg.id === streamingMsgId;
+                const isThisStreaming = msg.id === activeStreamingMsgId;
                 const isLast = idx === activeConv.messages.length - 1;
 
                 if (msg.role === "user") {
@@ -1077,7 +1290,7 @@ export function App() {
                             </span>
                             <button
                               type="button"
-                              disabled={isGenerating}
+                              disabled={isActiveGenerating}
                               onClick={() => void handleContinueInPlace(msg)}
                               className="rounded-lg bg-[#D97757] px-2.5 py-1 font-medium text-white transition hover:bg-[#C66647] disabled:opacity-40"
                             >
@@ -1177,15 +1390,17 @@ export function App() {
                 ref={textareaRef}
                 rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => setActiveInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (
                     e.key === "Enter" &&
                     !e.shiftKey &&
                     !e.nativeEvent.isComposing
                   ) {
-                    e.preventDefault();
-                    void handleSend();
+                    if (!isActiveGenerating) {
+                      e.preventDefault();
+                      void handleSend();
+                    }
                   }
                 }}
                 placeholder="How can I help you today?"
@@ -1198,7 +1413,7 @@ export function App() {
                     <select
                       aria-label="Select model alias"
                       value={activeConv?.model ?? "qwen4-instant"}
-                      disabled={isGenerating}
+                      disabled={isActiveGenerating}
                       onChange={(e) =>
                         activeConv &&
                         mutateConv(activeConv.id, (c) => ({
@@ -1228,7 +1443,7 @@ export function App() {
                         <button
                           key={mode}
                           type="button"
-                          disabled={isGenerating}
+                          disabled={isActiveGenerating}
                           onClick={() =>
                             activeConv &&
                             mutateConv(activeConv.id, (c) => ({
@@ -1263,11 +1478,11 @@ export function App() {
                 </div>
 
                 {/* Anthropic Terracotta Send / Stop Button */}
-                {isGenerating ? (
+                {isActiveGenerating ? (
                   <button
                     type="button"
-                    onClick={handleStop}
-                    title="Stop generation (cancels GPU immediately)"
+                    onClick={() => handleStop()}
+                    title="Stop generation in this conversation"
                     aria-label="Stop generation"
                     className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#D97757] text-white transition hover:bg-[#C66647]"
                   >
