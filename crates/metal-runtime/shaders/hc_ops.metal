@@ -403,8 +403,8 @@ inline void hc_up_post_mix_qmv_impl(
     }
 
     uint K = p.lowrank; // 256
-    uint G = p.G;
-    uint n_groups = K / G;
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
     size_t row_bytes = (size_t(K) * size_t(BITS)) >> 3;
 
     // Fast path for K == 256 (standard Qwen4): load + scale + SiLU ONCE into registers!
@@ -427,7 +427,7 @@ inline void hc_up_post_mix_qmv_impl(
     }
 
     float mix_acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint g_idx0 = k0 / G;
+    uint g_idx0 = k0 >> g_shift;
 
     for (uint c = 0; c < p.HC; ++c) {
         size_t c_row_base = size_t(c) * size_t(p.D);
@@ -466,7 +466,7 @@ inline void hc_up_post_mix_qmv_impl(
                         float dot = fma(wv[0], rv[0], fma(wv[1], rv[1], fma(wv[2], rv[2],
                                     fma(wv[3], rv[3], fma(wv[4], rv[4], fma(wv[5], rv[5],
                                     fma(wv[6], rv[6], wv[7] * rv[7])))))));
-                        uint gi = ki / G;
+                        uint gi = ki >> g_shift;
                         float sc = float(up_s[row * size_t(n_groups) + gi]);
                         float bi = float(up_b[row * size_t(n_groups) + gi]);
                         acc = fma(dot, sc, fma(xs, bi, acc));
@@ -511,3 +511,209 @@ inline void hc_up_post_mix_qmv_impl(
 DEFINE_HC_UP_FUSED(8)
 DEFINE_HC_UP_FUSED(6)
 DEFINE_HC_UP_FUSED(4)
+
+// ---------------------------------------------------------------------------
+// 9. MEGA-FUSED Small-M (`M = 2, 3, 4` MTP Verify!) HC `scale_silu + up_proj + post_mix + inject`!
+//    Eliminates 162 dispatches + ~12 MiB `hc_up` DRAM round-trips per MTP verify cycle (`clade:RFC-69`)!
+//    Reads each `up_w` row ONCE across all `M_FIXED` tokens.
+//    Grid: (32, ceil(D / NR), 1), Threadgroup: (32, 4, 1).
+// ---------------------------------------------------------------------------
+
+template <int BITS, uint M_FIXED, uint NR>
+inline void hc_up_post_mix_qmm_impl(
+    const device bfloat* down,
+    const device bfloat* normed,
+    const device uchar* up_w,
+    const device bfloat* up_s,
+    const device bfloat* up_b,
+    device bfloat* mixed_out,
+    device bfloat* inject_out,
+    constant HcUpFusedParams& p,
+    uint lane,
+    uint sg_id
+) {
+    uint d0 = sg_id * NR;
+    if (d0 >= p.D) {
+        return;
+    }
+
+    float inv_hc = 1.0f / float(p.HC);
+    if (sg_id == 0 && p.emit_inject != 0 && lane < p.HC) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M_FIXED; ++m) {
+            float dv = float(down[size_t(m) * size_t(p.down_dim) + p.lowrank + lane]) * inv_hc;
+            inject_out[size_t(m) * size_t(p.HC) + lane] = bfloat(2.0f / (1.0f + exp(-dv)));
+        }
+    }
+
+    uint K = p.lowrank; // 256
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_bytes = (size_t(K) * size_t(BITS)) >> 3;
+    uint k0 = lane * 8;
+    uint g_idx0 = k0 >> g_shift;
+
+    float xv[M_FIXED][8];
+    float x_sum[M_FIXED];
+    if (K == 256) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M_FIXED; ++m) {
+            const device bfloat4* dp = reinterpret_cast<const device bfloat4*>(
+                down + size_t(m) * size_t(p.down_dim) + k0
+            );
+            bfloat4 d_a = dp[0]; bfloat4 d_b = dp[1];
+            float raw[8] = {
+                float(d_a.x) * inv_hc, float(d_a.y) * inv_hc, float(d_a.z) * inv_hc, float(d_a.w) * inv_hc,
+                float(d_b.x) * inv_hc, float(d_b.y) * inv_hc, float(d_b.z) * inv_hc, float(d_b.w) * inv_hc
+            };
+            float xs = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 8; ++i) {
+                float s = raw[i] / (1.0f + exp(-raw[i]));
+                xv[m][i] = s;
+                xs += s;
+            }
+            x_sum[m] = xs;
+        }
+    }
+
+    float mix_acc[NR][M_FIXED];
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M_FIXED; ++m) {
+            mix_acc[r][m] = 0.0f;
+        }
+    }
+
+    size_t hc_d = size_t(p.HC) * size_t(p.D);
+    for (uint c = 0; c < p.HC; ++c) {
+        size_t c_row_base = size_t(c) * size_t(p.D);
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
+            uint col = min(d0 + r, p.D - 1);
+            size_t row = c_row_base + size_t(col);
+            const device uchar* wr = up_w + row * row_bytes;
+            float acc[M_FIXED];
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M_FIXED; ++m) {
+                acc[m] = 0.0f;
+            }
+            if (K == 256) {
+                float wv[8];
+                hc_load_8<BITS>(wr, k0, wv);
+                float sc = float(up_s[row * size_t(n_groups) + g_idx0]);
+                float bi = float(up_b[row * size_t(n_groups) + g_idx0]);
+                #pragma clang loop unroll(full)
+                for (uint m = 0; m < M_FIXED; ++m) {
+                    float d0_p = fma(wv[0], xv[m][0], fma(wv[2], xv[m][2], fma(wv[4], xv[m][4], wv[6] * xv[m][6])));
+                    float d1_p = fma(wv[1], xv[m][1], fma(wv[3], xv[m][3], fma(wv[5], xv[m][5], wv[7] * xv[m][7])));
+                    acc[m] = fma(d0_p + d1_p, sc, x_sum[m] * bi);
+                }
+            } else {
+                for (uint kb = 0; kb < K; kb += 256) {
+                    uint ki = kb + lane * 8;
+                    if (ki < K) {
+                        float wv[8];
+                        hc_load_8<BITS>(wr, ki, wv);
+                        uint gi = ki >> g_shift;
+                        float sc = float(up_s[row * size_t(n_groups) + gi]);
+                        float bi = float(up_b[row * size_t(n_groups) + gi]);
+                        #pragma clang loop unroll(full)
+                        for (uint m = 0; m < M_FIXED; ++m) {
+                            const device bfloat4* dp = reinterpret_cast<const device bfloat4*>(
+                                down + size_t(m) * size_t(p.down_dim) + ki
+                            );
+                            bfloat4 d_a = dp[0]; bfloat4 d_b = dp[1];
+                            float rv[8] = {
+                                float(d_a.x) * inv_hc, float(d_a.y) * inv_hc, float(d_a.z) * inv_hc, float(d_a.w) * inv_hc,
+                                float(d_b.x) * inv_hc, float(d_b.y) * inv_hc, float(d_b.z) * inv_hc, float(d_b.w) * inv_hc
+                            };
+                            float xs = 0.0f;
+                            #pragma clang loop unroll(full)
+                            for (uint i = 0; i < 8; ++i) {
+                                rv[i] = rv[i] / (1.0f + exp(-rv[i]));
+                                xs += rv[i];
+                            }
+                            float d0_p = fma(wv[0], rv[0], fma(wv[2], rv[2], fma(wv[4], rv[4], wv[6] * rv[6])));
+                            float d1_p = fma(wv[1], rv[1], fma(wv[3], rv[3], fma(wv[5], rv[5], wv[7] * rv[7])));
+                            acc[m] = fma(d0_p + d1_p, sc, fma(xs, bi, acc[m]));
+                        }
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M_FIXED; ++m) {
+                float up_val = simd_sum(acc[m]);
+                if (lane == 0 && (d0 + r) < p.D) {
+                    float sig = 1.0f / (1.0f + exp(-up_val));
+                    mix_acc[r][m] = fma(sig, float(normed[size_t(m) * hc_d + row]), mix_acc[r][m]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma clang loop unroll(full)
+        for (uint m = 0; m < M_FIXED; ++m) {
+            device bfloat* mo = mixed_out + size_t(m) * size_t(p.D);
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < NR; ++r) {
+                if ((d0 + r) < p.D) {
+                    mo[d0 + r] = bfloat(mix_acc[r][m] * inv_hc);
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_HC_UP_FUSED_SMALL_M(BITS)                                                    \
+    kernel void hc_up_post_mix_m2_##BITS##b(                                                \
+        const device bfloat* down [[buffer(0)]],                                            \
+        const device bfloat* normed [[buffer(1)]],                                          \
+        const device uchar* up_w [[buffer(2)]],                                             \
+        const device bfloat* up_s [[buffer(3)]],                                            \
+        const device bfloat* up_b [[buffer(4)]],                                            \
+        device bfloat* mixed_out [[buffer(5)]],                                             \
+        device bfloat* inject_out [[buffer(6)]],                                            \
+        constant HcUpFusedParams& p [[buffer(7)]],                                          \
+        uint lane [[thread_index_in_simdgroup]],                                            \
+        uint2 gid [[thread_position_in_grid]]                                               \
+    ) {                                                                                     \
+        hc_up_post_mix_qmm_impl<BITS, 2, 4>(                                                \
+            down, normed, up_w, up_s, up_b, mixed_out, inject_out, p, lane, gid.y);         \
+    }                                                                                       \
+    kernel void hc_up_post_mix_m3_##BITS##b(                                                \
+        const device bfloat* down [[buffer(0)]],                                            \
+        const device bfloat* normed [[buffer(1)]],                                          \
+        const device uchar* up_w [[buffer(2)]],                                             \
+        const device bfloat* up_s [[buffer(3)]],                                            \
+        const device bfloat* up_b [[buffer(4)]],                                            \
+        device bfloat* mixed_out [[buffer(5)]],                                             \
+        device bfloat* inject_out [[buffer(6)]],                                            \
+        constant HcUpFusedParams& p [[buffer(7)]],                                          \
+        uint lane [[thread_index_in_simdgroup]],                                            \
+        uint2 gid [[thread_position_in_grid]]                                               \
+    ) {                                                                                     \
+        hc_up_post_mix_qmm_impl<BITS, 3, 4>(                                                \
+            down, normed, up_w, up_s, up_b, mixed_out, inject_out, p, lane, gid.y);         \
+    }                                                                                       \
+    kernel void hc_up_post_mix_m4_##BITS##b(                                                \
+        const device bfloat* down [[buffer(0)]],                                            \
+        const device bfloat* normed [[buffer(1)]],                                          \
+        const device uchar* up_w [[buffer(2)]],                                             \
+        const device bfloat* up_s [[buffer(3)]],                                            \
+        const device bfloat* up_b [[buffer(4)]],                                            \
+        device bfloat* mixed_out [[buffer(5)]],                                             \
+        device bfloat* inject_out [[buffer(6)]],                                            \
+        constant HcUpFusedParams& p [[buffer(7)]],                                          \
+        uint lane [[thread_index_in_simdgroup]],                                            \
+        uint2 gid [[thread_position_in_grid]]                                               \
+    ) {                                                                                     \
+        hc_up_post_mix_qmm_impl<BITS, 4, 2>(                                                \
+            down, normed, up_w, up_s, up_b, mixed_out, inject_out, p, lane, gid.y);         \
+    }
+
+DEFINE_HC_UP_FUSED_SMALL_M(8)
+DEFINE_HC_UP_FUSED_SMALL_M(6)
+DEFINE_HC_UP_FUSED_SMALL_M(4)

@@ -250,6 +250,28 @@ impl MetalContext {
         CommandBatch::new(&self.queue)
     }
 
+    /// Opens a single-encoder `MTLDispatchType::Concurrent` [`CommandBatch`] (`clade:RFC-69`)
+    /// with optional `commandBufferWithUnretainedReferences` to overlap independent GPU dispatches
+    /// and cut host ARC retain/release overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::CreationFailed`] if Metal cannot create a command buffer or compute
+    /// encoder.
+    pub fn begin_concurrent_batch(&self, unretained: bool) -> Result<CommandBatch> {
+        CommandBatch::with_options(&self.queue, true, unretained)
+    }
+
+    /// Opens a serial [`CommandBatch`] using `commandBufferWithUnretainedReferences`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::CreationFailed`] if Metal cannot create a command buffer or compute
+    /// encoder.
+    pub fn begin_unretained_batch(&self) -> Result<CommandBatch> {
+        CommandBatch::with_options(&self.queue, false, true)
+    }
+
     /// Creates a native Metal 4 [`MetalResidencySet`], registers all `buffers`, commits and
     /// requests GPU residency, and attaches the set to this context's command queue.
     ///

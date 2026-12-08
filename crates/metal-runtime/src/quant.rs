@@ -164,7 +164,7 @@ pub fn encode_qmv_or_qmm(
         // simdgroups (65 TGs vs 17 TGs) to saturate all 20 Apple M5 GPU cores.
         let use_narrow = w.out_dim <= 512 && w.in_dim >= 4096;
         let (pipe, nr) = if use_narrow {
-            (&pipelines.qmv_narrow[slot], 2_usize)
+            (&pipelines.qmv_narrow[slot], 1_usize)
         } else {
             (&pipelines.qmv[slot], 4_usize)
         };

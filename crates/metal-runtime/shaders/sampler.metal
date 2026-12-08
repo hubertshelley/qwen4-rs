@@ -129,6 +129,13 @@ inline float read_logit(const device uchar* raw, size_t idx, uint is_f32) {
     return float(reinterpret_cast<const device bfloat*>(raw)[idx]);
 }
 
+inline float4 read_logit4(const device uchar* raw, size_t idx4, uint is_f32) {
+    if (is_f32 != 0u) {
+        return reinterpret_cast<const device float4*>(raw)[idx4];
+    }
+    return float4(reinterpret_cast<const device bfloat4*>(raw)[idx4]);
+}
+
 kernel void gpu_sample_top_p_native(
     const device uchar* logits_raw [[buffer(0)]],
     device uint* out_ids [[buffer(1)]],
@@ -145,15 +152,29 @@ kernel void gpu_sample_top_p_native(
         return;
     }
     size_t row_base = size_t(s) * size_t(p.V);
+    uint v4 = p.V & ~3u;
+    bool aligned4 = ((row_base & 3u) == 0u);
 
-    // Pass 1: find row max logit & argmax.
+    // Pass 1: vectorized 4-wide scan for row max logit & argmax.
     float best_v = -INFINITY;
     uint best_i = 0u;
-    for (uint i = tid; i < p.V; i += 256) {
-        float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
+    if (aligned4) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4; i < v4; i += 256 * 4) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            if (v.x > best_v) { best_v = v.x; best_i = i; }
+            if (v.y > best_v) { best_v = v.y; best_i = i + 1; }
+            if (v.z > best_v) { best_v = v.z; best_i = i + 2; }
+            if (v.w > best_v) { best_v = v.w; best_i = i + 3; }
+        }
+        for (uint i = v4 + tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (v > best_v) { best_v = v; best_i = i; }
         }
     }
 
@@ -208,17 +229,43 @@ kernel void gpu_sample_top_p_native(
     float local_sum = 0.0f;
     float min_p_cut = (p.min_p > 0.0f && p.min_p < 1.0f) ? (-log(p.min_p)) : 1e9f;
 
-    for (uint i = tid; i < p.V; i += 256) {
-        float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-        if (!isfinite(v)) {
-            continue;
+    if (aligned4) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4; i < v4; i += 256 * 4) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 4; ++k) {
+                if (isfinite(vals[k])) {
+                    float delta = (max_logit - vals[k]) * p.inv_temp;
+                    local_sum += exp(-delta);
+                    if (delta <= min_p_cut) {
+                        uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
+                        atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+                    }
+                }
+            }
         }
-        float delta = (max_logit - v) * p.inv_temp;
-        float w = exp(-delta);
-        local_sum += w;
-        if (delta <= min_p_cut) {
-            uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
-            atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+        for (uint i = v4 + tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            local_sum += exp(-delta);
+            if (delta <= min_p_cut) {
+                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
+                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+            }
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            local_sum += exp(-delta);
+            if (delta <= min_p_cut) {
+                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1) : uint(delta * BIN_SCALE);
+                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+            }
         }
     }
 
@@ -270,14 +317,33 @@ kernel void gpu_sample_top_p_native(
     // Pass 3a: compute exact kept mass per thread (`thread_mass[tid]`).
     threadgroup float thread_mass[256];
     float my_mass = 0.0f;
-    for (uint i = tid; i < p.V; i += 256) {
-        float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-        if (!isfinite(v)) {
-            continue;
+    if (aligned4) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4; i < v4; i += 256 * 4) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 4; ++k) {
+                if (isfinite(vals[k])) {
+                    float delta = (max_logit - vals[k]) * p.inv_temp;
+                    if (delta <= delta_cut) {
+                        my_mass += exp(-delta);
+                    }
+                }
+            }
         }
-        float delta = (max_logit - v) * p.inv_temp;
-        if (delta <= delta_cut) {
-            my_mass += exp(-delta);
+        for (uint i = v4 + tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= delta_cut) my_mass += exp(-delta);
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= delta_cut) my_mass += exp(-delta);
         }
     }
     thread_mass[tid] = my_mass;
@@ -317,19 +383,51 @@ kernel void gpu_sample_top_p_native(
         float acc = 0.0f;
         uint chosen = argmax_id;
         float chosen_w = 1.0f;
-        for (uint i = tid; i < p.V; i += 256) {
-            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-            if (!isfinite(v)) {
-                continue;
+        bool found = false;
+        if (aligned4) {
+            size_t base4 = row_base >> 2;
+            for (uint i = tid * 4; i < v4 && !found; i += 256 * 4) {
+                float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+                float vals[4] = {v.x, v.y, v.z, v.w};
+                for (uint k = 0; k < 4; ++k) {
+                    if (isfinite(vals[k])) {
+                        float delta = (max_logit - vals[k]) * p.inv_temp;
+                        if (delta <= delta_cut) {
+                            float w = exp(-delta);
+                            chosen = i + k;
+                            chosen_w = w;
+                            acc += w;
+                            if (acc >= win_rem[0]) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            float delta = (max_logit - v) * p.inv_temp;
-            if (delta <= delta_cut) {
-                float w = exp(-delta);
-                chosen = i;
-                chosen_w = w;
-                acc += w;
-                if (acc >= win_rem[0]) {
-                    break;
+            for (uint i = v4 + tid; i < p.V && !found; i += 256) {
+                float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+                if (!isfinite(v)) continue;
+                float delta = (max_logit - v) * p.inv_temp;
+                if (delta <= delta_cut) {
+                    float w = exp(-delta);
+                    chosen = i;
+                    chosen_w = w;
+                    acc += w;
+                    if (acc >= win_rem[0]) break;
+                }
+            }
+        } else {
+            for (uint i = tid; i < p.V; i += 256) {
+                float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+                if (!isfinite(v)) continue;
+                float delta = (max_logit - v) * p.inv_temp;
+                if (delta <= delta_cut) {
+                    float w = exp(-delta);
+                    chosen = i;
+                    chosen_w = w;
+                    acc += w;
+                    if (acc >= win_rem[0]) break;
                 }
             }
         }
@@ -371,10 +469,22 @@ kernel void gpu_target_prob_of_token_native(
     }
     uint tok = (mapped_tok >= 0) ? uint(mapped_tok) : p.V;
 
+    uint v4 = p.V & ~3u;
+    bool aligned4 = ((row_base & 3u) == 0u);
     float best_v = -INFINITY;
-    for (uint i = tid; i < p.V; i += 256) {
-        float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-        best_v = max(best_v, v);
+    if (aligned4) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4; i < v4; i += 256 * 4) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            best_v = max(best_v, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+        for (uint i = v4 + tid; i < p.V; i += 256) {
+            best_v = max(best_v, read_logit(logits_raw, row_base + i, p.src_is_f32));
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256) {
+            best_v = max(best_v, read_logit(logits_raw, row_base + i, p.src_is_f32));
+        }
     }
     threadgroup float sg_buf[8];
     float sm = simd_max(best_v);
@@ -389,12 +499,31 @@ kernel void gpu_target_prob_of_token_native(
 
     float min_p_cut = (p.min_p > 0.0f && p.min_p < 1.0f) ? (-log(p.min_p)) : 1e9f;
     float local_sum = 0.0f;
-    for (uint i = tid; i < p.V; i += 256) {
-        float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
-        if (!isfinite(v)) continue;
-        float delta = (max_logit - v) * p.inv_temp;
-        if (delta <= min_p_cut) {
-            local_sum += exp(-delta);
+    if (aligned4) {
+        size_t base4 = row_base >> 2;
+        for (uint i = tid * 4; i < v4; i += 256 * 4) {
+            float4 v = read_logit4(logits_raw, base4 + (i >> 2), p.src_is_f32);
+            float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 4; ++k) {
+                if (isfinite(vals[k])) {
+                    float delta = (max_logit - vals[k]) * p.inv_temp;
+                    if (delta <= min_p_cut) local_sum += exp(-delta);
+                }
+            }
+        }
+        for (uint i = v4 + tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= min_p_cut) local_sum += exp(-delta);
+        }
+    } else {
+        for (uint i = tid; i < p.V; i += 256) {
+            float v = read_logit(logits_raw, row_base + i, p.src_is_f32);
+            if (!isfinite(v)) continue;
+            float delta = (max_logit - v) * p.inv_temp;
+            if (delta <= min_p_cut) local_sum += exp(-delta);
         }
     }
     float ss = simd_sum(local_sum);

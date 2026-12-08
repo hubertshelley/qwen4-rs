@@ -26,16 +26,19 @@ pub struct NativePipelines {
     pub hc_scale_silu: ComputePipeline,
     /// Hyper-Connections sigmoid post-mix + optional `inject` emission.
     pub hc_post_mix: ComputePipeline,
-    /// Mega-fused `S=1` HC `scale_silu + up_proj + post_mix + inject` (`8b/6b/4b`).
-    pub hc_up_post_mix_fused: [ComputePipeline; 3],
+    /// Mega-fused `S=1..4` HC `scale_silu + up_proj + post_mix + inject` (`[s-1][8b/6b/4b]`).
+    pub hc_up_post_mix_fused: [[ComputePipeline; 3]; 4],
     /// Standalone in-place Hyper-Connections inject add.
     pub hc_inject_add: ComputePipeline,
     /// Fused `silu(gate) * up` splitting a concatenated `gate_up` projection.
     pub swiglu_split: ComputePipeline,
-    /// Mega-fused `S=1` MoE shared expert `gate_up + SwiGLU + shared_expert_gate` (`8b/6b/4b`).
-    pub moe_shared_fused: [ComputePipeline; 3],
+    /// Mega-fused `S=1..4` MoE shared expert `gate_up + SwiGLU + shared_expert_gate`
+    /// (`[s-1][8b/6b/4b]`).
+    pub moe_shared_fused: [[ComputePipeline; 3]; 4],
     /// Gated DeltaNet fused `conv1d(K=4) + SiLU + Q/K L2-norm + conv_state` update.
     pub gdn_pre: ComputePipeline,
+    /// Gated DeltaNet mega-fused `conv1d + SiLU + Q/K L2-norm + conv_state + (g, beta)`.
+    pub gdn_pre_gbeta: ComputePipeline,
     /// Gated DeltaNet strided `(g, beta)` computation.
     pub gdn_g_beta: ComputePipeline,
     /// Gated DeltaNet packed FP32 recurrent step (supports in-place state update).
@@ -44,6 +47,8 @@ pub struct NativePipelines {
     pub gdn_norm_gated: ComputePipeline,
     /// Full-GPU parallel BF16 router matvec `[S, E]`.
     pub moe_router_mv: ComputePipeline,
+    /// Hardware Apple M5 NAX BF16 router GEMM `[S, E]` (`S >= 16`).
+    pub moe_router_gemm_nax: ComputePipeline,
     /// Exact Top-K + Softmax over `[S, E]` logits.
     pub moe_topk8: ComputePipeline,
     /// Fused 4-bit g64 MoE `gate_proj + up_proj + SwiGLU`.
@@ -123,22 +128,58 @@ impl NativePipelines {
             hc_scale_silu: ctx.pipeline("hc_scale_silu_native")?,
             hc_post_mix: ctx.pipeline("hc_post_mix_native")?,
             hc_up_post_mix_fused: [
-                ctx.pipeline("hc_up_post_mix_qmv_8b")?,
-                ctx.pipeline("hc_up_post_mix_qmv_6b")?,
-                ctx.pipeline("hc_up_post_mix_qmv_4b")?,
+                [
+                    ctx.pipeline("hc_up_post_mix_qmv_8b")?,
+                    ctx.pipeline("hc_up_post_mix_qmv_6b")?,
+                    ctx.pipeline("hc_up_post_mix_qmv_4b")?,
+                ],
+                [
+                    ctx.pipeline("hc_up_post_mix_m2_8b")?,
+                    ctx.pipeline("hc_up_post_mix_m2_6b")?,
+                    ctx.pipeline("hc_up_post_mix_m2_4b")?,
+                ],
+                [
+                    ctx.pipeline("hc_up_post_mix_m3_8b")?,
+                    ctx.pipeline("hc_up_post_mix_m3_6b")?,
+                    ctx.pipeline("hc_up_post_mix_m3_4b")?,
+                ],
+                [
+                    ctx.pipeline("hc_up_post_mix_m4_8b")?,
+                    ctx.pipeline("hc_up_post_mix_m4_6b")?,
+                    ctx.pipeline("hc_up_post_mix_m4_4b")?,
+                ],
             ],
             hc_inject_add: ctx.pipeline("hc_inject_add_native")?,
             swiglu_split: ctx.pipeline("swiglu_split_last_native")?,
             moe_shared_fused: [
-                ctx.pipeline("moe_shared_gate_up_swiglu_qmv_8b")?,
-                ctx.pipeline("moe_shared_gate_up_swiglu_qmv_6b")?,
-                ctx.pipeline("moe_shared_gate_up_swiglu_qmv_4b")?,
+                [
+                    ctx.pipeline("moe_shared_gate_up_swiglu_qmv_8b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_qmv_6b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_qmv_4b")?,
+                ],
+                [
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m2_8b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m2_6b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m2_4b")?,
+                ],
+                [
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m3_8b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m3_6b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m3_4b")?,
+                ],
+                [
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m4_8b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m4_6b")?,
+                    ctx.pipeline("moe_shared_gate_up_swiglu_m4_4b")?,
+                ],
             ],
             gdn_pre: ctx.pipeline("gdn_conv_silu_qknorm_native")?,
+            gdn_pre_gbeta: ctx.pipeline("gdn_conv_silu_qknorm_gbeta_native")?,
             gdn_g_beta: ctx.pipeline("gdn_compute_g_beta_native")?,
             gdn_step: ctx.pipeline("gdn_gated_delta_step_native")?,
             gdn_norm_gated: ctx.pipeline("gdn_rms_norm_gated_native")?,
             moe_router_mv: ctx.pipeline("moe_router_matvec_bf16_native")?,
+            moe_router_gemm_nax: ctx.pipeline("moe_router_gemm_bf16_nax")?,
             moe_topk8: ctx.pipeline("moe_topk8_softmax_native")?,
             moe_gate_up_swiglu_4b: ctx.pipeline("moe_gate_up_swiglu_qmv_4b")?,
             moe_down_combine_4b: ctx.pipeline("moe_down_combine_qmv_4b")?,
@@ -419,6 +460,46 @@ pub fn encode_hc_up_post_mix_fused(
     down_dim: u32,
     emit_inject: bool,
 ) -> Result<()> {
+    encode_hc_up_post_mix_fused_m(
+        batch,
+        pipes,
+        down,
+        normed,
+        up,
+        mixed_out,
+        inject_out,
+        1,
+        hc,
+        d,
+        lowrank,
+        down_dim,
+        emit_inject,
+    )
+}
+
+/// Encodes mega-fused `S = 1..4` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
+/// in ONE single dispatch (`clade:RFC-69`), eliminating 162 dispatches/cycle and `[S, 8192]` DRAM
+/// writes during both `S=1` decode and `S=2..4` MTP verify.
+///
+/// # Errors
+///
+/// Returns [`MetalError::InvalidArgs`] if `s` is not in `1..=4` or `up.bits` is not in `{8, 6, 4}`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_post_mix_fused_m(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    down: BufferView<'_>,
+    normed: BufferView<'_>,
+    up: crate::quant::QuantWeightView<'_>,
+    mixed_out: BufferView<'_>,
+    inject_out: BufferView<'_>,
+    s: u32,
+    hc: u32,
+    d: u32,
+    lowrank: u32,
+    down_dim: u32,
+    emit_inject: bool,
+) -> Result<()> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct HcUpFusedParams {
@@ -429,18 +510,24 @@ pub fn encode_hc_up_post_mix_fused(
         g: u32,
         emit_inject: u32,
     }
+    if !(1..=4).contains(&s) {
+        return Err(MetalError::InvalidArgs {
+            kernel: "hc_up_post_mix_fused",
+            reason: format!("unsupported s={s} (expected 1..=4)"),
+        });
+    }
     let slot = match up.bits {
         8 => 0,
         6 => 1,
         4 => 2,
         other => {
             return Err(MetalError::InvalidArgs {
-                kernel: "hc_up_post_mix_qmv",
+                kernel: "hc_up_post_mix_fused",
                 reason: format!("unsupported bits={other}"),
             });
         }
     };
-    batch.set_pipeline(&pipes.hc_up_post_mix_fused[slot])?;
+    batch.set_pipeline(&pipes.hc_up_post_mix_fused[(s - 1) as usize][slot])?;
     batch.set_buffer(0, down)?;
     batch.set_buffer(1, normed)?;
     batch.set_buffer(2, up.w_q)?;
@@ -459,7 +546,9 @@ pub fn encode_hc_up_post_mix_fused(
             emit_inject: u32::from(emit_inject),
         },
     )?;
-    let num_sgs = (d as usize).div_ceil(4);
+    // M=1..3 use NR=4 cols/simdgroup; M=4 uses NR=2 to stay spill-free.
+    let nr = if s == 4 { 2 } else { 4 };
+    let num_sgs = (d as usize).div_ceil(nr);
     let grid_y = num_sgs.div_ceil(4) * 4;
     batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
 }
@@ -482,6 +571,40 @@ pub fn encode_moe_shared_fused(
     d: u32,
     inter_dim: u32,
 ) -> Result<()> {
+    encode_moe_shared_fused_m(
+        batch,
+        pipes,
+        x,
+        gate_up,
+        shared_gate,
+        act_out,
+        gate_out,
+        1,
+        d,
+        inter_dim,
+    )
+}
+
+/// Encodes mega-fused `S = 1..4` MoE shared expert `gate_proj + up_proj + SwiGLU +
+/// shared_expert_gate` in ONE single dispatch (`clade:RFC-69`), eliminating 80 dispatches AND 40
+/// catastrophic `N=1` single-simdgroup stalls per MTP verify cycle.
+///
+/// # Errors
+///
+/// Returns [`MetalError::InvalidArgs`] if `s` is not in `1..=4`, bits mismatch, or unsupported.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_shared_fused_m(
+    batch: &mut CommandBatch,
+    pipes: &NativePipelines,
+    x: BufferView<'_>,
+    gate_up: crate::quant::QuantWeightView<'_>,
+    shared_gate: crate::quant::QuantWeightView<'_>,
+    act_out: BufferView<'_>,
+    gate_out: BufferView<'_>,
+    s: u32,
+    d: u32,
+    inter_dim: u32,
+) -> Result<()> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct SharedFusedParams {
@@ -490,9 +613,15 @@ pub fn encode_moe_shared_fused(
         g_gu: u32,
         g_sg: u32,
     }
+    if !(1..=4).contains(&s) {
+        return Err(MetalError::InvalidArgs {
+            kernel: "moe_shared_fused",
+            reason: format!("unsupported s={s} (expected 1..=4)"),
+        });
+    }
     if gate_up.bits != shared_gate.bits {
         return Err(MetalError::InvalidArgs {
-            kernel: "moe_shared_gate_up_swiglu_qmv",
+            kernel: "moe_shared_fused",
             reason: format!(
                 "mismatched bits: gate_up={} vs shared_gate={}",
                 gate_up.bits, shared_gate.bits
@@ -505,12 +634,12 @@ pub fn encode_moe_shared_fused(
         4 => 2,
         other => {
             return Err(MetalError::InvalidArgs {
-                kernel: "moe_shared_gate_up_swiglu_qmv",
+                kernel: "moe_shared_fused",
                 reason: format!("unsupported bits={other}"),
             });
         }
     };
-    batch.set_pipeline(&pipes.moe_shared_fused[slot])?;
+    batch.set_pipeline(&pipes.moe_shared_fused[(s - 1) as usize][slot])?;
     batch.set_buffer(0, x)?;
     batch.set_buffer(1, gate_up.w_q)?;
     batch.set_buffer(2, gate_up.scales)?;
@@ -562,7 +691,9 @@ pub struct GdnParams {
     pub eps: f32,
 }
 
-/// Encodes all 4 fused Gated DeltaNet kernels (post `in_proj`, pre `out_proj`).
+/// Encodes all 3 fused Gated DeltaNet kernels (post `in_proj`, pre `out_proj`), fusing
+/// `gdn_compute_g_beta` into `gdn_conv_silu_qknorm_gbeta` and inserting explicit buffer barriers
+/// for concurrent command encoders (`clade:RFC-69`).
 ///
 /// # Errors
 ///
@@ -590,27 +721,23 @@ pub fn encode_gdn_core(
     params: GdnParams,
 ) -> Result<()> {
     let total_heads = (2 * params.hk + params.hv) as usize;
-    let grid_y_pre = total_heads.div_ceil(4) * 4;
-    batch.set_pipeline(&pipes.gdn_pre)?;
+    // Extra simdgroup `head == total_heads` computes `(g_out, beta_out)` in parallel!
+    let grid_y_pre = (total_heads + 1).div_ceil(4) * 4;
+    batch.set_pipeline(&pipes.gdn_pre_gbeta)?;
     batch.set_buffer(0, proj_all)?;
     batch.set_buffer(1, prev_conv_state)?;
     batch.set_buffer(2, conv_w)?;
-    batch.set_buffer(3, q_buf)?;
-    batch.set_buffer(4, k_buf)?;
-    batch.set_buffer(5, v_buf)?;
-    batch.set_buffer(6, new_conv_state)?;
-    batch.set_bytes(7, &params)?;
+    batch.set_buffer(3, a_log)?;
+    batch.set_buffer(4, dt_bias)?;
+    batch.set_buffer(5, q_buf)?;
+    batch.set_buffer(6, k_buf)?;
+    batch.set_buffer(7, v_buf)?;
+    batch.set_buffer(8, new_conv_state)?;
+    batch.set_buffer(9, g_buf)?;
+    batch.set_buffer(10, beta_buf)?;
+    batch.set_bytes(11, &params)?;
     batch.dispatch_threads((32, grid_y_pre, params.s as usize), (32, 4, 1))?;
-
-    batch.set_pipeline(&pipes.gdn_g_beta)?;
-    batch.set_buffer(0, proj_all)?;
-    batch.set_buffer(1, a_log)?;
-    batch.set_buffer(2, dt_bias)?;
-    batch.set_buffer(3, g_buf)?;
-    batch.set_buffer(4, beta_buf)?;
-    batch.set_bytes(5, &params)?;
-    let tg_x = (params.hv as usize).min(32);
-    batch.dispatch_threads((params.hv as usize, params.s as usize, 1), (tg_x, 1, 1))?;
+    batch.barrier()?;
 
     batch.set_pipeline(&pipes.gdn_step)?;
     batch.set_buffer(0, q_buf)?;
@@ -624,6 +751,7 @@ pub fn encode_gdn_core(
     batch.set_bytes(8, &params)?;
     let dv_groups = (params.d as usize).div_ceil(4);
     batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))?;
+    batch.barrier()?;
 
     batch.set_pipeline(&pipes.gdn_norm_gated)?;
     batch.set_buffer(0, y_buf)?;
@@ -672,14 +800,30 @@ pub fn encode_moe_router_mv(
             reason: format!("unsupported E={} top_k={}", params.e, params.top_k),
         });
     }
-    batch.set_pipeline(&pipes.moe_router_mv)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, gate_w_bf16)?;
-    batch.set_buffer(2, logits_scratch)?;
-    batch.set_bytes(3, &params)?;
-    let num_sgs = (params.e as usize).div_ceil(4);
-    let grid_y = num_sgs.div_ceil(4) * 4;
-    batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    if params.s >= 16 && params.d.is_multiple_of(64) {
+        batch.set_pipeline(&pipes.moe_router_gemm_nax)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, gate_w_bf16)?;
+        batch.set_buffer(2, logits_scratch)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups(
+            (
+                (params.e as usize).div_ceil(64),
+                (params.s as usize).div_ceil(64),
+                1,
+            ),
+            (32, 4, 1),
+        )
+    } else {
+        batch.set_pipeline(&pipes.moe_router_mv)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, gate_w_bf16)?;
+        batch.set_buffer(2, logits_scratch)?;
+        batch.set_bytes(3, &params)?;
+        let num_sgs = (params.e as usize).div_ceil(4);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
 }
 
 /// Encodes ONLY Top-K + Softmax over `logits[S, E]` so callers inside a concurrent encoder can
@@ -722,6 +866,7 @@ pub fn encode_moe_router_topk(
     params: MoeParams,
 ) -> Result<()> {
     encode_moe_router_mv(batch, pipes, x, gate_w_bf16, logits_scratch, params)?;
+    batch.barrier()?;
     encode_moe_topk8(
         batch,
         pipes,
@@ -847,6 +992,7 @@ pub fn encode_moe_grouped_prefill_4b(
     batch.set_buffer(2, sorted_slots)?;
     batch.set_bytes(3, &params)?;
     batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+    batch.barrier()?;
 
     // 2. Expert-grouped Apple M5 NAX fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
     batch.set_pipeline(&pipes.moe_grouped_gate_up_4b)?;
@@ -865,6 +1011,7 @@ pub fn encode_moe_grouped_prefill_4b(
         ((params.i as usize).div_ceil(64), 1, params.e as usize),
         (32, 4, 1),
     )?;
+    batch.barrier()?;
 
     // 3. Expert-grouped Apple M5 NAX `down_proj` (`TM=32, BN=64, BK=64`).
     batch.set_pipeline(&pipes.moe_grouped_down_4b)?;
@@ -881,6 +1028,7 @@ pub fn encode_moe_grouped_prefill_4b(
         ((params.d as usize).div_ceil(64), 1, params.e as usize),
         (32, 4, 1),
     )?;
+    batch.barrier()?;
 
     // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) * shared_out`.
     batch.set_pipeline(&pipes.moe_combine_shared)?;
@@ -952,10 +1100,9 @@ pub fn encode_qsa_dense_gated(
     batch.set_buffer(4, k_cache)?;
     batch.set_buffer(5, v_cache)?;
     batch.set_bytes(6, &params)?;
-    batch.dispatch_threads(
-        (32, (params.hq + 2 * params.hk) as usize, params.s as usize),
-        (32, 1, 1),
-    )?;
+    let qk_grid_y = ((params.hq + 2 * params.hk) as usize).div_ceil(4) * 4;
+    batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))?;
+    batch.barrier()?;
 
     let use_gqa8 = params.s >= 8 && params.hq == params.hk * 8 && params.d == 256;
     if use_gqa8 {
@@ -1103,6 +1250,7 @@ pub fn encode_ple_gate_and_conv(
         (32, params.hc as usize, params.s as usize),
         (32, params.hc as usize, 1),
     )?;
+    batch.barrier()?;
 
     batch.set_pipeline(&pipes.ple_short_conv_add)?;
     batch.set_buffer(0, conv_in_buf)?;
@@ -1764,7 +1912,8 @@ pub fn encode_qsa_indexed_gated(
         base: QsaParams,
         sel_k: u32,
     }
-    // 1. Q/K RMSNorm + RoPE + direct KV append
+    // 1. Q/K RMSNorm + RoPE + direct KV append (runs concurrently with `indexer_update` &
+    //    `prep_q`!)
     batch.set_pipeline(&pipes.qsa_qk_rope_kv)?;
     batch.set_buffer(0, proj_all)?;
     batch.set_buffer(1, q_norm_w)?;
@@ -1773,14 +1922,8 @@ pub fn encode_qsa_indexed_gated(
     batch.set_buffer(4, k_cache)?;
     batch.set_buffer(5, v_cache)?;
     batch.set_bytes(6, &qsa_params)?;
-    batch.dispatch_threads(
-        (
-            32,
-            (qsa_params.hq + 2 * qsa_params.hk) as usize,
-            qsa_params.s as usize,
-        ),
-        (32, 1, 1),
-    )?;
+    let qk_grid_y = ((qsa_params.hq + 2 * qsa_params.hk) as usize).div_ceil(4) * 4;
+    batch.dispatch_threads((32, qk_grid_y, qsa_params.s as usize), (32, 4, 1))?;
 
     // 2a. Precompute normalized + NeoX-RoPE'd + scaled indexer queries `q_idx[S, 4, 128]` ONCE.
     batch.set_pipeline(&pipes.qsa_indexer_prep_q)?;
@@ -1792,6 +1935,9 @@ pub fn encode_qsa_indexed_gated(
         (32, idx_params.n_heads as usize, idx_params.s as usize),
         (32, idx_params.n_heads as usize, 1),
     )?;
+    // Single barrier synchronizes `indexer_update` (if encoded right before), `qk_rope_kv`, and
+    // `prep_q`!
+    batch.barrier()?;
 
     // 2b. Score all visible blocks via register-resident `q_idx` sweeping 16 blocks/simdgroup.
     batch.set_pipeline(&pipes.qsa_indexer_score)?;
@@ -1802,6 +1948,7 @@ pub fn encode_qsa_indexed_gated(
     let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
     let grid_y = block_groups.div_ceil(4) * 4;
     batch.dispatch_threads((32, grid_y, idx_params.s as usize), (32, 4, 1))?;
+    batch.barrier()?;
 
     // 3. Top-512 block selection + token index expansion
     batch.set_pipeline(&pipes.qsa_indexer_topk)?;
@@ -1809,6 +1956,7 @@ pub fn encode_qsa_indexed_gated(
     batch.set_buffer(1, tok_indices)?;
     batch.set_bytes(2, &idx_params)?;
     batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
+    batch.barrier()?;
 
     // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
     let sel_k = (idx_params.block_topk + 1) * idx_params.r;
@@ -2877,6 +3025,245 @@ mod tests {
             cos > 0.96,
             "3-bit PLE lookup cosine similarity too low: cos={cos}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+
+        // 1. Small-M fused HC `scale_silu + up_proj + post_mix + inject` (`s = 1..=4`, `8b/6b/4b`).
+        let (hc, d, lr, down_dim) = (4_u32, 2048_u32, 256_u32, 260_u32);
+        for bits in [8_u32, 6_u32, 4_u32] {
+            let qopts = QuantizeOptions {
+                group_size: Some(64),
+                bits: Some(bits as i32),
+                mode: QuantizationMode::Affine,
+            };
+            let (uw, us, ub) = quantize(
+                &random::normal::<f32>(&[(hc * d) as i32, lr as i32], None, Some(0.05), None)?
+                    .as_dtype(Dtype::Bfloat16)?,
+                qopts,
+            )?;
+            let ub = ub.ok_or_else(|| anyhow::anyhow!("ub"))?;
+            transforms::eval([&uw, &us, &ub])?;
+            let uw_b = ctx.buffer_from_slice(&to_u32(&uw)?)?;
+            let us_b = ctx.buffer_from_slice(&to_u16(&us)?)?;
+            let ub_b = ctx.buffer_from_slice(&to_u16(&ub)?)?;
+            let up_view = crate::QuantWeightView {
+                w_q: uw_b.view(),
+                scales: us_b.view(),
+                biases: ub_b.view(),
+                out_dim: hc * d,
+                in_dim: lr,
+                bits,
+                group_size: 64,
+            };
+
+            for s in 1_u32..=4_u32 {
+                let down =
+                    random::normal::<f32>(&[s as i32, down_dim as i32], None, Some(0.3), None)?
+                        .as_dtype(Dtype::Bfloat16)?;
+                let normed =
+                    random::normal::<f32>(&[s as i32, (hc * d) as i32], None, Some(0.3), None)?
+                        .as_dtype(Dtype::Bfloat16)?;
+                transforms::eval([&down, &normed])?;
+                let down_b = ctx.buffer_from_slice(&to_u16(&down)?)?;
+                let normed_b = ctx.buffer_from_slice(&to_u16(&normed)?)?;
+
+                let w_tmp = ctx.alloc_buffer((s * lr) as usize * 2, StorageMode::Private)?;
+                let up_tmp = ctx.alloc_buffer((s * hc * d) as usize * 2, StorageMode::Private)?;
+                let mix_ref = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+                let inj_ref = ctx.alloc_buffer((s * hc) as usize * 2, StorageMode::Shared)?;
+                let mix_got = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+                let inj_got = ctx.alloc_buffer((s * hc) as usize * 2, StorageMode::Shared)?;
+
+                let mix_p = HcMixParams {
+                    s,
+                    hc,
+                    d,
+                    lowrank: lr,
+                    down_dim,
+                    emit_inject: 1,
+                };
+                let mut batch = ctx.begin_concurrent_batch(true)?;
+                encode_hc_scale_silu(&mut batch, &pipes, down_b.view(), w_tmp.view(), mix_p)?;
+                batch.barrier()?;
+                crate::encode_qmv_or_qmm(
+                    &mut batch,
+                    &pipes.quant,
+                    w_tmp.view(),
+                    up_view,
+                    up_tmp.view(),
+                    s,
+                )?;
+                batch.barrier()?;
+                encode_hc_post_mix(
+                    &mut batch,
+                    &pipes,
+                    up_tmp.view(),
+                    normed_b.view(),
+                    down_b.view(),
+                    mix_ref.view(),
+                    inj_ref.view(),
+                    mix_p,
+                )?;
+                super::encode_hc_up_post_mix_fused_m(
+                    &mut batch,
+                    &pipes,
+                    down_b.view(),
+                    normed_b.view(),
+                    up_view,
+                    mix_got.view(),
+                    inj_got.view(),
+                    s,
+                    hc,
+                    d,
+                    lr,
+                    down_dim,
+                    true,
+                )?;
+                batch.commit_and_wait()?;
+
+                let mr: Vec<f32> = mix_ref
+                    .to_vec::<u16>()?
+                    .into_iter()
+                    .map(|u| bf16::from_bits(u).to_f32())
+                    .collect();
+                let ir: Vec<f32> = inj_ref
+                    .to_vec::<u16>()?
+                    .into_iter()
+                    .map(|u| bf16::from_bits(u).to_f32())
+                    .collect();
+                let d_mix = max_bf16_diff(&mix_got.to_vec::<u16>()?, &mr);
+                let d_inj = max_bf16_diff(&inj_got.to_vec::<u16>()?, &ir);
+                assert!(
+                    d_mix < 2e-2 && d_inj < 1e-2,
+                    "hc_up_post_mix_fused_m mismatch bits={bits} s={s}: d_mix={d_mix} \
+                     d_inj={d_inj}"
+                );
+            }
+        }
+
+        // 2. Small-M fused MoE shared expert `gate_up + SwiGLU + shared_gate` (`s = 1..=4`).
+        let inter = 512_u32;
+        for bits in [8_u32, 6_u32, 4_u32] {
+            let qopts = QuantizeOptions {
+                group_size: Some(64),
+                bits: Some(bits as i32),
+                mode: QuantizationMode::Affine,
+            };
+            let (guw, gus, gub) = quantize(
+                &random::normal::<f32>(&[(2 * inter) as i32, d as i32], None, Some(0.05), None)?
+                    .as_dtype(Dtype::Bfloat16)?,
+                qopts,
+            )?;
+            let (sgw, sgs, sgb) = quantize(
+                &random::normal::<f32>(&[1, d as i32], None, Some(0.05), None)?
+                    .as_dtype(Dtype::Bfloat16)?,
+                qopts,
+            )?;
+            let (gub, sgb) = (
+                gub.ok_or_else(|| anyhow::anyhow!("gub"))?,
+                sgb.ok_or_else(|| anyhow::anyhow!("sgb"))?,
+            );
+            transforms::eval([&guw, &gus, &gub, &sgw, &sgs, &sgb])?;
+            let guw_b = ctx.buffer_from_slice(&to_u32(&guw)?)?;
+            let gus_b = ctx.buffer_from_slice(&to_u16(&gus)?)?;
+            let gub_b = ctx.buffer_from_slice(&to_u16(&gub)?)?;
+            let sgw_b = ctx.buffer_from_slice(&to_u32(&sgw)?)?;
+            let sgs_b = ctx.buffer_from_slice(&to_u16(&sgs)?)?;
+            let sgb_b = ctx.buffer_from_slice(&to_u16(&sgb)?)?;
+            let gu_view = crate::QuantWeightView {
+                w_q: guw_b.view(),
+                scales: gus_b.view(),
+                biases: gub_b.view(),
+                out_dim: 2 * inter,
+                in_dim: d,
+                bits,
+                group_size: 64,
+            };
+            let sg_view = crate::QuantWeightView {
+                w_q: sgw_b.view(),
+                scales: sgs_b.view(),
+                biases: sgb_b.view(),
+                out_dim: 1,
+                in_dim: d,
+                bits,
+                group_size: 64,
+            };
+
+            for s in 1_u32..=4_u32 {
+                let x = random::normal::<f32>(&[s as i32, d as i32], None, Some(0.25), None)?
+                    .as_dtype(Dtype::Bfloat16)?;
+                transforms::eval([&x])?;
+                let x_b = ctx.buffer_from_slice(&to_u16(&x)?)?;
+                let gu_tmp =
+                    ctx.alloc_buffer((s * 2 * inter) as usize * 2, StorageMode::Private)?;
+                let act_ref = ctx.alloc_buffer((s * inter) as usize * 2, StorageMode::Shared)?;
+                let gate_ref = ctx.alloc_buffer(s as usize * 2, StorageMode::Shared)?;
+                let act_got = ctx.alloc_buffer((s * inter) as usize * 2, StorageMode::Shared)?;
+                let gate_got = ctx.alloc_buffer(s as usize * 2, StorageMode::Shared)?;
+
+                let mut batch = ctx.begin_concurrent_batch(true)?;
+                crate::encode_qmv_or_qmm(
+                    &mut batch,
+                    &pipes.quant,
+                    x_b.view(),
+                    gu_view,
+                    gu_tmp.view(),
+                    s,
+                )?;
+                crate::encode_qmv_or_qmm(
+                    &mut batch,
+                    &pipes.quant,
+                    x_b.view(),
+                    sg_view,
+                    gate_ref.view(),
+                    s,
+                )?;
+                super::encode_moe_shared_fused_m(
+                    &mut batch,
+                    &pipes,
+                    x_b.view(),
+                    gu_view,
+                    sg_view,
+                    act_got.view(),
+                    gate_got.view(),
+                    s,
+                    d,
+                    inter,
+                )?;
+                batch.barrier()?;
+                super::encode_swiglu_split_last(
+                    &mut batch,
+                    &pipes,
+                    gu_tmp.view(),
+                    act_ref.view(),
+                    s,
+                    inter,
+                )?;
+                batch.commit_and_wait()?;
+
+                let ar: Vec<f32> = act_ref
+                    .to_vec::<u16>()?
+                    .into_iter()
+                    .map(|u| bf16::from_bits(u).to_f32())
+                    .collect();
+                let gr: Vec<f32> = gate_ref
+                    .to_vec::<u16>()?
+                    .into_iter()
+                    .map(|u| bf16::from_bits(u).to_f32())
+                    .collect();
+                let d_act = max_bf16_diff(&act_got.to_vec::<u16>()?, &ar);
+                let d_gate = max_bf16_diff(&gate_got.to_vec::<u16>()?, &gr);
+                assert!(
+                    d_act < 2e-2 && d_gate < 2e-2,
+                    "moe_shared_fused_m mismatch bits={bits} s={s}: d_act={d_act} d_gate={d_gate}"
+                );
+            }
+        }
         Ok(())
     }
 }

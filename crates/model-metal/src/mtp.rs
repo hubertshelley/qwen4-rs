@@ -446,35 +446,35 @@ impl MetalMtpHead {
             false,
         )?;
 
-        // Lossless MTP draft-layer dense compression (`clade:DES-399`): the main model strictly
-        // verifies all drafted tokens, so compressing MTP's dense projections matches
-        // `--dense-bits` while keeping final output distribution 100% mathematically lossless.
+        // Lossless MTP draft-layer dense compression (`clade:DES-399`, batched in 1 CommandBatch
+        // via `clade:RFC-69`): the main model strictly verifies all drafted tokens, so compressing
+        // MTP's dense projections matches `--dense-bits` with zero output drift.
         if dense_bits != DenseBits::Native {
-            let _ = fc_embedding.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = fc_hidden.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = attn_hc.down.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = attn_hc.up.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = qsa.in_proj.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = qsa.o_proj.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = mlp_hc.down.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = mlp_hc.up.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = mlp
-                .shared_gate_up
-                .maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = mlp.shared_down.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = final_hc.down.maybe_compress_in_place(ctx, dense_bits)?;
-            let _ = final_hc.up.maybe_compress_in_place(ctx, dense_bits)?;
+            let mut to_compress: [&mut OwnedQuantWeight; 12] = [
+                &mut fc_embedding,
+                &mut fc_hidden,
+                &mut attn_hc.down,
+                &mut attn_hc.up,
+                &mut qsa.in_proj,
+                &mut qsa.o_proj,
+                &mut mlp_hc.down,
+                &mut mlp_hc.up,
+                &mut mlp.shared_gate_up,
+                &mut mlp.shared_down,
+                &mut final_hc.down,
+                &mut final_hc.up,
+            ];
+            let _ = OwnedQuantWeight::compress_batch_in_place(ctx, &mut to_compress, dense_bits)?;
         }
 
-        // Build 3-bit g64 `draft_lm_head` on GPU from (possibly compacted) `lm_head`.
-        // When `--vocab-filter zh-en` compacted `lm_head` (~183K EN+ZH+Code rows), retain ALL
-        // compacted rows in `draft_lm_head` so Chinese tokens past 151,680 are never truncated!
-        let draft_lm_head = lm_head.requantize_gpu(ctx, 3)?;
+        // Build 3-bit g64 `draft_lm_head` on GPU ONLY for the active `shortlist_vocab` rows
+        // (`clade:RFC-69` — saves ~78 MiB RAM and 39% requant time when `--vocab-filter all`!).
         let shortlist_vocab = if vocab_map.is_some() {
-            draft_lm_head.out_dim
+            lm_head.out_dim
         } else {
-            DRAFT_SHORTLIST_VOCAB.min(draft_lm_head.out_dim)
+            DRAFT_SHORTLIST_VOCAB.min(lm_head.out_dim)
         };
+        let draft_lm_head = lm_head.requantize_rows_gpu(ctx, 3, shortlist_vocab)?;
 
         tracing::info!(
             shortlist_vocab,
@@ -597,7 +597,10 @@ impl MetalMtpHead {
         let inj_b_v = a.view(scratch.inject_b)?;
         let logits_v = a.view(scratch.logits)?;
 
-        // 1. Token embedding (`HC = 1` -> `[S, D]`) + `pre_fc_norm_embedding` + `fc_embedding`
+        // 1+2. Concurrent MTP input branches (`clade:RFC-69`):
+        //      Stage A: `[embed_tile || pre_fc_norm_hidden]`
+        //      Stage B: `[pre_fc_norm_embedding || fc_hidden]`
+        //      Stage C: `fc_embedding`
         encode_embedding_tile(
             batch,
             pipes,
@@ -617,6 +620,18 @@ impl MetalMtpHead {
         encode_rms_norm_full(
             batch,
             pipes,
+            hidden_in,
+            self.pre_fc_norm_hidden.view(),
+            hid_norm_v,
+            s,
+            hc * d,
+            tc.rms_norm_eps,
+        )?;
+        batch.barrier()?;
+
+        encode_rms_norm_full(
+            batch,
+            pipes,
             emb_v,
             self.pre_fc_norm_embedding.view(),
             emb_norm_v,
@@ -627,34 +642,26 @@ impl MetalMtpHead {
         encode_qmv_or_qmm(
             batch,
             &pipes.quant,
-            emb_norm_v,
-            self.fc_embedding.as_view(),
-            proj_emb_v,
-            s,
-        )?;
-
-        // 2. `pre_fc_norm_hidden` (`[S, HC*D]`) + `fc_hidden` over `[S * HC, D]`
-        encode_rms_norm_full(
-            batch,
-            pipes,
-            hidden_in,
-            self.pre_fc_norm_hidden.view(),
-            hid_norm_v,
-            s,
-            hc * d,
-            tc.rms_norm_eps,
-        )?;
-        encode_qmv_or_qmm(
-            batch,
-            &pipes.quant,
             hid_norm_v,
             self.fc_hidden.as_view(),
             proj_hid_v,
             s * hc,
         )?;
+        batch.barrier()?;
+
+        encode_qmv_or_qmm(
+            batch,
+            &pipes.quant,
+            emb_norm_v,
+            self.fc_embedding.as_view(),
+            proj_emb_v,
+            s,
+        )?;
+        batch.barrier()?;
 
         // 3. Broadcast add -> `h_stream[S, HC*D]`
         encode_mtp_add_broadcast(batch, pipes, proj_emb_v, proj_hid_v, h_view, s, hc, d)?;
+        batch.barrier()?;
 
         // 4. Single MTP DecoderLayer (`attn_hc` -> `QSA` -> `mlp_hc` -> `256-expert MoE`)
         let norm_p = HcNormParams {
@@ -736,6 +743,7 @@ impl MetalMtpHead {
             },
             lr,
         )?;
+        // Concurrent: `[copy h_tail -> out_h_last || 3-bit shortlist draft_lm_head]`!
         if let Some(h_dst) = out_h_last {
             encode_copy_bf16_slice(batch, pipes, h_tail, h_dst, 0, 0, hc * d)?;
         }
@@ -744,6 +752,7 @@ impl MetalMtpHead {
         let shortlist_w = self.draft_lm_head.slice_rows_view(self.shortlist_vocab)?;
         let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
         encode_qmv_or_qmm(batch, &pipes.quant, mixed_v, shortlist_w, logits_v, 1)?;
+        batch.barrier()?;
         if sampling.is_greedy() {
             encode_argmax_bf16_mapped(
                 batch,
@@ -781,6 +790,7 @@ impl MetalMtpHead {
                 self.shortlist_vocab,
             )?;
         }
+        batch.barrier()?;
         Ok(())
     }
 }

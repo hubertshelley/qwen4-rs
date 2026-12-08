@@ -2,6 +2,27 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.5.0] - 2026-12-08
+
+### Added & Improved
+- **Zero-Hazard Untracked Metal 4 Runtime & Hybrid Dispatch (`clade:RFC-69`, `clade:RES-167`)**:
+  - Switched `ScratchArena`, QSA KV caches, DeltaNet states, and `MetalVerifyTrace` to `StorageMode::PrivateUntracked` (`MTLHazardTrackingModeUntracked`), eliminating Metal's false whole-buffer serialization stalls across the unified scratch arena.
+  - Added `commandBufferWithUnretainedReferences`, pipeline deduplication, and hybrid scheduling: `MTLDispatchType::Concurrent` for Prefill (`S > 8`) & parallel GPU memory copies, paired with `Serial + unretained + PrivateUntracked` for Decode & MTP Verify (`S <= 4`), cutting host CPU encoding to **`196–222 µs`** (-11% to -21%).
+  - Hardened `crates/metal-runtime/build.rs` to fail loudly on Metal 4.0 shader compilation errors instead of silently falling back to Metal 3.2 scalar loops.
+- **1.78× Faster Apple M5 NAX Prefill GEMM & Zero-SRAM NAX Router (`crates/metal-runtime/shaders/`)**:
+  - Rewrote `qmm_nax` to `BM=64, BN=64, BK=64` (`execution_simdgroups<4>`) with direct `device bfloat A` tensor reads, 9.2 KiB `Bs[64×72]` SRAM (3 TGs/core), 128-bit `uint4` dequantization, and coalesced `bfloat4` epilogue (`1,934 µs -> 1,088 µs` at `S=512 4b`, `MaxDiff = 0.0000`).
+  - Added zero-SRAM `moe_router_gemm_bf16_nax` (`S >= 16`), `M = 2..4` mega-fused Hyper-Connections (`hc_up_post_mix_m{2,3,4}_{8,6,4}b`) and MoE shared experts (`moe_shared_gate_up_swiglu_m{2,3,4}_{8,6,4}b`), fused `gdn_conv_silu_qknorm_gbeta_native` (-30 dispatches/step), `K=512` `uint2` zero-loop `moe_down_combine_qmv_4b` (`101.6 µs -> 67.1 µs` S=1 MoE, 1.51×), tile-level `exp2` online softmax in GQA-8 QSA prefill, `>> ctz(G)` division elimination, 2-way ILP FMAs, and vectorized `bfloat4`/`float4` samplers.
+- **Memory Footprint & Zero-Syscall Engine Optimizations (`crates/model-metal`, `apps/server`)**:
+  - **-73% Prefill Scratch Arena**: phase-overlaid `ScratchArena` (`checkpoint`/`rewind_to`) sized by `active_vocab` cuts `S=512` scratch from `~172 MiB -> ~47 MiB` (SLC-resident).
+  - **-50% Per-Session DeltaNet RAM**: single-copy `recurrent_state` per session (`120 MiB -> 60 MiB`) with O(1) handle swap against `MetalVerifyTrace::rec_next` on full MTP accept.
+  - **0 ms Deferred Partial Rollback**: folds partial-accept DeltaNet + PLE rollback into the start of the next cycle's `CommandBatch` (flushed automatically on EOS/cancel/limit), eliminating extra synchronous GPU round-trips.
+  - **Zero-Allocation Decode Loops & Batched Cold Load**: pre-allocated reusable `Shared` staging buffers (`write_slice`/`read_scalar`/`read_into`), non-last prefill chunks & `prefill_only` skip wasted `final_hc + lm_head + argmax`, `draft_lm_head` slices to `shortlist_vocab` before 3-bit requantization (-78 MiB in full-vocab mode), single-batch concurrent dense compression at cold load (`6.25 s -> 5.88 s`), and dynamic lazy KV growth in `generate_server_stream` & `apps/server/src/actor.rs` (+4096 stepped growth past 8K, compact `clone_on_gpu`, no eager 2.6 GiB `max_tokens=131072` spike).
+
+### Benchmarks (`Qwen4-35B-A3B-oQ4e-mtp`, Apple M5 Pro 64 GB, `--profile fast`, `clade:RES-167`)
+- **Single-Token Base Decode (`S=1`, no MTP)**: **`98.8–100.2 tok/s`** (up from `63.4 tok/s`, **+55.8%**); full-vocab `m2_metal_vs_mlx`: **`92.3 tok/s`** (up from `64.4 tok/s`, **+43.3%**).
+- **Lightning MTP (`K=2`, 100% `exact_match=true`)**: **`137.6 tok/s`** Refactor 384t (+9.6%, TTFT `251 -> 197 ms`), **`127.2 tok/s`** 6.4K LongCtx QSA-Sparse (100% `TITAN-M5-4096` needle recall), **`121.5 tok/s`** LRU 256t Greedy (TTFT `108 -> 82 ms`), **`118.9 tok/s`** Chinese Rust, **`112.5 tok/s`** Stochastic (`t=0.6, p=0.95`, +10.5%).
+- **Long-Context 6,420-Token Prefill**: **`1,400 tok/s`** (`TTFT 4.58 s`, down from `5.62 s`, **-18.4%**).
+
 ## [0.4.1] - 2026-12-07
 
 ### Added

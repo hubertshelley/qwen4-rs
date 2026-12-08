@@ -118,6 +118,139 @@ kernel void gdn_conv_silu_qknorm_native(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. MEGA-FUSED Conv1d(K=4) + SiLU + Q/K L2-norm + conv_state + (g, beta) (`clade:RFC-69`)
+//     Eliminates 30 tiny 1-simdgroup `gdn_compute_g_beta_native` dispatches per token!
+//     Grid: (32, ceil((2*HK + HV + 1) / 4) * 4, S), Threadgroup: (32, 4, 1).
+//       - `head < 2*HK + HV`: exact Conv1d + SiLU + Q/K L2-norm + conv_state update
+//       - `head == 2*HK + HV`: computes `(g_out, beta_out)` for `hv = lane < p.HV`!
+// ---------------------------------------------------------------------------
+
+kernel void gdn_conv_silu_qknorm_gbeta_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* prev_conv_state [[buffer(1)]],
+    const device bfloat* conv_w [[buffer(2)]],
+    const device float* a_log [[buffer(3)]],
+    const device bfloat* dt_bias [[buffer(4)]],
+    device bfloat* q_out [[buffer(5)]],
+    device bfloat* k_out [[buffer(6)]],
+    device bfloat* v_out [[buffer(7)]],
+    device bfloat* new_conv_state [[buffer(8)]],
+    device float* g_out [[buffer(9)]],
+    device float* beta_out [[buffer(10)]],
+    constant GdnParams& p [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint head = gid.y;
+    uint s = gid.z;
+    uint total_heads = 2 * p.HK + p.HV;
+    if (head > total_heads || s >= p.S) {
+        return;
+    }
+
+    if (head == total_heads) {
+        if (lane < p.HV) {
+            size_t row = size_t(s) * size_t(p.in_stride);
+            size_t out_idx = size_t(s) * size_t(p.HV) + lane;
+            float av = float(proj_all[row + p.a_off + lane]) + float(dt_bias[lane]);
+            float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+            float a_exp = exp(float(a_log[lane]));
+            g_out[out_idx] = exp(-a_exp * sp);
+            float bv = float(proj_all[row + p.b_off + lane]);
+            beta_out[out_idx] = 1.0f / (1.0f + exp(-bv));
+        }
+        return;
+    }
+
+    uint conv_dim = total_heads * p.D;
+    uint keep = p.conv_k - 1;
+    uint elems = p.D >> 5; // 4 for D=128
+    uint d_base = lane * elems; // contiguous bfloat4 per lane!
+
+    float vals[8];
+    float sum_sq = 0.0f;
+
+    for (uint i = 0; i < elems; ++i) {
+        uint d_idx = d_base + i;
+        uint ch = head * p.D + d_idx;
+        const device bfloat* cw = conv_w + size_t(ch) * size_t(p.conv_k);
+
+        float acc = 0.0f;
+        for (uint k = 0; k < p.conv_k; ++k) {
+            int t_in = int(s) + int(k) - int(keep);
+            float x_tap;
+            if (t_in < 0) {
+                x_tap = float(prev_conv_state[size_t(t_in + int(keep)) * size_t(conv_dim) + ch]);
+            } else {
+                x_tap = float(proj_all[size_t(t_in) * size_t(p.in_stride) + ch]);
+            }
+            acc = fma(x_tap, float(cw[k]), acc);
+        }
+        float silu_v = acc / (1.0f + exp(-acc));
+        vals[i] = silu_v;
+        if (head < 2 * p.HK) {
+            sum_sq = fma(silu_v, silu_v, sum_sq);
+        }
+
+        if (s == p.S - 1) {
+            for (uint k = 0; k < keep; ++k) {
+                int t_src = int(p.S) - int(keep) + int(k);
+                bfloat v_st;
+                if (t_src < 0) {
+                    v_st = prev_conv_state[size_t(t_src + int(keep)) * size_t(conv_dim) + ch];
+                } else {
+                    v_st = proj_all[size_t(t_src) * size_t(p.in_stride) + ch];
+                }
+                new_conv_state[size_t(k) * size_t(conv_dim) + ch] = v_st;
+            }
+        }
+    }
+
+    if (head < p.HK) {
+        float total_sq = simd_sum(sum_sq);
+        float scale = rsqrt(total_sq + 1e-6f) * rsqrt(float(p.D));
+        size_t out_base = (size_t(s) * size_t(p.HK) + size_t(head)) * size_t(p.D);
+        if (elems == 4) {
+            *reinterpret_cast<device bfloat4*>(q_out + out_base + d_base) = bfloat4(
+                bfloat(vals[0] * scale), bfloat(vals[1] * scale),
+                bfloat(vals[2] * scale), bfloat(vals[3] * scale)
+            );
+        } else {
+            for (uint i = 0; i < elems; ++i) {
+                q_out[out_base + d_base + i] = bfloat(vals[i] * scale);
+            }
+        }
+    } else if (head < 2 * p.HK) {
+        uint kh = head - p.HK;
+        float total_sq = simd_sum(sum_sq);
+        float scale = rsqrt(total_sq + 1e-6f);
+        size_t out_base = (size_t(s) * size_t(p.HK) + size_t(kh)) * size_t(p.D);
+        if (elems == 4) {
+            *reinterpret_cast<device bfloat4*>(k_out + out_base + d_base) = bfloat4(
+                bfloat(vals[0] * scale), bfloat(vals[1] * scale),
+                bfloat(vals[2] * scale), bfloat(vals[3] * scale)
+            );
+        } else {
+            for (uint i = 0; i < elems; ++i) {
+                k_out[out_base + d_base + i] = bfloat(vals[i] * scale);
+            }
+        }
+    } else {
+        uint vh = head - 2 * p.HK;
+        size_t out_base = (size_t(s) * size_t(p.HV) + size_t(vh)) * size_t(p.D);
+        if (elems == 4) {
+            *reinterpret_cast<device bfloat4*>(v_out + out_base + d_base) = bfloat4(
+                bfloat(vals[0]), bfloat(vals[1]), bfloat(vals[2]), bfloat(vals[3])
+            );
+        } else {
+            for (uint i = 0; i < elems; ++i) {
+                v_out[out_base + d_base + i] = bfloat(vals[i]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Strided Compute (g, beta) directly from fused `in_proj`
 //    Grid: (HV, S, 1), Threadgroup: (min(HV, 32), 1, 1).
 // ---------------------------------------------------------------------------
@@ -258,9 +391,25 @@ kernel void gdn_rms_norm_gated_native(
     if (hv >= p.HV || s >= p.S) {
         return;
     }
-    uint elems = p.D / 32; // 4
+    uint elems = p.D >> 5; // 4
     size_t y_base = (size_t(s) * size_t(p.HV) + size_t(hv)) * size_t(p.D);
     size_t z_base = size_t(s) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(p.D);
+
+    if (elems == 4) {
+        uint d_off = lane * 4;
+        float4 xv = float4(*reinterpret_cast<const device bfloat4*>(y_in + y_base + d_off));
+        float sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
+
+        float4 gv = float4(*reinterpret_cast<const device bfloat4*>(proj_all + z_base + d_off));
+        float4 nw = float4(*reinterpret_cast<const device bfloat4*>(norm_w + d_off));
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        float4 act = (p.use_sigmoid != 0) ? sig : (gv * sig);
+        float4 res = (xv * inv_rms * nw) * act;
+        *reinterpret_cast<device bfloat4*>(out + y_base + d_off) =
+            bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
+        return;
+    }
 
     float xv[8];
     float sq = 0.0f;

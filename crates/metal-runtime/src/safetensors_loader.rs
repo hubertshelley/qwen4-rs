@@ -183,6 +183,32 @@ impl OwnedQuantWeight {
     ///
     /// Propagates Metal pipeline or dispatch errors.
     pub fn requantize_gpu(&self, ctx: &MetalContext, target_bits: u32) -> Result<Self> {
+        self.requantize_rows_gpu(ctx, target_bits, self.out_dim)
+    }
+
+    /// Re-quantizes the leading `max_rows` rows of `self` on the Apple M5 GPU into
+    /// `(target_bits, 64)` (`clade:RFC-69`, avoids allocating and quantizing discarded shortlist
+    /// rows for `draft_lm_head`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgs`] if `max_rows == 0 || max_rows > self.out_dim` or
+    /// propagates Metal pipeline/dispatch errors.
+    pub fn requantize_rows_gpu(
+        &self,
+        ctx: &MetalContext,
+        target_bits: u32,
+        max_rows: u32,
+    ) -> Result<Self> {
+        if max_rows == 0 || max_rows > self.out_dim {
+            return Err(MetalError::InvalidArgs {
+                kernel: "requantize_affine_g64",
+                reason: format!(
+                    "max_rows={max_rows} out of bounds for out_dim={}",
+                    self.out_dim
+                ),
+            });
+        }
         if !matches!(target_bits, 3 | 4 | 6) {
             return Err(MetalError::InvalidArgs {
                 kernel: "requantize_affine_g64",
@@ -207,15 +233,15 @@ impl OwnedQuantWeight {
         }
 
         let dst_w_bytes =
-            ((self.out_dim as usize) * (self.in_dim as usize) * (target_bits as usize)) / 8;
-        let dst_sb_bytes = (self.out_dim as usize) * ((self.in_dim / 64) as usize) * 2;
+            ((max_rows as usize) * (self.in_dim as usize) * (target_bits as usize)) / 8;
+        let dst_sb_bytes = (max_rows as usize) * ((self.in_dim / 64) as usize) * 2;
         let dst_w = ctx.alloc_buffer(dst_w_bytes, StorageMode::Shared)?;
         let dst_s = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
         let dst_b = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
 
         let pipe = ctx.pipeline("requantize_affine_g64")?;
         let params = RequantParams {
-            n: self.out_dim,
+            n: max_rows,
             k: self.in_dim,
             src_bits: self.bits,
             src_g: self.group_size,
@@ -231,7 +257,7 @@ impl OwnedQuantWeight {
         batch.set_buffer(5, dst_b.view())?;
         batch.set_bytes(6, &params)?;
         batch.dispatch_threads(
-            (32, (self.in_dim / 64) as usize, self.out_dim as usize),
+            (32, (self.in_dim / 64) as usize, max_rows as usize),
             (32, 1, 1),
         )?;
         batch.commit_and_wait()?;
@@ -240,11 +266,101 @@ impl OwnedQuantWeight {
             w_q: dst_w,
             scales: dst_s,
             biases: dst_b,
-            out_dim: self.out_dim,
+            out_dim: max_rows,
             in_dim: self.in_dim,
             bits: target_bits,
             group_size: 64,
         })
+    }
+
+    /// Re-quantizes a batch of weights in place inside **ONE concurrent Metal command buffer**
+    /// (`clade:RFC-69`), eliminating hundreds of synchronous per-tensor GPU round-trips during
+    /// model load!
+    ///
+    /// # Errors
+    ///
+    /// Propagates Metal pipeline, allocation, or dispatch errors.
+    pub fn compress_batch_in_place(
+        ctx: &MetalContext,
+        weights: &mut [&mut Self],
+        dense_bits: DenseBits,
+    ) -> Result<usize> {
+        let Some(target_bits_i32) = dense_bits.target_bits() else {
+            return Ok(0);
+        };
+        let target_bits = u32::try_from(target_bits_i32).unwrap_or(0);
+        if !matches!(target_bits, 3 | 4 | 6) {
+            return Err(MetalError::InvalidArgs {
+                kernel: "requantize_affine_g64",
+                reason: format!("unsupported target_bits={target_bits}"),
+            });
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RequantParams {
+            n: u32,
+            k: u32,
+            src_bits: u32,
+            src_g: u32,
+            dst_bits: u32,
+        }
+
+        let pipe = ctx.pipeline("requantize_affine_g64")?;
+        let mut staged: Vec<(usize, Self)> = Vec::new();
+        let mut batch = ctx.begin_concurrent_batch(false)?;
+        batch.set_pipeline(&pipe)?;
+
+        for (idx, w) in weights.iter().enumerate() {
+            if w.bits <= target_bits || !w.in_dim.is_multiple_of(64) {
+                continue;
+            }
+            let dst_w_bytes =
+                ((w.out_dim as usize) * (w.in_dim as usize) * (target_bits as usize)) / 8;
+            let dst_sb_bytes = (w.out_dim as usize) * ((w.in_dim / 64) as usize) * 2;
+            let dst_w = ctx.alloc_buffer(dst_w_bytes, StorageMode::Shared)?;
+            let dst_s = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
+            let dst_b = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
+            let params = RequantParams {
+                n: w.out_dim,
+                k: w.in_dim,
+                src_bits: w.bits,
+                src_g: w.group_size,
+                dst_bits: target_bits,
+            };
+            batch.set_buffer(0, w.w_q.view())?;
+            batch.set_buffer(1, w.scales.view())?;
+            batch.set_buffer(2, w.biases.view())?;
+            batch.set_buffer(3, dst_w.view())?;
+            batch.set_buffer(4, dst_s.view())?;
+            batch.set_buffer(5, dst_b.view())?;
+            batch.set_bytes(6, &params)?;
+            batch.dispatch_threads(
+                (32, (w.in_dim / 64) as usize, w.out_dim as usize),
+                (32, 1, 1),
+            )?;
+            staged.push((
+                idx,
+                Self {
+                    w_q: dst_w,
+                    scales: dst_s,
+                    biases: dst_b,
+                    out_dim: w.out_dim,
+                    in_dim: w.in_dim,
+                    bits: target_bits,
+                    group_size: 64,
+                },
+            ));
+        }
+
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        batch.commit_and_wait()?;
+        let count = staged.len();
+        for (idx, new_w) in staged {
+            *weights[idx] = new_w;
+        }
+        Ok(count)
     }
 
     /// Re-quantizes `self` in place when `dense_bits` requests a strictly lower bit-width.
