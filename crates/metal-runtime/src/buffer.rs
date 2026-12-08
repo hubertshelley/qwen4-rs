@@ -15,6 +15,11 @@ pub enum StorageMode {
     Shared,
     /// GPU-private memory (highest hardware compression & bandwidth for scratchpad / KV cache).
     Private,
+    /// GPU-private memory with `MTLResourceHazardTrackingModeUntracked` (`clade:RFC-69`):
+    /// disables Metal's coarse whole-buffer hazard tracking on [`crate::ScratchArena`] so
+    /// independent dispatches writing disjoint arena slots overlap cleanly inside a
+    /// `MTLDispatchType::Concurrent` encoder with explicit `memoryBarrierWithScope(Buffers)`.
+    PrivateUntracked,
 }
 
 impl StorageMode {
@@ -22,6 +27,8 @@ impl StorageMode {
         match self {
             Self::Shared => MTLResourceOptions::StorageModeShared,
             Self::Private => MTLResourceOptions::StorageModePrivate,
+            Self::PrivateUntracked => MTLResourceOptions::StorageModePrivate
+                .union(MTLResourceOptions::HazardTrackingModeUntracked),
         }
     }
 }
@@ -279,6 +286,115 @@ impl MetalBuffer {
             }
         }
         Ok(out)
+    }
+
+    /// Writes `data` directly into the prefix of this [`StorageMode::Shared`] buffer with zero
+    /// Metal allocations (caller must ensure no in-flight GPU work is reading this buffer).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or smaller than `data`.
+    pub fn write_slice<T: Copy>(&mut self, data: &[T]) -> Result<()> {
+        let len_bytes = std::mem::size_of_val(data);
+        let dst = self.as_mut_bytes()?;
+        if len_bytes > dst.len() {
+            return Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::write_slice",
+                reason: format!(
+                    "write of {len_bytes} bytes exceeds buffer capacity {} bytes",
+                    dst.len()
+                ),
+            });
+        }
+        if len_bytes > 0 {
+            // SAFETY: `T: Copy`, `len_bytes <= dst.len()`, non-overlapping host slice & GPU buf.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().cast::<u8>(),
+                    dst.as_mut_ptr(),
+                    len_bytes,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a single `T` element at `index` from a [`StorageMode::Shared`] buffer with zero
+    /// heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or `index` is out of bounds.
+    pub fn read_scalar<T: Copy + Default>(&self, index: usize) -> Result<T> {
+        let bytes = self.as_bytes()?;
+        let elem_sz = std::mem::size_of::<T>();
+        let byte_off = index
+            .checked_mul(elem_sz)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "MetalBuffer::read_scalar",
+                reason: format!("index overflow: {index}"),
+            })?;
+        let end = byte_off
+            .checked_add(elem_sz)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "MetalBuffer::read_scalar",
+                reason: format!("byte range overflow at {byte_off}"),
+            })?;
+        if end > bytes.len() {
+            return Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::read_scalar",
+                reason: format!(
+                    "element {index} ({byte_off}..{end}) out of bounds for {} bytes",
+                    bytes.len()
+                ),
+            });
+        }
+        let mut out = T::default();
+        if elem_sz > 0 {
+            // SAFETY: `T: Copy`, `[byte_off..end]` is within `bytes`.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(byte_off),
+                    std::ptr::addr_of_mut!(out).cast::<u8>(),
+                    elem_sz,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copies the first `dst.len()` elements from a [`StorageMode::Shared`] buffer into `dst`
+    /// with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or smaller than `dst`.
+    pub fn read_into<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
+        let len_bytes = std::mem::size_of_val(dst);
+        let src = self.as_bytes()?;
+        if len_bytes > src.len() {
+            return Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::read_into",
+                reason: format!(
+                    "read of {len_bytes} bytes exceeds buffer capacity {} bytes",
+                    src.len()
+                ),
+            });
+        }
+        if len_bytes > 0 {
+            // SAFETY: `T: Copy`, `len_bytes <= src.len()`, non-overlapping.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    len_bytes,
+                );
+            }
+        }
+        Ok(())
     }
 }
 

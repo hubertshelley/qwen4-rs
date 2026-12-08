@@ -871,10 +871,11 @@ fn resolve_initial_cache(
             Ok(Some((forked, hit_len))) => Some((forked, hit_len, hit_len)),
             Ok(None) => {
                 prefix_cache.make_room_for(req.prompt_ids.len());
-                let init_ctx = u32::try_from(req.prompt_ids.len() + req.params.max_tokens + 64)
-                    .unwrap_or(4096)
-                    .next_power_of_two()
-                    .clamp(2048, 131_072);
+                let init_ctx =
+                    u32::try_from(req.prompt_ids.len() + req.params.max_tokens.min(512) + 64)
+                        .unwrap_or(4096)
+                        .next_power_of_two()
+                        .clamp(512, 131_072);
                 match model.new_cache(init_ctx) {
                     Ok(c) => Some((c, 0, 0)),
                     Err(e) => {

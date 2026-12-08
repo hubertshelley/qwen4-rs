@@ -63,33 +63,40 @@ fn main() {
 }
 
 fn compile_metal_to_air(shader: &Path, include_dir: &Path, air_path: &Path) {
-    // Prefer Metal 4.0 (Apple M5 NAX `mpp::tensor_ops::matmul2d`) with graceful fallback to
-    // Metal 3.2 only if compiling on an older macOS SDK.
-    let try_std = |std_flag: &str| {
-        Command::new("xcrun")
-            .args([
-                "metal",
-                std_flag,
-                "-O2",
-                "-ffast-math",
-                "-I",
-                include_dir.to_str().unwrap_or("."),
-                "-c",
-            ])
-            .arg(shader)
-            .arg("-o")
-            .arg(air_path)
-            .status()
-    };
+    // Detect once whether the host Xcode toolchain supports `-std=metal4.0`. If it does,
+    // compile strictly with `-std=metal4.0` so a Metal 4 shader bug fails loudly instead of
+    // silently degrading to the slow Metal 3.2 scalar fallback (`clade:RFC-69`).
+    let metal4_supported = Command::new("xcrun")
+        .args(["metal", "-std=metal4.0", "-x", "metal", "-E", "-"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
 
-    let status = try_std("-std=metal4.0").expect("failed to invoke xcrun metal");
-    if status.success() {
-        return;
-    }
-    let fallback = try_std("-std=metal3.2").expect("failed to invoke xcrun metal (3.2 fallback)");
+    let std_flag = if metal4_supported {
+        "-std=metal4.0"
+    } else {
+        "-std=metal3.2"
+    };
+    let status = Command::new("xcrun")
+        .args([
+            "metal",
+            std_flag,
+            "-O2",
+            "-ffast-math",
+            "-I",
+            include_dir.to_str().unwrap_or("."),
+            "-c",
+        ])
+        .arg(shader)
+        .arg("-o")
+        .arg(air_path)
+        .status()
+        .expect("failed to invoke xcrun metal");
     assert!(
-        fallback.success(),
-        "xcrun metal failed for {}",
+        status.success(),
+        "xcrun metal ({std_flag}) failed for {}",
         shader.display()
     );
 }

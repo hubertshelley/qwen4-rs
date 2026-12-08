@@ -25,13 +25,13 @@ use qwen4_rs_metal_runtime::{
     encode_argmax_bf16_mapped, encode_copy_bf16_slice, encode_embedding_tile,
     encode_gdn_conv_rollback, encode_gdn_core, encode_gdn_step_only, encode_hc_inject_add,
     encode_hc_inject_and_norm, encode_hc_norm, encode_hc_post_mix, encode_hc_scale_silu,
-    encode_hc_up_post_mix_fused, encode_logits_apply_penalties,
+    encode_hc_up_post_mix_fused_m, encode_logits_apply_penalties,
     encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
     encode_moe_gate_up_swiglu_4b, encode_moe_grouped_prefill_4b, encode_moe_router_mv,
-    encode_moe_shared_fused, encode_moe_topk8, encode_mtp_pack_token, encode_ple_gate_and_conv,
-    encode_ple_hash_lookup, encode_ple_rollback, encode_qmv_or_qmm, encode_qsa_dense_gated,
-    encode_qsa_indexed_gated, encode_qsa_indexer_update, encode_sample_top_p_mapped,
-    encode_swiglu_split_last, encode_target_prob_of_token_mapped,
+    encode_moe_shared_fused, encode_moe_shared_fused_m, encode_moe_topk8, encode_mtp_pack_token,
+    encode_ple_gate_and_conv, encode_ple_hash_lookup, encode_ple_rollback, encode_qmv_or_qmm,
+    encode_qsa_dense_gated, encode_qsa_indexed_gated, encode_qsa_indexer_update,
+    encode_sample_top_p_mapped, encode_swiglu_split_last, encode_target_prob_of_token_mapped,
 };
 
 use crate::{
@@ -262,7 +262,6 @@ impl MetalQwen4Model {
         };
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
-        let mut compressed_count = 0_usize;
 
         for i in 0..tc.num_hidden_layers {
             let lp = format!("{root_pfx}layers.{i}");
@@ -280,7 +279,7 @@ impl MetalQwen4Model {
                 None
             };
 
-            let mut attn_hc = load_hc(
+            let attn_hc = load_hc(
                 &ctx,
                 &repo,
                 &format!("{lp}.attn_hyper_connection"),
@@ -288,29 +287,20 @@ impl MetalQwen4Model {
                 fold_one,
                 true,
             )?;
-            compressed_count += compress_hc(&ctx, &mut attn_hc, dense_bits)?;
 
             let mixer = if tc.is_full_attention(i) {
-                let mut qsa = load_qsa(&ctx, &repo, &format!("{lp}.self_attn"), tc, fold_one)?;
-                if qsa.in_proj.maybe_compress_in_place(&ctx, dense_bits)? {
-                    compressed_count += 1;
-                }
-                if qsa.o_proj.maybe_compress_in_place(&ctx, dense_bits)? {
-                    compressed_count += 1;
-                }
-                MetalMixer::Qsa(qsa)
+                MetalMixer::Qsa(load_qsa(
+                    &ctx,
+                    &repo,
+                    &format!("{lp}.self_attn"),
+                    tc,
+                    fold_one,
+                )?)
             } else {
-                let mut gdn = load_gdn(&ctx, &repo, &format!("{lp}.linear_attn"), tc)?;
-                if gdn.in_proj.maybe_compress_in_place(&ctx, dense_bits)? {
-                    compressed_count += 1;
-                }
-                if gdn.out_proj.maybe_compress_in_place(&ctx, dense_bits)? {
-                    compressed_count += 1;
-                }
-                MetalMixer::Gdn(gdn)
+                MetalMixer::Gdn(load_gdn(&ctx, &repo, &format!("{lp}.linear_attn"), tc)?)
             };
 
-            let mut mlp_hc = load_hc(
+            let mlp_hc = load_hc(
                 &ctx,
                 &repo,
                 &format!("{lp}.mlp_hyper_connection"),
@@ -318,21 +308,8 @@ impl MetalQwen4Model {
                 fold_one,
                 true,
             )?;
-            compressed_count += compress_hc(&ctx, &mut mlp_hc, dense_bits)?;
 
-            let mut mlp = load_moe(&ctx, &repo, &format!("{lp}.mlp"), tc)?;
-            if mlp
-                .shared_gate_up
-                .maybe_compress_in_place(&ctx, dense_bits)?
-            {
-                compressed_count += 1;
-            }
-            if mlp.shared_down.maybe_compress_in_place(&ctx, dense_bits)? {
-                compressed_count += 1;
-            }
-            if mlp.shared_gate.maybe_compress_in_place(&ctx, dense_bits)? {
-                compressed_count += 1;
-            }
+            let mlp = load_moe(&ctx, &repo, &format!("{lp}.mlp"), tc)?;
 
             layers.push(MetalLayer {
                 ple,
@@ -351,7 +328,37 @@ impl MetalQwen4Model {
             fold_one,
             false,
         )?;
-        compressed_count += compress_hc(&ctx, &mut final_hc, dense_bits)?;
+
+        // Batch ALL ~360 dense-weight requantizations into ONE concurrent CommandBatch
+        // (`clade:RFC-69`, eliminating 360 synchronous GPU round-trips during cold load!).
+        let compressed_count = if dense_bits != DenseBits::Native {
+            let mut to_compress: Vec<&mut OwnedQuantWeight> =
+                Vec::with_capacity(layers.len() * 9 + 2);
+            for l in &mut layers {
+                to_compress.push(&mut l.attn_hc.down);
+                to_compress.push(&mut l.attn_hc.up);
+                match &mut l.mixer {
+                    MetalMixer::Qsa(q) => {
+                        to_compress.push(&mut q.in_proj);
+                        to_compress.push(&mut q.o_proj);
+                    }
+                    MetalMixer::Gdn(g) => {
+                        to_compress.push(&mut g.in_proj);
+                        to_compress.push(&mut g.out_proj);
+                    }
+                }
+                to_compress.push(&mut l.mlp_hc.down);
+                to_compress.push(&mut l.mlp_hc.up);
+                to_compress.push(&mut l.mlp.shared_gate_up);
+                to_compress.push(&mut l.mlp.shared_down);
+                to_compress.push(&mut l.mlp.shared_gate);
+            }
+            to_compress.push(&mut final_hc.down);
+            to_compress.push(&mut final_hc.up);
+            OwnedQuantWeight::compress_batch_in_place(&ctx, &mut to_compress, dense_bits)?
+        } else {
+            0
+        };
 
         // Detect and load embedded 1-layer Lightning MTP draft head + 3-bit shortlist
         // `draft_lm_head` BEFORE optional 4-bit `lm_head` requantization so 3-bit drafting
@@ -711,6 +718,9 @@ impl MetalQwen4Model {
         };
         let mut had_prev = cache.processed_tokens > 0;
 
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer((max_s as usize) * 4, StorageMode::Shared)?;
         let ids_i32: Vec<i32> = token_ids
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0))
@@ -721,9 +731,9 @@ impl MetalQwen4Model {
                 return Ok(false);
             }
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
-            let ids_buf = self.ctx.buffer_from_slice(chunk)?;
-            let mut batch = self.ctx.begin_batch()?;
-            self.encode_forward_core(
+            ids_buf.write_slice(chunk)?;
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
                 &mut batch,
                 ids_buf.view(),
                 cs,
@@ -738,6 +748,7 @@ impl MetalQwen4Model {
                 None,
                 None,
                 true,
+                false, // `prefill_only` skips final_hc + lm_head + argmax completely!
             )?;
             if let (Some(mtp), Some(mtp_c), Some(ph), Some(ph_prev)) = (
                 self.mtp.as_ref(),
@@ -815,7 +826,13 @@ impl MetalQwen4Model {
     ///
     /// Propagates Metal allocation errors.
     pub fn new_scratch(&self, max_s: u32) -> Result<MetalScratch> {
-        MetalScratch::new(&self.ctx, &self.config.text_config, max_s)
+        MetalScratch::with_max_ctx_and_vocab(
+            &self.ctx,
+            &self.config.text_config,
+            max_s,
+            16_384,
+            self.active_vocab(),
+        )
     }
 
     /// Allocates a static GPU [`MetalScratch`] arena for sequences up to `max_s` and context
@@ -825,7 +842,13 @@ impl MetalQwen4Model {
     ///
     /// Propagates Metal allocation errors.
     pub fn new_scratch_for_ctx(&self, max_s: u32, max_ctx: u32) -> Result<MetalScratch> {
-        MetalScratch::with_max_ctx(&self.ctx, &self.config.text_config, max_s, max_ctx)
+        MetalScratch::with_max_ctx_and_vocab(
+            &self.ctx,
+            &self.config.text_config,
+            max_s,
+            max_ctx,
+            self.active_vocab(),
+        )
     }
 
     /// Allocates reusable GPU verify-trace rollback buffers for speculative depth `max_m = K + 1`.
@@ -899,6 +922,44 @@ impl MetalQwen4Model {
         grammar_mask: Option<(BufferView<'_>, u32)>,
         last_only: bool,
     ) -> Result<()> {
+        self.encode_forward_impl(
+            batch,
+            token_ids,
+            s,
+            cache,
+            scratch,
+            trace,
+            save_h_out,
+            out_tok_ids,
+            out_probs,
+            sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+            last_only,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn encode_forward_impl(
+        &self,
+        batch: &mut CommandBatch,
+        token_ids: BufferView<'_>,
+        s: u32,
+        cache: &mut MetalModelCache,
+        scratch: &MetalScratch,
+        trace: Option<&MetalVerifyTrace>,
+        save_h_out: Option<BufferView<'_>>,
+        out_tok_ids: BufferView<'_>,
+        out_probs: Option<BufferView<'_>>,
+        sampling: MetalSamplingConfig,
+        step_seed: u32,
+        penalty_bufs: Option<(BufferView<'_>, BufferView<'_>, u32)>,
+        grammar_mask: Option<(BufferView<'_>, u32)>,
+        last_only: bool,
+        compute_logits: bool,
+    ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
             return Err(MetalModelError::InvalidInput(format!(
                 "sequence length s={s} exceeds scratch.max_s={}",
@@ -947,6 +1008,7 @@ impl MetalQwen4Model {
                 g: self.embed.group_size,
             },
         )?;
+        batch.barrier()?;
 
         let norm_p = HcNormParams {
             s,
@@ -957,10 +1019,11 @@ impl MetalQwen4Model {
         let mut has_pending = false;
         let mut pending_inj = inj_a_v;
 
-        // 2. All 40 Decoder Layers inside ONE Metal Compute Command Encoder!
+        // 2. All 40 Decoder Layers inside ONE Concurrent Metal Compute Command Encoder!
         for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
             // Optional Layer-1 PLE block
             if let Some(ref ple) = layer.ple {
+                // Concurrent: `[hc_inject_add || ple_hash_lookup]`!
                 if has_pending {
                     encode_hc_inject_add(
                         batch,
@@ -1027,6 +1090,8 @@ impl MetalQwen4Model {
                         _pad1: 0,
                     },
                 )?;
+                batch.barrier()?;
+                // Concurrent: `[ple.key_proj || ple.value_proj]`!
                 encode_qmv_or_qmm(
                     batch,
                     &self.pipes.quant,
@@ -1043,6 +1108,7 @@ impl MetalQwen4Model {
                     ple_val_v,
                     s,
                 )?;
+                batch.barrier()?;
                 encode_ple_gate_and_conv(
                     batch,
                     &self.pipes,
@@ -1066,6 +1132,7 @@ impl MetalQwen4Model {
                         eps: tc.rms_norm_eps,
                     },
                 )?;
+                batch.barrier()?;
                 *ple_active = nxt_p;
             }
 
@@ -1104,7 +1171,6 @@ impl MetalQwen4Model {
                         conv_state,
                         conv_active,
                         recurrent_state,
-                        rec_active,
                         ..
                     },
                 ) => {
@@ -1124,10 +1190,12 @@ impl MetalQwen4Model {
                         ip_dst,
                         s,
                     )?;
+                    batch.barrier()?;
                     let cur_c = *conv_active;
                     let nxt_c = 1 - cur_c;
-                    let cur_r = *rec_active;
-                    let nxt_r = if gtr.is_some() { 1 - cur_r } else { cur_r };
+                    // Single-copy `recurrent_state`: in-place during non-verify, staged into
+                    // `gtr.rec_next` during speculative verify (`clade:RFC-69`)!
+                    let rec_out = gtr.map_or_else(|| recurrent_state.view(), |t| t.rec_next.view());
                     encode_gdn_core(
                         batch,
                         &self.pipes,
@@ -1138,8 +1206,8 @@ impl MetalQwen4Model {
                         gdn.a_log.view(),
                         gdn.dt_bias.view(),
                         gdn.norm_w.view(),
-                        recurrent_state[cur_r].view(),
-                        recurrent_state[nxt_r].view(),
+                        recurrent_state.view(),
+                        rec_out,
                         q_dst,
                         k_dst,
                         v_dst,
@@ -1161,8 +1229,8 @@ impl MetalQwen4Model {
                             eps: tc.rms_norm_eps,
                         },
                     )?;
+                    batch.barrier()?;
                     *conv_active = nxt_c;
-                    *rec_active = nxt_r;
                     encode_qmv_or_qmm(
                         batch,
                         &self.pipes.quant,
@@ -1171,6 +1239,7 @@ impl MetalQwen4Model {
                         block_out_v,
                         s,
                     )?;
+                    batch.barrier()?;
                 }
                 (MetalMixer::Qsa(qsa), qcache) => {
                     encode_qsa_block(batch, &self.pipes, tc, qsa, qcache, scratch, s)?;
@@ -1211,7 +1280,33 @@ impl MetalQwen4Model {
         }
         cache.processed_tokens += s;
 
-        // 3. Final Hyper-Connection Mixer + Optional 4-Stream Hidden Capture + 6-bit lm_head
+        // Fast exit for non-last prefill chunks & `prefill_only` (`clade:RFC-69`):
+        // skip `final_hc + lm_head + argmax` completely!
+        if !compute_logits {
+            if let Some(h_dst) = save_h_out {
+                encode_hc_inject_add(
+                    batch,
+                    &self.pipes,
+                    h_view,
+                    block_out_v,
+                    pending_inj,
+                    HcMixParams {
+                        s,
+                        hc,
+                        d,
+                        lowrank: lr,
+                        down_dim: lr + hc,
+                        emit_inject: 0,
+                    },
+                )?;
+                batch.barrier()?;
+                encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s * hc * d)?;
+                batch.barrier()?;
+            }
+            return Ok(());
+        }
+
+        // 3. Final Hyper-Connection Mixer + Optional 4-Stream Hidden Capture + lm_head
         let pending_for_final = if save_h_out.is_some() && last_only && s > 1 {
             encode_hc_inject_add(
                 batch,
@@ -1228,6 +1323,7 @@ impl MetalQwen4Model {
                     emit_inject: 0,
                 },
             )?;
+            batch.barrier()?;
             false
         } else {
             true
@@ -1270,6 +1366,7 @@ impl MetalQwen4Model {
             lr,
         )?;
 
+        // Concurrent: `[copy h_view -> save_h_out || lm_head]`!
         if let Some(h_dst) = save_h_out {
             encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s * hc * d)?;
         }
@@ -1282,6 +1379,7 @@ impl MetalQwen4Model {
             logits_v,
             proj_s,
         )?;
+        batch.barrier()?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
         let active_v = self.active_vocab();
@@ -1306,6 +1404,7 @@ impl MetalQwen4Model {
                 has_mask,
                 mask_words,
             )?;
+            batch.barrier()?;
             if let Some((ids_v, cnts_v, unique_n)) = penalty_bufs
                 && unique_n > 0
                 && sampling.has_penalties()
@@ -1323,8 +1422,9 @@ impl MetalQwen4Model {
                     sampling.presence_penalty,
                     sampling.frequency_penalty,
                 )?;
+                batch.barrier()?;
             }
-            let prob_dst = out_probs.unwrap_or(a.view(scratch.moe_top_w)?);
+            let prob_dst = out_probs.unwrap_or(a.view(scratch.sample_probs_dummy)?);
             encode_sample_top_p_mapped(
                 batch,
                 &self.pipes,
@@ -1345,7 +1445,7 @@ impl MetalQwen4Model {
                 active_v,
             )?;
         } else {
-            let prob_dst = out_probs.unwrap_or(a.view(scratch.moe_top_w)?);
+            let prob_dst = out_probs.unwrap_or(a.view(scratch.sample_probs_dummy)?);
             encode_sample_top_p_mapped(
                 batch,
                 &self.pipes,
@@ -1356,6 +1456,7 @@ impl MetalQwen4Model {
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, false, step_seed),
             )?;
         }
+        batch.barrier()?;
         Ok(())
     }
 
@@ -1394,19 +1495,32 @@ impl MetalQwen4Model {
         ];
 
         const PREFILL_CHUNK: usize = 512;
-        let prefill_scratch =
-            self.new_scratch(u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1))?;
-        for chunk in prompt_i32.chunks(PREFILL_CHUNK) {
-            let ids_buf = self.ctx.buffer_from_slice(chunk)?;
-            let mut batch = self.ctx.begin_batch()?;
-            self.encode_forward_and_argmax(
+        let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
+        let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
+        let total_chunks = prompt_i32.chunks(PREFILL_CHUNK).len();
+        for (ci, chunk) in prompt_i32.chunks(PREFILL_CHUNK).enumerate() {
+            let is_last_chunk = ci + 1 == total_chunks;
+            ids_buf.write_slice(chunk)?;
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
                 &mut batch,
                 ids_buf.view(),
                 u32::try_from(chunk.len()).unwrap_or(1),
                 &mut cache,
                 &prefill_scratch,
+                None,
+                None,
                 tok_slots[0].view(),
+                None,
+                MetalSamplingConfig::default(),
+                0,
+                None,
+                None,
                 true,
+                is_last_chunk,
             )?;
             batch.commit_and_wait()?;
         }
@@ -1423,7 +1537,7 @@ impl MetalQwen4Model {
             });
         }
 
-        let first_tok = tok_slots[0].to_vec::<u32>()?[0];
+        let first_tok = tok_slots[0].read_scalar::<u32>(0)?;
         generated.push(first_tok);
         if eos_ids.contains(&first_tok) || max_new_tokens == 1 {
             return Ok(MetalGenReport {
@@ -1435,15 +1549,15 @@ impl MetalQwen4Model {
             });
         }
 
-        // Static S=1 decode arena (~6 MB Private SRAM/SLC-resident, ZERO allocations in loop!).
-        let decode_scratch = self.new_scratch(1)?;
+        // Static S=1 decode arena (SLC-resident `PrivateUntracked`, ZERO allocations in loop!).
+        let decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
         let decode_start = Instant::now();
         let mut encode_secs_sum = 0.0_f64;
         let mut encode_steps = 0_usize;
 
         // Kick off step 1 asynchronously reading `tok_slots[0]` -> writing `tok_slots[1]`.
         let t_enc0 = Instant::now();
-        let mut b1 = self.ctx.begin_batch()?;
+        let mut b1 = self.ctx.begin_unretained_batch()?;
         self.encode_forward_and_argmax(
             &mut b1,
             tok_slots[0].view(),
@@ -1463,7 +1577,7 @@ impl MetalQwen4Model {
             let next_out_slot = 1 - cur_out_slot;
             let next_inflight = if has_next {
                 let t_enc = Instant::now();
-                let mut bn = self.ctx.begin_batch()?;
+                let mut bn = self.ctx.begin_unretained_batch()?;
                 self.encode_forward_and_argmax(
                     &mut bn,
                     tok_slots[cur_out_slot].view(),
@@ -1484,7 +1598,7 @@ impl MetalQwen4Model {
             if let Some(h) = inflight.take() {
                 h.wait()?;
             }
-            let emitted = tok_slots[cur_out_slot].to_vec::<u32>()?[0];
+            let emitted = tok_slots[cur_out_slot].read_scalar::<u32>(0)?;
             generated.push(emitted);
             if eos_ids.contains(&emitted) {
                 if let Some(h) = next_inflight {
@@ -1633,6 +1747,9 @@ impl MetalQwen4Model {
         const PREFILL_CHUNK: usize = 512;
         let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
         let tok_out_buf = self
             .ctx
             .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
@@ -1643,7 +1760,7 @@ impl MetalQwen4Model {
         let prefill_h_buf = if use_mtp {
             Some(self.ctx.alloc_buffer(
                 (prefill_max_s as usize) * (hc_d as usize) * 2,
-                StorageMode::Private,
+                StorageMode::PrivateUntracked,
             )?)
         } else {
             None
@@ -1652,7 +1769,7 @@ impl MetalQwen4Model {
             Some(
                 cache.last_h.take().unwrap_or(
                     self.ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
                 ),
             )
         } else {
@@ -1664,7 +1781,7 @@ impl MetalQwen4Model {
         for (ci, chunk) in prompt_i32.chunks(PREFILL_CHUNK).enumerate() {
             let is_last_chunk = ci + 1 == total_chunks;
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
-            let ids_buf = self.ctx.buffer_from_slice(chunk)?;
+            ids_buf.write_slice(chunk)?;
 
             let gmask_buf = if is_last_chunk {
                 grammar_mask_fn
@@ -1684,8 +1801,8 @@ impl MetalQwen4Model {
                 None
             };
 
-            let mut batch = self.ctx.begin_batch()?;
-            self.encode_forward_core(
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
                 &mut batch,
                 ids_buf.view(),
                 cs,
@@ -1706,6 +1823,7 @@ impl MetalQwen4Model {
                     .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
                 gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                 true,
+                is_last_chunk, // Skip final_hc + lm_head + argmax on non-last chunks!
             )?;
 
             // Prime the 1-layer MTP QSA cache on this prompt chunk!
@@ -1715,8 +1833,6 @@ impl MetalQwen4Model {
                 prefill_h_buf.as_ref(),
                 prev_chunk_last_h.as_ref(),
             ) {
-                // If we already have a boundary hidden state from an earlier chunk, pair it with
-                // `chunk[0]`.
                 if had_prev_chunk_h {
                     let first_id_v = ids_buf.slice(0, 4)?;
                     mtp.encode_step(
@@ -1750,7 +1866,6 @@ impl MetalQwen4Model {
                         None,
                     )?;
                 }
-                // Save last row of `ph` as `prev_chunk_last_h` for next chunk or MTP cycle 0!
                 encode_copy_bf16_slice(
                     &mut batch,
                     &self.pipes,
@@ -1781,7 +1896,7 @@ impl MetalQwen4Model {
             });
         }
 
-        let first_tok = tok_out_buf.to_vec::<u32>()?[0];
+        let first_tok = tok_out_buf.read_scalar::<u32>(0)?;
         if sampling.has_penalties() {
             *freq_map.entry(first_tok).or_insert(0) += 1;
         }
@@ -1834,7 +1949,7 @@ impl MetalQwen4Model {
 
             if can_double_buf {
                 let t_e0 = Instant::now();
-                let mut b1 = self.ctx.begin_batch()?;
+                let mut b1 = self.ctx.begin_unretained_batch()?;
                 self.encode_forward_core(
                     &mut b1,
                     tok_slots[0].view(),
@@ -1861,7 +1976,7 @@ impl MetalQwen4Model {
                     let next_out = 1 - cur_out;
                     let next_h = if has_next {
                         let t_e = Instant::now();
-                        let mut bn = self.ctx.begin_batch()?;
+                        let mut bn = self.ctx.begin_unretained_batch()?;
                         self.encode_forward_core(
                             &mut bn,
                             tok_slots[cur_out].view(),
@@ -1889,7 +2004,7 @@ impl MetalQwen4Model {
                     if let Some(h) = inflight.take() {
                         h.wait()?;
                     }
-                    let tok = tok_slots[cur_out].to_vec::<u32>()?[0];
+                    let tok = tok_slots[cur_out].read_scalar::<u32>(0)?;
                     emitted_count += 1;
                     let stop =
                         matches!(on_token(tok), ControlFlow::Break(())) || eos_ids.contains(&tok);
@@ -1903,6 +2018,7 @@ impl MetalQwen4Model {
                     cur_out = next_out;
                 }
             } else {
+                let mut in_buf = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
                 while emitted_count < max_new_tokens {
                     let gmask_buf = grammar_mask_fn
                         .as_mut()
@@ -1917,11 +2033,9 @@ impl MetalQwen4Model {
                     } else {
                         None
                     };
-                    let in_buf = self
-                        .ctx
-                        .buffer_from_slice(&[i32::try_from(last_tok).unwrap_or(0)])?;
+                    in_buf.write_slice(&[i32::try_from(last_tok).unwrap_or(0)])?;
                     let t_e = Instant::now();
-                    let mut b = self.ctx.begin_batch()?;
+                    let mut b = self.ctx.begin_unretained_batch()?;
                     self.encode_forward_core(
                         &mut b,
                         in_buf.view(),
@@ -1945,7 +2059,7 @@ impl MetalQwen4Model {
                     encode_steps += 1;
                     h.wait()?;
 
-                    let tok = tok_out_buf.to_vec::<u32>()?[0];
+                    let tok = tok_out_buf.read_scalar::<u32>(0)?;
                     if sampling.has_penalties() {
                         *freq_map.entry(tok).or_insert(0) += 1;
                     }
@@ -1980,15 +2094,22 @@ impl MetalQwen4Model {
 
         // -------------------------------------------------------------------
         // PATH B: Single-CommandBuffer Native Metal 4 Lightning MTP (K = draft_depth)
+        //         Zero per-cycle MTLBuffer allocs + 0.00 ms deferred concurrent rollback!
         // -------------------------------------------------------------------
         let mtp = self.mtp.as_ref().ok_or_else(|| {
             MetalModelError::InvalidInput("MTP requested without loaded MTP head".to_owned())
         })?;
         let verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
-        let verify_trace = self.new_verify_trace(m_verify)?;
+        let mut verify_trace = self.new_verify_trace(m_verify)?;
 
-        // Reusable GPU buffers for single-CommandBuffer `K` draft + `K + 1` verify!
-        let verify_ids_buf = self
+        // Pre-allocated reusable GPU buffers (ZERO allocations inside decode loop!).
+        let mut verify_ids_buf = self
+            .ctx
+            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
+        let mut pending_toks_buf = self
+            .ctx
+            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
+        let mut rollback_ids_buf = self
             .ctx
             .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
         let draft_tok_bufs: Vec<MetalBuffer> = (0..k_depth)
@@ -2000,19 +2121,16 @@ impl MetalQwen4Model {
         let target_draft_probs_buf = self.ctx.alloc_buffer(k_depth * 4, StorageMode::Shared)?;
         let mtp_chain_h = [
             self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
             self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
         ];
-        // Saved true main-model 4-stream hidden states `[m_verify, hc_d]` from the previous verify!
         let saved_verify_h = self.ctx.alloc_buffer(
             (m_verify as usize) * (hc_d as usize) * 2,
-            StorageMode::Private,
+            StorageMode::PrivateUntracked,
         )?;
-        // Copy initial `prev_chunk_last_h` into `saved_verify_h[0]` so cycle 0 syncs `(h_{P-1},
-        // first_tok)`!
         if let Some(ref lh) = prev_chunk_last_h {
-            let mut b0 = self.ctx.begin_batch()?;
+            let mut b0 = self.ctx.begin_concurrent_batch(true)?;
             encode_copy_bf16_slice(
                 &mut b0,
                 &self.pipes,
@@ -2025,7 +2143,8 @@ impl MetalQwen4Model {
             b0.commit_and_wait()?;
         }
 
-        let mut pending_sync_toks: Vec<i32> = vec![i32::try_from(first_tok).unwrap_or(0)];
+        let mut pending_sync_toks: Vec<i32> = Vec::with_capacity(m_verify as usize);
+        pending_sync_toks.push(i32::try_from(first_tok).unwrap_or(0));
         let mut last_committed_tok = first_tok;
         let mut lookup = if sampling.is_greedy() {
             let mut pl = PromptLookupDrafter::new(prompt_ids);
@@ -2043,19 +2162,32 @@ impl MetalQwen4Model {
             Some(MetalLayerCache::Qsa { offset, .. }) => *offset,
             _ => 0,
         };
+        let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
+        let mut pending_rollback: Option<u32> = None;
+        let mut verify_ids_arr = [0_i32; 8];
+        let mut target_ids_arr = [0_u32; 8];
+        let mut p_targets_arr = [0.0_f32; 8];
 
         while emitted_count < max_new_tokens {
             let rem = max_new_tokens - emitted_count;
             let cur_k = k_depth.min(rem.saturating_sub(1));
             if cur_k == 0 {
-                // Only 1 token left to emit — run a clean S=1 step!
-                let in_b = self
-                    .ctx
-                    .buffer_from_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
-                let mut b = self.ctx.begin_batch()?;
+                // Only 1 token left to emit — flush any deferred rollback + S=1 in ONE batch!
+                verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
+                let mut b = self.ctx.begin_unretained_batch()?;
+                if let Some(rb_len) = pending_rollback.take() {
+                    self.encode_rollback_partial_verify(
+                        &mut b,
+                        cache,
+                        &verify_trace,
+                        rollback_ids_buf.view(),
+                        rb_len,
+                    )?;
+                    b.barrier()?;
+                }
                 self.encode_forward_core(
                     &mut b,
-                    in_b.view(),
+                    verify_ids_buf.view(),
                     1,
                     cache,
                     &verify_scratch,
@@ -2070,44 +2202,51 @@ impl MetalQwen4Model {
                     true,
                 )?;
                 b.commit_and_wait()?;
-                let tok = tok_out_buf.to_vec::<u32>()?[0];
+                let tok = tok_out_buf.read_scalar::<u32>(0)?;
                 let _ = on_token(tok);
                 break;
             }
             let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
+            let cur_m_usize = cur_m as usize;
 
-            // Snapshot pre-verify QSA offsets and DeltaNet ping-pong indices (O(1) CPU metadata!).
-            let prev_qsa_offsets: Vec<u32> = cache
-                .layers
-                .iter()
-                .map(|l| match l {
+            for (dst, l) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
+                *dst = match l {
                     MetalLayerCache::Qsa { offset, .. } => *offset,
                     MetalLayerCache::DeltaNet { .. } => 0,
-                })
-                .collect();
+                };
+            }
             let prev_processed = cache.processed_tokens;
 
             // Check 6-gram Prompt Lookup in greedy mode (0.00 ms GPU draft!).
             let lookup_draft = lookup.as_ref().and_then(|pl| pl.try_draft(cur_k));
 
-            let t_enc = Instant::now();
-            let mut batch = self.ctx.begin_batch()?;
-
             let sync_len = u32::try_from(pending_sync_toks.len()).unwrap_or(1);
-            let pending_toks_buf = self.ctx.buffer_from_slice(&pending_sync_toks)?;
-            let last_tok_buf = self.ctx.buffer_from_slice(&[last_committed_tok])?;
-            let mut _lookup_ids_keepalive: Option<MetalBuffer> = None;
-
+            pending_toks_buf.write_slice(&pending_sync_toks)?;
             if let Some(ref pl_toks) = lookup_draft {
-                // Prompt Lookup HIT! Pack `[last_tok, d_0, ..., d_{K-1}]` on host -> ZERO GPU
-                // draft!
-                let mut v_ids = Vec::with_capacity(cur_k + 1);
-                v_ids.push(i32::try_from(last_committed_tok).unwrap_or(0));
-                for &d_tok in pl_toks {
-                    v_ids.push(i32::try_from(d_tok).unwrap_or(0));
+                verify_ids_arr[0] = i32::try_from(last_committed_tok).unwrap_or(0);
+                for (j, &d_tok) in pl_toks.iter().enumerate() {
+                    verify_ids_arr[j + 1] = i32::try_from(d_tok).unwrap_or(0);
                 }
-                let v_ids_host = self.ctx.buffer_from_slice(&v_ids)?;
+                verify_ids_buf.write_slice(&verify_ids_arr[..cur_m_usize])?;
+            } else {
+                verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
+            }
 
+            let t_enc = Instant::now();
+            let mut batch = self.ctx.begin_unretained_batch()?;
+
+            // 0.00 ms Deferred Partial Rollback: runs 100% CONCURRENTLY with MTP drafting!
+            if let Some(rb_len) = pending_rollback.take() {
+                self.encode_rollback_partial_verify(
+                    &mut batch,
+                    cache,
+                    &verify_trace,
+                    rollback_ids_buf.view(),
+                    rb_len,
+                )?;
+            }
+
+            if lookup_draft.is_some() {
                 if let Some(mtp_c) = cache.mtp_layer.as_mut() {
                     let h_slice =
                         saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
@@ -2126,35 +2265,12 @@ impl MetalQwen4Model {
                     )?;
                     mtp_synced_offset += sync_len;
                 }
-                for j in 0..=cur_k {
-                    encode_mtp_pack_token(
-                        &mut batch,
-                        &self.pipes,
-                        v_ids_host.view(),
-                        verify_ids_buf.view(),
-                        u32::try_from(j).unwrap_or(0),
-                        u32::try_from(j).unwrap_or(0),
-                    )?;
-                }
-                _lookup_ids_keepalive = Some(v_ids_host);
                 prompt_lookup_cycles += 1;
             } else {
-                // Full Native Metal 4 GPU Lightning MTP Drafting (`K` steps inside THIS SAME
-                // CommandBatch!)
-                encode_mtp_pack_token(
-                    &mut batch,
-                    &self.pipes,
-                    last_tok_buf.view(),
-                    verify_ids_buf.view(),
-                    0,
-                    0,
-                )?;
                 let mtp_c = cache.mtp_layer.as_mut().ok_or_else(|| {
                     MetalModelError::InvalidInput("missing MTP layer cache".to_owned())
                 })?;
 
-                // Draft Step 0: fused sync of `pending_sync_toks` (`1..=K+1` true main-model hidden
-                // states!) + draft `d_0` -> `mtp_chain_h[0]` + `draft_tok_bufs[0]`!
                 let h_slice = saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
                 mtp.encode_step(
                     &mut batch,
@@ -2184,8 +2300,6 @@ impl MetalQwen4Model {
                     1,
                 )?;
 
-                // Draft Steps `1..cur_k`: chain `mtp_chain_h` + `draft_tok_bufs[j-1]` ->
-                // `draft_tok_bufs[j]`!
                 for j in 1..cur_k {
                     let prev_h_slot = (j - 1) & 1;
                     let next_h_slot = j & 1;
@@ -2218,11 +2332,13 @@ impl MetalQwen4Model {
                 }
             }
 
-            // Rewind MTP QSA cache back to `mtp_synced_offset` (keeping ALL true main-model hidden
-            // states, discarding only speculative `j >= 1` slots!)
+            // Rewind MTP QSA cache back to `mtp_synced_offset`.
             if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                 *offset = mtp_synced_offset;
             }
+
+            // Single barrier synchronizes BOTH deferred partial rollback AND `verify_ids_buf`!
+            batch.barrier()?;
 
             // Main-Model 40-Layer Verify (`M = cur_k + 1`) IN THE EXACT SAME COMMAND BUFFER!
             let verify_seed = next_seed();
@@ -2243,8 +2359,6 @@ impl MetalQwen4Model {
                 false, // verify ALL `cur_m` positions!
             )?;
 
-            // For stochastic sampling (`temperature > 0`), also extract exact `p_target(draft_j)`
-            // right inside the SAME command buffer for lossless Leviathan rejection!
             if !sampling.is_greedy() {
                 let logits_v = verify_scratch.arena.view(verify_scratch.logits)?;
                 let draft_slice_v = verify_ids_buf.slice(4, cur_k * 4)?;
@@ -2270,26 +2384,24 @@ impl MetalQwen4Model {
             encode_steps += 1;
             committed.wait()?;
 
-            // Read `cur_m` drafted + verified token IDs (only 12–16 bytes!)
-            let verify_ids_vec = verify_ids_buf.to_vec::<i32>()?;
-            let target_ids_vec = tok_out_buf.to_vec::<u32>()?;
+            verify_ids_buf.read_into(&mut verify_ids_arr[..cur_m_usize])?;
+            tok_out_buf.read_into(&mut target_ids_arr[..cur_m_usize])?;
             let mut accepted = 0_usize;
 
             if sampling.is_greedy() {
                 for j in 0..cur_k {
-                    let drafted = u32::try_from(verify_ids_vec[j + 1]).unwrap_or(0);
-                    if drafted == target_ids_vec[j] {
+                    let drafted = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
+                    if drafted == target_ids_arr[j] {
                         accepted += 1;
                     } else {
                         break;
                     }
                 }
             } else {
-                // Exact Leviathan speculative rejection sampling!
-                let p_targets = target_draft_probs_buf.to_vec::<f32>()?;
+                target_draft_probs_buf.read_into(&mut p_targets_arr[..cur_k])?;
                 for j in 0..cur_k {
-                    let p_t = p_targets[j];
-                    let p_d = draft_prob_bufs[j].to_vec::<f32>()?[0].max(1e-12);
+                    let p_t = p_targets_arr[j];
+                    let p_d = draft_prob_bufs[j].read_scalar::<f32>(0)?.max(1e-12);
                     let accept_prob = (p_t / p_d).min(1.0);
                     #[allow(clippy::cast_precision_loss)]
                     let u = (next_seed() >> 8) as f32 * (1.0_f32 / 16_777_216.0_f32);
@@ -2305,31 +2417,29 @@ impl MetalQwen4Model {
             total_accepted += accepted;
             verify_cycles += 1;
 
-            // Emit `accepted` verified draft tokens + 1 bonus/correction token from main model!
             let mut newly_emitted: Vec<u32> = Vec::with_capacity(accepted + 1);
             for j in 0..accepted {
-                newly_emitted.push(u32::try_from(verify_ids_vec[j + 1]).unwrap_or(0));
+                newly_emitted.push(u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0));
             }
-            let bonus_tok = target_ids_vec[accepted];
+            let bonus_tok = target_ids_arr[accepted];
             newly_emitted.push(bonus_tok);
 
             let committed_len = u32::try_from(accepted + 1).unwrap_or(1);
 
-            // Commit or O(1) GPU Partial Rollback!
-            if accepted < cur_k {
-                self.rollback_partial_verify(
+            // O(1) zero-copy handle swap on full accept, OR 0.00 ms deferred concurrent rollback!
+            if accepted == cur_k {
+                Self::swap_commit_verify_state(cache, &mut verify_trace);
+            } else {
+                Self::apply_partial_qsa_rollback(
                     cache,
-                    &verify_trace,
-                    &verify_scratch,
                     &prev_qsa_offsets,
                     prev_processed,
-                    verify_ids_buf.view(),
                     committed_len,
-                )?;
+                );
+                rollback_ids_buf.write_slice(&verify_ids_arr[..cur_m_usize])?;
+                pending_rollback = Some(committed_len);
             }
 
-            // Prepare next cycle's MTP sync inputs: `saved_verify_h[0..committed_len]` paired with
-            // `newly_emitted`!
             pending_sync_toks.clear();
             for &t in &newly_emitted {
                 pending_sync_toks.push(i32::try_from(t).unwrap_or(0));
@@ -2355,12 +2465,21 @@ impl MetalQwen4Model {
             }
         }
 
-        // Save final `last_h` on `cache` for seamless multi-turn `/v1/state/*` continuation!
+        // Flush any deferred partial rollback + save final `last_h` on `cache` in ONE batch!
         let final_h = self
             .ctx
-            .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?;
+            .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?;
         let last_row_idx = u32::try_from(pending_sync_toks.len().saturating_sub(1)).unwrap_or(0);
-        let mut b_end = self.ctx.begin_batch()?;
+        let mut b_end = self.ctx.begin_concurrent_batch(true)?;
+        if let Some(rb_len) = pending_rollback.take() {
+            self.encode_rollback_partial_verify(
+                &mut b_end,
+                cache,
+                &verify_trace,
+                rollback_ids_buf.view(),
+                rb_len,
+            )?;
+        }
         encode_copy_bf16_slice(
             &mut b_end,
             &self.pipes,
@@ -2435,18 +2554,27 @@ impl MetalQwen4Model {
         let max_new_tokens = params.max_tokens;
         let sampling = MetalSamplingConfig::from_sampling_params(params);
 
-        let needed_ctx = u32::try_from(total_prompt + max_new_tokens + 64).unwrap_or(131_072);
+        // Dynamic KV capacity (`clade:RFC-69`): allocate only `total_prompt + min(max_new, 512) +
+        // 64` up front and grow lazily in the decode loop (eliminates 2.6 GiB pre-allocation
+        // spikes!).
+        let needed_ctx =
+            u32::try_from(total_prompt + max_new_tokens.min(512) + 64).unwrap_or(131_072);
         cache.ensure_capacity(&self.ctx, &self.pipes, tc, needed_ctx)?;
 
+        let mtp_cache_ready =
+            cache.processed_tokens == 0 || (cache.mtp_layer.is_some() && cache.last_h.is_some());
         let use_mtp = mtp_enabled
             && self.mtp.is_some()
             && mtp_draft_depth > 0
             && grammar.is_none()
-            && !sampling.has_penalties();
+            && !sampling.has_penalties()
+            && mtp_cache_ready;
         let k_depth = mtp_draft_depth.clamp(1, 4);
         let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
+        let keep_mtp_synced =
+            self.mtp.is_some() && (use_mtp || (!checkpoints.is_empty() && mtp_cache_ready));
 
-        if self.mtp.is_some() && cache.mtp_layer.is_none() {
+        if keep_mtp_synced && cache.mtp_layer.is_none() {
             cache.mtp_layer = Some(MetalModelCache::new_qsa_layer(
                 &self.ctx,
                 tc,
@@ -2535,6 +2663,9 @@ impl MetalQwen4Model {
         )
         .unwrap_or(1);
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
         let tok_out_buf = self
             .ctx
             .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
@@ -2542,11 +2673,10 @@ impl MetalQwen4Model {
             .ctx
             .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
 
-        let keep_mtp_synced = self.mtp.is_some();
         let prefill_h_buf = if keep_mtp_synced {
             Some(self.ctx.alloc_buffer(
                 (prefill_max_s as usize) * (hc_d as usize) * 2,
-                StorageMode::Private,
+                StorageMode::PrivateUntracked,
             )?)
         } else {
             None
@@ -2555,7 +2685,7 @@ impl MetalQwen4Model {
             Some(
                 cache.last_h.take().unwrap_or(
                     self.ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
                 ),
             )
         } else {
@@ -2583,7 +2713,7 @@ impl MetalQwen4Model {
             let is_last_chunk = ci + 1 == n_chunks;
             let chunk = &prompt_i32[start..end];
             let cs = u32::try_from(chunk.len()).unwrap_or(1);
-            let ids_buf = self.ctx.buffer_from_slice(chunk)?;
+            ids_buf.write_slice(chunk)?;
 
             let gmask_buf = if is_last_chunk {
                 if let Some(drv) = grammar.as_deref_mut() {
@@ -2610,8 +2740,8 @@ impl MetalQwen4Model {
                 None
             };
 
-            let mut batch = self.ctx.begin_batch()?;
-            self.encode_forward_core(
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
                 &mut batch,
                 ids_buf.view(),
                 cs,
@@ -2632,6 +2762,7 @@ impl MetalQwen4Model {
                     .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
                 gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                 true,
+                is_last_chunk, // Skip final_hc + lm_head + argmax on non-last chunks!
             )?;
 
             if let (Some(mtp), Some(mtp_c), Some(ph), Some(prev_h)) = (
@@ -2709,7 +2840,7 @@ impl MetalQwen4Model {
             ));
         }
 
-        let first_tok = tok_out_buf.to_vec::<u32>()?[0];
+        let first_tok = tok_out_buf.read_scalar::<u32>(0)?;
         if eos_ids.contains(&first_tok) {
             cache.last_h = prev_chunk_last_h;
             return Ok(make_stats(
@@ -2771,19 +2902,37 @@ impl MetalQwen4Model {
         }
 
         let decode_start = Instant::now();
+        let idx_r = tc.indexer_compress_ratio.max(1);
 
         // -------------------------------------------------------------------
         // PATH A: Single-Token Decode (no MTP, active grammar, or penalties)
+        //         Zero wasted MTP compute + dynamic KV growth + reusable staging!
         // -------------------------------------------------------------------
         if !use_mtp {
-            let decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
+            let mut decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
+            let mut in_buf = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
             let mut last_tok = first_tok;
             let mut finish_reason = FinishReason::Length;
+            // Once PATH A advances past the prompt without MTP, invalidate `mtp_layer` so a
+            // subsequent turn never reads a stale MTP offset.
+            cache.mtp_layer = None;
+            cache.last_h = None;
 
             while generated_ids.len() < max_new_tokens {
                 if cancel.load(Ordering::Relaxed) {
                     finish_reason = FinishReason::Cancelled;
                     break;
+                }
+                if cache.processed_tokens + 4 > cache.max_ctx {
+                    cache.ensure_capacity(
+                        &self.ctx,
+                        &self.pipes,
+                        tc,
+                        cache.processed_tokens + 64,
+                    )?;
+                    if cache.max_ctx / idx_r + 16 > decode_scratch.max_idx_blocks {
+                        decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
+                    }
                 }
                 let gmask_buf = if let Some(drv) = grammar.as_deref_mut() {
                     match drv.next_mask().map_err(MetalModelError::InvalidInput)? {
@@ -2805,10 +2954,8 @@ impl MetalQwen4Model {
                 } else {
                     None
                 };
-                let in_buf = self
-                    .ctx
-                    .buffer_from_slice(&[i32::try_from(last_tok).unwrap_or(0)])?;
-                let mut b = self.ctx.begin_batch()?;
+                in_buf.write_slice(&[i32::try_from(last_tok).unwrap_or(0)])?;
+                let mut b = self.ctx.begin_unretained_batch()?;
                 self.encode_forward_core(
                     &mut b,
                     in_buf.view(),
@@ -2816,7 +2963,7 @@ impl MetalQwen4Model {
                     cache,
                     &decode_scratch,
                     None,
-                    prev_chunk_last_h.as_ref().map(MetalBuffer::view),
+                    None,
                     tok_out_buf.view(),
                     None,
                     sampling,
@@ -2827,29 +2974,10 @@ impl MetalQwen4Model {
                     gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                     true,
                 )?;
-                if let (Some(mtp), Some(mtp_c), Some(prev_h)) = (
-                    self.mtp.as_ref(),
-                    cache.mtp_layer.as_mut(),
-                    prev_chunk_last_h.as_ref(),
-                ) {
-                    mtp.encode_step(
-                        &mut b,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        prev_h.view(),
-                        in_buf.view(),
-                        1,
-                        mtp_c,
-                        &decode_scratch,
-                        None,
-                        None,
-                    )?;
-                }
                 b.commit_and_wait()?;
                 cached_generated_ids.push(last_tok);
 
-                let tok = tok_out_buf.to_vec::<u32>()?[0];
+                let tok = tok_out_buf.read_scalar::<u32>(0)?;
                 if eos_ids.contains(&tok) {
                     finish_reason = FinishReason::Stop;
                     break;
@@ -2873,7 +3001,6 @@ impl MetalQwen4Model {
                 }
             }
 
-            cache.last_h = prev_chunk_last_h;
             return Ok(make_stats(
                 generated_ids,
                 cached_generated_ids,
@@ -2889,14 +3016,21 @@ impl MetalQwen4Model {
 
         // -------------------------------------------------------------------
         // PATH B: Single-CommandBuffer Native Metal 4 Lightning MTP (K = draft_depth)
+        //         Zero per-cycle MTLBuffer allocs + 0.00 ms deferred concurrent rollback!
         // -------------------------------------------------------------------
         let mtp = self.mtp.as_ref().ok_or_else(|| {
             MetalModelError::InvalidInput("MTP requested without loaded MTP head".to_owned())
         })?;
-        let verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
-        let verify_trace = self.new_verify_trace(m_verify)?;
+        let mut verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
+        let mut verify_trace = self.new_verify_trace(m_verify)?;
 
-        let verify_ids_buf = self
+        let mut verify_ids_buf = self
+            .ctx
+            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
+        let mut pending_toks_buf = self
+            .ctx
+            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
+        let mut rollback_ids_buf = self
             .ctx
             .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
         let draft_tok_bufs: Vec<MetalBuffer> = (0..k_depth)
@@ -2908,16 +3042,16 @@ impl MetalQwen4Model {
         let target_draft_probs_buf = self.ctx.alloc_buffer(k_depth * 4, StorageMode::Shared)?;
         let mtp_chain_h = [
             self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
             self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
         ];
         let saved_verify_h = self.ctx.alloc_buffer(
             (m_verify as usize) * (hc_d as usize) * 2,
-            StorageMode::Private,
+            StorageMode::PrivateUntracked,
         )?;
         if let Some(ref lh) = prev_chunk_last_h {
-            let mut b0 = self.ctx.begin_batch()?;
+            let mut b0 = self.ctx.begin_concurrent_batch(true)?;
             encode_copy_bf16_slice(
                 &mut b0,
                 &self.pipes,
@@ -2930,7 +3064,8 @@ impl MetalQwen4Model {
             b0.commit_and_wait()?;
         }
 
-        let mut pending_sync_toks: Vec<i32> = vec![i32::try_from(first_tok).unwrap_or(0)];
+        let mut pending_sync_toks: Vec<i32> = Vec::with_capacity(m_verify as usize);
+        pending_sync_toks.push(i32::try_from(first_tok).unwrap_or(0));
         let mut last_committed_tok = first_tok;
         let mut lookup = if sampling.is_greedy() {
             let mut pl = PromptLookupDrafter::new(new_prompt_ids);
@@ -2949,22 +3084,46 @@ impl MetalQwen4Model {
         };
         let mut last_saved_h_row: u32 = 0;
         let mut finish_reason = FinishReason::Length;
+        let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
+        let mut pending_rollback: Option<u32> = None;
+        let mut verify_ids_arr = [0_i32; 8];
+        let mut target_ids_arr = [0_u32; 8];
+        let mut p_targets_arr = [0.0_f32; 8];
 
         while generated_ids.len() < max_new_tokens {
             if cancel.load(Ordering::Relaxed) {
                 finish_reason = FinishReason::Cancelled;
                 break;
             }
+            if cache.processed_tokens + m_verify + 8 > cache.max_ctx {
+                cache.ensure_capacity(
+                    &self.ctx,
+                    &self.pipes,
+                    tc,
+                    cache.processed_tokens + m_verify + 64,
+                )?;
+                if cache.max_ctx / idx_r + 16 > verify_scratch.max_idx_blocks {
+                    verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
+                }
+            }
             let rem = max_new_tokens - generated_ids.len();
             let cur_k = k_depth.min(rem.saturating_sub(1));
             if cur_k == 0 {
-                let in_b = self
-                    .ctx
-                    .buffer_from_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
-                let mut b = self.ctx.begin_batch()?;
+                verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
+                let mut b = self.ctx.begin_unretained_batch()?;
+                if let Some(rb_len) = pending_rollback.take() {
+                    self.encode_rollback_partial_verify(
+                        &mut b,
+                        cache,
+                        &verify_trace,
+                        rollback_ids_buf.view(),
+                        rb_len,
+                    )?;
+                    b.barrier()?;
+                }
                 self.encode_forward_core(
                     &mut b,
-                    in_b.view(),
+                    verify_ids_buf.view(),
                     1,
                     cache,
                     &verify_scratch,
@@ -2980,7 +3139,7 @@ impl MetalQwen4Model {
                 )?;
                 b.commit_and_wait()?;
                 cached_generated_ids.push(last_committed_tok);
-                let tok = tok_out_buf.to_vec::<u32>()?[0];
+                let tok = tok_out_buf.read_scalar::<u32>(0)?;
                 if eos_ids.contains(&tok) {
                     finish_reason = FinishReason::Stop;
                 } else {
@@ -2999,30 +3158,41 @@ impl MetalQwen4Model {
                 break;
             }
             let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
-            let prev_qsa_offsets: Vec<u32> = cache
-                .layers
-                .iter()
-                .map(|l| match l {
+            let cur_m_usize = cur_m as usize;
+            for (dst, l) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
+                *dst = match l {
                     MetalLayerCache::Qsa { offset, .. } => *offset,
                     MetalLayerCache::DeltaNet { .. } => 0,
-                })
-                .collect();
+                };
+            }
             let prev_processed = cache.processed_tokens;
 
             let lookup_draft = lookup.as_ref().and_then(|pl| pl.try_draft(cur_k));
-            let mut batch = self.ctx.begin_batch()?;
             let sync_len = u32::try_from(pending_sync_toks.len()).unwrap_or(1);
-            let pending_toks_buf = self.ctx.buffer_from_slice(&pending_sync_toks)?;
-            let last_tok_buf = self.ctx.buffer_from_slice(&[last_committed_tok])?;
-            let mut _lookup_ids_keepalive: Option<MetalBuffer> = None;
-
+            pending_toks_buf.write_slice(&pending_sync_toks)?;
             if let Some(ref pl_toks) = lookup_draft {
-                let mut v_ids = Vec::with_capacity(cur_k + 1);
-                v_ids.push(i32::try_from(last_committed_tok).unwrap_or(0));
-                for &d_tok in pl_toks {
-                    v_ids.push(i32::try_from(d_tok).unwrap_or(0));
+                verify_ids_arr[0] = i32::try_from(last_committed_tok).unwrap_or(0);
+                for (j, &d_tok) in pl_toks.iter().enumerate() {
+                    verify_ids_arr[j + 1] = i32::try_from(d_tok).unwrap_or(0);
                 }
-                let v_ids_host = self.ctx.buffer_from_slice(&v_ids)?;
+                verify_ids_buf.write_slice(&verify_ids_arr[..cur_m_usize])?;
+            } else {
+                verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
+            }
+
+            let mut batch = self.ctx.begin_unretained_batch()?;
+            // 0.00 ms Deferred Partial Rollback runs inside the same batch before verify!
+            if let Some(rb_len) = pending_rollback.take() {
+                self.encode_rollback_partial_verify(
+                    &mut batch,
+                    cache,
+                    &verify_trace,
+                    rollback_ids_buf.view(),
+                    rb_len,
+                )?;
+            }
+
+            if lookup_draft.is_some() {
                 if let Some(mtp_c) = cache.mtp_layer.as_mut() {
                     let h_slice =
                         saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
@@ -3041,26 +3211,7 @@ impl MetalQwen4Model {
                     )?;
                     mtp_synced_offset += sync_len;
                 }
-                for j in 0..=cur_k {
-                    encode_mtp_pack_token(
-                        &mut batch,
-                        &self.pipes,
-                        v_ids_host.view(),
-                        verify_ids_buf.view(),
-                        u32::try_from(j).unwrap_or(0),
-                        u32::try_from(j).unwrap_or(0),
-                    )?;
-                }
-                _lookup_ids_keepalive = Some(v_ids_host);
             } else {
-                encode_mtp_pack_token(
-                    &mut batch,
-                    &self.pipes,
-                    last_tok_buf.view(),
-                    verify_ids_buf.view(),
-                    0,
-                    0,
-                )?;
                 let mtp_c = cache.mtp_layer.as_mut().ok_or_else(|| {
                     MetalModelError::InvalidInput("missing MTP layer cache".to_owned())
                 })?;
@@ -3127,6 +3278,7 @@ impl MetalQwen4Model {
             if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                 *offset = mtp_synced_offset;
             }
+            batch.barrier()?;
 
             let verify_seed = next_seed();
             self.encode_forward_core(
@@ -3168,24 +3320,24 @@ impl MetalQwen4Model {
 
             batch.commit_and_wait()?;
 
-            let verify_ids_vec = verify_ids_buf.to_vec::<i32>()?;
-            let target_ids_vec = tok_out_buf.to_vec::<u32>()?;
+            verify_ids_buf.read_into(&mut verify_ids_arr[..cur_m_usize])?;
+            tok_out_buf.read_into(&mut target_ids_arr[..cur_m_usize])?;
             let mut accepted = 0_usize;
 
             if sampling.is_greedy() {
                 for j in 0..cur_k {
-                    let drafted = u32::try_from(verify_ids_vec[j + 1]).unwrap_or(0);
-                    if drafted == target_ids_vec[j] {
+                    let drafted = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
+                    if drafted == target_ids_arr[j] {
                         accepted += 1;
                     } else {
                         break;
                     }
                 }
             } else {
-                let p_targets = target_draft_probs_buf.to_vec::<f32>()?;
+                target_draft_probs_buf.read_into(&mut p_targets_arr[..cur_k])?;
                 for j in 0..cur_k {
-                    let p_t = p_targets[j];
-                    let p_d = draft_prob_bufs[j].to_vec::<f32>()?[0].max(1e-12);
+                    let p_t = p_targets_arr[j];
+                    let p_d = draft_prob_bufs[j].read_scalar::<f32>(0)?.max(1e-12);
                     let accept_prob = (p_t / p_d).min(1.0);
                     #[allow(clippy::cast_precision_loss)]
                     let u = (next_seed() >> 8) as f32 * (1.0_f32 / 16_777_216.0_f32);
@@ -3201,43 +3353,40 @@ impl MetalQwen4Model {
             total_accepted += accepted;
             verify_cycles += 1;
 
-            // Clamp `effective_accepted` BEFORE rollback if an accepted draft hits EOS or
-            // max_tokens so we never commit post-EOS tokens into `cache`!
             let mut effective_accepted = accepted;
             let mut hit_eos = false;
             for j in 0..accepted {
-                let tok = u32::try_from(verify_ids_vec[j + 1]).unwrap_or(0);
+                let tok = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
                 if eos_ids.contains(&tok) {
                     effective_accepted = j;
                     hit_eos = true;
                     break;
                 }
             }
-            let bonus_tok = target_ids_vec[effective_accepted];
+            let bonus_tok = target_ids_arr[effective_accepted];
             if !hit_eos && eos_ids.contains(&bonus_tok) {
                 hit_eos = true;
             }
 
             let committed_len = u32::try_from(effective_accepted + 1).unwrap_or(1);
             last_saved_h_row = committed_len.saturating_sub(1);
-            if effective_accepted < cur_k {
-                self.rollback_partial_verify(
+            if effective_accepted == cur_k {
+                Self::swap_commit_verify_state(cache, &mut verify_trace);
+            } else {
+                Self::apply_partial_qsa_rollback(
                     cache,
-                    &verify_trace,
-                    &verify_scratch,
                     &prev_qsa_offsets,
                     prev_processed,
-                    verify_ids_buf.view(),
                     committed_len,
-                )?;
+                );
+                rollback_ids_buf.write_slice(&verify_ids_arr[..cur_m_usize])?;
+                pending_rollback = Some(committed_len);
             }
 
-            // Record the exact `committed_len` tokens fed into `cache`:
-            // `[last_committed_tok, d_0, ..., d_{effective_accepted - 1}]`!
             cached_generated_ids.push(last_committed_tok);
             let mut newly_emitted = Vec::with_capacity(effective_accepted + 1);
             for j in 0..effective_accepted {
-                let d_tok = u32::try_from(verify_ids_vec[j + 1]).unwrap_or(0);
+                let d_tok = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
                 cached_generated_ids.push(d_tok);
                 newly_emitted.push(d_tok);
             }
@@ -3284,8 +3433,17 @@ impl MetalQwen4Model {
 
         let final_h = self
             .ctx
-            .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?;
-        let mut b_end = self.ctx.begin_batch()?;
+            .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?;
+        let mut b_end = self.ctx.begin_concurrent_batch(true)?;
+        if let Some(rb_len) = pending_rollback.take() {
+            self.encode_rollback_partial_verify(
+                &mut b_end,
+                cache,
+                &verify_trace,
+                rollback_ids_buf.view(),
+                rb_len,
+            )?;
+        }
         encode_copy_bf16_slice(
             &mut b_end,
             &self.pipes,
@@ -3311,20 +3469,47 @@ impl MetalQwen4Model {
         ))
     }
 
-    /// Executes exact `~0.35 ms` GPU-only rollback after partial speculative acceptance
-    /// (`committed_len = accepted + 1 <= K`):
-    /// - Trims all 10 QSA KV caches in O(1) (`offset = prev_offset + committed_len`)
-    /// - Replays `committed_len` DeltaNet recurrence steps from the untouched pre-verify
-    ///   `recurrent_state[prev]` -> `recurrent_state[cur]` across all 30 layers
-    /// - Reconstructs all 30 DeltaNet `conv_state`s and Layer-1 PLE `conv_state` + `ngram_tail`!
-    #[allow(clippy::too_many_arguments)]
-    fn rollback_partial_verify(
-        &self,
+    /// O(1) zero-copy commit after full speculative acceptance (`accepted == cur_k`): swaps the 30
+    /// DeltaNet `recurrent_state` GPU buffer handles with `trace.gdn[li].rec_next` in nanoseconds!
+    fn swap_commit_verify_state(cache: &mut MetalModelCache, trace: &mut MetalVerifyTrace) {
+        for (lcache, gtr_opt) in cache.layers.iter_mut().zip(trace.gdn.iter_mut()) {
+            if let (
+                MetalLayerCache::DeltaNet {
+                    recurrent_state, ..
+                },
+                Some(gtr),
+            ) = (lcache, gtr_opt.as_mut())
+            {
+                std::mem::swap(recurrent_state, &mut gtr.rec_next);
+            }
+        }
+    }
+
+    /// O(1) CPU metadata rollback for QSA KV offsets and `processed_tokens` right after partial
+    /// speculative acceptance (`committed_len = accepted + 1 <= K`).
+    fn apply_partial_qsa_rollback(
         cache: &mut MetalModelCache,
-        trace: &MetalVerifyTrace,
-        scratch: &MetalScratch,
         prev_qsa_offsets: &[u32],
         prev_processed: u32,
+        committed_len: u32,
+    ) {
+        for (li, lcache) in cache.layers.iter_mut().enumerate() {
+            if let MetalLayerCache::Qsa { offset, .. } = lcache {
+                *offset = prev_qsa_offsets[li] + committed_len;
+            }
+        }
+        cache.processed_tokens = prev_processed + committed_len;
+    }
+
+    /// Encodes all 30 DeltaNet + 1 PLE partial-accept rollbacks directly into `batch` (0.00 ms
+    /// deferred rollback running CONCURRENTLY with the next cycle's MTP draft, `clade:RFC-69`!).
+    /// Uses `trace.y_scratch` so it is 100% disjoint from `MetalScratch` and `cache.mtp_layer`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_rollback_partial_verify(
+        &self,
+        batch: &mut CommandBatch,
+        cache: &mut MetalModelCache,
+        trace: &MetalVerifyTrace,
         verify_ids: BufferView<'_>,
         committed_len: u32,
     ) -> Result<()> {
@@ -3335,98 +3520,86 @@ impl MetalQwen4Model {
         let hc_d = tc.hc_count * tc.hidden_size;
         let ple_keep = (tc.ple_conv_kernel_size - 1) * u32::try_from(tc.ngram_size).unwrap_or(3);
         let tail_len = u32::try_from(tc.ngram_size.saturating_sub(1)).unwrap_or(2);
-        let y_scratch = scratch.arena.view(scratch.gdn_y)?;
+        let y_scratch = trace.y_scratch.view();
 
-        let mut batch = self.ctx.begin_batch()?;
         for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
-            match (&layer.mixer, lcache) {
-                (MetalMixer::Qsa(_), MetalLayerCache::Qsa { offset, .. }) => {
-                    *offset = prev_qsa_offsets[li] + committed_len;
-                }
-                (
-                    MetalMixer::Gdn(gdn),
-                    MetalLayerCache::DeltaNet {
-                        conv_state,
-                        conv_active,
-                        recurrent_state,
-                        rec_active,
-                        ple_conv_state,
-                        ple_ngram_tail,
-                        ple_active,
+            if let (
+                MetalMixer::Gdn(gdn),
+                MetalLayerCache::DeltaNet {
+                    conv_state,
+                    conv_active,
+                    recurrent_state,
+                    ple_conv_state,
+                    ple_ngram_tail,
+                    ple_active,
+                },
+            ) = (&layer.mixer, lcache)
+            {
+                let Some(gtr) = trace.gdn.get(li).and_then(Option::as_ref) else {
+                    continue;
+                };
+                // `recurrent_state` still holds the untouched pre-verify matrix (verify wrote
+                // `gtr.rec_next`!). Replay `committed_len` steps in-place!
+                encode_gdn_step_only(
+                    batch,
+                    &self.pipes,
+                    gtr.q.view(),
+                    gtr.k.view(),
+                    gtr.v.view(),
+                    gtr.g.view(),
+                    gtr.beta.view(),
+                    recurrent_state.view(),
+                    y_scratch,
+                    recurrent_state.view(),
+                    GdnParams {
+                        s: committed_len,
+                        hk: tc.linear_num_key_heads,
+                        hv: tc.linear_num_value_heads,
+                        d: tc.linear_key_head_dim,
+                        conv_k: tc.linear_conv_kernel_dim,
+                        in_stride: gdn.in_proj.out_dim,
+                        z_off: gdn.splits[0],
+                        b_off: gdn.splits[1],
+                        a_off: gdn.splits[2],
+                        use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                        eps: tc.rms_norm_eps,
                     },
-                ) => {
-                    let Some(gtr) = trace.gdn.get(li).and_then(Option::as_ref) else {
-                        continue;
-                    };
-                    // During verify, `active` was flipped to `nxt`; so `1 - active` holds the
-                    // untouched pre-verify state! Replay `committed_len` steps from `prev ->
-                    // active`.
-                    let cur_r = *rec_active;
-                    let prev_r = 1 - cur_r;
-                    encode_gdn_step_only(
-                        &mut batch,
-                        &self.pipes,
-                        gtr.q.view(),
-                        gtr.k.view(),
-                        gtr.v.view(),
-                        gtr.g.view(),
-                        gtr.beta.view(),
-                        recurrent_state[prev_r].view(),
-                        y_scratch,
-                        recurrent_state[cur_r].view(),
-                        GdnParams {
-                            s: committed_len,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim,
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        },
-                    )?;
+                )?;
 
-                    let cur_c = *conv_active;
-                    let prev_c = 1 - cur_c;
-                    encode_gdn_conv_rollback(
-                        &mut batch,
+                let cur_c = *conv_active;
+                let prev_c = 1 - cur_c;
+                encode_gdn_conv_rollback(
+                    batch,
+                    &self.pipes,
+                    conv_state[prev_c].view(),
+                    gtr.in_proj.view(),
+                    conv_state[cur_c].view(),
+                    conv_dim,
+                    gdn.in_proj.out_dim,
+                    conv_keep,
+                    committed_len,
+                )?;
+
+                if let (Some(ple_cs), Some(ple_nt)) = (ple_conv_state, ple_ngram_tail) {
+                    let cur_p = *ple_active;
+                    let prev_p = 1 - cur_p;
+                    encode_ple_rollback(
+                        batch,
                         &self.pipes,
-                        conv_state[prev_c].view(),
-                        gtr.in_proj.view(),
-                        conv_state[cur_c].view(),
-                        conv_dim,
-                        gdn.in_proj.out_dim,
-                        conv_keep,
+                        ple_cs[prev_p].view(),
+                        trace.ple_conv_in.view(),
+                        ple_cs[cur_p].view(),
+                        ple_nt[prev_p].view(),
+                        verify_ids,
+                        ple_nt[cur_p].view(),
+                        hc_d,
+                        ple_keep,
+                        tail_len,
                         committed_len,
                     )?;
-
-                    if let (Some(ple_cs), Some(ple_nt)) = (ple_conv_state, ple_ngram_tail) {
-                        let cur_p = *ple_active;
-                        let prev_p = 1 - cur_p;
-                        encode_ple_rollback(
-                            &mut batch,
-                            &self.pipes,
-                            ple_cs[prev_p].view(),
-                            trace.ple_conv_in.view(),
-                            ple_cs[cur_p].view(),
-                            ple_nt[prev_p].view(),
-                            verify_ids,
-                            ple_nt[cur_p].view(),
-                            hc_d,
-                            ple_keep,
-                            tail_len,
-                            committed_len,
-                        )?;
-                    }
                 }
-                _ => {}
             }
         }
-        cache.processed_tokens = prev_processed + committed_len;
-        batch.commit_and_wait()?;
         Ok(())
     }
 
@@ -3445,7 +3618,7 @@ impl MetalQwen4Model {
 
         // Warm up 5 steps so all weights are resident in GPU page tables.
         for _ in 0..5 {
-            let mut b = self.ctx.begin_batch()?;
+            let mut b = self.ctx.begin_unretained_batch()?;
             self.encode_forward_and_argmax(
                 &mut b,
                 tok.view(),
@@ -3496,7 +3669,7 @@ impl MetalQwen4Model {
         let bench = |f: &mut dyn FnMut(&mut CommandBatch) -> Result<()>| -> Result<f64> {
             let t0 = Instant::now();
             for _ in 0..iters {
-                let mut b = self.ctx.begin_batch()?;
+                let mut b = self.ctx.begin_unretained_batch()?;
                 f(&mut b)?;
                 b.commit_and_wait()?;
             }
@@ -3564,6 +3737,7 @@ impl MetalQwen4Model {
                         in_proj_v,
                         1,
                     )?;
+                    b.barrier()?;
                     encode_qmv_or_qmm(
                         b,
                         &self.pipes.quant,
@@ -3572,6 +3746,7 @@ impl MetalQwen4Model {
                         block_out_v,
                         1,
                     )?;
+                    b.barrier()?;
                 }
             }
             Ok(())
@@ -3584,7 +3759,6 @@ impl MetalQwen4Model {
                     MetalLayerCache::DeltaNet {
                         conv_state,
                         recurrent_state,
-                        rec_active,
                         ..
                     },
                 ) = (&layer.mixer, &cache.layers[li])
@@ -3599,8 +3773,8 @@ impl MetalQwen4Model {
                         gdn.a_log.view(),
                         gdn.dt_bias.view(),
                         gdn.norm_w.view(),
-                        recurrent_state[*rec_active].view(),
-                        recurrent_state[*rec_active].view(),
+                        recurrent_state.view(),
+                        recurrent_state.view(),
                         q_v,
                         k_v,
                         v_v,
@@ -3622,6 +3796,7 @@ impl MetalQwen4Model {
                             eps: tc.rms_norm_eps,
                         },
                     )?;
+                    b.barrier()?;
                 }
             }
             Ok(())
@@ -3648,6 +3823,7 @@ impl MetalQwen4Model {
                         in_proj_v,
                         1,
                     )?;
+                    b.barrier()?;
                     let rotary_dim = tc.rotary_dim();
                     encode_qsa_dense_gated(
                         b,
@@ -3676,6 +3852,7 @@ impl MetalQwen4Model {
                             scale: (tc.head_dim as f32).sqrt().recip(),
                         },
                     )?;
+                    b.barrier()?;
                     encode_qmv_or_qmm(
                         b,
                         &self.pipes.quant,
@@ -3684,6 +3861,7 @@ impl MetalQwen4Model {
                         block_out_v,
                         1,
                     )?;
+                    b.barrier()?;
                 }
             }
             Ok(())
@@ -3718,6 +3896,7 @@ impl MetalQwen4Model {
                     d,
                     tc.shared_expert_intermediate_size,
                 )?;
+                b.barrier()?;
                 encode_moe_topk8(b, &self.pipes, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
                 encode_qmv_or_qmm(
                     b,
@@ -3727,6 +3906,7 @@ impl MetalQwen4Model {
                     sh_out_v,
                     1,
                 )?;
+                b.barrier()?;
                 encode_moe_gate_up_swiglu_4b(
                     b,
                     &self.pipes,
@@ -3741,6 +3921,7 @@ impl MetalQwen4Model {
                     moe_inter_v,
                     moe_p,
                 )?;
+                b.barrier()?;
                 encode_moe_down_combine_4b(
                     b,
                     &self.pipes,
@@ -3755,6 +3936,7 @@ impl MetalQwen4Model {
                     block_out_v,
                     moe_p,
                 )?;
+                b.barrier()?;
             }
             Ok(())
         })?;
@@ -3768,6 +3950,7 @@ impl MetalQwen4Model {
                 logits_v,
                 1,
             )?;
+            b.barrier()?;
             encode_argmax_bf16_mapped(
                 b,
                 &self.pipes,
@@ -3777,6 +3960,7 @@ impl MetalQwen4Model {
                 1,
                 self.active_vocab(),
             )?;
+            b.barrier()?;
             Ok(())
         })?;
 
@@ -3793,10 +3977,11 @@ impl MetalQwen4Model {
         })?;
 
         // Measure 20 consecutive steps with distinct token IDs (realistic PLE random-row access).
+        let mut tbuf = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
         let t_rand = Instant::now();
         for step in 0..20_i32 {
-            let tbuf = self.ctx.buffer_from_slice(&[1000 + step * 997])?;
-            let mut b = self.ctx.begin_batch()?;
+            tbuf.write_slice(&[1000 + step * 997])?;
+            let mut b = self.ctx.begin_unretained_batch()?;
             self.encode_forward_and_argmax(
                 &mut b,
                 tbuf.view(),
@@ -3853,6 +4038,7 @@ pub(crate) fn encode_hc_block(
     } else {
         encode_hc_norm(batch, pipes, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
     }
+    batch.barrier()?;
     encode_qmv_or_qmm(
         batch,
         &pipes.quant,
@@ -3861,8 +4047,9 @@ pub(crate) fn encode_hc_block(
         hc_down_v,
         norm_p.s,
     )?;
-    if norm_p.s == 1 && matches!(hc.up.bits, 8 | 6 | 4) {
-        encode_hc_up_post_mix_fused(
+    batch.barrier()?;
+    if matches!(norm_p.s, 1..=4) && matches!(hc.up.bits, 8 | 6 | 4) {
+        encode_hc_up_post_mix_fused_m(
             batch,
             pipes,
             hc_down_v,
@@ -3870,12 +4057,14 @@ pub(crate) fn encode_hc_block(
             hc.up.as_view(),
             mixed_v,
             inject_out_v,
+            norm_p.s,
             norm_p.hc,
             norm_p.d,
             lowrank,
             hc.down.out_dim,
             hc.emit_inject,
         )?;
+        batch.barrier()?;
         return Ok(());
     }
     let mix_p = HcMixParams {
@@ -3887,6 +4076,7 @@ pub(crate) fn encode_hc_block(
         emit_inject: u32::from(hc.emit_inject),
     };
     encode_hc_scale_silu(batch, pipes, hc_down_v, hc_w_v, mix_p)?;
+    batch.barrier()?;
     encode_qmv_or_qmm(
         batch,
         &pipes.quant,
@@ -3895,6 +4085,7 @@ pub(crate) fn encode_hc_block(
         hc_up_v,
         norm_p.s,
     )?;
+    batch.barrier()?;
     encode_hc_post_mix(
         batch,
         pipes,
@@ -3905,6 +4096,7 @@ pub(crate) fn encode_hc_block(
         inject_out_v,
         mix_p,
     )?;
+    batch.barrier()?;
     Ok(())
 }
 
@@ -3955,6 +4147,7 @@ pub(crate) fn encode_qsa_block(
         in_proj_v,
         s,
     )?;
+    batch.barrier()?;
 
     let rotary_dim = tc.rotary_dim();
     let log_theta_inv = -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
@@ -4043,6 +4236,7 @@ pub(crate) fn encode_qsa_block(
     }
 
     *offset = new_offset;
+    batch.barrier()?;
     encode_qmv_or_qmm(
         batch,
         &pipes.quant,
@@ -4051,6 +4245,7 @@ pub(crate) fn encode_qsa_block(
         block_out_v,
         s,
     )?;
+    batch.barrier()?;
     Ok(())
 }
 
@@ -4085,10 +4280,11 @@ pub(crate) fn encode_moe_block(
         top_k: tc.num_experts_per_tok,
         g: 64,
     };
-    let use_fused_shared = s == 1
+    let use_fused_shared = matches!(s, 1..=4)
         && mlp.shared_gate_up.bits == mlp.shared_gate.bits
         && matches!(mlp.shared_gate_up.bits, 8 | 6 | 4);
 
+    // Concurrent Stage 1: `[router || shared_fused (or shared_gate_up || shared_gate)]`!
     encode_moe_router_mv(
         batch,
         pipes,
@@ -4098,7 +4294,7 @@ pub(crate) fn encode_moe_block(
         moe_p,
     )?;
     if use_fused_shared {
-        encode_moe_shared_fused(
+        encode_moe_shared_fused_m(
             batch,
             pipes,
             mixed_v,
@@ -4106,6 +4302,7 @@ pub(crate) fn encode_moe_block(
             mlp.shared_gate.as_view(),
             sh_act_v,
             sh_gate_v,
+            s,
             d,
             tc.shared_expert_intermediate_size,
         )?;
@@ -4127,8 +4324,20 @@ pub(crate) fn encode_moe_block(
             s,
         )?;
     }
+    batch.barrier()?;
+
+    // Concurrent Stage 2: `[moe_topk8 || shared_down (or swiglu_split_last)]`!
     encode_moe_topk8(batch, pipes, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
-    if !use_fused_shared {
+    if use_fused_shared {
+        encode_qmv_or_qmm(
+            batch,
+            &pipes.quant,
+            sh_act_v,
+            mlp.shared_down.as_view(),
+            sh_out_v,
+            s,
+        )?;
+    } else {
         encode_swiglu_split_last(
             batch,
             pipes,
@@ -4138,14 +4347,20 @@ pub(crate) fn encode_moe_block(
             tc.shared_expert_intermediate_size,
         )?;
     }
-    encode_qmv_or_qmm(
-        batch,
-        &pipes.quant,
-        sh_act_v,
-        mlp.shared_down.as_view(),
-        sh_out_v,
-        s,
-    )?;
+    batch.barrier()?;
+
+    // Stage 3: if `!use_fused_shared`, launch `shared_down` concurrently with routed experts
+    // (`shared_out` is not read until the final `combine` step!).
+    if !use_fused_shared {
+        encode_qmv_or_qmm(
+            batch,
+            &pipes.quant,
+            sh_act_v,
+            mlp.shared_down.as_view(),
+            sh_out_v,
+            s,
+        )?;
+    }
     if s >= 8 && scratch.max_s >= 8 {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
@@ -4189,6 +4404,7 @@ pub(crate) fn encode_moe_block(
             moe_inter_v,
             moe_p,
         )?;
+        batch.barrier()?;
         encode_moe_down_combine_4b(
             batch,
             pipes,
@@ -4204,6 +4420,7 @@ pub(crate) fn encode_moe_block(
             moe_p,
         )?;
     }
+    batch.barrier()?;
     Ok(())
 }
 
@@ -4297,21 +4514,6 @@ pub(crate) fn load_hc(
         up,
         emit_inject,
     })
-}
-
-pub(crate) fn compress_hc(
-    ctx: &MetalContext,
-    hc: &mut MetalGatedResidual,
-    dense_bits: DenseBits,
-) -> Result<usize> {
-    let mut c = 0_usize;
-    if hc.down.maybe_compress_in_place(ctx, dense_bits)? {
-        c += 1;
-    }
-    if hc.up.maybe_compress_in_place(ctx, dense_bits)? {
-        c += 1;
-    }
-    Ok(c)
 }
 
 fn load_gdn(

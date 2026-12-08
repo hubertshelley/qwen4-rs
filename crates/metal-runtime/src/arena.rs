@@ -28,6 +28,7 @@ pub struct ArenaSlot {
 pub struct ScratchArena {
     buf: MetalBuffer,
     cursor: usize,
+    peak: usize,
 }
 
 impl ScratchArena {
@@ -43,7 +44,11 @@ impl ScratchArena {
     ) -> Result<Self> {
         let cap = align_up(capacity_bytes.max(ARENA_ALIGN), ARENA_ALIGN);
         let buf = MetalBuffer::alloc(device, cap, mode)?;
-        Ok(Self { buf, cursor: 0 })
+        Ok(Self {
+            buf,
+            cursor: 0,
+            peak: 0,
+        })
     }
 
     /// Reserves a 256-byte-aligned slot of `len_bytes` from the arena.
@@ -64,21 +69,37 @@ impl ScratchArena {
             )));
         }
         self.cursor = end;
+        if end > self.peak {
+            self.peak = end;
+        }
         Ok(ArenaSlot {
             offset: start,
             len_bytes,
         })
     }
 
+    /// Saves the current bump cursor so non-overlapping execution phases can alias the same
+    /// arena memory via [`Self::rewind_to`].
+    #[must_use]
+    pub const fn checkpoint(&self) -> usize {
+        self.cursor
+    }
+
+    /// Rewinds the bump cursor to a prior [`Self::checkpoint`] mark while preserving `peak`.
+    pub const fn rewind_to(&mut self, mark: usize) {
+        self.cursor = mark;
+    }
+
     /// Resets the bump cursor to zero so slots can be re-carved for a new layout.
     pub const fn reset(&mut self) {
         self.cursor = 0;
+        self.peak = 0;
     }
 
-    /// Bytes currently reserved in this arena.
+    /// Peak bytes reserved across all overlaid phases in this arena.
     #[must_use]
     pub const fn used_bytes(&self) -> usize {
-        self.cursor
+        self.peak
     }
 
     /// Total capacity in bytes.

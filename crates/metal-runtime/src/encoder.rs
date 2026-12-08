@@ -10,8 +10,8 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLSize,
+    MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLSize,
 };
 
 use crate::{
@@ -20,40 +20,77 @@ use crate::{
     error::{MetalError, Result},
 };
 
-/// One in-flight `MTLCommandBuffer` paired with an open `MTLComputeCommandEncoder`.
+/// One in-flight `MTLCommandBuffer` paired with an open `MTLComputeCommandEncoder` (either serial
+/// or `MTLDispatchType::Concurrent` with explicit buffer barriers, `clade:RFC-69`).
 pub struct CommandBatch {
     cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    concurrent: bool,
+    last_pipeline: Option<*const ProtocolObject<dyn MTLComputePipelineState>>,
     dispatch_count: usize,
+    dispatches_since_barrier: usize,
+    barrier_count: usize,
 }
 
 impl fmt::Debug for CommandBatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommandBatch")
+            .field("concurrent", &self.concurrent)
             .field("dispatch_count", &self.dispatch_count)
+            .field("barrier_count", &self.barrier_count)
             .field("open", &self.encoder.is_some())
             .finish()
     }
 }
 
 impl CommandBatch {
-    /// Creates a new command buffer and opens its compute command encoder.
+    /// Creates a new serial command buffer and opens its compute command encoder.
     ///
     /// # Errors
     ///
     /// Returns [`MetalError::CreationFailed`] if Metal fails to allocate the buffer or encoder.
     pub(crate) fn new(queue: &ProtocolObject<dyn MTLCommandQueue>) -> Result<Self> {
+        Self::with_options(queue, false, false)
+    }
+
+    /// Creates a command buffer with explicit concurrency and unretained-reference controls
+    /// (`clade:RFC-69`):
+    /// - `concurrent`: opens `MTLDispatchType::Concurrent` so independent dispatches overlap on all
+    ///   GPU cores; callers must invoke [`Self::barrier`] at true data-dependency boundaries.
+    /// - `unretained`: uses `commandBufferWithUnretainedReferences` to skip ~1,800 ObjC ARC
+    ///   retain/release pairs per batch (caller must keep all bound buffers alive until `wait()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::CreationFailed`] if Metal fails to allocate the buffer or encoder.
+    pub(crate) fn with_options(
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        concurrent: bool,
+        unretained: bool,
+    ) -> Result<Self> {
         autoreleasepool(|_| {
-            let cmd_buf = queue.commandBuffer().ok_or_else(|| {
-                MetalError::CreationFailed("commandBuffer returned nil".to_owned())
-            })?;
-            let encoder = cmd_buf.computeCommandEncoder().ok_or_else(|| {
+            let cmd_buf = if unretained {
+                queue.commandBufferWithUnretainedReferences()
+            } else {
+                queue.commandBuffer()
+            }
+            .ok_or_else(|| MetalError::CreationFailed("commandBuffer returned nil".to_owned()))?;
+            let encoder = if concurrent {
+                cmd_buf.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            } else {
+                cmd_buf.computeCommandEncoder()
+            }
+            .ok_or_else(|| {
                 MetalError::CreationFailed("computeCommandEncoder returned nil".to_owned())
             })?;
             Ok(Self {
                 cmd_buf,
                 encoder: Some(encoder),
+                concurrent,
+                last_pipeline: None,
                 dispatch_count: 0,
+                dispatches_since_barrier: 0,
+                barrier_count: 0,
             })
         })
     }
@@ -64,13 +101,41 @@ impl CommandBatch {
             .ok_or_else(|| MetalError::Execution("compute encoder already ended".to_owned()))
     }
 
-    /// Sets the active compute pipeline state on the encoder.
+    /// Returns `true` if this batch uses `MTLDispatchType::Concurrent`.
+    #[must_use]
+    pub const fn is_concurrent(&self) -> bool {
+        self.concurrent
+    }
+
+    /// Inserts an explicit GPU buffer memory barrier (`memoryBarrierWithScope(Buffers)`) when
+    /// recording in concurrent dispatch mode (no-op for serial encoders).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
+    pub fn barrier(&mut self) -> Result<()> {
+        if self.concurrent && self.dispatches_since_barrier > 0 {
+            let enc = self.enc()?;
+            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.barrier_count += 1;
+            self.dispatches_since_barrier = 0;
+        }
+        Ok(())
+    }
+
+    /// Sets the active compute pipeline state on the encoder, deduplicating consecutive bindings
+    /// of the exact same pipeline.
     ///
     /// # Errors
     ///
     /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) -> Result<()> {
+        let ptr: *const ProtocolObject<dyn MTLComputePipelineState> = pipeline.raw();
+        if self.last_pipeline == Some(ptr) {
+            return Ok(());
+        }
         self.enc()?.setComputePipelineState(pipeline.raw());
+        self.last_pipeline = Some(ptr);
         Ok(())
     }
 
@@ -139,6 +204,7 @@ impl CommandBatch {
             },
         );
         self.dispatch_count += 1;
+        self.dispatches_since_barrier += 1;
         Ok(())
     }
 
@@ -166,6 +232,7 @@ impl CommandBatch {
             },
         );
         self.dispatch_count += 1;
+        self.dispatches_since_barrier += 1;
         Ok(())
     }
 
