@@ -216,6 +216,8 @@ pub enum ActorCommand {
         requested_id: Option<StateId>,
         /// Prompt token IDs to prefill.
         token_ids: Vec<u32>,
+        /// Also seed the automatic prefix cache with this snapshot.
+        share_to_prefix_cache: bool,
         /// Cancellation flag.
         cancel: Arc<AtomicBool>,
         /// Reply channel.
@@ -825,6 +827,7 @@ fn run_metal_thread(
                 &metrics,
                 &mut peak_gpu_bytes,
                 &mut state_pool,
+                &mut prefix_cache,
                 &mut pending_gens,
             );
         }
@@ -835,6 +838,7 @@ fn run_metal_thread(
                 &metrics,
                 &mut peak_gpu_bytes,
                 &mut state_pool,
+                &mut prefix_cache,
                 &mut pending_gens,
             );
         }
@@ -938,6 +942,7 @@ fn dispatch_or_enqueue(
     metrics: &ServerMetrics,
     peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
     pending_gens: &mut VecDeque<GenerateCommand>,
 ) {
     match cmd {
@@ -947,6 +952,7 @@ fn dispatch_or_enqueue(
         ActorCommand::Snapshot {
             requested_id,
             token_ids,
+            share_to_prefix_cache,
             cancel,
             reply,
         } => {
@@ -963,11 +969,34 @@ fn dispatch_or_enqueue(
                 if !completed {
                     return Err("snapshot cancelled".to_owned());
                 }
-                update_gpu_metrics(model, metrics, peak_gpu_bytes);
                 let id = requested_id.unwrap_or_else(StateId::generate);
                 let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
+                // Bridge (opt-in): also seed the automatic prefix cache as a protected
+                // `SystemHeader` so plain (non-`state_id`) requests sharing the same header hit
+                // this prefill immediately without eviction thrashing under concurrent agents.
+                if share_to_prefix_cache {
+                    prefix_cache.make_room_for(token_ids.len());
+                    match model.clone_cache(&cache) {
+                        Ok(cloned) => {
+                            prefix_cache.insert(
+                                token_ids.clone(),
+                                cloned,
+                                PrefixKind::SystemHeader,
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                state_id = %id,
+                                error = %e,
+                                "failed to clone snapshot cache into automatic prefix cache"
+                            );
+                        }
+                    }
+                }
                 state_pool.insert(id.clone(), cache, tokens);
                 metrics.set_active_states(state_pool.len());
+                update_gpu_metrics(model, metrics, peak_gpu_bytes);
                 Ok(SnapshotResult {
                     state_id: id,
                     tokens,

@@ -38,6 +38,13 @@ pub(crate) struct SnapshotRequest {
     tools: Vec<ToolDefinition>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
+    /// When `true`, also seed the automatic prefix cache (`SystemHeader`) with this snapshot so
+    /// plain (non-`state_id`) requests with the same header hit it immediately. Defaults to
+    /// `false` (state-pool-only semantics, avoiding the extra GPU clone). Callers must pass the
+    /// same `model` / `reasoning_effort` as subsequent plain requests so rendered header tokens
+    /// match exactly.
+    #[serde(default)]
+    share_to_prefix_cache: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +139,7 @@ pub(crate) async fn snapshot_state(
         .send(ActorCommand::Snapshot {
             requested_id: req.state_id,
             token_ids,
+            share_to_prefix_cache: req.share_to_prefix_cache,
             cancel,
             reply: reply_tx,
         })

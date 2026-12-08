@@ -1500,3 +1500,87 @@ async fn test_should_support_claude_code_1m_system_role_and_codex_namespace_tool
     assert_eq!(st_codex, StatusCode::OK, "body: {body_codex}");
     assert!(body_codex.contains("Hello"));
 }
+
+#[tokio::test]
+async fn test_should_forward_share_to_prefix_cache_flag_on_snapshot() {
+    let (tok, _) = build_test_tokenizer();
+    let (tx, rx) = flume::unbounded::<ActorCommand>();
+    let observed = Arc::new(tokio::sync::Mutex::new(Vec::<bool>::new()));
+    let observed_bg = Arc::clone(&observed);
+
+    tokio::spawn(async move {
+        while let Ok(cmd) = rx.recv_async().await {
+            if let ActorCommand::Snapshot {
+                requested_id,
+                token_ids,
+                share_to_prefix_cache,
+                reply,
+                ..
+            } = cmd
+            {
+                observed_bg.lock().await.push(share_to_prefix_cache);
+                let id = requested_id.unwrap_or_else(StateId::generate);
+                let _ = reply.send(Ok(SnapshotResult {
+                    state_id: id,
+                    tokens: token_ids.len(),
+                    prefill_ms: 1.5,
+                }));
+            }
+        }
+    });
+
+    let actor = ActorHandle::from_parts(
+        tx,
+        EngineInfo {
+            chip_brand: "Apple M2 Max".to_owned(),
+            nax_verified: false,
+            mtp_available: true,
+            mtp_draft_depth: 2,
+            num_layers: 40,
+            vocab_size: 248_320,
+        },
+    );
+    let cfg = ServerConfig::default();
+    let state = AppState {
+        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
+        actor,
+        tokenizer: tok,
+        guidance: None,
+        metrics: Arc::new(ServerMetrics::new()),
+        concurrency: Arc::new(Semaphore::new(cfg.max_concurrency)),
+        rate_limiter: Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg))),
+        store: None,
+    };
+    let app = build_router(state);
+
+    // 1. Omitted flag defaults to `false` (backward compatible).
+    let (st_default, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/snapshot",
+        Some(json!({
+            "state_id": "hdr-default",
+            "prompt": "Hello"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_default, StatusCode::CREATED);
+
+    // 2. Explicit `share_to_prefix_cache: true` forwards opt-in flag.
+    let (st_shared, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/snapshot",
+        Some(json!({
+            "state_id": "hdr-shared",
+            "prompt": "Hello",
+            "share_to_prefix_cache": true
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_shared, StatusCode::CREATED);
+
+    assert_eq!(*observed.lock().await, vec![false, true]);
+}
