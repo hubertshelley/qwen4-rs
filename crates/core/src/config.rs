@@ -428,6 +428,15 @@ pub struct ServerConfig {
     /// P7).
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
+    /// Directory for persisted `/v1/state/*` snapshot caches (one file per state id).
+    /// When set, snapshots are written to disk on creation and reloaded into the state
+    /// pool (and the automatic prefix cache) at startup, so a prefilled system+tools
+    /// header survives process restarts. `None` (default) disables persistence.
+    #[serde(default)]
+    pub snapshot_cache_dir: Option<PathBuf>,
+    /// Whether snapshot caches are persisted to `snapshot_cache_dir` (default: `false`).
+    #[serde(default)]
+    pub snapshot_persist: bool,
     /// Optional sustained API rate limit in requests per minute (`None` disables rate limiting).
     #[serde(default)]
     pub rate_limit_rpm: Option<u32>,
@@ -590,6 +599,8 @@ impl Default for ServerConfig {
             max_states: default_max_states(),
             max_prefix_cache: default_max_prefix_cache(),
             max_context_tokens: default_max_context_tokens(),
+            snapshot_cache_dir: None,
+            snapshot_persist: false,
             rate_limit_rpm: None,
             rate_limit_burst: None,
             cors_allowed_origins: Vec::new(),

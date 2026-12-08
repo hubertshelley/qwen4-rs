@@ -180,6 +180,8 @@ pub enum ActorCommand {
         requested_id: Option<StateId>,
         /// Prompt token IDs to prefill.
         token_ids: Vec<u32>,
+        /// Also seed the automatic prefix cache with this snapshot.
+        share_to_prefix_cache: bool,
         /// Cancellation flag.
         cancel: Arc<AtomicBool>,
         /// Reply channel.
@@ -351,6 +353,10 @@ struct StateEntry {
     cache: MetalModelCache,
     tokens: usize,
     created_at: Instant,
+    /// Full token sequence that produced `cache` (base tokens for continuations).
+    /// Retained so continuation generations can write the complete sequence back
+    /// into the automatic prefix cache.
+    token_ids: Vec<u32>,
 }
 
 struct StatePool {
@@ -370,7 +376,18 @@ impl StatePool {
         }
     }
 
+    #[allow(dead_code)]
     fn insert(&mut self, id: StateId, cache: MetalModelCache, tokens: usize) {
+        self.insert_with_tokens(id, cache, tokens, Vec::new());
+    }
+
+    fn insert_with_tokens(
+        &mut self,
+        id: StateId,
+        cache: MetalModelCache,
+        tokens: usize,
+        token_ids: Vec<u32>,
+    ) {
         self.lru.retain(|k| k != &id);
         if let Some(prev) = self.entries.remove(&id) {
             self.total_tokens = self.total_tokens.saturating_sub(prev.tokens);
@@ -394,6 +411,7 @@ impl StatePool {
                 cache,
                 tokens,
                 created_at: Instant::now(),
+                token_ids,
             },
         );
         self.lru.push_back(id);
@@ -403,15 +421,16 @@ impl StatePool {
         &mut self,
         model: &MetalQwen4Model,
         id: &StateId,
-    ) -> std::result::Result<Option<(MetalModelCache, usize)>, String> {
+    ) -> std::result::Result<Option<(MetalModelCache, usize, Vec<u32>)>, String> {
         let Some(entry) = self.entries.get(id) else {
             return Ok(None);
         };
         let forked = model.clone_cache(&entry.cache).map_err(|e| e.to_string())?;
         let tokens = entry.tokens;
+        let token_ids = entry.token_ids.clone();
         self.lru.retain(|k| k != id);
         self.lru.push_back(id.clone());
-        Ok(Some((forked, tokens)))
+        Ok(Some((forked, tokens, token_ids)))
     }
 
     fn remove(&mut self, id: &StateId) -> bool {
@@ -669,6 +688,13 @@ fn run_metal_thread(
 
     let mut state_pool = StatePool::new(cfg.max_states);
     let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache);
+    // Restore persisted snapshots (if configured) so prefilled headers survive restarts.
+    if cfg.snapshot_persist {
+        if let Some(dir) = &cfg.snapshot_cache_dir {
+            restore_persisted_snapshots(&model, &cfg, dir, &mut state_pool, &mut prefix_cache);
+            metrics.set_active_states(state_pool.len());
+        }
+    }
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -679,9 +705,11 @@ fn run_metal_thread(
             dispatch_or_enqueue(
                 first,
                 &model,
+                &cfg,
                 &metrics,
                 &mut peak_gpu_bytes,
                 &mut state_pool,
+                &mut prefix_cache,
                 &mut pending_gens,
             );
         }
@@ -689,9 +717,11 @@ fn run_metal_thread(
             dispatch_or_enqueue(
                 cmd,
                 &model,
+                &cfg,
                 &metrics,
                 &mut peak_gpu_bytes,
                 &mut state_pool,
+                &mut prefix_cache,
                 &mut pending_gens,
             );
         }
@@ -721,9 +751,11 @@ fn run_metal_thread(
 fn dispatch_or_enqueue(
     cmd: ActorCommand,
     model: &MetalQwen4Model,
+    cfg: &ServerConfig,
     metrics: &ServerMetrics,
     peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
     pending_gens: &mut VecDeque<GenerateCommand>,
 ) {
     match cmd {
@@ -733,6 +765,7 @@ fn dispatch_or_enqueue(
         ActorCommand::Snapshot {
             requested_id,
             token_ids,
+            share_to_prefix_cache,
             cancel,
             reply,
         } => {
@@ -752,7 +785,32 @@ fn dispatch_or_enqueue(
                 update_gpu_metrics(model, metrics, peak_gpu_bytes);
                 let id = requested_id.unwrap_or_else(StateId::generate);
                 let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
-                state_pool.insert(id.clone(), cache, tokens);
+                // Bridge (opt-out): also seed the automatic prefix cache so plain
+                // (non-`state_id`) requests with the same header hit this prefill
+                // immediately. Skipped when `share_to_prefix_cache` is false.
+                if share_to_prefix_cache {
+                    if let Ok(cloned) = model.clone_cache(&cache) {
+                        prefix_cache.insert(token_ids.clone(), cloned);
+                    }
+                }
+                // Persist to disk when configured so the snapshot survives restarts.
+                if cfg.snapshot_persist {
+                    if let Some(dir) = &cfg.snapshot_cache_dir {
+                        let path = dir.join(format!("{}.qwc", id.as_str()));
+                        let fingerprint = snapshot_fingerprint(&cfg.model_dir);
+                        if let Err(e) = cache.save_to_disk(
+                            model.ctx(),
+                            model.pipes(),
+                            &model.config().text_config,
+                            &path,
+                            &fingerprint,
+                            &token_ids,
+                        ) {
+                            tracing::warn!(error = %e, state_id = %id, "snapshot persist failed");
+                        }
+                    }
+                }
+                state_pool.insert_with_tokens(id.clone(), cache, tokens, token_ids);
                 metrics.set_active_states(state_pool.len());
                 Ok(SnapshotResult {
                     state_id: id,
@@ -769,7 +827,7 @@ fn dispatch_or_enqueue(
         } => {
             let start = Instant::now();
             let res = match state_pool.fork_one(model, &source_id) {
-                Ok(Some((base_cache, tokens))) => {
+                Ok(Some((base_cache, tokens, base_token_ids))) => {
                     let mut forked_ids = Vec::with_capacity(count);
                     let mut err_msg: Option<String> = None;
                     let mut base_opt = Some(base_cache);
@@ -791,7 +849,7 @@ fn dispatch_or_enqueue(
                             break;
                         };
                         let new_id = StateId::generate();
-                        state_pool.insert(new_id.clone(), c, tokens);
+                        state_pool.insert_with_tokens(new_id.clone(), c, tokens, base_token_ids.clone());
                         forked_ids.push(new_id);
                     }
                     if let Some(msg) = err_msg {
@@ -837,7 +895,7 @@ fn resolve_initial_cache(
 ) -> Option<(MetalModelCache, usize, usize)> {
     if let Some(ref base_id) = req.base_state_id {
         match state_pool.fork_one(model, base_id) {
-            Ok(Some((forked, base_tokens))) => {
+            Ok(Some((forked, base_tokens, _))) => {
                 let projected = base_tokens
                     .saturating_add(req.prompt_ids.len())
                     .saturating_add(req.params.max_tokens);
@@ -912,17 +970,23 @@ fn finalize_generation(
     update_gpu_metrics(model, metrics, peak_gpu_bytes);
 
     let cached_len = usize::try_from(cache.processed_tokens).unwrap_or(0);
-    let exact_prefix_len = req
-        .prompt_ids
+    // For continuations, the full sequence is base tokens + incremental prompt +
+    // generated ids; base token ids are recovered from the state pool entry.
+    let base_token_ids: Vec<u32> = req
+        .base_state_id
+        .as_ref()
+        .and_then(|id| state_pool.entries.get(id))
+        .map_or_else(Vec::new, |e| e.token_ids.clone());
+    let exact_prefix_len = base_token_ids
         .len()
+        .saturating_add(req.prompt_ids.len())
         .saturating_add(stats.cached_generated_ids.len());
-    let should_prefix_cache = req.base_state_id.is_none()
-        && stats.finish_reason != FinishReason::Cancelled
+    let should_prefix_cache = stats.finish_reason != FinishReason::Cancelled
         && cached_len >= MIN_AUTO_PREFIX_HIT
         && exact_prefix_len == cached_len;
-
     if should_prefix_cache {
         let mut full_ids = Vec::with_capacity(exact_prefix_len);
+        full_ids.extend_from_slice(&base_token_ids);
         full_ids.extend_from_slice(&req.prompt_ids);
         full_ids.extend_from_slice(&stats.cached_generated_ids);
         if req.save_state {
@@ -970,7 +1034,10 @@ fn finalize_generation(
         if finalized_ok {
             let final_tokens = usize::try_from(cache.processed_tokens).unwrap_or(0);
             let id = req.requested_state_id.unwrap_or_else(StateId::generate);
-            state_pool.insert(id.clone(), cache, final_tokens);
+            let mut saved_token_ids = base_token_ids.clone();
+            saved_token_ids.extend_from_slice(&req.prompt_ids);
+            saved_token_ids.extend_from_slice(&tail_to_feed);
+            state_pool.insert_with_tokens(id.clone(), cache, final_tokens, saved_token_ids);
             metrics.set_active_states(state_pool.len());
             Some(id)
         } else {
@@ -1061,5 +1128,104 @@ fn run_generate(
                 .tx
                 .send(TokenEvent::Error(ActorError::internal(e.to_string())));
         }
+    }
+}
+
+/// Computes a stable fingerprint of the loaded model directory (config.json
+/// size + a cheap FNV-1a hash of its bytes) used to validate persisted
+/// snapshot caches across restarts. Returns `"unknown"` if the config cannot
+/// be read (snapshots saved with that fingerprint will simply never match a
+/// later readable fingerprint, which is the safe failure mode).
+fn snapshot_fingerprint(model_dir: &std::path::Path) -> String {
+    let path = model_dir.join("config.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return "unknown".to_owned();
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}:{}", bytes.len(), hash)
+}
+
+/// Reloads every persisted snapshot in `dir` into the state pool and the
+/// automatic prefix cache. Files whose fingerprint does not match the
+/// currently loaded model, whose token sequence is empty, or which fail to
+/// load are skipped (and logged); a bad snapshot never blocks startup.
+fn restore_persisted_snapshots(
+    model: &MetalQwen4Model,
+    cfg: &ServerConfig,
+    dir: &std::path::Path,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+) {
+    let fingerprint = snapshot_fingerprint(&cfg.model_dir);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, dir = %dir.display(), "snapshot cache dir unreadable; skipping restore");
+            return;
+        }
+    };
+    let mut restored = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "qwc") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(state_id) = StateId::parse(stem.to_owned()) else {
+            continue;
+        };
+        let (meta, token_ids) = match MetalModelCache::read_snapshot_meta(&path) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "snapshot meta read failed; skipping");
+                continue;
+            }
+        };
+        if meta.fingerprint != fingerprint {
+            tracing::warn!(
+                path = %path.display(),
+                saved = %meta.fingerprint,
+                current = %fingerprint,
+                "snapshot fingerprint mismatch; skipping"
+            );
+            continue;
+        }
+        if token_ids.is_empty() {
+            continue;
+        }
+        let target_max_ctx = u32::try_from(token_ids.len() + 64)
+            .unwrap_or(4096)
+            .next_power_of_two()
+            .clamp(2048, 131_072);
+        match MetalModelCache::load_from_disk(
+            model.ctx(),
+            model.pipes(),
+            &model.config().text_config,
+            model.primary_eos_id(),
+            &path,
+            target_max_ctx,
+        ) {
+            Ok(cache) => {
+                let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
+                if let Ok(cloned) = model.clone_cache(&cache) {
+                    prefix_cache.insert(token_ids.clone(), cloned);
+                }
+                state_pool.insert_with_tokens(state_id, cache, tokens, token_ids);
+                restored += 1;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "snapshot load failed; skipping");
+            }
+        }
+    }
+    if restored > 0 {
+        tracing::info!(restored, dir = %dir.display(), "restored persisted snapshots");
     }
 }

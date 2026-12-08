@@ -15,7 +15,9 @@ pub mod model;
 pub mod mtp;
 pub mod vocab;
 
-pub use cache::{MetalLayerCache, MetalModelCache, MetalScratch, MetalVerifyTrace};
+pub use cache::{
+    MetalLayerCache, MetalModelCache, MetalScratch, MetalVerifyTrace, SnapshotMeta,
+};
 pub use config::{NgramLayout, QuantConfig, Qwen4MetalConfig, RopeParams, TextConfig};
 pub use error::{MetalModelError, Result};
 pub use model::{MetalGenReport, MetalQwen4Model};

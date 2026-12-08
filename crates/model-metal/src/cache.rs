@@ -921,3 +921,603 @@ impl MetalModelCache {
         total
     }
 }
+
+// ---------------------------------------------------------------------------
+// Disk persistence for a single [`MetalModelCache`] snapshot.
+//
+// A snapshot file stores the *valid* portion of every layer buffer (DeltaNet
+// recurrent/conv/PLE state and the `[0..offset]` slice of each QSA KV cache)
+// plus the scalar bookkeeping needed to rebuild an equivalent cache after a
+// process restart. The caller is responsible for validating the model
+// fingerprint and token-sequence hash stored in the header before trusting
+// the payload; this module only guarantees structural integrity (magic,
+// version, layer count, and per-section lengths).
+// ---------------------------------------------------------------------------
+
+/// Magic bytes identifying a qwen4 hybrid-cache snapshot file (`QW4C`).
+const SNAPSHOT_MAGIC: &[u8; 4] = b"QW4C";
+/// Snapshot format version. Bump on any layout change.
+const SNAPSHOT_VERSION: u32 = 1;
+/// Header size in bytes: magic(4) + version(4) + fingerprint_len(4) +
+/// fingerprint + token_count(8) + processed_tokens(4) + max_ctx(4) +
+/// num_layers(4) + has_mtp(1) + last_h_len(8) + token_ids(token_count * 4).
+const SNAPSHOT_HEADER_FIXED: usize = 4 + 4 + 4 + 8 + 4 + 4 + 4 + 1 + 8;
+
+/// Metadata describing a snapshot file without loading its GPU payload.
+#[derive(Debug, Clone)]
+pub struct SnapshotMeta {
+    /// Model fingerprint recorded at save time (caller compares with the
+    /// currently loaded model's fingerprint).
+    pub fingerprint: String,
+    /// Number of tokens in the snapshot's token sequence.
+    pub token_count: usize,
+    /// `processed_tokens` of the cached state at save time.
+    pub processed_tokens: u32,
+    /// QSA capacity (`max_ctx`) the snapshot was saved from.
+    pub max_ctx: u32,
+    /// Number of decoder layers in the snapshot.
+    pub num_layers: usize,
+    /// Whether an MTP layer was present.
+    pub has_mtp: bool,
+}
+
+/// Writes `buf`'s bytes to `w`, mapping I/O failures into [`crate::error::MetalModelError::Io`].
+fn snap_write<W: std::io::Write>(w: &mut W, buf: &[u8]) -> Result<()> {
+    w.write_all(buf)?;
+    Ok(())
+}
+
+/// Reads exactly `buf.len()` bytes from `r`.
+fn snap_read<R: std::io::Read>(r: &mut R, buf: &mut [u8]) -> Result<()> {
+    r.read_exact(buf)?;
+    Ok(())
+}
+
+/// Reads a little-endian `u32` from the first 4 bytes of `b`.
+fn snap_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Reads a little-endian `u64` from the first 8 bytes of `b`.
+fn snap_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// Copies `src` (a `PrivateUntracked` GPU buffer) into a fresh `Shared` staging
+/// buffer via the BF16 copy kernel, then returns the staging buffer's bytes.
+///
+/// # Errors
+///
+/// Propagates Metal runtime errors.
+fn snap_stage_out(
+    ctx: &MetalContext,
+    pipes: &NativePipelines,
+    src: &MetalBuffer,
+    byte_len: usize,
+) -> Result<Vec<u8>> {
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    let staging = ctx.alloc_buffer(byte_len, StorageMode::Shared)?;
+    let mut batch = ctx.begin_batch()?;
+    let n_bf16 = (byte_len / 2) as u32;
+    encode_copy_bf16_slice(&mut batch, pipes, src.view(), staging.view(), 0, 0, n_bf16)?;
+    batch.commit_and_wait()?;
+    Ok(staging.to_vec::<u8>()?)
+}
+
+/// Copies `data` (host bytes) into `dst` (a `PrivateUntracked` GPU buffer) via
+/// a `Shared` staging buffer and the BF16 copy kernel.
+///
+/// # Errors
+///
+/// Propagates Metal runtime errors.
+fn snap_stage_in(
+    ctx: &MetalContext,
+    pipes: &NativePipelines,
+    dst: &MetalBuffer,
+    data: &[u8],
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let staging = ctx.buffer_from_slice(data)?;
+    let mut batch = ctx.begin_batch()?;
+    let n_bf16 = (data.len() / 2) as u32;
+    encode_copy_bf16_slice(&mut batch, pipes, staging.view(), dst.view(), 0, 0, n_bf16)?;
+    batch.commit_and_wait()?;
+    Ok(())
+}
+
+impl MetalModelCache {
+    /// Serializes this cache's valid state to `path` (atomically via a
+    /// `<path>.tmp` sibling renamed on success).
+    ///
+    /// Only the valid prefix of each buffer is written: DeltaNet recurrent and
+    /// active conv/PLE buffers in full, QSA KV for `[0..offset]` tokens per
+    /// head, indexer `pending_k` in full and `block_keys` for the completed
+    /// blocks. `fingerprint` and `token_ids` are recorded verbatim in the
+    /// header so the caller can validate the snapshot against the loaded
+    /// model and the expected prompt before use.
+    ///
+    /// # Errors
+    ///
+    /// Propagates Metal runtime and I/O errors.
+    pub fn save_to_disk(
+        &self,
+        ctx: &MetalContext,
+        pipes: &NativePipelines,
+        cfg: &TextConfig,
+        path: &std::path::Path,
+        fingerprint: &str,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        use std::io::Write as _;
+        let hk = cfg.num_key_value_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let r = cfg.indexer_compress_ratio.max(1) as usize;
+        let idx_d = cfg.indexer_head_dim as usize;
+
+        let tmp_path = {
+            let mut p = path.as_os_str().to_owned();
+            p.push(".tmp");
+            std::path::PathBuf::from(p)
+        };
+        if let Some(parent) = tmp_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(&tmp_path)?;
+
+        // Header.
+        snap_write(&mut file, SNAPSHOT_MAGIC)?;
+        snap_write(&mut file, &SNAPSHOT_VERSION.to_le_bytes())?;
+        snap_write(&mut file, &(fingerprint.len() as u32).to_le_bytes())?;
+        snap_write(&mut file, fingerprint.as_bytes())?;
+        snap_write(&mut file, &(token_ids.len() as u64).to_le_bytes())?;
+        snap_write(&mut file, &self.processed_tokens.to_le_bytes())?;
+        snap_write(&mut file, &self.max_ctx.to_le_bytes())?;
+        snap_write(&mut file, &(self.layers.len() as u32).to_le_bytes())?;
+        snap_write(&mut file, &[u8::from(self.mtp_layer.is_some())])?;
+        let last_h_len = self.last_h.as_ref().map_or(0, MetalBuffer::len_bytes);
+        snap_write(&mut file, &(last_h_len as u64).to_le_bytes())?;
+        for t in token_ids {
+            snap_write(&mut file, &t.to_le_bytes())?;
+        }
+
+        // Per-layer payloads.
+        for layer in &self.layers {
+            match layer {
+                MetalLayerCache::DeltaNet {
+                    conv_state,
+                    conv_active,
+                    recurrent_state,
+                    ple_conv_state,
+                    ple_ngram_tail,
+                    ple_active,
+                } => {
+                    snap_write(&mut file, &[0u8])?; // kind: DeltaNet
+                    snap_write(&mut file, &(*conv_active as u32).to_le_bytes())?;
+                    let conv = snap_stage_out(ctx, pipes, &conv_state[*conv_active], conv_state[*conv_active].len_bytes())?;
+                    snap_write(&mut file, &(conv.len() as u64).to_le_bytes())?;
+                    snap_write(&mut file, &conv)?;
+                    let rec = snap_stage_out(ctx, pipes, recurrent_state, recurrent_state.len_bytes())?;
+                    snap_write(&mut file, &(rec.len() as u64).to_le_bytes())?;
+                    snap_write(&mut file, &rec)?;
+                    match ple_conv_state {
+                        Some(states) => {
+                            snap_write(&mut file, &[1u8])?;
+                            snap_write(&mut file, &(*ple_active as u32).to_le_bytes())?;
+                            let buf = snap_stage_out(ctx, pipes, &states[*ple_active], states[*ple_active].len_bytes())?;
+                            snap_write(&mut file, &(buf.len() as u64).to_le_bytes())?;
+                            snap_write(&mut file, &buf)?;
+                            let tail = ple_ngram_tail.as_ref().expect("PLE conv without tail");
+                            let vals = tail[*ple_active].to_vec::<i32>()?;
+                            snap_write(&mut file, &(vals.len() as u64).to_le_bytes())?;
+                            for v in &vals {
+                                snap_write(&mut file, &v.to_le_bytes())?;
+                            }
+                        }
+                        None => snap_write(&mut file, &[0u8])?,
+                    }
+                }
+                MetalLayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    max_ctx,
+                    offset,
+                } => {
+                    snap_write(&mut file, &[1u8])?; // kind: QSA
+                    snap_write(&mut file, &offset.to_le_bytes())?;
+                    snap_write(&mut file, &max_ctx.to_le_bytes())?;
+                    let per_head_elems = (*offset as usize) * hd;
+                    let per_head_bytes = per_head_elems * 2;
+                    for h in 0..hk {
+                        let src_off = h * (*max_ctx as usize) * hd * 2;
+                        let k_head = snap_stage_out_range(ctx, pipes, k_cache, src_off, per_head_bytes)?;
+                        snap_write(&mut file, &k_head)?;
+                        let v_head = snap_stage_out_range(ctx, pipes, v_cache, src_off, per_head_bytes)?;
+                        snap_write(&mut file, &v_head)?;
+                    }
+                    let pk = snap_stage_out(ctx, pipes, pending_k, pending_k.len_bytes())?;
+                    snap_write(&mut file, &(pk.len() as u64).to_le_bytes())?;
+                    snap_write(&mut file, &pk)?;
+                    let cur_blocks = (*offset as usize) / r;
+                    let bk_bytes = cur_blocks * idx_d * 2;
+                    let bk = snap_stage_out(ctx, pipes, block_keys, bk_bytes)?;
+                    snap_write(&mut file, &(bk.len() as u64).to_le_bytes())?;
+                    snap_write(&mut file, &bk)?;
+                }
+            }
+        }
+
+        // MTP layer (optional).
+        match &self.mtp_layer {
+            Some(MetalLayerCache::Qsa {
+                k_cache,
+                v_cache,
+                pending_k,
+                block_keys,
+                max_ctx,
+                offset,
+            }) => {
+                snap_write(&mut file, &[1u8])?;
+                snap_write(&mut file, &offset.to_le_bytes())?;
+                snap_write(&mut file, &max_ctx.to_le_bytes())?;
+                let per_head_bytes = (*offset as usize) * hd * 2;
+                for h in 0..hk {
+                    let src_off = h * (*max_ctx as usize) * hd * 2;
+                    snap_write(&mut file, &snap_stage_out_range(ctx, pipes, k_cache, src_off, per_head_bytes)?)?;
+                    snap_write(&mut file, &snap_stage_out_range(ctx, pipes, v_cache, src_off, per_head_bytes)?)?;
+                }
+                let pk = snap_stage_out(ctx, pipes, pending_k, pending_k.len_bytes())?;
+                snap_write(&mut file, &(pk.len() as u64).to_le_bytes())?;
+                snap_write(&mut file, &pk)?;
+                let bk_bytes = ((*offset as usize) / r) * idx_d * 2;
+                let bk = snap_stage_out(ctx, pipes, block_keys, bk_bytes)?;
+                snap_write(&mut file, &(bk.len() as u64).to_le_bytes())?;
+                snap_write(&mut file, &bk)?;
+            }
+            _ => snap_write(&mut file, &[0u8])?,
+        }
+
+        // last_h (optional).
+        if let Some(lh) = &self.last_h {
+            let bytes = snap_stage_out(ctx, pipes, lh, lh.len_bytes())?;
+            snap_write(&mut file, &bytes)?;
+        }
+
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Reads only the snapshot header at `path` (magic, version, fingerprint,
+    /// token count/ids, processed tokens, capacities) without touching GPU
+    /// memory. Returns `None` if the file is missing or structurally invalid.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O errors other than a missing file.
+    pub fn read_snapshot_meta(path: &std::path::Path) -> Result<Option<(SnapshotMeta, Vec<u32>)>> {
+        use std::io::Read as _;
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut fixed = [0u8; SNAPSHOT_HEADER_FIXED];
+        if file.read_exact(&mut fixed).is_err() {
+            return Ok(None);
+        }
+        if &fixed[0..4] != SNAPSHOT_MAGIC {
+            return Ok(None);
+        }
+        if snap_u32(&fixed[4..8]) != SNAPSHOT_VERSION {
+            return Ok(None);
+        }
+        let fp_len = snap_u32(&fixed[8..12]) as usize;
+        if fp_len > 4096 {
+            return Ok(None);
+        }
+        let mut fp = vec![0u8; fp_len];
+        if file.read_exact(&mut fp).is_err() {
+            return Ok(None);
+        }
+        let fingerprint = String::from_utf8_lossy(&fp).into_owned();
+        let token_count = snap_u64(&fixed[12..20]) as usize;
+        if token_count > 1_048_576 {
+            return Ok(None);
+        }
+        let mut token_ids = Vec::with_capacity(token_count);
+        let mut buf4 = [0u8; 4];
+        for _ in 0..token_count {
+            if file.read_exact(&mut buf4).is_err() {
+                return Ok(None);
+            }
+            token_ids.push(snap_u32(&buf4));
+        }
+        Ok(Some((
+            SnapshotMeta {
+                fingerprint,
+                token_count,
+                processed_tokens: snap_u32(&fixed[20..24]),
+                max_ctx: snap_u32(&fixed[24..28]),
+                num_layers: snap_u32(&fixed[28..32]) as usize,
+                has_mtp: fixed[32] != 0,
+            },
+            token_ids,
+        )))
+    }
+
+    /// Rebuilds a cache from the snapshot at `path`, allocating fresh GPU
+    /// buffers at `target_max_ctx` capacity and copying the saved valid
+    /// regions into them. The snapshot's own `max_ctx` may differ; QSA KV is
+    /// re-laid-out per head accordingly.
+    ///
+    /// # Errors
+    ///
+    /// Propagates Metal runtime and I/O errors, and structural mismatches
+    /// (wrong layer count/kind, truncated payload).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_disk(
+        ctx: &MetalContext,
+        pipes: &NativePipelines,
+        cfg: &TextConfig,
+        eos_token_id: i32,
+        path: &std::path::Path,
+        target_max_ctx: u32,
+    ) -> Result<Self> {
+        let hk = cfg.num_key_value_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let r = cfg.indexer_compress_ratio.max(1) as usize;
+        let idx_d = cfg.indexer_head_dim as usize;
+
+        let mut file = std::fs::File::open(path)?;
+        let mut fixed = [0u8; SNAPSHOT_HEADER_FIXED];
+        snap_read(&mut file, &mut fixed)?;
+        if &fixed[0..4] != SNAPSHOT_MAGIC || snap_u32(&fixed[4..8]) != SNAPSHOT_VERSION {
+            return Err(crate::error::MetalModelError::InvalidInput(
+                "snapshot magic/version mismatch".to_owned(),
+            ));
+        }
+        let fp_len = snap_u32(&fixed[8..12]) as usize;
+        let mut fp = vec![0u8; fp_len];
+        snap_read(&mut file, &mut fp)?;
+        let token_count = snap_u64(&fixed[12..20]) as usize;
+        let mut skip = vec![0u8; token_count * 4];
+        snap_read(&mut file, &mut skip)?;
+        let processed_tokens = snap_u32(&fixed[20..24]);
+        let num_layers = snap_u32(&fixed[28..32]) as usize;
+        let has_mtp = fixed[32] != 0;
+        let last_h_len = snap_u64(&fixed[33..41]) as usize;
+
+        if num_layers != cfg.num_hidden_layers {
+            return Err(crate::error::MetalModelError::InvalidInput(format!(
+                "snapshot layer count {num_layers} != model {}",
+                cfg.num_hidden_layers
+            )));
+        }
+
+        let mut cache = Self::new(ctx, cfg, target_max_ctx, eos_token_id)?;
+        cache.processed_tokens = processed_tokens;
+
+        let read_len_prefixed = |file: &mut std::fs::File| -> Result<Vec<u8>> {
+            let mut lenb = [0u8; 8];
+            snap_read(file, &mut lenb)?;
+            let n = snap_u64(&lenb) as usize;
+            let mut buf = vec![0u8; n];
+            snap_read(file, &mut buf)?;
+            Ok(buf)
+        };
+
+        for (idx, layer) in cache.layers.iter_mut().enumerate() {
+            let mut kind = [0u8; 1];
+            snap_read(&mut file, &mut kind)?;
+            match layer {
+                MetalLayerCache::DeltaNet {
+                    conv_state,
+                    conv_active,
+                    recurrent_state,
+                    ple_conv_state,
+                    ple_ngram_tail,
+                    ple_active,
+                } => {
+                    if kind[0] != 0 {
+                        return Err(crate::error::MetalModelError::InvalidInput(format!(
+                            "layer {idx}: expected DeltaNet kind"
+                        )));
+                    }
+                    let mut b4 = [0u8; 4];
+                    snap_read(&mut file, &mut b4)?;
+                    let saved_active = snap_u32(&b4) as usize;
+                    let conv = read_len_prefixed(&mut file)?;
+                    snap_stage_in(ctx, pipes, &conv_state[saved_active], &conv)?;
+                    *conv_active = saved_active;
+                    let rec = read_len_prefixed(&mut file)?;
+                    snap_stage_in(ctx, pipes, recurrent_state, &rec)?;
+                    let mut has_ple = [0u8; 1];
+                    snap_read(&mut file, &mut has_ple)?;
+                    if has_ple[0] != 0 {
+                        let (states, tails) = match (ple_conv_state, ple_ngram_tail) {
+                            (Some(s), Some(t)) => (s, t),
+                            _ => {
+                                return Err(crate::error::MetalModelError::InvalidInput(format!(
+                                    "layer {idx}: snapshot has PLE state but model layer does not"
+                                )));
+                            }
+                        };
+                        snap_read(&mut file, &mut b4)?;
+                        let saved_ple_active = snap_u32(&b4) as usize;
+                        let buf = read_len_prefixed(&mut file)?;
+                        snap_stage_in(ctx, pipes, &states[saved_ple_active], &buf)?;
+                        let mut lenb = [0u8; 8];
+                        snap_read(&mut file, &mut lenb)?;
+                        let n = snap_u64(&lenb) as usize;
+                        let mut vals = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            snap_read(&mut file, &mut b4)?;
+                            vals.push(snap_u32(&b4) as i32);
+                        }
+                        tails[saved_ple_active] = ctx.buffer_from_slice(&vals)?;
+                        *ple_active = saved_ple_active;
+                    }
+                }
+                MetalLayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    max_ctx: dst_max,
+                    offset: dst_off,
+                } => {
+                    if kind[0] != 1 {
+                        return Err(crate::error::MetalModelError::InvalidInput(format!(
+                            "layer {idx}: expected QSA kind"
+                        )));
+                    }
+                    let mut b4 = [0u8; 4];
+                    snap_read(&mut file, &mut b4)?;
+                    let offset = snap_u32(&b4);
+                    snap_read(&mut file, &mut b4)?; // saved max_ctx (unused; re-laid out)
+                    let per_head_bytes = (offset as usize) * hd * 2;
+                    for h in 0..hk {
+                        let mut k_head = vec![0u8; per_head_bytes];
+                        snap_read(&mut file, &mut k_head)?;
+                        let dst_off_bytes = h * (*dst_max as usize) * hd * 2;
+                        snap_stage_in_at(ctx, pipes, k_cache, dst_off_bytes, &k_head)?;
+                        let mut v_head = vec![0u8; per_head_bytes];
+                        snap_read(&mut file, &mut v_head)?;
+                        snap_stage_in_at(ctx, pipes, v_cache, dst_off_bytes, &v_head)?;
+                    }
+                    let pk = read_len_prefixed(&mut file)?;
+                    snap_stage_in(ctx, pipes, pending_k, &pk)?;
+                    let bk = read_len_prefixed(&mut file)?;
+                    snap_stage_in(ctx, pipes, block_keys, &bk)?;
+                    *dst_off = offset;
+                }
+            }
+        }
+
+        // MTP layer.
+        let mut has_mtp_b = [0u8; 1];
+        snap_read(&mut file, &mut has_mtp_b)?;
+        if has_mtp {
+            if has_mtp_b[0] != 1 {
+                return Err(crate::error::MetalModelError::InvalidInput(
+                    "snapshot MTP flag mismatch".to_owned(),
+                ));
+            }
+            let mut b4 = [0u8; 4];
+            snap_read(&mut file, &mut b4)?;
+            let offset = snap_u32(&b4);
+            snap_read(&mut file, &mut b4)?;
+            let mut mtp = Self::new_qsa_layer(ctx, cfg, target_max_ctx)?;
+            if let MetalLayerCache::Qsa {
+                k_cache,
+                v_cache,
+                pending_k,
+                block_keys,
+                max_ctx: dst_max,
+                offset: dst_off,
+            } = &mut mtp
+            {
+                let per_head_bytes = (offset as usize) * hd * 2;
+                for h in 0..hk {
+                    let mut k_head = vec![0u8; per_head_bytes];
+                    snap_read(&mut file, &mut k_head)?;
+                    let dst_off_bytes = h * (*dst_max as usize) * hd * 2;
+                    snap_stage_in_at(ctx, pipes, k_cache, dst_off_bytes, &k_head)?;
+                    let mut v_head = vec![0u8; per_head_bytes];
+                    snap_read(&mut file, &mut v_head)?;
+                    snap_stage_in_at(ctx, pipes, v_cache, dst_off_bytes, &v_head)?;
+                }
+                let pk = read_len_prefixed(&mut file)?;
+                snap_stage_in(ctx, pipes, pending_k, &pk)?;
+                let bk = read_len_prefixed(&mut file)?;
+                snap_stage_in(ctx, pipes, block_keys, &bk)?;
+                *dst_off = offset;
+            }
+            cache.mtp_layer = Some(mtp);
+        }
+
+        // last_h.
+        if last_h_len > 0 {
+            let mut bytes = vec![0u8; last_h_len];
+            snap_read(&mut file, &mut bytes)?;
+            let buf = ctx.alloc_buffer(last_h_len, StorageMode::PrivateUntracked)?;
+            snap_stage_in(ctx, pipes, &buf, &bytes)?;
+            cache.last_h = Some(buf);
+        }
+
+        let _ = r;
+        let _ = idx_d;
+        Ok(cache)
+    }
+}
+
+/// Copies the first `byte_len` bytes of `src` starting at `src_byte_off` into
+/// a fresh host `Vec` via a `Shared` staging buffer.
+///
+/// # Errors
+///
+/// Propagates Metal runtime errors.
+fn snap_stage_out_range(
+    ctx: &MetalContext,
+    pipes: &NativePipelines,
+    src: &MetalBuffer,
+    src_byte_off: usize,
+    byte_len: usize,
+) -> Result<Vec<u8>> {
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    let staging = ctx.alloc_buffer(byte_len, StorageMode::Shared)?;
+    let mut batch = ctx.begin_batch()?;
+    let n_bf16 = (byte_len / 2) as u32;
+    encode_copy_bf16_slice(
+        &mut batch,
+        pipes,
+        src.view(),
+        staging.view(),
+        (src_byte_off / 2) as u32,
+        0,
+        n_bf16,
+    )?;
+    batch.commit_and_wait()?;
+    Ok(staging.to_vec::<u8>()?)
+}
+
+/// Copies host `data` into `dst` at `dst_byte_off` via a `Shared` staging
+/// buffer and the BF16 copy kernel.
+///
+/// # Errors
+///
+/// Propagates Metal runtime errors.
+fn snap_stage_in_at(
+    ctx: &MetalContext,
+    pipes: &NativePipelines,
+    dst: &MetalBuffer,
+    dst_byte_off: usize,
+    data: &[u8],
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let staging = ctx.buffer_from_slice(data)?;
+    let mut batch = ctx.begin_batch()?;
+    let n_bf16 = (data.len() / 2) as u32;
+    encode_copy_bf16_slice(
+        &mut batch,
+        pipes,
+        staging.view(),
+        dst.view(),
+        0,
+        (dst_byte_off / 2) as u32,
+        n_bf16,
+    )?;
+    batch.commit_and_wait()?;
+    Ok(())
+}

@@ -38,6 +38,12 @@ pub(crate) struct SnapshotRequest {
     tools: Vec<ToolDefinition>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
+    /// When `true` (default), also seed the automatic prefix cache with this
+    /// snapshot so plain (non-`state_id`) requests with the same header hit it
+    /// immediately. Set `false` for continuation-only snapshots to save the
+    /// extra GPU clone.
+    #[serde(default = "default_true")]
+    share_to_prefix_cache: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +53,9 @@ pub(crate) struct ForkRequest {
     count: usize,
 }
 
+const fn default_true() -> bool {
+    true
+}
 const fn default_fork_count() -> usize {
     1
 }
@@ -132,6 +141,7 @@ pub(crate) async fn snapshot_state(
         .send(ActorCommand::Snapshot {
             requested_id: req.state_id,
             token_ids,
+            share_to_prefix_cache: req.share_to_prefix_cache,
             cancel,
             reply: reply_tx,
         })
