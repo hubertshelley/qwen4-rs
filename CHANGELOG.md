@@ -2,6 +2,13 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.5.2] - 2026-12-08
+
+### Added
+- **Snapshot-to-PrefixCache Dual-Write Bridge (`POST /v1/state/snapshot`, #6)**:
+  - Added an opt-in `share_to_prefix_cache` boolean field (defaults to `false`) to `SnapshotRequest` so callers can pre-warm a fixed `system + tools` header once via `/v1/state/snapshot` and automatically seed it into `PrefixCache` as a protected `PrefixKind::SystemHeader` entry.
+  - Subsequent standard OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) requests without `state_id` immediately reuse the prefilled header (including synchronized Lightning MTP state), cutting cold first-turn TTFT on M1–M4 Macs from tens of seconds down to sub-second incremental prefill.
+
 ## [0.5.1] - 2026-12-08
 
 ### Fixed & Improved
