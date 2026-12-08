@@ -16,7 +16,7 @@ pub mod safetensors_loader;
 
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
 pub use buffer::{BufferView, MetalBuffer, StorageMode};
-pub use context::{ComputePipeline, HostSystemInfo, MetalContext, MetalResidencySet};
+pub use context::{ComputePipeline, GpuProfile, HostSystemInfo, MetalContext, MetalResidencySet};
 pub use encoder::{CommandBatch, CommittedBatch};
 pub use error::{MetalError, Result};
 pub use ops::{

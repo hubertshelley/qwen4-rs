@@ -278,6 +278,16 @@ impl Default for StreamGenerationStats {
 }
 
 impl StreamGenerationStats {
+    /// Constructs telemetry for a request cancelled before prefill started.
+    #[must_use]
+    pub fn cancelled(prompt_tokens: usize) -> Self {
+        Self {
+            prompt_tokens,
+            finish_reason: FinishReason::Cancelled,
+            ..Self::default()
+        }
+    }
+
     /// Steady-state decode throughput in tokens/sec (excluding first token prefill).
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
@@ -792,5 +802,125 @@ impl MetalMtpHead {
         }
         batch.barrier()?;
         Ok(())
+    }
+}
+
+/// Zero-GPU-overhead sliding-window detector for degenerate token repetition loops (e.g. an
+/// agent trapped emitting the same phrase or tool call verbatim until `max_tokens`).
+///
+/// Thresholds are deliberately conservative so legitimate repetitive code, markdown tables, or
+/// JSON arrays never false-positive, while runaway loops halt cleanly within ~64–128 tokens
+/// without disabling Lightning MTP speculative decoding.
+#[derive(Debug, Default)]
+pub struct DegenerateLoopDetector {
+    recent: Vec<u32>,
+}
+
+impl DegenerateLoopDetector {
+    const WINDOW_KEEP: usize = 512;
+    const WINDOW_TRIM_AT: usize = 768;
+    const MAX_PERIOD: usize = 64;
+
+    /// Creates an empty detector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            recent: Vec::with_capacity(256),
+        }
+    }
+
+    /// Appends `tok` and returns `Some(period)` if the tail exhibits a degenerate repeating cycle.
+    pub fn push(&mut self, tok: u32) -> Option<usize> {
+        self.recent.push(tok);
+        if self.recent.len() > Self::WINDOW_TRIM_AT {
+            let drain_n = self.recent.len() - Self::WINDOW_KEEP;
+            self.recent.drain(..drain_n);
+        }
+        let n = self.recent.len();
+        let max_p = Self::MAX_PERIOD.min(n / 6);
+        for p in 1..=max_p {
+            // Fast reject on the very last element before checking full blocks.
+            if self.recent[n - 1] != self.recent[n - 1 - p] {
+                continue;
+            }
+            let (min_reps, min_total) = match p {
+                1 => (64, 64),
+                2..=8 => (16, 64),
+                _ => (6, 128),
+            };
+            let need_len = (p * min_reps).max(min_total);
+            if n < need_len {
+                continue;
+            }
+            let pattern = &self.recent[n - p..n];
+            let mut matched_len = p;
+            while matched_len + p <= n
+                && &self.recent[n - matched_len - p..n - matched_len] == pattern
+            {
+                matched_len += p;
+                if matched_len >= need_len {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DegenerateLoopDetector;
+
+    #[test]
+    fn test_should_detect_single_short_and_long_degenerate_loops() {
+        // 1. Single-token loop (64 identical tokens)
+        let mut d1 = DegenerateLoopDetector::new();
+        let mut hit = None;
+        for _ in 0..70 {
+            if let Some(p) = d1.push(42) {
+                hit = Some(p);
+                break;
+            }
+        }
+        assert_eq!(hit, Some(1));
+
+        // 2. Short 4-token cycle repeated 16 times (64 tokens)
+        let mut d4 = DegenerateLoopDetector::new();
+        let mut hit4 = None;
+        for i in 0..80_u32 {
+            if let Some(p) = d4.push(100 + (i % 4)) {
+                hit4 = Some(p);
+                break;
+            }
+        }
+        assert_eq!(hit4, Some(4));
+
+        // 3. Long 24-token sentence repeated 6 times (144 tokens)
+        let mut d24 = DegenerateLoopDetector::new();
+        let mut hit24 = None;
+        for i in 0..200_u32 {
+            if let Some(p) = d24.push(1000 + (i % 24)) {
+                hit24 = Some(p);
+                break;
+            }
+        }
+        assert_eq!(hit24, Some(24));
+    }
+
+    #[test]
+    fn test_should_not_false_positive_on_normal_or_moderately_repetitive_code() {
+        let mut d = DegenerateLoopDetector::new();
+        // 10 lines of identical 12-token boilerplate (120 tokens < 128 min_total) with slight
+        // variation
+        for line in 0..40_u32 {
+            for col in 0..12_u32 {
+                let tok = if col == 11 { 5000 + line } else { col + 10 };
+                assert_eq!(d.push(tok), None);
+            }
+        }
+        // Short burst of 20 spaces / newlines (< 64)
+        for _ in 0..20 {
+            assert_eq!(d.push(198), None);
+        }
     }
 }

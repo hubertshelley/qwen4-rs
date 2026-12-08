@@ -424,6 +424,11 @@ pub struct ServerConfig {
     /// Maximum number of automatic prefix-cache entries kept for multi-turn reuse.
     #[serde(default = "default_max_prefix_cache")]
     pub max_prefix_cache: usize,
+    /// Optional explicit ceiling on total cached tokens held across all automatic prefix-cache
+    /// entries. When `None`, automatically scales with the host GPU's recommended working-set size
+    /// (`128K` on 36–48 GB Macs, `256K` on 64 GB Macs, `512K–1M` on 96–192 GB+ Ultra Macs).
+    #[serde(default)]
+    pub max_prefix_cache_tokens: Option<usize>,
     /// Maximum total context tokens (`prompt + max_tokens`) accepted per request (`clade:REV-57`
     /// P7).
     #[serde(default = "default_max_context_tokens")]
@@ -476,6 +481,7 @@ impl fmt::Debug for ServerConfig {
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("max_states", &self.max_states)
             .field("max_prefix_cache", &self.max_prefix_cache)
+            .field("max_prefix_cache_tokens", &self.max_prefix_cache_tokens)
             .field("max_context_tokens", &self.max_context_tokens)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("rate_limit_burst", &self.rate_limit_burst)
@@ -520,7 +526,7 @@ const fn default_max_states() -> usize {
 }
 
 const fn default_max_prefix_cache() -> usize {
-    8
+    16
 }
 
 const fn default_max_context_tokens() -> usize {
@@ -558,7 +564,7 @@ pub fn default_aliases() -> HashMap<String, VirtualModelAlias> {
         VirtualModelAlias {
             description: "Default Qwen4-35B-A3B balanced alias (reasoning_effort=low)".to_owned(),
             reasoning_effort: ReasoningEffort::Low,
-            default_temperature: 0.3,
+            default_temperature: 0.6,
             default_top_p: 0.95,
             default_max_tokens: 32_768,
             allow_effort_override: true,
@@ -589,6 +595,7 @@ impl Default for ServerConfig {
             request_timeout_secs: default_request_timeout_secs(),
             max_states: default_max_states(),
             max_prefix_cache: default_max_prefix_cache(),
+            max_prefix_cache_tokens: None,
             max_context_tokens: default_max_context_tokens(),
             rate_limit_rpm: None,
             rate_limit_burst: None,
@@ -681,11 +688,40 @@ impl ServerConfig {
         )
     }
 
-    /// Looks up a virtual model alias by name, falling back to `qwen4-35b-a3b` if configured or
-    /// returning `None` for unknown model names.
+    /// Looks up a virtual model alias by name, automatically stripping Claude Code context
+    /// suffixes (e.g. `qwen4-35b-a3b[1m]`) and routing standard `claude-*` aliases (`haiku` ->
+    /// `qwen4-instant`, others -> `qwen4-35b-a3b`) so Claude Code works out of the box.
     #[must_use]
     pub fn resolve_alias(&self, model_name: &str) -> Option<&VirtualModelAlias> {
-        self.aliases.get(model_name)
+        if let Some(a) = self.aliases.get(model_name) {
+            return Some(a);
+        }
+        // Strip bracketed context-window suffixes appended by Claude Code SDK (e.g. `[1m]`).
+        let base = model_name
+            .find('[')
+            .filter(|_| model_name.ends_with(']'))
+            .map_or(model_name, |i| &model_name[..i]);
+        if base != model_name
+            && let Some(a) = self.aliases.get(base)
+        {
+            return Some(a);
+        }
+        // Map stock Claude Code model IDs (`claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`)
+        // to the closest local Qwen4 virtual alias when callers point `ANTHROPIC_BASE_URL` at
+        // `qwen4-rs` without overriding every model tier.
+        let lower = base.to_ascii_lowercase();
+        if lower.starts_with("claude-") {
+            if lower.contains("haiku")
+                && let Some(a) = self.aliases.get("qwen4-instant")
+            {
+                return Some(a);
+            }
+            if let Some(a) = self.aliases.get("qwen4-35b-a3b") {
+                return Some(a);
+            }
+            return self.aliases.values().next();
+        }
+        None
     }
 
     /// Constant-time API key verification (`subtle::ConstantTimeEq`).
@@ -739,6 +775,12 @@ impl ServerConfig {
             return Err(CoreError::Validation {
                 field: "max_context_tokens",
                 reason: "must be within 1..=262144".to_owned(),
+            });
+        }
+        if matches!(self.max_prefix_cache_tokens, Some(0)) {
+            return Err(CoreError::Validation {
+                field: "max_prefix_cache_tokens",
+                reason: "must be >= 1 when specified".to_owned(),
             });
         }
         if matches!(self.rate_limit_rpm, Some(0)) {
@@ -886,5 +928,22 @@ mod tests {
             Some(RuntimeProfile::Compact)
         );
         assert!("unknown-profile".parse::<RuntimeProfile>().is_err());
+
+        // Claude Code `[1m]` suffix & stock `claude-*` alias routing
+        assert!(cfg.resolve_alias("qwen4-35b-a3b[1m]").is_some());
+        assert!(cfg.resolve_alias("qwen4-instant[1m]").is_some());
+        assert_eq!(
+            cfg.resolve_alias("claude-haiku-4-5")
+                .map(|a| a.reasoning_effort),
+            cfg.resolve_alias("qwen4-instant")
+                .map(|a| a.reasoning_effort)
+        );
+        assert_eq!(
+            cfg.resolve_alias("claude-opus-5-5[1m]")
+                .map(|a| a.reasoning_effort),
+            cfg.resolve_alias("qwen4-35b-a3b")
+                .map(|a| a.reasoning_effort)
+        );
+        assert!(cfg.resolve_alias("nonexistent-model").is_none());
     }
 }

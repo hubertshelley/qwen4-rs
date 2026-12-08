@@ -8,7 +8,7 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLAllocation, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
-    MTLDevice, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
 };
 
 use crate::{
@@ -111,6 +111,75 @@ impl MetalResidencySet {
     }
 }
 
+/// Detected Apple Silicon GPU hardware capability profile used to tune dispatch occupancy
+/// across M1–M5 base/Pro/Max/Ultra dies and report accurate engine telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuProfile {
+    /// Whether the GPU supports Apple10 (M5+) hardware NAX tensor ops (`MTLGPUFamily::Apple10`).
+    pub has_nax: bool,
+    /// Whether the GPU has native hardware `bfloat16` ALU support (Apple8 / M2+ and newer).
+    /// Apple7 (M1 family) emulates `bfloat16` via software bit manipulation.
+    pub has_native_bf16: bool,
+    /// Whether this is a wide-GPU die (`Max` or `Ultra`, 30–80 GPU cores) that benefits from
+    /// narrower `NR=1` QMV tiling on medium-`N` projections to keep all GPU cores saturated.
+    pub is_wide_gpu: bool,
+    /// Maximum output dimension `N` eligible for `NR=1` (`qmv_narrow`) during `M == 1` decode:
+    /// - Base / Pro (10–20 cores): `512` (with `K >= 4096`)
+    /// - Max (30–40 cores): `1024`
+    /// - Ultra (48–80 cores): `2048`
+    pub narrow_qmv_max_n: u32,
+}
+
+impl GpuProfile {
+    /// Pure capability classifier from Metal GPU family support flags and device brand string.
+    #[must_use]
+    pub fn from_device_caps(
+        device_name: &str,
+        supports_apple8: bool,
+        supports_apple10: bool,
+    ) -> Self {
+        let upper = device_name.to_ascii_uppercase();
+        let is_ultra = upper.contains("ULTRA");
+        let is_max = upper.contains("MAX");
+        let is_wide_gpu = is_ultra || is_max;
+        let has_nax = supports_apple10 || upper.contains("M5");
+        let narrow_qmv_max_n = if is_ultra {
+            2048
+        } else if is_max {
+            1024
+        } else {
+            512
+        };
+        Self {
+            has_nax,
+            has_native_bf16: supports_apple8 || has_nax,
+            is_wide_gpu,
+            narrow_qmv_max_n,
+        }
+    }
+
+    /// Probes the live Metal device for Apple GPU family capabilities and die width.
+    #[must_use]
+    pub fn detect(device: &ProtocolObject<dyn MTLDevice>, device_name: &str) -> Self {
+        // Apple GPU family raw enum values: Apple7=1007 (M1), Apple8=1008 (M2),
+        // Apple9=1009 (M3/M4), Apple10=1010 (M5 with NAX).
+        let supports_apple8 = device.supportsFamily(MTLGPUFamily::Apple8);
+        let supports_apple10 = device.supportsFamily(MTLGPUFamily(1010));
+        Self::from_device_caps(device_name, supports_apple8, supports_apple10)
+    }
+
+    /// Returns `true` if `M == 1` QMV should use `qmv_narrow` (`NR = 1`) instead of `qmv_affine`
+    /// (`NR = 4`) for a `[N, K]` weight matrix.
+    #[must_use]
+    pub const fn should_use_narrow_qmv(self, out_dim: u32, in_dim: u32) -> bool {
+        if self.is_wide_gpu {
+            out_dim <= self.narrow_qmv_max_n
+        } else {
+            out_dim <= self.narrow_qmv_max_n && in_dim >= 4096
+        }
+    }
+}
+
 /// Top-level native Metal 4 execution context owning the GPU device, command queue, AOT shader
 /// library, and compiled compute pipeline cache.
 pub struct MetalContext {
@@ -118,6 +187,7 @@ pub struct MetalContext {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     device_name: String,
+    gpu_profile: GpuProfile,
     pipelines: RwLock<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
 }
 
@@ -147,6 +217,7 @@ impl MetalContext {
     pub fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().ok_or(MetalError::NoDevice)?;
         let device_name = device.name().to_string();
+        let gpu_profile = GpuProfile::detect(&device, &device_name);
 
         let queue = device
             .newCommandQueue()
@@ -164,14 +235,26 @@ impl MetalContext {
         tracing::info!(
             device = %device_name,
             metallib_kb = AOT_METALLIB_BYTES.len() / 1024,
+            has_nax = gpu_profile.has_nax,
+            has_native_bf16 = gpu_profile.has_native_bf16,
+            is_wide_gpu = gpu_profile.is_wide_gpu,
+            narrow_qmv_max_n = gpu_profile.narrow_qmv_max_n,
             "initialized native Metal 4 AOT runtime"
         );
+        if !gpu_profile.has_native_bf16 {
+            tracing::warn!(
+                device = %device_name,
+                "Apple7 GPU detected (no hardware bfloat16/NAX); enabled wide-GPU NR=1 QMV \
+                 occupancy tuning"
+            );
+        }
 
         Ok(Self {
             device,
             queue,
             library,
             device_name,
+            gpu_profile,
             pipelines: RwLock::new(HashMap::new()),
         })
     }
@@ -180,6 +263,12 @@ impl MetalContext {
     #[must_use]
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Detected hardware capability and occupancy tuning profile for this GPU.
+    #[must_use]
+    pub const fn gpu_profile(&self) -> GpuProfile {
+        self.gpu_profile
     }
 
     /// Raw `MTLDevice` protocol object.
@@ -410,5 +499,39 @@ impl HostSystemInfo {
             aot_metallib_bytes: ctx.aot_metallib_bytes(),
             macos_version,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuProfile;
+
+    #[test]
+    fn test_should_classify_apple_silicon_gpu_profiles_accurately() {
+        let m1_ultra = GpuProfile::from_device_caps("Apple M1 Ultra", false, false);
+        assert!(!m1_ultra.has_nax);
+        assert!(!m1_ultra.has_native_bf16);
+        assert!(m1_ultra.is_wide_gpu);
+        assert_eq!(m1_ultra.narrow_qmv_max_n, 2048);
+        assert!(m1_ultra.should_use_narrow_qmv(2048, 2048));
+        assert!(m1_ultra.should_use_narrow_qmv(512, 2048));
+        assert!(!m1_ultra.should_use_narrow_qmv(4096, 2048));
+
+        let m2_max = GpuProfile::from_device_caps("Apple M2 Max", true, false);
+        assert!(!m2_max.has_nax);
+        assert!(m2_max.has_native_bf16);
+        assert!(m2_max.is_wide_gpu);
+        assert_eq!(m2_max.narrow_qmv_max_n, 1024);
+        assert!(m2_max.should_use_narrow_qmv(1024, 2048));
+        assert!(!m2_max.should_use_narrow_qmv(2048, 2048));
+
+        let m5_pro = GpuProfile::from_device_caps("Apple M5 Pro", true, true);
+        assert!(m5_pro.has_nax);
+        assert!(m5_pro.has_native_bf16);
+        assert!(!m5_pro.is_wide_gpu);
+        assert_eq!(m5_pro.narrow_qmv_max_n, 512);
+        assert!(m5_pro.should_use_narrow_qmv(260, 8192));
+        assert!(!m5_pro.should_use_narrow_qmv(512, 2048));
+        assert!(!m5_pro.should_use_narrow_qmv(2048, 4096));
     }
 }

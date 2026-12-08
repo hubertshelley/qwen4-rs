@@ -99,6 +99,9 @@ struct ResponsesTool {
     parameters: Option<Value>,
     #[serde(default)]
     function: Option<Value>,
+    /// Nested tools inside OpenAI Responses API `namespace` tool groups (used by Codex CLI).
+    #[serde(default)]
+    tools: Vec<ResponsesTool>,
 }
 
 fn default_function_kind() -> String {
@@ -351,6 +354,7 @@ pub(crate) async fn create_response(
     let model_name = req.model;
     let previous_response_id = req.previous_response_id.map(|id| id.as_str().to_owned());
 
+    let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
     if req.stream {
         let sse = build_responses_sse(
             rx,
@@ -363,10 +367,10 @@ pub(crate) async fn create_response(
             starts_in_thinking,
             stop_sequences,
             tool_schemas,
+            timeout_dur,
         );
         Ok(sse.into_response())
     } else {
-        let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
         let body = tokio::time::timeout(
             timeout_dur,
             collect_responses_json(
@@ -415,10 +419,12 @@ fn build_responses_sse(
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
     tool_schemas: ToolParamSchemas,
+    request_timeout: Duration,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct RespSseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
         guard: RequestGuard,
+        deadline: tokio::time::Instant,
         decoder: IncrementalDecoder,
         parser: StreamEventParser,
         response_id: String,
@@ -440,6 +446,7 @@ fn build_responses_sse(
     let initial = RespSseState {
         rx,
         guard,
+        deadline: tokio::time::Instant::now() + request_timeout,
         decoder: IncrementalDecoder::new(tokenizer),
         parser: StreamEventParser::new(starts_in_thinking, stop_sequences)
             .with_tool_schemas(tool_schemas),
@@ -499,33 +506,63 @@ fn build_responses_sse(
 
             let ev = if let Some(deferred) = st.deferred_terminal.take() {
                 deferred
-            } else if let Some(ev) = st.rx.recv().await {
-                ev
             } else {
-                let failed = build_response_envelope(
-                    &st.response_id,
-                    st.created_at,
-                    &st.model_name,
-                    "failed",
-                    None,
-                    st.previous_response_id.as_deref(),
-                    &st.completed_items,
-                    &st.output_text,
-                    None,
-                    None,
-                    Some(json!({
-                        "code": "internal_error",
-                        "message": "inference stream terminated unexpectedly",
-                    })),
-                );
-                push_sse_event(
-                    &mut st.pending,
-                    &mut st.seq,
-                    "response.failed",
-                    json!({ "response": failed }),
-                );
-                st.finished = true;
-                continue;
+                match tokio::time::timeout_at(st.deadline, st.rx.recv()).await {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => {
+                        let failed = build_response_envelope(
+                            &st.response_id,
+                            st.created_at,
+                            &st.model_name,
+                            "failed",
+                            None,
+                            st.previous_response_id.as_deref(),
+                            &st.completed_items,
+                            &st.output_text,
+                            None,
+                            None,
+                            Some(json!({
+                                "code": "internal_error",
+                                "message": "inference stream terminated unexpectedly",
+                            })),
+                        );
+                        push_sse_event(
+                            &mut st.pending,
+                            &mut st.seq,
+                            "response.failed",
+                            json!({ "response": failed }),
+                        );
+                        st.finished = true;
+                        continue;
+                    }
+                    Err(_) => {
+                        st.guard.cancel_now();
+                        let failed = build_response_envelope(
+                            &st.response_id,
+                            st.created_at,
+                            &st.model_name,
+                            "failed",
+                            None,
+                            st.previous_response_id.as_deref(),
+                            &st.completed_items,
+                            &st.output_text,
+                            None,
+                            None,
+                            Some(json!({
+                                "code": "timeout_error",
+                                "message": "streaming generation request timed out",
+                            })),
+                        );
+                        push_sse_event(
+                            &mut st.pending,
+                            &mut st.seq,
+                            "response.failed",
+                            json!({ "response": failed }),
+                        );
+                        st.finished = true;
+                        continue;
+                    }
+                }
             };
 
             match ev {
@@ -1300,6 +1337,65 @@ fn convert_responses_input(
     Ok(out)
 }
 
+fn push_responses_tool(t: ResponsesTool, out: &mut Vec<ToolDefinition>) -> Result<(), ApiError> {
+    if out.len() >= MAX_TOOLS {
+        return Ok(());
+    }
+    match t.kind.as_str() {
+        "function" => {
+            let func_obj = if let Some(nested) = t.function {
+                nested
+            } else {
+                let name = t
+                    .name
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| ApiError::bad_request("function tool requires `name`"))?;
+                json!({
+                    "name": name,
+                    "description": t.description.unwrap_or_default(),
+                    "parameters": t.parameters.unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                })
+            };
+            out.push(ToolDefinition {
+                kind: "function".to_owned(),
+                function: func_obj,
+            });
+            Ok(())
+        }
+        "namespace" => {
+            for child in t.tools {
+                push_responses_tool(child, out)?;
+                if out.len() >= MAX_TOOLS {
+                    tracing::debug!(
+                        max_tools = MAX_TOOLS,
+                        "truncated nested namespace tools at MAX_TOOLS"
+                    );
+                    break;
+                }
+            }
+            Ok(())
+        }
+        "web_search"
+        | "web_search_preview"
+        | "web_search_preview_2025_03_11"
+        | "file_search"
+        | "code_interpreter"
+        | "computer_use_preview"
+        | "mcp"
+        | "custom" => {
+            tracing::debug!(
+                tool_type = %t.kind,
+                "ignoring hosted/non-local OpenAI Responses tool type"
+            );
+            Ok(())
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unsupported tool type `{other}` (only `function` and `namespace` tools are supported \
+             locally)"
+        ))),
+    }
+}
+
 fn convert_responses_tools(raw: Vec<ResponsesTool>) -> Result<Vec<ToolDefinition>, ApiError> {
     if raw.len() > MAX_TOOLS {
         return Err(ApiError::bad_request(format!(
@@ -1308,29 +1404,7 @@ fn convert_responses_tools(raw: Vec<ResponsesTool>) -> Result<Vec<ToolDefinition
     }
     let mut out = Vec::with_capacity(raw.len());
     for t in raw {
-        if t.kind != "function" {
-            return Err(ApiError::bad_request(format!(
-                "unsupported tool type `{}` (only `function` tools are supported locally)",
-                t.kind
-            )));
-        }
-        let func_obj = if let Some(nested) = t.function {
-            nested
-        } else {
-            let name = t
-                .name
-                .filter(|n| !n.is_empty())
-                .ok_or_else(|| ApiError::bad_request("function tool requires `name`"))?;
-            json!({
-                "name": name,
-                "description": t.description.unwrap_or_default(),
-                "parameters": t.parameters.unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-            })
-        };
-        out.push(ToolDefinition {
-            kind: "function".to_owned(),
-            function: func_obj,
-        });
+        push_responses_tool(t, &mut out)?;
     }
     Ok(out)
 }

@@ -126,7 +126,7 @@ struct OpenAiMessage {
     role: String,
     #[serde(default)]
     content: Option<OpenAiContent>,
-    #[serde(default)]
+    #[serde(default, alias = "reasoning")]
     reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OpenAiToolCall>,
@@ -375,6 +375,7 @@ pub(crate) async fn chat_completions(
         .and_then(|o| o.include_usage)
         .unwrap_or(true);
 
+    let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
     if req.stream {
         let sse = build_openai_sse(
             rx,
@@ -387,10 +388,10 @@ pub(crate) async fn chat_completions(
             stop_sequences,
             tool_schemas,
             include_usage,
+            timeout_dur,
         );
         Ok(sse.into_response())
     } else {
-        let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
         let resp = tokio::time::timeout(
             timeout_dur,
             collect_openai_json(
@@ -436,10 +437,12 @@ fn build_openai_sse(
     stop_sequences: Vec<String>,
     tool_schemas: ToolParamSchemas,
     include_usage: bool,
+    request_timeout: Duration,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct SseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
         guard: RequestGuard,
+        deadline: tokio::time::Instant,
         decoder: IncrementalDecoder,
         parser: StreamEventParser,
         completion_id: String,
@@ -472,6 +475,7 @@ fn build_openai_sse(
     let initial = SseState {
         rx,
         guard,
+        deadline: tokio::time::Instant::now() + request_timeout,
         decoder: IncrementalDecoder::new(tokenizer),
         parser: StreamEventParser::new(starts_in_thinking, stop_sequences)
             .with_tool_schemas(tool_schemas),
@@ -510,11 +514,28 @@ fn build_openai_sse(
 
             let ev = if let Some(deferred) = st.deferred_terminal.take() {
                 deferred
-            } else if let Some(ev) = st.rx.recv().await {
-                ev
             } else {
-                st.finished = true;
-                return Some((Ok(Event::default().data("[DONE]")), st));
+                match tokio::time::timeout_at(st.deadline, st.rx.recv()).await {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => {
+                        st.finished = true;
+                        return Some((Ok(Event::default().data("[DONE]")), st));
+                    }
+                    Err(_) => {
+                        st.guard.cancel_now();
+                        let err_chunk = json!({
+                            "error": {
+                                "type": "timeout_error",
+                                "message": "streaming generation request timed out"
+                            }
+                        });
+                        st.pending
+                            .push_back(Event::default().data(err_chunk.to_string()));
+                        st.pending.push_back(Event::default().data("[DONE]"));
+                        st.finished = true;
+                        continue;
+                    }
+                }
             };
 
             match ev {
@@ -952,7 +973,12 @@ fn convert_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, ApiErro
         let mut tool_calls = Vec::with_capacity(m.tool_calls.len());
         for tc in m.tool_calls {
             let arguments = match tc.function.arguments {
-                Value::String(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
+                Value::String(s) => match serde_json::from_str::<Value>(&s) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    Ok(other) => json!({ "value": other }),
+                    Err(_) if s.trim().is_empty() => json!({}),
+                    Err(_) => json!({ "raw": s }),
+                },
                 Value::Object(map) => Value::Object(map),
                 _ => json!({}),
             };
@@ -1131,6 +1157,7 @@ pub(crate) async fn completions(
         .and_then(|o| o.include_usage)
         .unwrap_or(true);
 
+    let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
     if req.stream {
         let sse = build_completion_sse(
             rx,
@@ -1142,10 +1169,10 @@ pub(crate) async fn completions(
             stop_sequences,
             echo_prefix,
             include_usage,
+            timeout_dur,
         );
         Ok(sse.into_response())
     } else {
-        let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
         let resp = tokio::time::timeout(
             timeout_dur,
             collect_completion_json(
@@ -1176,10 +1203,12 @@ fn build_completion_sse(
     stop_sequences: Vec<String>,
     echo_prefix: Option<String>,
     include_usage: bool,
+    request_timeout: Duration,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct CmplSseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
         guard: RequestGuard,
+        deadline: tokio::time::Instant,
         decoder: IncrementalDecoder,
         stop_filter: RawStopFilter,
         completion_id: String,
@@ -1197,6 +1226,7 @@ fn build_completion_sse(
     let initial = CmplSseState {
         rx,
         guard,
+        deadline: tokio::time::Instant::now() + request_timeout,
         decoder: IncrementalDecoder::new(tokenizer),
         stop_filter: RawStopFilter::new(stop_sequences),
         completion_id,
@@ -1238,11 +1268,28 @@ fn build_completion_sse(
 
             let ev = if let Some(deferred) = st.deferred_terminal.take() {
                 deferred
-            } else if let Some(ev) = st.rx.recv().await {
-                ev
             } else {
-                st.finished = true;
-                return Some((Ok(Event::default().data("[DONE]")), st));
+                match tokio::time::timeout_at(st.deadline, st.rx.recv()).await {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => {
+                        st.finished = true;
+                        return Some((Ok(Event::default().data("[DONE]")), st));
+                    }
+                    Err(_) => {
+                        st.guard.cancel_now();
+                        let err_chunk = json!({
+                            "error": {
+                                "type": "timeout_error",
+                                "message": "streaming completion request timed out"
+                            }
+                        });
+                        st.pending
+                            .push_back(Event::default().data(err_chunk.to_string()));
+                        st.pending.push_back(Event::default().data("[DONE]"));
+                        st.finished = true;
+                        continue;
+                    }
+                }
             };
 
             match ev {

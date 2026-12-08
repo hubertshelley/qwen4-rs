@@ -1297,3 +1297,206 @@ async fn test_should_enforce_review_hardening_role_auth_order_and_error_mapping(
         );
     }
 }
+
+#[tokio::test]
+async fn test_should_timeout_stalled_sse_streams_and_trip_actor_cancel() {
+    let (tok, _) = build_test_tokenizer();
+    let (tx, rx) = flume::unbounded::<ActorCommand>();
+    let observed_cancel = Arc::new(AtomicBool::new(false));
+    let observed_cancel_bg = Arc::clone(&observed_cancel);
+
+    tokio::spawn(async move {
+        while let Ok(cmd) = rx.recv_async().await {
+            if let ActorCommand::Generate(req) = cmd {
+                let flag = Arc::clone(&req.cancel);
+                let out = Arc::clone(&observed_cancel_bg);
+                // Intentionally stall without sending tokens, and verify cancel trips!
+                tokio::spawn(async move {
+                    let _keep_tx = req.tx;
+                    for _ in 0..40 {
+                        if flag.load(Ordering::Relaxed) {
+                            out.store(true, Ordering::Release);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let actor = ActorHandle::from_parts(
+        tx,
+        EngineInfo {
+            chip_brand: "Apple M1 Ultra".to_owned(),
+            nax_verified: false,
+            mtp_available: true,
+            mtp_draft_depth: 2,
+            num_layers: 40,
+            vocab_size: 248_320,
+        },
+    );
+
+    let mut cfg = ServerConfig::default();
+    cfg.request_timeout_secs = 1;
+    let metrics = Arc::new(ServerMetrics::new());
+    let state = AppState {
+        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
+        actor,
+        tokenizer: tok,
+        guidance: None,
+        metrics,
+        concurrency: Arc::new(Semaphore::new(cfg.max_concurrency)),
+        rate_limiter: Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg))),
+        store: None,
+    };
+    let app = build_router(state);
+
+    // 1. OpenAI SSE stream must terminate cleanly on timeout (never stall forever).
+    let (st_oai, body_oai) = send_json(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "qwen4-instant",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_oai, StatusCode::OK);
+    assert!(
+        body_oai.contains("timeout_error") && body_oai.contains("[DONE]"),
+        "expected timeout_error and [DONE] in stalled OpenAI SSE: {body_oai}"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        observed_cancel.load(Ordering::Acquire),
+        "timed-out SSE stream must trip actor cancel flag"
+    );
+
+    // 2. Anthropic SSE stream must also terminate cleanly on timeout.
+    let (st_anth, body_anth) = send_json(
+        &app,
+        Method::POST,
+        "/v1/messages",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_tokens": 32,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_anth, StatusCode::OK);
+    assert!(
+        body_anth.contains("timeout_error"),
+        "expected timeout_error in stalled Anthropic SSE: {body_anth}"
+    );
+}
+
+#[tokio::test]
+async fn test_should_serve_concurrent_streaming_agents_and_accept_reasoning_alias() {
+    let (_, ids) = build_test_tokenizer();
+    let app = test_app(
+        ServerConfig::default(),
+        vec![ids["Hi"], ids["there"], ids["Hello"]],
+    );
+
+    let req_body = |msg: &str| {
+        json!({
+            "model": "qwen4-35b-a3b",
+            "stream": true,
+            "messages": [
+                { "role": "user", "content": msg },
+                {
+                    "role": "assistant",
+                    "reasoning": "checked prior context",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read", "arguments": "not-json-raw-args" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "ok" }
+            ]
+        })
+    };
+
+    let (r1, r2) = tokio::join!(
+        send_json(
+            &app,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(req_body("Agent 1")),
+            None,
+        ),
+        send_json(
+            &app,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(req_body("Agent 2")),
+            None,
+        ),
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+    assert!(r1.1.contains("[DONE]") && r1.1.contains("Hello"));
+    assert!(r2.1.contains("[DONE]") && r2.1.contains("Hello"));
+}
+
+#[tokio::test]
+async fn test_should_support_claude_code_1m_system_role_and_codex_namespace_tools() {
+    let (_, ids) = build_test_tokenizer();
+    let app = test_app(ServerConfig::default(), vec![ids["Hello"]]);
+
+    // 1. Claude Code `[1m]` suffix + inline `role: "system"` inside Anthropic `messages`
+    let (st_claude, body_claude) = send_json(
+        &app,
+        Method::POST,
+        "/v1/messages",
+        Some(json!({
+            "model": "qwen4-35b-a3b[1m]",
+            "max_tokens": 32,
+            "messages": [
+                { "role": "system", "content": "be concise" },
+                { "role": "user", "content": "Hello" }
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_claude, StatusCode::OK, "body: {body_claude}");
+    assert!(body_claude.contains("Hello"));
+
+    // 2. Codex CLI `/v1/responses` with `namespace` nested tools + hosted `web_search`
+    let (st_codex, body_codex) = send_json(
+        &app,
+        Method::POST,
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen4-instant",
+            "input": "Hello",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "workspace",
+                    "tools": [{
+                        "type": "function",
+                        "name": "read_file",
+                        "description": "Read a file",
+                        "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                    }]
+                },
+                { "type": "web_search" }
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_codex, StatusCode::OK, "body: {body_codex}");
+    assert!(body_codex.contains("Hello"));
+}

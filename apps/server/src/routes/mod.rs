@@ -56,7 +56,7 @@ pub(crate) enum ResolvedToolChoice {
 }
 
 /// Maximum tool definitions accepted per request.
-pub(crate) const MAX_TOOLS: usize = 128;
+pub(crate) const MAX_TOOLS: usize = 256;
 
 /// Maximum content blocks/parts accepted inside a single message.
 pub(crate) const MAX_CONTENT_PARTS: usize = 128;

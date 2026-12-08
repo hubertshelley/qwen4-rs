@@ -324,6 +324,7 @@ async fn run_sighup_reloader(
                 next_cfg.max_concurrency = current.max_concurrency;
                 next_cfg.max_states = current.max_states;
                 next_cfg.max_prefix_cache = current.max_prefix_cache;
+                next_cfg.max_prefix_cache_tokens = current.max_prefix_cache_tokens;
                 next_cfg.web_dir.clone_from(&current.web_dir);
                 next_cfg.allow_unauthenticated_remote = current.allow_unauthenticated_remote;
                 if let Some(ref key) = cli_api_key {

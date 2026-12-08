@@ -336,6 +336,7 @@ pub(crate) async fn create_message(
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     let model_name = req.model;
 
+    let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
     if req.stream {
         let sse = build_anthropic_sse(
             rx,
@@ -347,10 +348,10 @@ pub(crate) async fn create_message(
             starts_in_thinking,
             req.stop_sequences,
             tool_schemas,
+            timeout_dur,
         );
         Ok(sse.into_response())
     } else {
-        let timeout_dur = Duration::from_secs(cfg.request_timeout_secs);
         let body = tokio::time::timeout(
             timeout_dur,
             collect_anthropic_json(
@@ -421,10 +422,12 @@ fn build_anthropic_sse(
     starts_in_thinking: bool,
     stop_sequences: Vec<String>,
     tool_schemas: ToolParamSchemas,
+    request_timeout: Duration,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     struct SseState {
         rx: mpsc::UnboundedReceiver<TokenEvent>,
         guard: RequestGuard,
+        deadline: tokio::time::Instant,
         decoder: IncrementalDecoder,
         parser: StreamEventParser,
         msg_id: String,
@@ -443,6 +446,7 @@ fn build_anthropic_sse(
     let initial = SseState {
         rx,
         guard,
+        deadline: tokio::time::Instant::now() + request_timeout,
         decoder: IncrementalDecoder::new(tokenizer),
         parser: StreamEventParser::new(starts_in_thinking, stop_sequences)
             .with_tool_schemas(tool_schemas),
@@ -495,17 +499,38 @@ fn build_anthropic_sse(
 
             let ev = if let Some(deferred) = st.deferred_terminal.take() {
                 deferred
-            } else if let Some(ev) = st.rx.recv().await {
-                ev
             } else {
-                close_active_block(&mut st.pending, &mut st.active_block);
-                st.pending.push_back(
-                    Event::default()
-                        .event("message_stop")
-                        .data(r#"{"type":"message_stop"}"#),
-                );
-                st.finished = true;
-                continue;
+                match tokio::time::timeout_at(st.deadline, st.rx.recv()).await {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => {
+                        close_active_block(&mut st.pending, &mut st.active_block);
+                        st.pending.push_back(
+                            Event::default()
+                                .event("message_stop")
+                                .data(r#"{"type":"message_stop"}"#),
+                        );
+                        st.finished = true;
+                        continue;
+                    }
+                    Err(_) => {
+                        st.guard.cancel_now();
+                        close_active_block(&mut st.pending, &mut st.active_block);
+                        st.pending.push_back(
+                            Event::default().event("error").data(
+                                json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "timeout_error",
+                                        "message": "streaming generation request timed out"
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                        );
+                        st.finished = true;
+                        continue;
+                    }
+                }
             };
 
             match ev {
@@ -1010,16 +1035,23 @@ fn convert_anthropic_messages(
     }
 
     for msg in messages {
-        if msg.role != "user" && msg.role != "assistant" {
-            return Err(ApiError::bad_request(format!(
-                "unsupported message role `{}` (Anthropic Messages accepts `user` or `assistant`)",
-                msg.role
-            )));
-        }
+        let normalized_role = match msg.role.as_str() {
+            "user" | "assistant" => msg.role,
+            // Newer Claude Code builds occasionally emit inline `system`/`developer` messages
+            // inside the Anthropic `messages` array; accept them cleanly while still rejecting
+            // arbitrary hostile role strings.
+            "system" | "developer" => "system".to_owned(),
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported message role `{other}` (Anthropic Messages accepts `user`, \
+                     `assistant`, `system`, or `developer`)"
+                )));
+            }
+        };
         match msg.content {
             AnthropicContent::Text(s) => {
                 out.push(ChatMessage {
-                    role: msg.role,
+                    role: normalized_role,
                     content: s,
                     reasoning_content: None,
                     tool_calls: Vec::new(),
@@ -1038,7 +1070,7 @@ fn convert_anthropic_messages(
                 let mut text = String::new();
                 let mut thinking = String::new();
                 let mut tool_calls = Vec::new();
-                let role = msg.role;
+                let role = normalized_role;
 
                 let flush_segment =
                     |out: &mut Vec<ChatMessage>,

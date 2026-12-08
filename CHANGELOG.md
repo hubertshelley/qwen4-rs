@@ -2,6 +2,26 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.5.1] - 2026-12-08
+
+### Fixed & Improved
+- **Multi-Agent Cooperative Round-Robin Scheduling & SSE Timeout Guard (`crates/model-metal/src/session.rs`, `apps/server`)**:
+  - Refactored streaming generation into a stepwise `MetalStreamSession` (`Prefill` chunks + `Decode` quanta), releasing the 47 MiB prefill scratch immediately upon transitioning to decode.
+  - Replaced strict FIFO single-request blocking in `qwen4-metal` with cooperative round-robin scheduling across up to 2–4 concurrently active sessions (16-step quanta when multiple agents run concurrently; 256-step zero-overhead mode when solo) and immediate cancellation checks before GPU allocation.
+  - Added `request_timeout_secs` deadline enforcement (`tokio::time::timeout_at`) to all streaming SSE endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`), tripping actor cancellation and terminating stalled streams cleanly instead of keeping them open forever on 15s keep-alives.
+- **Multi-Agent `PrefixCache` Anti-Thrashing & MTP Cache Alignment (`apps/server/src/actor.rs`, `crates/core/src/config.rs`, `crates/model-metal/src/session.rs`)**:
+  - Raised default `max_prefix_cache` to `16` and made total cached-token budget scale automatically with GPU working-set size (`128K` on 36–48 GB Macs, `256K` on 64 GB Macs, `512K` on 96–128 GB Macs, `1M` on 192 GB+ Ultra Macs; overridable via YAML `maxPrefixCacheTokens`).
+  - Classified prefix entries into `SystemHeader` / `PreGen` / `Conversation`: superseded same-session parent prefixes are pruned automatically on turn advance, and LRU eviction protects shared `system+tools` headers so concurrent agents no longer evict each other.
+  - Fixed MTP `mtp_layer` KV offset synchronization on session exit (including terminal `cur_k == 0` `max_tokens` boundary steps) with an alignment invariant guard, preventing MTP KV drift on prefix-cache hits.
+  - Added `#[serde(alias = "reasoning")]` on OpenAI `reasoning_content` to prevent multi-turn prefix divergence for clients using `reasoning`.
+- **Agent Protocol Hardening (Pi, Claude Code `2.1.x`, Codex CLI `0.174.x`) & Loop Breaker (`crates/tokenizer/src/parser.rs`, `crates/model-metal/src/mtp.rs`, `apps/server/src/routes/`)**:
+  - Added a zero-GPU-overhead `DegenerateLoopDetector` sliding-window breaker (halting runaway 1-token / short / long verbatim loops cleanly without disabling Lightning MTP) and raised `qwen4-35b-a3b` default temperature from `0.3` to `0.6`.
+  - Hardened `StreamEventParser` to recover `<tool_call>` blocks emitted without a closing `</think>`, parse multiple `<function=...>` calls inside one `<tool_call>`, strip Markdown code fences, parse stringified JSON `arguments`, and preserve non-JSON historical tool arguments instead of dropping them to `{}`.
+  - Added Claude Code `[1m]` model suffix stripping, automatic `claude-*` alias mapping, inline `role: "system"`/`"developer"` support inside Anthropic `messages`, and OpenAI `/v1/responses` `type: "namespace"` nested tool flattening + hosted tool (`web_search`, etc.) tolerance (`MAX_TOOLS` raised to `256`).
+- **Wide-GPU Occupancy Tuning & Accurate Hardware Probing (M1/M2/M3 Max & Ultra) (`crates/metal-runtime`)**:
+  - Added `GpuProfile` probing (`MTLGPUFamily` + device name) for accurate `has_nax`, `has_native_bf16`, and `is_wide_gpu` detection (fixing hardcoded `nax_verified: true` on non-M5 Macs and logging Apple7 software-BF16 notes).
+  - Widened `qmv_narrow` (`NR = 1`) thresholds on Max (`N <= 1024`) and Ultra (`N <= 2048`) dies so 32–80 GPU cores receive 4× more threadgroups on medium-`N` decode projections while keeping M5 Pro dispatch identical.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added & Improved

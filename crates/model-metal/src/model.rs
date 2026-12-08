@@ -17,11 +17,11 @@ use std::{
     time::Instant,
 };
 
-use qwen4_rs_core::{DenseBits, FinishReason, PleBits, SamplingParams, VocabFilter};
+use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 use qwen4_rs_metal_runtime::{
-    BufferView, CommandBatch, EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams,
-    MetalBuffer, MetalContext, MetalResidencySet, MoeParams, NativePipelines, OwnedQuantWeight,
-    PleGateParams, PleHashParams, QsaParams, SafetensorsRepo, StorageMode,
+    BufferView, CommandBatch, EmbedParams, GdnParams, GpuProfile, HcMixParams, HcNormParams,
+    IndexerParams, MetalBuffer, MetalContext, MetalResidencySet, MoeParams, NativePipelines,
+    OwnedQuantWeight, PleGateParams, PleHashParams, QsaParams, SafetensorsRepo, StorageMode,
     encode_argmax_bf16_mapped, encode_copy_bf16_slice, encode_embedding_tile,
     encode_gdn_conv_rollback, encode_gdn_core, encode_gdn_step_only, encode_hc_inject_add,
     encode_hc_inject_and_norm, encode_hc_norm, encode_hc_post_mix, encode_hc_scale_silu,
@@ -39,9 +39,10 @@ use crate::{
     config::{NgramLayout, Qwen4MetalConfig, TextConfig},
     error::{MetalModelError, Result},
     mtp::{
-        MetalGrammarDriver, MetalMaskAction, MetalMtpHead, MetalMtpReport, MetalSamplingConfig,
-        PromptLookupDrafter, StreamGenerationStats,
+        MetalGrammarDriver, MetalMtpHead, MetalMtpReport, MetalSamplingConfig, PromptLookupDrafter,
+        StreamGenerationStats,
     },
+    session::{MetalStreamSession, StreamStepOutcome},
     vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
 
@@ -161,15 +162,15 @@ pub(crate) struct MetalLayer {
 /// MTP speculative draft head).
 #[derive(Debug)]
 pub struct MetalQwen4Model {
-    ctx: MetalContext,
-    pipes: NativePipelines,
-    config: Qwen4MetalConfig,
-    embed: OwnedQuantWeight,
+    pub(crate) ctx: MetalContext,
+    pub(crate) pipes: NativePipelines,
+    pub(crate) config: Qwen4MetalConfig,
+    pub(crate) embed: OwnedQuantWeight,
     layers: Vec<MetalLayer>,
     final_hc: MetalGatedResidual,
     lm_head: OwnedQuantWeight,
     vocab_map: Option<Arc<VocabProjectionMap>>,
-    mtp: Option<MetalMtpHead>,
+    pub(crate) mtp: Option<MetalMtpHead>,
     eos_token_id: i32,
     _residency: Option<MetalResidencySet>,
 }
@@ -529,13 +530,13 @@ impl MetalQwen4Model {
     }
 
     #[inline]
-    fn vocab_o2c(&self) -> Option<BufferView<'_>> {
+    pub(crate) fn vocab_o2c(&self) -> Option<BufferView<'_>> {
         self.vocab_map.as_ref().map(|m| m.orig_to_compact.view())
     }
 
     /// Builds GPU penalty `(tok_ids, tok_counts, unique_n)` buffers, automatically remapping
     /// original token IDs to compact indices when `--vocab-filter` is active.
-    fn build_penalty_bufs(
+    pub(crate) fn build_penalty_bufs(
         &self,
         freq_map: &HashMap<u32, u32>,
     ) -> Result<Option<(MetalBuffer, MetalBuffer, u32)>> {
@@ -600,6 +601,18 @@ impl MetalQwen4Model {
     #[must_use]
     pub fn device_name(&self) -> &str {
         self.ctx.device_name()
+    }
+
+    /// Detected Apple Silicon GPU hardware capability & occupancy profile.
+    #[must_use]
+    pub const fn gpu_profile(&self) -> GpuProfile {
+        self.ctx.gpu_profile()
+    }
+
+    /// Metal recommended maximum GPU working-set size in bytes.
+    #[must_use]
+    pub fn recommended_max_working_set_bytes(&self) -> u64 {
+        self.ctx.recommended_max_working_set_bytes()
     }
 
     /// Total weight bytes permanently wired in the Metal 4 `MTLResidencySet`.
@@ -942,7 +955,7 @@ impl MetalQwen4Model {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn encode_forward_impl(
+    pub(crate) fn encode_forward_impl(
         &self,
         batch: &mut CommandBatch,
         token_ids: BufferView<'_>,
@@ -2521,7 +2534,47 @@ impl MetalQwen4Model {
     /// # Errors
     ///
     /// Propagates Metal runtime, invalid-input, or grammar driver errors.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// Creates a cooperatively preemptible [`MetalStreamSession`] over `cache` so the server
+    /// actor can interleave prefill chunks and decode quanta across concurrent agents without
+    /// head-of-line blocking.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or Metal allocation errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_stream_session(
+        &self,
+        new_prompt_ids: &[u32],
+        cached_prefix_tokens: usize,
+        cache: &mut MetalModelCache,
+        params: &SamplingParams,
+        eos_ids: &[u32],
+        mtp_enabled: bool,
+        mtp_draft_depth: usize,
+        has_grammar: bool,
+        checkpoints: &[usize],
+    ) -> Result<MetalStreamSession> {
+        MetalStreamSession::start(
+            self,
+            new_prompt_ids,
+            cached_prefix_tokens,
+            cache,
+            params,
+            eos_ids,
+            mtp_enabled,
+            mtp_draft_depth,
+            has_grammar,
+            checkpoints,
+        )
+    }
+
+    /// Production streaming generation entry point for `qwen4-rs-server` (runs a
+    /// [`MetalStreamSession`] to completion in one call).
+    ///
+    /// # Errors
+    ///
+    /// Propagates Metal runtime, invalid-input, or grammar driver errors.
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_server_stream<G, F, C>(
         &self,
         new_prompt_ids: &[u32],
@@ -2542,936 +2595,39 @@ impl MetalQwen4Model {
         F: FnMut(u32) -> bool,
         C: FnMut(&MetalModelCache, usize),
     {
-        if new_prompt_ids.is_empty() {
-            return Err(MetalModelError::InvalidInput(
-                "new_prompt_ids must be non-empty".to_owned(),
-            ));
-        }
-
-        let tc = &self.config.text_config;
-        let hc_d = tc.hc_count * tc.hidden_size;
-        let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
-        let max_new_tokens = params.max_tokens;
-        let sampling = MetalSamplingConfig::from_sampling_params(params);
-
-        // Dynamic KV capacity (`clade:RFC-69`): allocate only `total_prompt + min(max_new, 512) +
-        // 64` up front and grow lazily in the decode loop (eliminates 2.6 GiB pre-allocation
-        // spikes!).
-        let needed_ctx =
-            u32::try_from(total_prompt + max_new_tokens.min(512) + 64).unwrap_or(131_072);
-        cache.ensure_capacity(&self.ctx, &self.pipes, tc, needed_ctx)?;
-
-        let mtp_cache_ready =
-            cache.processed_tokens == 0 || (cache.mtp_layer.is_some() && cache.last_h.is_some());
-        let use_mtp = mtp_enabled
-            && self.mtp.is_some()
-            && mtp_draft_depth > 0
-            && grammar.is_none()
-            && !sampling.has_penalties()
-            && mtp_cache_ready;
-        let k_depth = mtp_draft_depth.clamp(1, 4);
-        let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
-        let keep_mtp_synced =
-            self.mtp.is_some() && (use_mtp || (!checkpoints.is_empty() && mtp_cache_ready));
-
-        if keep_mtp_synced && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(MetalModelCache::new_qsa_layer(
-                &self.ctx,
-                tc,
-                cache.max_ctx,
-            )?);
-        }
-
-        let mut freq_map: HashMap<u32, u32> = HashMap::new();
-        if sampling.has_penalties() {
-            for &id in new_prompt_ids {
-                *freq_map.entry(id).or_insert(0) += 1;
-            }
-        }
-        let mut rng_counter: u64 = sampling
-            .seed
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(1);
-        let mut next_seed = || -> u32 {
-            rng_counter = rng_counter
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (rng_counter >> 32) as u32
-        };
-
-        let make_stats = |generated_ids: Vec<u32>,
-                          cached_generated_ids: Vec<u32>,
-                          ttft_secs: f64,
-                          decode_secs: f64,
-                          finish_reason: FinishReason,
-                          mtp_used: bool,
-                          mtp_total_drafts: usize,
-                          mtp_accepted_drafts: usize,
-                          mtp_verify_steps: usize| {
-            StreamGenerationStats {
-                prompt_tokens: total_prompt,
-                cached_prefix_tokens,
-                generated_tokens: generated_ids.len(),
-                generated_ids,
-                cached_generated_ids,
-                ttft_secs,
-                decode_secs,
-                finish_reason,
-                mtp_used,
-                mtp_total_drafts,
-                mtp_accepted_drafts,
-                mtp_verify_steps,
-            }
-        };
-
-        // Split prefill into <= 256-token chunks aligned to any requested `checkpoints`.
-        const PREFILL_CHUNK: usize = 512;
-        let mut chunk_bounds: Vec<(usize, usize, bool)> = Vec::new();
-        let mut sorted_cps: Vec<usize> = checkpoints
-            .iter()
-            .copied()
-            .filter(|&cp| cp > cached_prefix_tokens && cp < total_prompt)
-            .collect();
-        sorted_cps.sort_unstable();
-        sorted_cps.dedup();
-        let mut rel_pos = 0_usize;
-        for abs_cp in sorted_cps {
-            let rel_cp = abs_cp - cached_prefix_tokens;
-            while rel_pos < rel_cp {
-                let end = (rel_pos + PREFILL_CHUNK).min(rel_cp);
-                chunk_bounds.push((rel_pos, end, end == rel_cp));
-                rel_pos = end;
-            }
-        }
-        while rel_pos < new_prompt_ids.len() {
-            let end = (rel_pos + PREFILL_CHUNK).min(new_prompt_ids.len());
-            chunk_bounds.push((rel_pos, end, false));
-            rel_pos = end;
-        }
-
-        let prefill_start = Instant::now();
-        let prompt_i32: Vec<i32> = new_prompt_ids
-            .iter()
-            .map(|&id| i32::try_from(id).unwrap_or(0))
-            .collect();
-        let prefill_max_s = u32::try_from(
-            chunk_bounds
-                .iter()
-                .map(|(a, b, _)| b - a)
-                .max()
-                .unwrap_or(1),
-        )
-        .unwrap_or(1);
-        let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
-        let mut ids_buf = self
-            .ctx
-            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
-        let tok_out_buf = self
-            .ctx
-            .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
-        let prob_out_buf = self
-            .ctx
-            .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
-
-        let prefill_h_buf = if keep_mtp_synced {
-            Some(self.ctx.alloc_buffer(
-                (prefill_max_s as usize) * (hc_d as usize) * 2,
-                StorageMode::PrivateUntracked,
-            )?)
-        } else {
-            None
-        };
-        let mut prev_chunk_last_h = if keep_mtp_synced {
-            Some(
-                cache.last_h.take().unwrap_or(
-                    self.ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
-                ),
-            )
-        } else {
-            None
-        };
-        let mut had_prev_chunk_h = cache.processed_tokens > 0;
-
-        let mut grammar_stopped_at_zero = false;
-        let n_chunks = chunk_bounds.len();
-        for (ci, &(start, end, is_cp)) in chunk_bounds.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                cache.last_h = prev_chunk_last_h;
-                return Ok(make_stats(
-                    Vec::new(),
-                    Vec::new(),
-                    prefill_start.elapsed().as_secs_f64(),
-                    0.0,
-                    FinishReason::Cancelled,
-                    false,
-                    0,
-                    0,
-                    0,
-                ));
-            }
-            let is_last_chunk = ci + 1 == n_chunks;
-            let chunk = &prompt_i32[start..end];
-            let cs = u32::try_from(chunk.len()).unwrap_or(1);
-            ids_buf.write_slice(chunk)?;
-
-            let gmask_buf = if is_last_chunk {
-                if let Some(drv) = grammar.as_deref_mut() {
-                    match drv.next_mask().map_err(MetalModelError::InvalidInput)? {
-                        MetalMaskAction::Unconstrained => None,
-                        MetalMaskAction::Bitmask(words) => {
-                            let mw = u32::try_from(words.len()).unwrap_or(0);
-                            Some((self.ctx.buffer_from_slice(&words)?, mw))
-                        }
-                        MetalMaskAction::Stop => {
-                            grammar_stopped_at_zero = true;
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let pen_bufs = if is_last_chunk && sampling.has_penalties() {
-                self.build_penalty_bufs(&freq_map)?
-            } else {
-                None
-            };
-
-            let mut batch = self.ctx.begin_concurrent_batch(true)?;
-            self.encode_forward_impl(
-                &mut batch,
-                ids_buf.view(),
-                cs,
-                cache,
-                &prefill_scratch,
-                None,
-                prefill_h_buf.as_ref().map(MetalBuffer::view),
-                tok_out_buf.view(),
-                Some(prob_out_buf.view()),
-                if is_last_chunk {
-                    sampling
-                } else {
-                    MetalSamplingConfig::default()
-                },
-                next_seed(),
-                pen_bufs
-                    .as_ref()
-                    .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
-                gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
-                true,
-                is_last_chunk, // Skip final_hc + lm_head + argmax on non-last chunks!
-            )?;
-
-            if let (Some(mtp), Some(mtp_c), Some(ph), Some(prev_h)) = (
-                self.mtp.as_ref(),
-                cache.mtp_layer.as_mut(),
-                prefill_h_buf.as_ref(),
-                prev_chunk_last_h.as_ref(),
-            ) {
-                if had_prev_chunk_h {
-                    let first_id_v = ids_buf.slice(0, 4)?;
-                    mtp.encode_step(
-                        &mut batch,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        prev_h.view(),
-                        first_id_v,
-                        1,
-                        mtp_c,
-                        &prefill_scratch,
-                        None,
-                        None,
-                    )?;
-                }
-                if cs > 1 {
-                    let h_prefix = ph.slice(0, ((cs - 1) as usize) * (hc_d as usize) * 2)?;
-                    let ids_shift = ids_buf.slice(4, ((cs - 1) as usize) * 4)?;
-                    mtp.encode_step(
-                        &mut batch,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        h_prefix,
-                        ids_shift,
-                        cs - 1,
-                        mtp_c,
-                        &prefill_scratch,
-                        None,
-                        None,
-                    )?;
-                }
-                encode_copy_bf16_slice(
-                    &mut batch,
-                    &self.pipes,
-                    ph.view(),
-                    prev_h.view(),
-                    (cs - 1) * hc_d,
-                    0,
-                    hc_d,
-                )?;
-                had_prev_chunk_h = true;
-            }
-            batch.commit_and_wait()?;
-
-            if is_cp {
-                cache.last_h = prev_chunk_last_h.take();
-                on_checkpoint(cache, cached_prefix_tokens + end);
-                prev_chunk_last_h = cache.last_h.take();
-            }
-        }
-        let ttft_secs = prefill_start.elapsed().as_secs_f64();
-
-        if max_new_tokens == 0 || grammar_stopped_at_zero {
-            cache.last_h = prev_chunk_last_h;
-            return Ok(make_stats(
-                Vec::new(),
-                Vec::new(),
-                ttft_secs,
-                0.0,
-                FinishReason::Stop,
-                false,
-                0,
-                0,
-                0,
-            ));
-        }
-
-        let first_tok = tok_out_buf.read_scalar::<u32>(0)?;
-        if eos_ids.contains(&first_tok) {
-            cache.last_h = prev_chunk_last_h;
-            return Ok(make_stats(
-                Vec::new(),
-                Vec::new(),
-                ttft_secs,
-                0.0,
-                FinishReason::Stop,
-                false,
-                0,
-                0,
-                0,
-            ));
-        }
-
-        if let Some(drv) = grammar.as_deref_mut() {
-            drv.commit_token(first_tok)
-                .map_err(MetalModelError::InvalidInput)?;
-        }
-        if sampling.has_penalties() {
-            *freq_map.entry(first_tok).or_insert(0) += 1;
-        }
-        let mut generated_ids = Vec::with_capacity(max_new_tokens.min(4096));
-        let mut cached_generated_ids = Vec::with_capacity(max_new_tokens.min(4096));
-        generated_ids.push(first_tok);
-
-        if !on_token(first_tok) {
-            cache.last_h = prev_chunk_last_h;
-            let reason = if cancel.load(Ordering::Relaxed) {
-                FinishReason::Cancelled
-            } else {
-                FinishReason::Stop
-            };
-            return Ok(make_stats(
-                generated_ids,
-                cached_generated_ids,
-                ttft_secs,
-                0.0,
-                reason,
-                false,
-                0,
-                0,
-                0,
-            ));
-        }
-        if max_new_tokens == 1 {
-            cache.last_h = prev_chunk_last_h;
-            return Ok(make_stats(
-                generated_ids,
-                cached_generated_ids,
-                ttft_secs,
-                0.0,
-                FinishReason::Length,
-                false,
-                0,
-                0,
-                0,
-            ));
-        }
-
-        let decode_start = Instant::now();
-        let idx_r = tc.indexer_compress_ratio.max(1);
-
-        // -------------------------------------------------------------------
-        // PATH A: Single-Token Decode (no MTP, active grammar, or penalties)
-        //         Zero wasted MTP compute + dynamic KV growth + reusable staging!
-        // -------------------------------------------------------------------
-        if !use_mtp {
-            let mut decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
-            let mut in_buf = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
-            let mut last_tok = first_tok;
-            let mut finish_reason = FinishReason::Length;
-            // Once PATH A advances past the prompt without MTP, invalidate `mtp_layer` so a
-            // subsequent turn never reads a stale MTP offset.
-            cache.mtp_layer = None;
-            cache.last_h = None;
-
-            while generated_ids.len() < max_new_tokens {
-                if cancel.load(Ordering::Relaxed) {
-                    finish_reason = FinishReason::Cancelled;
-                    break;
-                }
-                if cache.processed_tokens + 4 > cache.max_ctx {
-                    cache.ensure_capacity(
-                        &self.ctx,
-                        &self.pipes,
-                        tc,
-                        cache.processed_tokens + 64,
-                    )?;
-                    if cache.max_ctx / idx_r + 16 > decode_scratch.max_idx_blocks {
-                        decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
-                    }
-                }
-                let gmask_buf = if let Some(drv) = grammar.as_deref_mut() {
-                    match drv.next_mask().map_err(MetalModelError::InvalidInput)? {
-                        MetalMaskAction::Unconstrained => None,
-                        MetalMaskAction::Bitmask(words) => {
-                            let mw = u32::try_from(words.len()).unwrap_or(0);
-                            Some((self.ctx.buffer_from_slice(&words)?, mw))
-                        }
-                        MetalMaskAction::Stop => {
-                            finish_reason = FinishReason::Stop;
-                            break;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let pen_bufs = if sampling.has_penalties() {
-                    self.build_penalty_bufs(&freq_map)?
-                } else {
-                    None
-                };
-                in_buf.write_slice(&[i32::try_from(last_tok).unwrap_or(0)])?;
-                let mut b = self.ctx.begin_unretained_batch()?;
-                self.encode_forward_core(
-                    &mut b,
-                    in_buf.view(),
-                    1,
-                    cache,
-                    &decode_scratch,
-                    None,
-                    None,
-                    tok_out_buf.view(),
-                    None,
-                    sampling,
-                    next_seed(),
-                    pen_bufs
-                        .as_ref()
-                        .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
-                    gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
-                    true,
-                )?;
-                b.commit_and_wait()?;
-                cached_generated_ids.push(last_tok);
-
-                let tok = tok_out_buf.read_scalar::<u32>(0)?;
-                if eos_ids.contains(&tok) {
-                    finish_reason = FinishReason::Stop;
-                    break;
-                }
-                if let Some(drv) = grammar.as_deref_mut() {
-                    drv.commit_token(tok)
-                        .map_err(MetalModelError::InvalidInput)?;
-                }
-                if sampling.has_penalties() {
-                    *freq_map.entry(tok).or_insert(0) += 1;
-                }
-                generated_ids.push(tok);
-                last_tok = tok;
-                if !on_token(tok) {
-                    finish_reason = if cancel.load(Ordering::Relaxed) {
-                        FinishReason::Cancelled
-                    } else {
-                        FinishReason::Stop
-                    };
-                    break;
-                }
-            }
-
-            return Ok(make_stats(
-                generated_ids,
-                cached_generated_ids,
-                ttft_secs,
-                decode_start.elapsed().as_secs_f64(),
-                finish_reason,
-                false,
-                0,
-                0,
-                0,
-            ));
-        }
-
-        // -------------------------------------------------------------------
-        // PATH B: Single-CommandBuffer Native Metal 4 Lightning MTP (K = draft_depth)
-        //         Zero per-cycle MTLBuffer allocs + 0.00 ms deferred concurrent rollback!
-        // -------------------------------------------------------------------
-        let mtp = self.mtp.as_ref().ok_or_else(|| {
-            MetalModelError::InvalidInput("MTP requested without loaded MTP head".to_owned())
-        })?;
-        let mut verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
-        let mut verify_trace = self.new_verify_trace(m_verify)?;
-
-        let mut verify_ids_buf = self
-            .ctx
-            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
-        let mut pending_toks_buf = self
-            .ctx
-            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
-        let mut rollback_ids_buf = self
-            .ctx
-            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
-        let draft_tok_bufs: Vec<MetalBuffer> = (0..k_depth)
-            .map(|_| self.ctx.alloc_buffer(4, StorageMode::Shared))
-            .collect::<qwen4_rs_metal_runtime::Result<Vec<_>>>()?;
-        let draft_prob_bufs: Vec<MetalBuffer> = (0..k_depth)
-            .map(|_| self.ctx.alloc_buffer(4, StorageMode::Shared))
-            .collect::<qwen4_rs_metal_runtime::Result<Vec<_>>>()?;
-        let target_draft_probs_buf = self.ctx.alloc_buffer(k_depth * 4, StorageMode::Shared)?;
-        let mtp_chain_h = [
-            self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
-            self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
-        ];
-        let saved_verify_h = self.ctx.alloc_buffer(
-            (m_verify as usize) * (hc_d as usize) * 2,
-            StorageMode::PrivateUntracked,
+        let mut session = self.start_stream_session(
+            new_prompt_ids,
+            cached_prefix_tokens,
+            cache,
+            params,
+            eos_ids,
+            mtp_enabled,
+            mtp_draft_depth,
+            grammar.is_some(),
+            checkpoints,
         )?;
-        if let Some(ref lh) = prev_chunk_last_h {
-            let mut b0 = self.ctx.begin_concurrent_batch(true)?;
-            encode_copy_bf16_slice(
-                &mut b0,
-                &self.pipes,
-                lh.view(),
-                saved_verify_h.view(),
-                0,
-                0,
-                hc_d,
-            )?;
-            b0.commit_and_wait()?;
-        }
-
-        let mut pending_sync_toks: Vec<i32> = Vec::with_capacity(m_verify as usize);
-        pending_sync_toks.push(i32::try_from(first_tok).unwrap_or(0));
-        let mut last_committed_tok = first_tok;
-        let mut lookup = if sampling.is_greedy() {
-            let mut pl = PromptLookupDrafter::new(new_prompt_ids);
-            pl.extend(&[first_tok]);
-            Some(pl)
-        } else {
-            None
-        };
-
-        let mut total_drafted = 0_usize;
-        let mut total_accepted = 0_usize;
-        let mut verify_cycles = 0_usize;
-        let mut mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
-            Some(MetalLayerCache::Qsa { offset, .. }) => *offset,
-            _ => 0,
-        };
-        let mut last_saved_h_row: u32 = 0;
-        let mut finish_reason = FinishReason::Length;
-        let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
-        let mut pending_rollback: Option<u32> = None;
-        let mut verify_ids_arr = [0_i32; 8];
-        let mut target_ids_arr = [0_u32; 8];
-        let mut p_targets_arr = [0.0_f32; 8];
-
-        while generated_ids.len() < max_new_tokens {
-            if cancel.load(Ordering::Relaxed) {
-                finish_reason = FinishReason::Cancelled;
-                break;
-            }
-            if cache.processed_tokens + m_verify + 8 > cache.max_ctx {
-                cache.ensure_capacity(
-                    &self.ctx,
-                    &self.pipes,
-                    tc,
-                    cache.processed_tokens + m_verify + 64,
-                )?;
-                if cache.max_ctx / idx_r + 16 > verify_scratch.max_idx_blocks {
-                    verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
-                }
-            }
-            let rem = max_new_tokens - generated_ids.len();
-            let cur_k = k_depth.min(rem.saturating_sub(1));
-            if cur_k == 0 {
-                verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
-                let mut b = self.ctx.begin_unretained_batch()?;
-                if let Some(rb_len) = pending_rollback.take() {
-                    self.encode_rollback_partial_verify(
-                        &mut b,
-                        cache,
-                        &verify_trace,
-                        rollback_ids_buf.view(),
-                        rb_len,
-                    )?;
-                    b.barrier()?;
-                }
-                self.encode_forward_core(
-                    &mut b,
-                    verify_ids_buf.view(),
-                    1,
-                    cache,
-                    &verify_scratch,
-                    None,
-                    Some(saved_verify_h.view()),
-                    tok_out_buf.view(),
-                    None,
-                    sampling,
-                    next_seed(),
-                    None,
-                    None,
-                    true,
-                )?;
-                b.commit_and_wait()?;
-                cached_generated_ids.push(last_committed_tok);
-                let tok = tok_out_buf.read_scalar::<u32>(0)?;
-                if eos_ids.contains(&tok) {
-                    finish_reason = FinishReason::Stop;
-                } else {
-                    generated_ids.push(tok);
-                    if !on_token(tok) {
-                        finish_reason = if cancel.load(Ordering::Relaxed) {
-                            FinishReason::Cancelled
-                        } else {
-                            FinishReason::Stop
-                        };
-                    }
-                }
-                pending_sync_toks.clear();
-                pending_sync_toks.push(i32::try_from(tok).unwrap_or(0));
-                last_saved_h_row = 0;
-                break;
-            }
-            let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
-            let cur_m_usize = cur_m as usize;
-            for (dst, l) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
-                *dst = match l {
-                    MetalLayerCache::Qsa { offset, .. } => *offset,
-                    MetalLayerCache::DeltaNet { .. } => 0,
-                };
-            }
-            let prev_processed = cache.processed_tokens;
-
-            let lookup_draft = lookup.as_ref().and_then(|pl| pl.try_draft(cur_k));
-            let sync_len = u32::try_from(pending_sync_toks.len()).unwrap_or(1);
-            pending_toks_buf.write_slice(&pending_sync_toks)?;
-            if let Some(ref pl_toks) = lookup_draft {
-                verify_ids_arr[0] = i32::try_from(last_committed_tok).unwrap_or(0);
-                for (j, &d_tok) in pl_toks.iter().enumerate() {
-                    verify_ids_arr[j + 1] = i32::try_from(d_tok).unwrap_or(0);
-                }
-                verify_ids_buf.write_slice(&verify_ids_arr[..cur_m_usize])?;
-            } else {
-                verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
-            }
-
-            let mut batch = self.ctx.begin_unretained_batch()?;
-            // 0.00 ms Deferred Partial Rollback runs inside the same batch before verify!
-            if let Some(rb_len) = pending_rollback.take() {
-                self.encode_rollback_partial_verify(
-                    &mut batch,
-                    cache,
-                    &verify_trace,
-                    rollback_ids_buf.view(),
-                    rb_len,
-                )?;
-            }
-
-            if lookup_draft.is_some() {
-                if let Some(mtp_c) = cache.mtp_layer.as_mut() {
-                    let h_slice =
-                        saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                    mtp.encode_step(
-                        &mut batch,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        h_slice,
-                        pending_toks_buf.view(),
-                        sync_len,
-                        mtp_c,
-                        &verify_scratch,
-                        None,
-                        None,
-                    )?;
-                    mtp_synced_offset += sync_len;
-                }
-            } else {
-                let mtp_c = cache.mtp_layer.as_mut().ok_or_else(|| {
-                    MetalModelError::InvalidInput("missing MTP layer cache".to_owned())
-                })?;
-                let h_slice = saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                mtp.encode_step(
-                    &mut batch,
-                    &self.pipes,
-                    tc,
-                    &self.embed,
-                    h_slice,
-                    pending_toks_buf.view(),
-                    sync_len,
-                    mtp_c,
-                    &verify_scratch,
-                    Some(mtp_chain_h[0].view()),
-                    Some((
-                        draft_tok_bufs[0].view(),
-                        Some(draft_prob_bufs[0].view()),
-                        sampling,
-                        next_seed(),
-                    )),
-                )?;
-                mtp_synced_offset += sync_len;
-                encode_mtp_pack_token(
-                    &mut batch,
-                    &self.pipes,
-                    draft_tok_bufs[0].view(),
-                    verify_ids_buf.view(),
-                    0,
-                    1,
-                )?;
-                for j in 1..cur_k {
-                    let prev_h_slot = (j - 1) & 1;
-                    let next_h_slot = j & 1;
-                    mtp.encode_step(
-                        &mut batch,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        mtp_chain_h[prev_h_slot].view(),
-                        draft_tok_bufs[j - 1].view(),
-                        1,
-                        mtp_c,
-                        &verify_scratch,
-                        Some(mtp_chain_h[next_h_slot].view()),
-                        Some((
-                            draft_tok_bufs[j].view(),
-                            Some(draft_prob_bufs[j].view()),
-                            sampling,
-                            next_seed(),
-                        )),
-                    )?;
-                    encode_mtp_pack_token(
-                        &mut batch,
-                        &self.pipes,
-                        draft_tok_bufs[j].view(),
-                        verify_ids_buf.view(),
-                        0,
-                        u32::try_from(j + 1).unwrap_or(1),
-                    )?;
-                }
-            }
-
-            if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
-                *offset = mtp_synced_offset;
-            }
-            batch.barrier()?;
-
-            let verify_seed = next_seed();
-            self.encode_forward_core(
-                &mut batch,
-                verify_ids_buf.view(),
-                cur_m,
+        loop {
+            match session.step(
+                self,
                 cache,
-                &verify_scratch,
-                Some(&verify_trace),
-                Some(saved_verify_h.view()),
-                tok_out_buf.view(),
-                Some(prob_out_buf.view()),
-                sampling,
-                verify_seed,
-                None,
-                None,
-                false,
-            )?;
-
-            if !sampling.is_greedy() {
-                let logits_v = verify_scratch.arena.view(verify_scratch.logits)?;
-                let draft_slice_v = verify_ids_buf.slice(4, cur_k * 4)?;
-                encode_target_prob_of_token_mapped(
-                    &mut batch,
-                    &self.pipes,
-                    logits_v,
-                    draft_slice_v,
-                    target_draft_probs_buf.view(),
-                    self.vocab_o2c(),
-                    sampling.to_gpu_params_full(
-                        u32::try_from(cur_k).unwrap_or(2),
-                        self.active_vocab(),
-                        tc.vocab_size,
-                        false,
-                        verify_seed,
-                    ),
-                )?;
-            }
-
-            batch.commit_and_wait()?;
-
-            verify_ids_buf.read_into(&mut verify_ids_arr[..cur_m_usize])?;
-            tok_out_buf.read_into(&mut target_ids_arr[..cur_m_usize])?;
-            let mut accepted = 0_usize;
-
-            if sampling.is_greedy() {
-                for j in 0..cur_k {
-                    let drafted = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
-                    if drafted == target_ids_arr[j] {
-                        accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                target_draft_probs_buf.read_into(&mut p_targets_arr[..cur_k])?;
-                for j in 0..cur_k {
-                    let p_t = p_targets_arr[j];
-                    let p_d = draft_prob_bufs[j].read_scalar::<f32>(0)?.max(1e-12);
-                    let accept_prob = (p_t / p_d).min(1.0);
-                    #[allow(clippy::cast_precision_loss)]
-                    let u = (next_seed() >> 8) as f32 * (1.0_f32 / 16_777_216.0_f32);
-                    if u < accept_prob {
-                        accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            total_drafted += cur_k;
-            total_accepted += accepted;
-            verify_cycles += 1;
-
-            let mut effective_accepted = accepted;
-            let mut hit_eos = false;
-            for j in 0..accepted {
-                let tok = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
-                if eos_ids.contains(&tok) {
-                    effective_accepted = j;
-                    hit_eos = true;
-                    break;
-                }
-            }
-            let bonus_tok = target_ids_arr[effective_accepted];
-            if !hit_eos && eos_ids.contains(&bonus_tok) {
-                hit_eos = true;
-            }
-
-            let committed_len = u32::try_from(effective_accepted + 1).unwrap_or(1);
-            last_saved_h_row = committed_len.saturating_sub(1);
-            if effective_accepted == cur_k {
-                Self::swap_commit_verify_state(cache, &mut verify_trace);
-            } else {
-                Self::apply_partial_qsa_rollback(
-                    cache,
-                    &prev_qsa_offsets,
-                    prev_processed,
-                    committed_len,
-                );
-                rollback_ids_buf.write_slice(&verify_ids_arr[..cur_m_usize])?;
-                pending_rollback = Some(committed_len);
-            }
-
-            cached_generated_ids.push(last_committed_tok);
-            let mut newly_emitted = Vec::with_capacity(effective_accepted + 1);
-            for j in 0..effective_accepted {
-                let d_tok = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
-                cached_generated_ids.push(d_tok);
-                newly_emitted.push(d_tok);
-            }
-            if !hit_eos {
-                newly_emitted.push(bonus_tok);
-            }
-
-            pending_sync_toks.clear();
-            for &t in &newly_emitted {
-                pending_sync_toks.push(i32::try_from(t).unwrap_or(0));
-            }
-            if !newly_emitted.is_empty() {
-                last_committed_tok = *newly_emitted.last().unwrap_or(&bonus_tok);
-            }
-            if let Some(ref mut pl) = lookup {
-                pl.extend(&newly_emitted);
-            }
-
-            let mut stop_now = hit_eos;
-            for tok in newly_emitted {
-                generated_ids.push(tok);
-                if !on_token(tok) {
-                    finish_reason = if cancel.load(Ordering::Relaxed) {
-                        FinishReason::Cancelled
-                    } else {
-                        FinishReason::Stop
-                    };
-                    stop_now = true;
-                    break;
-                }
-                if generated_ids.len() >= max_new_tokens {
-                    finish_reason = FinishReason::Length;
-                    stop_now = true;
-                    break;
-                }
-            }
-            if hit_eos && finish_reason == FinishReason::Length {
-                finish_reason = FinishReason::Stop;
-            }
-            if stop_now {
-                break;
+                cancel,
+                usize::MAX,
+                grammar.as_deref_mut(),
+                &mut on_checkpoint,
+                &mut on_token,
+            )? {
+                StreamStepOutcome::Continue => {}
+                StreamStepOutcome::Finished(stats) => return Ok(stats),
             }
         }
-
-        let final_h = self
-            .ctx
-            .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?;
-        let mut b_end = self.ctx.begin_concurrent_batch(true)?;
-        if let Some(rb_len) = pending_rollback.take() {
-            self.encode_rollback_partial_verify(
-                &mut b_end,
-                cache,
-                &verify_trace,
-                rollback_ids_buf.view(),
-                rb_len,
-            )?;
-        }
-        encode_copy_bf16_slice(
-            &mut b_end,
-            &self.pipes,
-            saved_verify_h.view(),
-            final_h.view(),
-            last_saved_h_row * hc_d,
-            0,
-            hc_d,
-        )?;
-        b_end.commit_and_wait()?;
-        cache.last_h = Some(final_h);
-
-        Ok(make_stats(
-            generated_ids,
-            cached_generated_ids,
-            ttft_secs,
-            decode_start.elapsed().as_secs_f64(),
-            finish_reason,
-            true,
-            total_drafted,
-            total_accepted,
-            verify_cycles,
-        ))
     }
 
     /// O(1) zero-copy commit after full speculative acceptance (`accepted == cur_k`): swaps the 30
     /// DeltaNet `recurrent_state` GPU buffer handles with `trace.gdn[li].rec_next` in nanoseconds!
-    fn swap_commit_verify_state(cache: &mut MetalModelCache, trace: &mut MetalVerifyTrace) {
+    pub(crate) fn swap_commit_verify_state(
+        cache: &mut MetalModelCache,
+        trace: &mut MetalVerifyTrace,
+    ) {
         for (lcache, gtr_opt) in cache.layers.iter_mut().zip(trace.gdn.iter_mut()) {
             if let (
                 MetalLayerCache::DeltaNet {
@@ -3487,7 +2643,7 @@ impl MetalQwen4Model {
 
     /// O(1) CPU metadata rollback for QSA KV offsets and `processed_tokens` right after partial
     /// speculative acceptance (`committed_len = accepted + 1 <= K`).
-    fn apply_partial_qsa_rollback(
+    pub(crate) fn apply_partial_qsa_rollback(
         cache: &mut MetalModelCache,
         prev_qsa_offsets: &[u32],
         prev_processed: u32,
@@ -3505,7 +2661,7 @@ impl MetalQwen4Model {
     /// deferred rollback running CONCURRENTLY with the next cycle's MTP draft, `clade:RFC-69`!).
     /// Uses `trace.y_scratch` so it is 100% disjoint from `MetalScratch` and `cache.mtp_layer`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_rollback_partial_verify(
+    pub(crate) fn encode_rollback_partial_verify(
         &self,
         batch: &mut CommandBatch,
         cache: &mut MetalModelCache,

@@ -5,7 +5,7 @@
 
 use crate::{
     buffer::BufferView,
-    context::{ComputePipeline, MetalContext},
+    context::{ComputePipeline, GpuProfile, MetalContext},
     encoder::CommandBatch,
     error::{MetalError, Result},
 };
@@ -30,6 +30,7 @@ pub struct QuantPipelines {
     qmm_m4: [ComputePipeline; 4],
     small_m: [ComputePipeline; 4],
     nax: [ComputePipeline; 4],
+    gpu_profile: GpuProfile,
 }
 
 impl QuantPipelines {
@@ -55,6 +56,7 @@ impl QuantPipelines {
             qmm_m4: load4("qmm_m4")?,
             small_m: load4("qmm_small_m")?,
             nax: load4("qmm_nax")?,
+            gpu_profile: ctx.gpu_profile(),
         })
     }
 
@@ -160,9 +162,14 @@ pub fn encode_qmv_or_qmm(
 
     let slot = QuantPipelines::bits_slot(w.bits)?;
     if m == 1 {
-        // For narrow-N / deep-K shapes (e.g. HC down `[260, 8192]`), `NR = 1` launches 4x more
-        // simdgroups (65 TGs vs 17 TGs) to saturate all 20 Apple M5 GPU cores.
-        let use_narrow = w.out_dim <= 512 && w.in_dim >= 4096;
+        // Select `qmv_narrow` (`NR = 1`) vs `qmv_affine` (`NR = 4`) based on detected GPU die
+        // width: Pro/base dies (10–20 cores) use `NR=1` on narrow-N/deep-K shapes (`N<=512,
+        // K>=4096`), while wide Max/Ultra dies (32–80 cores, e.g. M1/M2 Ultra) widen `NR=1` up to
+        // `N<=2048` so 4x more threadgroups keep every GPU core saturated and hide memory/ALU
+        // latency.
+        let use_narrow = pipelines
+            .gpu_profile
+            .should_use_narrow_qmv(w.out_dim, w.in_dim);
         let (pipe, nr) = if use_narrow {
             (&pipelines.qmv_narrow[slot], 1_usize)
         } else {

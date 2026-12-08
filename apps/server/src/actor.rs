@@ -17,7 +17,8 @@ use std::{
 
 use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_model_metal::{
-    MetalGrammarDriver, MetalMaskAction, MetalModelCache, MetalQwen4Model, StreamGenerationStats,
+    MetalGrammarDriver, MetalMaskAction, MetalModelCache, MetalQwen4Model, MetalStreamSession,
+    StreamGenerationStats, StreamStepOutcome,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
@@ -28,13 +29,48 @@ use crate::metrics::ServerMetrics;
 /// Minimum shared prefix token count required to trigger an automatic prefix-cache hit.
 const MIN_AUTO_PREFIX_HIT: usize = 16;
 
-/// Maximum total cached tokens held across all automatic `PrefixCache` entries (~3.1 GB KV
-/// ceiling at 128K on 64 GB M5 Pro, preventing stale long-context caches from starving new runs).
-const MAX_PREFIX_CACHE_TOKENS: usize = 131_072;
+/// Decode quantum (steps or MTP verify cycles) per active session when multiple concurrent
+/// requests are interleaved in round-robin mode (~150–250 ms per slice).
+const CONCURRENT_DECODE_QUANTUM: usize = 16;
 
-/// Maximum total cached tokens held across all `/v1/state/*` pool entries (~6.2 GB KV ceiling on
-/// 64 GB M5 Pro).
-const MAX_STATE_POOL_TOKENS: usize = 262_144;
+/// Decode quantum when only a single request is active (zero switching overhead).
+const SOLO_DECODE_QUANTUM: usize = 256;
+
+/// Computes the adaptive automatic `PrefixCache` total-token ceiling from the host Metal
+/// device's recommended maximum GPU working-set size (unless explicitly overridden in YAML).
+///
+/// Each cached token consumes ~20.5 KiB across Qwen4's 10 QSA layers:
+/// - `< 40 GiB` working set (36–48 GB Macs): `131_072` tokens (~2.6 GiB)
+/// - `40..80 GiB` working set (64 GB Macs): `262_144` tokens (~5.2 GiB)
+/// - `80..120 GiB` working set (96–128 GB Macs): `524_288` tokens (~10.5 GiB)
+/// - `>= 120 GiB` working set (192 GB+ Ultra Macs): `1_048_576` tokens (~21 GiB)
+#[must_use]
+pub fn default_prefix_cache_tokens(working_set_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if working_set_bytes >= 120 * GIB {
+        1_048_576
+    } else if working_set_bytes >= 80 * GIB {
+        524_288
+    } else if working_set_bytes >= 40 * GIB {
+        262_144
+    } else {
+        131_072
+    }
+}
+
+/// Computes the maximum number of concurrently resident active generation sessions interleaved
+/// by the Metal actor based on available GPU working-set memory.
+#[must_use]
+pub fn default_max_active_sessions(working_set_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if working_set_bytes >= 80 * GIB {
+        4
+    } else if working_set_bytes >= 40 * GIB {
+        3
+    } else {
+        2
+    }
+}
 
 /// Categorized error returned by the Metal inference actor so HTTP routes map client errors
 /// (`400`/`404`) accurately instead of turning them into `500 Internal Server Error`.
@@ -355,15 +391,17 @@ struct StateEntry {
 
 struct StatePool {
     max_entries: usize,
+    max_tokens: usize,
     entries: HashMap<StateId, StateEntry>,
     lru: VecDeque<StateId>,
     total_tokens: usize,
 }
 
 impl StatePool {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, max_tokens: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_tokens: max_tokens.max(131_072),
             entries: HashMap::new(),
             lru: VecDeque::new(),
             total_tokens: 0,
@@ -376,7 +414,7 @@ impl StatePool {
             self.total_tokens = self.total_tokens.saturating_sub(prev.tokens);
         }
         while self.entries.len() >= self.max_entries
-            || (self.total_tokens.saturating_add(tokens) > MAX_STATE_POOL_TOKENS
+            || (self.total_tokens.saturating_add(tokens) > self.max_tokens
                 && !self.entries.is_empty())
         {
             if let Some(oldest) = self.lru.pop_front() {
@@ -440,33 +478,53 @@ impl StatePool {
     }
 }
 
-struct PrefixEntry {
-    token_ids: Vec<u32>,
-    cache: MetalModelCache,
+/// Classification of automatic prefix-cache entries so shared `system+tools` headers survive
+/// multi-agent churn and superseded same-session parent prefixes are pruned automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixKind {
+    /// Shared `system+tools` prompt header (evicted last so concurrent agents sharing tools keep
+    /// instant header hits).
+    SystemHeader,
+    /// Pre-generation checkpoint right before `<|im_start|>assistant\n<think>` (retained for
+    /// clients that omit `reasoning_content` on the next turn).
+    PreGen,
+    /// Complete post-generation conversation state (`prompt_ids + cached_generated_ids`).
+    Conversation,
 }
 
-struct PrefixCache {
+struct PrefixEntry<V> {
+    token_ids: Vec<u32>,
+    kind: PrefixKind,
+    cache: V,
+}
+
+struct PrefixCache<V = MetalModelCache> {
     max_entries: usize,
-    entries: VecDeque<PrefixEntry>,
+    max_tokens: usize,
+    entries: VecDeque<PrefixEntry<V>>,
     total_tokens: usize,
 }
 
-impl PrefixCache {
-    fn new(max_entries: usize) -> Self {
+impl<V> PrefixCache<V> {
+    fn new(max_entries: usize, max_tokens: usize) -> Self {
         Self {
             max_entries,
+            max_tokens: max_tokens.max(MIN_AUTO_PREFIX_HIT),
             entries: VecDeque::new(),
             total_tokens: 0,
         }
     }
 
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
-    /// `MIN_AUTO_PREFIX_HIT` tokens) and promotes the matched entry to MRU position.
-    fn match_longest(
+    /// `MIN_AUTO_PREFIX_HIT` tokens), clones it with `clone_fn`, and promotes it to MRU position.
+    fn match_longest_with<F, E>(
         &mut self,
-        model: &MetalQwen4Model,
         prompt_ids: &[u32],
-    ) -> std::result::Result<Option<(MetalModelCache, usize)>, String> {
+        clone_fn: F,
+    ) -> std::result::Result<Option<(V, usize)>, E>
+    where
+        F: FnOnce(&V) -> std::result::Result<V, E>,
+    {
         if self.max_entries == 0 || prompt_ids.len() <= MIN_AUTO_PREFIX_HIT {
             return Ok(None);
         }
@@ -487,50 +545,119 @@ impl PrefixCache {
         let Some(entry) = self.entries.remove(best_idx) else {
             return Ok(None);
         };
-        let forked = model.clone_cache(&entry.cache).map_err(|e| e.to_string())?;
+        let forked = clone_fn(&entry.cache)?;
         self.entries.push_back(entry);
         Ok(Some((forked, best_len)))
     }
 
-    /// Proactively evicts oldest automatic prefix-cache entries BEFORE a large incoming prefill.
+    /// Evicts one LRU entry, preferring non-`SystemHeader` entries so shared system/tool prompts
+    /// are protected against multi-agent eviction thrashing.
+    fn evict_one(&mut self) -> bool {
+        let victim_idx = self
+            .entries
+            .iter()
+            .position(|e| e.kind != PrefixKind::SystemHeader)
+            .unwrap_or(0);
+        if let Some(old) = self.entries.remove(victim_idx) {
+            self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Proactively evicts oldest non-header entries BEFORE a large incoming prefill so GPU memory
+    /// stays within budget without unnecessarily wiping shared `SystemHeader` prefixes.
     fn make_room_for(&mut self, incoming_tokens: usize) {
         if self.max_entries == 0 || incoming_tokens < 16_384 {
             return;
         }
         while !self.entries.is_empty()
-            && self.total_tokens.saturating_add(incoming_tokens) > MAX_PREFIX_CACHE_TOKENS
+            && self.total_tokens.saturating_add(incoming_tokens) > self.max_tokens
         {
-            if let Some(old) = self.entries.pop_front() {
-                self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+            if let Some(idx) = self
+                .entries
+                .iter()
+                .position(|e| e.kind != PrefixKind::SystemHeader)
+            {
+                if let Some(old) = self.entries.remove(idx) {
+                    self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                }
+            } else {
+                // Keep shared SystemHeaders intact unless another insert explicitly needs room.
+                break;
             }
         }
     }
 
-    fn insert(&mut self, token_ids: Vec<u32>, cache: MetalModelCache) {
+    /// Inserts a prefix cache entry while automatically pruning superseded same-session parent
+    /// prefixes so a single multi-turn agent never fills the cache with stale ancestors and
+    /// evicts sibling concurrent agents.
+    ///
+    /// When `keep_pregen_len` is `Some(p)`, a matching `PreGen` entry of exact length `p` (the
+    /// current turn's pre-generation checkpoint) is preserved alongside the new `Conversation`
+    /// entry so clients that omit `reasoning_content` on the next turn still hit `PreGen`.
+    fn insert(
+        &mut self,
+        token_ids: Vec<u32>,
+        cache: V,
+        kind: PrefixKind,
+        keep_pregen_len: Option<usize>,
+    ) {
         let new_len = token_ids.len();
         if self.max_entries == 0 || new_len < MIN_AUTO_PREFIX_HIT {
             return;
         }
+        // 1. Deduplicate identical prefixes & prune superseded same-session non-header ancestors.
         self.entries.retain(|e| {
             if e.token_ids == token_ids {
                 self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
-                false
-            } else {
-                true
+                return false;
             }
+            if kind != PrefixKind::SystemHeader
+                && e.kind != PrefixKind::SystemHeader
+                && e.token_ids.len() < new_len
+                && token_ids.starts_with(&e.token_ids)
+            {
+                let preserve_current_pregen = e.kind == PrefixKind::PreGen
+                    && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
+                if !preserve_current_pregen {
+                    self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
+                    return false;
+                }
+            }
+            true
         });
+
+        // 2. Enforce entry-count and total-token ceilings, protecting shared SystemHeaders.
         while self.entries.len() >= self.max_entries
-            || (self.total_tokens.saturating_add(new_len) > MAX_PREFIX_CACHE_TOKENS
+            || (self.total_tokens.saturating_add(new_len) > self.max_tokens
                 && !self.entries.is_empty())
         {
-            if let Some(old) = self.entries.pop_front() {
-                self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+            if !self.evict_one() {
+                break;
             }
         }
-        if new_len <= MAX_PREFIX_CACHE_TOKENS {
+        if new_len <= self.max_tokens {
             self.total_tokens = self.total_tokens.saturating_add(new_len);
-            self.entries.push_back(PrefixEntry { token_ids, cache });
+            self.entries.push_back(PrefixEntry {
+                token_ids,
+                kind,
+                cache,
+            });
         }
+    }
+}
+
+impl PrefixCache<MetalModelCache> {
+    fn match_longest(
+        &mut self,
+        model: &MetalQwen4Model,
+        prompt_ids: &[u32],
+    ) -> std::result::Result<Option<(MetalModelCache, usize)>, String> {
+        self.match_longest_with(prompt_ids, |c| {
+            model.clone_cache(c).map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -633,6 +760,15 @@ fn run_metal_thread(
     }
     let warmup_secs = warmup_start.elapsed().as_secs_f64();
 
+    let gpu_profile = model.gpu_profile();
+    let working_set_bytes = model.recommended_max_working_set_bytes();
+    let prefix_token_budget = cfg
+        .max_prefix_cache_tokens
+        .unwrap_or_else(|| default_prefix_cache_tokens(working_set_bytes));
+    let state_token_budget = prefix_token_budget.max(262_144);
+    let max_active_sessions =
+        default_max_active_sessions(working_set_bytes).min(cfg.max_concurrency.max(1));
+
     tracing::info!(
         device = model.device_name(),
         load_secs = format_args!("{load_secs:.2}"),
@@ -645,9 +781,15 @@ fn run_metal_thread(
         ple_resident = cfg.ple_resident,
         wired_mib = model.wired_bytes() / (1024 * 1024),
         metallib_kb = model.aot_metallib_bytes() / 1024,
+        has_nax = gpu_profile.has_nax,
+        has_native_bf16 = gpu_profile.has_native_bf16,
+        is_wide_gpu = gpu_profile.is_wide_gpu,
         has_mtp = model.has_mtp(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
+        prefix_cache_entries = cfg.max_prefix_cache,
+        prefix_cache_tokens = prefix_token_budget,
+        max_active_sessions,
         "qwen4-metal actor loaded and warmed up Zero-MLX Native Metal 4 model"
     );
 
@@ -657,7 +799,7 @@ fn run_metal_thread(
     let eos_ids = model.config().all_eos_token_ids();
     let info = EngineInfo {
         chip_brand: model.device_name().to_owned(),
-        nax_verified: true,
+        nax_verified: gpu_profile.has_nax,
         mtp_available: model.has_mtp(),
         mtp_draft_depth: cfg.mtp_draft_depth,
         num_layers: model.config().text_config.num_hidden_layers,
@@ -667,12 +809,13 @@ fn run_metal_thread(
         return;
     }
 
-    let mut state_pool = StatePool::new(cfg.max_states);
-    let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache);
+    let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
+    let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache, prefix_token_budget);
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
+    let mut active_sessions: VecDeque<ActiveSession> = VecDeque::new();
 
     while !shutdown.load(Ordering::Relaxed) {
-        if pending_gens.is_empty() {
+        if active_sessions.is_empty() && pending_gens.is_empty() {
             let Ok(first) = rx.recv() else {
                 break;
             };
@@ -696,21 +839,92 @@ fn run_metal_thread(
             );
         }
 
-        if let Some(req) = pending_gens.pop_front() {
-            run_generate(
+        // Admit queued requests up to `max_active_sessions`, skipping already-cancelled entries
+        // immediately so disconnected clients never allocate GPU caches.
+        while active_sessions.len() < max_active_sessions {
+            let Some(req) = pending_gens.pop_front() else {
+                break;
+            };
+            if let Some(session) = start_active_session(
                 &model,
                 &cfg,
                 &eos_ids,
-                &message_end_tokens,
                 &metrics,
-                &mut peak_gpu_bytes,
                 &mut state_pool,
                 &mut prefix_cache,
                 req,
+            ) {
+                active_sessions.push_back(session);
+            }
+        }
+
+        // Advance one active session by a single cooperative quantum (one prefill chunk or
+        // `CONCURRENT_DECODE_QUANTUM` decode steps when siblings are active) and rotate it to the
+        // back of the queue so multiple concurrent agents stream smoothly without stalling.
+        if let Some(mut active) = active_sessions.pop_front() {
+            let decode_quantum = if active_sessions.is_empty() && pending_gens.is_empty() {
+                SOLO_DECODE_QUANTUM
+            } else {
+                CONCURRENT_DECODE_QUANTUM
+            };
+            let prompt_for_cp = active.req.prompt_ids.clone();
+            let header_cp = active.header_checkpoint_len;
+            let tx = active.req.tx.clone();
+            let cancel = Arc::clone(&active.req.cancel);
+
+            let step_res = active.session.step(
+                &model,
+                &mut active.cache,
+                &cancel,
+                decode_quantum,
+                active.grammar.as_mut(),
+                |cp_cache, cp_len| {
+                    if cp_len >= MIN_AUTO_PREFIX_HIT
+                        && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
+                        && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
+                        && let Ok(cloned) = model.clone_cache(cp_cache)
+                    {
+                        let kind = if header_cp == Some(cp_len) {
+                            PrefixKind::SystemHeader
+                        } else {
+                            PrefixKind::PreGen
+                        };
+                        prefix_cache.insert(prefix_slice.to_vec(), cloned, kind, None);
+                    }
+                },
+                |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
             );
+
+            match step_res {
+                Ok(StreamStepOutcome::Continue) => {
+                    active_sessions.push_back(active);
+                }
+                Ok(StreamStepOutcome::Finished(stats)) => {
+                    finalize_generation(
+                        &model,
+                        &message_end_tokens,
+                        &metrics,
+                        &mut peak_gpu_bytes,
+                        &mut state_pool,
+                        &mut prefix_cache,
+                        active.req,
+                        active.cache,
+                        active.pregen_checkpoint_len,
+                        stats,
+                    );
+                }
+                Err(e) => {
+                    metrics.record_failure();
+                    let _ = active
+                        .req
+                        .tx
+                        .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+                }
+            }
         }
     }
 
+    drop(active_sessions);
     drop(pending_gens);
     drop(state_pool);
     drop(prefix_cache);
@@ -906,6 +1120,7 @@ fn finalize_generation(
     prefix_cache: &mut PrefixCache,
     req: GenerateCommand,
     mut cache: MetalModelCache,
+    pregen_checkpoint_len: Option<usize>,
     stats: StreamGenerationStats,
 ) {
     metrics.record_generation(&stats);
@@ -927,10 +1142,20 @@ fn finalize_generation(
         full_ids.extend_from_slice(&stats.cached_generated_ids);
         if req.save_state {
             if let Ok(cloned) = model.clone_cache(&cache) {
-                prefix_cache.insert(full_ids, cloned);
+                prefix_cache.insert(
+                    full_ids,
+                    cloned,
+                    PrefixKind::Conversation,
+                    pregen_checkpoint_len,
+                );
             }
         } else {
-            prefix_cache.insert(full_ids, cache);
+            prefix_cache.insert(
+                full_ids,
+                cache,
+                PrefixKind::Conversation,
+                pregen_checkpoint_len,
+            );
             let _ = req.tx.send(TokenEvent::Done {
                 stats,
                 saved_state_id: None,
@@ -986,24 +1211,54 @@ fn finalize_generation(
     });
 }
 
+struct ActiveSession {
+    req: GenerateCommand,
+    cache: MetalModelCache,
+    grammar: Option<OwnedGrammarDriver>,
+    session: MetalStreamSession,
+    header_checkpoint_len: Option<usize>,
+    pregen_checkpoint_len: Option<usize>,
+}
+
+/// Classifies the prompt's `checkpoint_offsets` into `(system_header_len, pregen_len)`.
+fn classify_checkpoints(
+    prompt_len: usize,
+    checkpoints: &[usize],
+) -> (Option<usize>, Option<usize>) {
+    match checkpoints {
+        [] => (None, None),
+        [only] => {
+            if prompt_len.saturating_sub(*only) <= 16 {
+                (None, Some(*only))
+            } else {
+                (Some(*only), None)
+            }
+        }
+        [first, .., last] => (Some(*first), Some(*last)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_generate(
+fn start_active_session(
     model: &MetalQwen4Model,
     cfg: &ServerConfig,
     eos_ids: &[u32],
-    message_end_tokens: &[u32],
     metrics: &ServerMetrics,
-    peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
     mut req: GenerateCommand,
-) {
-    let Some((mut cache, cached_prefix_tokens, slice_start)) =
-        resolve_initial_cache(model, cfg, metrics, state_pool, prefix_cache, &req)
-    else {
-        return;
-    };
-    let mut grammar = req
+) -> Option<ActiveSession> {
+    if req.cancel.load(Ordering::Relaxed) {
+        let _ = req.tx.send(TokenEvent::Done {
+            stats: StreamGenerationStats::cancelled(req.prompt_ids.len()),
+            saved_state_id: None,
+        });
+        return None;
+    }
+
+    let (mut cache, cached_prefix_tokens, slice_start) =
+        resolve_initial_cache(model, cfg, metrics, state_pool, prefix_cache, &req)?;
+    let grammar = req
         .matcher
         .take()
         .map(|m| OwnedGrammarDriver::new(m, req.matcher_activate_after));
@@ -1013,12 +1268,11 @@ fn run_generate(
     } else {
         &[]
     };
+    let (header_checkpoint_len, pregen_checkpoint_len) =
+        classify_checkpoints(req.prompt_ids.len(), checkpoints);
     let new_prompt_slice = req.prompt_ids.get(slice_start..).unwrap_or_default();
-    let prompt_for_cp = &req.prompt_ids;
-    let tx = &req.tx;
-    let cancel = &req.cancel;
 
-    let res = model.generate_server_stream(
+    let session = match model.start_stream_session(
         new_prompt_slice,
         cached_prefix_tokens,
         &mut cache,
@@ -1026,40 +1280,107 @@ fn run_generate(
         eos_ids,
         cfg.mtp_enabled,
         cfg.mtp_draft_depth,
-        cancel,
+        grammar.is_some(),
         checkpoints,
-        |cp_cache, cp_len| {
-            if cp_len >= MIN_AUTO_PREFIX_HIT
-                && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
-                && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
-                && let Ok(cloned) = model.clone_cache(cp_cache)
-            {
-                prefix_cache.insert(prefix_slice.to_vec(), cloned);
-            }
-        },
-        grammar.as_mut(),
-        |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
-    );
-
-    match res {
-        Ok(stats) => {
-            finalize_generation(
-                model,
-                message_end_tokens,
-                metrics,
-                peak_gpu_bytes,
-                state_pool,
-                prefix_cache,
-                req,
-                cache,
-                stats,
-            );
-        }
+    ) {
+        Ok(s) => s,
         Err(e) => {
             metrics.record_failure();
             let _ = req
                 .tx
                 .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+            return None;
         }
+    };
+
+    Some(ActiveSession {
+        req,
+        cache,
+        grammar,
+        session,
+        header_checkpoint_len,
+        pregen_checkpoint_len,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PrefixCache, PrefixKind, default_max_active_sessions, default_prefix_cache_tokens,
+    };
+
+    #[test]
+    fn test_should_scale_prefix_budget_and_active_sessions_by_working_set() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(default_prefix_cache_tokens(32 * GIB), 131_072);
+        assert_eq!(default_prefix_cache_tokens(48 * GIB), 262_144);
+        assert_eq!(default_prefix_cache_tokens(96 * GIB), 524_288);
+        assert_eq!(default_prefix_cache_tokens(160 * GIB), 1_048_576);
+
+        assert_eq!(default_max_active_sessions(32 * GIB), 2);
+        assert_eq!(default_max_active_sessions(48 * GIB), 3);
+        assert_eq!(default_max_active_sessions(96 * GIB), 4);
+    }
+
+    #[test]
+    fn test_should_keep_both_concurrent_agents_cached_and_prune_superseded_ancestors() {
+        let mut cache: PrefixCache<u32> = PrefixCache::new(16, 200);
+        let sys: Vec<u32> = (1..=30).collect();
+
+        // Shared system+tools header
+        cache.insert(sys.clone(), 100, PrefixKind::SystemHeader, None);
+
+        // Agent A turn 1: pregen=50, full=60
+        let mut a1_pre = sys.clone();
+        a1_pre.extend(1000..1020);
+        let mut a1_full = a1_pre.clone();
+        a1_full.extend(2000..2010);
+        cache.insert(a1_pre.clone(), 1, PrefixKind::PreGen, None);
+        cache.insert(
+            a1_full.clone(),
+            2,
+            PrefixKind::Conversation,
+            Some(a1_pre.len()),
+        );
+
+        // Agent B turn 1: pregen=50, full=60 (total would have been 30+50+60+50+60 = 250 > 200)
+        let mut b1_pre = sys.clone();
+        b1_pre.extend(3000..3020);
+        let mut b1_full = b1_pre.clone();
+        b1_full.extend(4000..4010);
+        cache.insert(b1_pre.clone(), 3, PrefixKind::PreGen, None);
+        cache.insert(
+            b1_full.clone(),
+            4,
+            PrefixKind::Conversation,
+            Some(b1_pre.len()),
+        );
+
+        // Shared system header must survive eviction!
+        let mut new_agent_prompt = sys.clone();
+        new_agent_prompt.extend(9000..9010);
+        let hit_sys = cache
+            .match_longest_with(&new_agent_prompt, |v| Ok::<_, ()>(*v))
+            .ok()
+            .flatten();
+        assert_eq!(hit_sys, Some((100, 30)));
+
+        // Agent A turn 2 advances past a1_full -> supersedes old a1_pre & a1_full automatically!
+        let mut a2_pre = a1_full.clone();
+        a2_pre.extend(5000..5010);
+        cache.insert(a2_pre.clone(), 5, PrefixKind::PreGen, None);
+        assert!(
+            !cache.entries.iter().any(|e| e.cache == 1 || e.cache == 2),
+            "superseded same-session ancestors must be pruned"
+        );
+
+        // Agent B turn 2 still hits its full conversation prefix (no thrashing miss)!
+        let mut b2_prompt = b1_full.clone();
+        b2_prompt.extend(6000..6010);
+        let hit_b = cache
+            .match_longest_with(&b2_prompt, |v| Ok::<_, ()>(*v))
+            .ok()
+            .flatten();
+        assert_eq!(hit_b, Some((4, b1_full.len())));
     }
 }
