@@ -10,7 +10,10 @@ use qwen4_rs_metal_runtime::{
     encode_copy_bf16_slice,
 };
 
-use crate::{config::TextConfig, error::Result};
+use crate::{
+    config::TextConfig,
+    error::{MetalModelError, Result},
+};
 
 /// Static activation slots carved inside ONE [`ScratchArena`] for sequence lengths up to `max_s`.
 #[derive(Debug)]
@@ -401,15 +404,40 @@ impl MetalVerifyTrace {
     ///
     /// Propagates Metal allocation errors.
     pub fn new(ctx: &MetalContext, cfg: &TextConfig, max_m: u32) -> Result<Self> {
+        let overflow =
+            || MetalModelError::InvalidConfig("MetalVerifyTrace buffer size overflow".to_owned());
+        let checked_bytes = |dims: &[usize]| -> Result<usize> {
+            dims.iter()
+                .try_fold(1_usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(overflow)
+        };
         let m = max_m as usize;
         let hk = cfg.linear_num_key_heads as usize;
         let hv = cfg.linear_num_value_heads as usize;
         let kd = cfg.linear_key_head_dim as usize;
         let vd = cfg.linear_value_head_dim as usize;
-        let conv_dim = (2 * hk + hv) * kd;
-        let in_stride = conv_dim + hv * vd + 2 * hv;
-        let rec_elems = hv * vd * kd;
-        let hc_d = (cfg.hc_count * cfg.hidden_size) as usize;
+        let conv_dim = hk
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(hv))
+            .and_then(|v| v.checked_mul(kd))
+            .ok_or_else(overflow)?;
+        let hv_vd = hv.checked_mul(vd).ok_or_else(overflow)?;
+        let two_hv = hv.checked_mul(2).ok_or_else(overflow)?;
+        let in_stride = conv_dim
+            .checked_add(hv_vd)
+            .and_then(|v| v.checked_add(two_hv))
+            .ok_or_else(overflow)?;
+        let rec_elems = hv_vd.checked_mul(kd).ok_or_else(overflow)?;
+        let hc_d = (cfg.hc_count as usize)
+            .checked_mul(cfg.hidden_size as usize)
+            .ok_or_else(overflow)?;
+
+        let in_proj_bytes = checked_bytes(&[m, in_stride, 2])?;
+        let qk_bytes = checked_bytes(&[m, hk, kd, 2])?;
+        let v_bytes = checked_bytes(&[m, hv_vd, 2])?;
+        let g_beta_bytes = checked_bytes(&[m, hv, 4])?;
+        let rec_bytes = checked_bytes(&[rec_elems, 4])?;
+        let ple_conv_bytes = checked_bytes(&[m, hc_d, 2])?;
 
         let mut gdn = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -417,18 +445,18 @@ impl MetalVerifyTrace {
                 gdn.push(None);
             } else {
                 gdn.push(Some(GdnLayerVerifyTrace {
-                    in_proj: ctx.alloc_buffer(m * in_stride * 2, StorageMode::PrivateUntracked)?,
-                    q: ctx.alloc_buffer(m * hk * kd * 2, StorageMode::PrivateUntracked)?,
-                    k: ctx.alloc_buffer(m * hk * kd * 2, StorageMode::PrivateUntracked)?,
-                    v: ctx.alloc_buffer(m * hv * vd * 2, StorageMode::PrivateUntracked)?,
-                    g: ctx.alloc_buffer(m * hv * 4, StorageMode::PrivateUntracked)?,
-                    beta: ctx.alloc_buffer(m * hv * 4, StorageMode::PrivateUntracked)?,
-                    rec_next: ctx.alloc_buffer(rec_elems * 4, StorageMode::PrivateUntracked)?,
+                    in_proj: ctx.alloc_buffer(in_proj_bytes, StorageMode::PrivateUntracked)?,
+                    q: ctx.alloc_buffer(qk_bytes, StorageMode::PrivateUntracked)?,
+                    k: ctx.alloc_buffer(qk_bytes, StorageMode::PrivateUntracked)?,
+                    v: ctx.alloc_buffer(v_bytes, StorageMode::PrivateUntracked)?,
+                    g: ctx.alloc_buffer(g_beta_bytes, StorageMode::PrivateUntracked)?,
+                    beta: ctx.alloc_buffer(g_beta_bytes, StorageMode::PrivateUntracked)?,
+                    rec_next: ctx.alloc_buffer(rec_bytes, StorageMode::PrivateUntracked)?,
                 }));
             }
         }
-        let ple_conv_in = ctx.alloc_buffer(m * hc_d * 2, StorageMode::PrivateUntracked)?;
-        let y_scratch = ctx.alloc_buffer(m * hv * vd * 2, StorageMode::PrivateUntracked)?;
+        let ple_conv_in = ctx.alloc_buffer(ple_conv_bytes, StorageMode::PrivateUntracked)?;
+        let y_scratch = ctx.alloc_buffer(v_bytes, StorageMode::PrivateUntracked)?;
         Ok(Self {
             gdn,
             ple_conv_in,
@@ -504,15 +532,31 @@ impl MetalModelCache {
         cfg: &TextConfig,
         max_ctx: u32,
     ) -> Result<MetalLayerCache> {
-        let kv_elems = (cfg.num_key_value_heads * max_ctx * cfg.head_dim) as usize;
+        let overflow =
+            || MetalModelError::InvalidConfig("QSA layer cache buffer size overflow".to_owned());
+        let kv_bytes = (cfg.num_key_value_heads as usize)
+            .checked_mul(max_ctx as usize)
+            .and_then(|v| v.checked_mul(cfg.head_dim as usize))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
         let r = cfg.indexer_compress_ratio.max(1);
         let idx_d = cfg.indexer_head_dim as usize;
-        let max_blocks = (max_ctx / r) as usize + 2;
+        let max_blocks = ((max_ctx / r) as usize)
+            .checked_add(2)
+            .ok_or_else(overflow)?;
+        let pending_bytes = (r as usize)
+            .checked_mul(idx_d)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
+        let block_keys_bytes = max_blocks
+            .checked_mul(idx_d)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
         Ok(MetalLayerCache::Qsa {
-            k_cache: ctx.alloc_buffer(kv_elems * 2, StorageMode::PrivateUntracked)?,
-            v_cache: ctx.alloc_buffer(kv_elems * 2, StorageMode::PrivateUntracked)?,
-            pending_k: ctx.alloc_buffer((r as usize) * idx_d * 2, StorageMode::PrivateUntracked)?,
-            block_keys: ctx.alloc_buffer(max_blocks * idx_d * 2, StorageMode::PrivateUntracked)?,
+            k_cache: ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?,
+            v_cache: ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?,
+            pending_k: ctx.alloc_buffer(pending_bytes, StorageMode::PrivateUntracked)?,
+            block_keys: ctx.alloc_buffer(block_keys_bytes, StorageMode::PrivateUntracked)?,
             max_ctx,
             offset: 0,
         })
@@ -529,14 +573,33 @@ impl MetalModelCache {
         max_ctx: u32,
         eos_token_id: i32,
     ) -> Result<Self> {
-        let conv_dim = ((2 * cfg.linear_num_key_heads + cfg.linear_num_value_heads)
-            * cfg.linear_key_head_dim) as usize;
-        let conv_keep = (cfg.linear_conv_kernel_dim - 1) as usize;
-        let rec_elems = (cfg.linear_num_value_heads
-            * cfg.linear_value_head_dim
-            * cfg.linear_key_head_dim) as usize;
-        let hc_d = (cfg.hc_count * cfg.hidden_size) as usize;
-        let ple_keep = ((cfg.ple_conv_kernel_size - 1) as usize) * cfg.ngram_size;
+        let overflow =
+            || MetalModelError::InvalidConfig("MetalModelCache buffer size overflow".to_owned());
+        let conv_dim = (cfg.linear_num_key_heads as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(cfg.linear_num_value_heads as usize))
+            .and_then(|v| v.checked_mul(cfg.linear_key_head_dim as usize))
+            .ok_or_else(overflow)?;
+        let conv_keep = cfg.linear_conv_kernel_dim.saturating_sub(1) as usize;
+        let conv_bytes = conv_keep
+            .checked_mul(conv_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
+        let rec_bytes = (cfg.linear_num_value_heads as usize)
+            .checked_mul(cfg.linear_value_head_dim as usize)
+            .and_then(|v| v.checked_mul(cfg.linear_key_head_dim as usize))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let hc_d = (cfg.hc_count as usize)
+            .checked_mul(cfg.hidden_size as usize)
+            .ok_or_else(overflow)?;
+        let ple_keep = (cfg.ple_conv_kernel_size.saturating_sub(1) as usize)
+            .checked_mul(cfg.ngram_size)
+            .ok_or_else(overflow)?;
+        let ple_conv_bytes = ple_keep
+            .checked_mul(hc_d)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
         let ngram_keep = cfg.ngram_size.saturating_sub(1);
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -548,8 +611,8 @@ impl MetalModelCache {
                     let tail_init = vec![eos_token_id; ngram_keep];
                     (
                         Some([
-                            ctx.alloc_buffer(ple_keep * hc_d * 2, StorageMode::PrivateUntracked)?,
-                            ctx.alloc_buffer(ple_keep * hc_d * 2, StorageMode::PrivateUntracked)?,
+                            ctx.alloc_buffer(ple_conv_bytes, StorageMode::PrivateUntracked)?,
+                            ctx.alloc_buffer(ple_conv_bytes, StorageMode::PrivateUntracked)?,
                         ]),
                         Some([
                             ctx.buffer_from_slice(&tail_init)?,
@@ -561,12 +624,11 @@ impl MetalModelCache {
                 };
                 layers.push(MetalLayerCache::DeltaNet {
                     conv_state: [
-                        ctx.alloc_buffer(conv_keep * conv_dim * 2, StorageMode::PrivateUntracked)?,
-                        ctx.alloc_buffer(conv_keep * conv_dim * 2, StorageMode::PrivateUntracked)?,
+                        ctx.alloc_buffer(conv_bytes, StorageMode::PrivateUntracked)?,
+                        ctx.alloc_buffer(conv_bytes, StorageMode::PrivateUntracked)?,
                     ],
                     conv_active: 0,
-                    recurrent_state: ctx
-                        .alloc_buffer(rec_elems * 4, StorageMode::PrivateUntracked)?,
+                    recurrent_state: ctx.alloc_buffer(rec_bytes, StorageMode::PrivateUntracked)?,
                     ple_conv_state,
                     ple_ngram_tail,
                     ple_active: 0,
@@ -600,6 +662,9 @@ impl MetalModelCache {
         if required_ctx <= self.max_ctx {
             return Ok(());
         }
+        let overflow = || {
+            MetalModelError::InvalidConfig("MetalModelCache capacity growth overflow".to_owned())
+        };
         let new_max = if required_ctx <= 8192 {
             required_ctx
                 .next_power_of_two()
@@ -609,16 +674,32 @@ impl MetalModelCache {
             required_ctx
                 .max(self.max_ctx.saturating_add(4096))
                 .div_ceil(4096)
-                * 4096
+                .checked_mul(4096)
+                .ok_or_else(overflow)?
         };
         let hk = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
         let r = cfg.indexer_compress_ratio.max(1);
         let idx_d = cfg.indexer_head_dim;
-        let new_max_blocks = new_max.div_ceil(r).max(1) + 2;
+        let new_max_blocks = new_max
+            .div_ceil(r)
+            .max(1)
+            .checked_add(2)
+            .ok_or_else(overflow)?;
+
+        let kv_bytes = (hk as usize)
+            .checked_mul(new_max as usize)
+            .and_then(|v| v.checked_mul(hd as usize))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
+        let block_keys_bytes = (new_max_blocks as usize)
+            .checked_mul(idx_d as usize)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(overflow)?;
 
         // Keep old buffers alive until `commit_and_wait()` completes!
-        let mut old_keepalive: Vec<MetalBuffer> = Vec::with_capacity(self.layers.len() * 3 + 3);
+        let mut old_keepalive: Vec<MetalBuffer> =
+            Vec::with_capacity(self.layers.len().saturating_mul(3).saturating_add(3));
         let mut batch = ctx.begin_concurrent_batch(true)?;
         let mut grow_qsa = |b: &mut qwen4_rs_metal_runtime::CommandBatch,
                             layer: &mut MetalLayerCache|
@@ -634,18 +715,20 @@ impl MetalModelCache {
             {
                 let old_max = *max_ctx;
                 let cur_off = *offset;
-                let kv_bytes = (hk as usize) * (new_max as usize) * (hd as usize) * 2;
                 let new_k = ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?;
                 let new_v = ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?;
-                let new_bk = ctx.alloc_buffer(
-                    (new_max_blocks as usize) * (idx_d as usize) * 2,
-                    StorageMode::PrivateUntracked,
-                )?;
+                let new_bk = ctx.alloc_buffer(block_keys_bytes, StorageMode::PrivateUntracked)?;
                 if cur_off > 0 {
-                    let copy_elems = cur_off * hd;
+                    let copy_elems = cur_off.checked_mul(hd).ok_or_else(overflow)?;
                     for h in 0..hk {
-                        let src_off = h * old_max * hd;
-                        let dst_off = h * new_max * hd;
+                        let src_off = h
+                            .checked_mul(old_max)
+                            .and_then(|v| v.checked_mul(hd))
+                            .ok_or_else(overflow)?;
+                        let dst_off = h
+                            .checked_mul(new_max)
+                            .and_then(|v| v.checked_mul(hd))
+                            .ok_or_else(overflow)?;
                         encode_copy_bf16_slice(
                             b,
                             pipes,
@@ -667,6 +750,7 @@ impl MetalModelCache {
                     }
                     let cur_blocks = cur_off / r;
                     if cur_blocks > 0 {
+                        let copy_bk_elems = cur_blocks.checked_mul(idx_d).ok_or_else(overflow)?;
                         encode_copy_bf16_slice(
                             b,
                             pipes,
@@ -674,7 +758,7 @@ impl MetalModelCache {
                             new_bk.view(),
                             0,
                             0,
-                            cur_blocks * idx_d,
+                            copy_bk_elems,
                         )?;
                     }
                 }

@@ -126,9 +126,16 @@ impl MetalBuffer {
                 ),
             });
         }
+        let base_offset =
+            self.base_offset
+                .checked_add(rel_offset)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "MetalBuffer::slice_owned",
+                    reason: format!("base_offset overflow: {} + {rel_offset}", self.base_offset),
+                })?;
         Ok(Self {
             raw: self.raw.clone(),
-            base_offset: self.base_offset + rel_offset,
+            base_offset,
             len_bytes,
             mode: self.mode,
         })
@@ -187,9 +194,16 @@ impl MetalBuffer {
                 ),
             });
         }
+        let view_offset =
+            self.base_offset
+                .checked_add(offset)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "MetalBuffer::slice",
+                    reason: format!("base_offset overflow: {} + {offset}", self.base_offset),
+                })?;
         Ok(BufferView {
             raw: &self.raw,
-            offset: self.base_offset + offset,
+            offset: view_offset,
             len_bytes,
             _marker: PhantomData,
         })
@@ -454,11 +468,73 @@ impl<'a> BufferView<'a> {
                 ),
             });
         }
+        let offset =
+            self.offset
+                .checked_add(rel_offset)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "BufferView::subslice",
+                    reason: format!("view offset overflow: {} + {rel_offset}", self.offset),
+                })?;
         Ok(Self {
             raw: self.raw,
-            offset: self.offset + rel_offset,
+            offset,
             len_bytes,
             _marker: PhantomData,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use super::{MetalBuffer, StorageMode};
+    use crate::{MetalContext, MetalError};
+
+    #[test]
+    fn test_should_reject_base_offset_overflow_in_slice_and_slice_owned() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let mut buf = MetalBuffer::alloc(ctx.device(), 64, StorageMode::Shared)?;
+
+        assert!(matches!(
+            buf.slice_owned(usize::MAX, 1),
+            Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::slice_owned",
+                ..
+            })
+        ));
+        assert!(matches!(
+            buf.slice(usize::MAX, 1),
+            Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::slice",
+                ..
+            })
+        ));
+
+        buf.base_offset = usize::MAX - 4;
+        assert!(matches!(
+            buf.slice_owned(8, 4),
+            Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::slice_owned",
+                ..
+            })
+        ));
+        assert!(matches!(
+            buf.slice(8, 4),
+            Err(MetalError::InvalidArgs {
+                kernel: "MetalBuffer::slice",
+                ..
+            })
+        ));
+
+        let view = buf.view();
+        assert!(matches!(
+            view.subslice(8, 4),
+            Err(MetalError::InvalidArgs {
+                kernel: "BufferView::subslice",
+                ..
+            })
+        ));
+        Ok(())
     }
 }

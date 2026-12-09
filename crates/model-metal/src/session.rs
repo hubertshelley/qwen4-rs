@@ -163,13 +163,19 @@ impl MetalStreamSession {
         }
 
         let tc = &model.config.text_config;
-        let hc_d = tc.hc_count * tc.hidden_size;
-        let total_prompt = cached_prefix_tokens + new_prompt_ids.len();
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let total_prompt = cached_prefix_tokens.saturating_add(new_prompt_ids.len());
         let max_new_tokens = params.max_tokens;
         let sampling = MetalSamplingConfig::from_sampling_params(params);
 
-        let needed_ctx =
-            u32::try_from(total_prompt + max_new_tokens.min(512) + 64).unwrap_or(131_072);
+        let needed_ctx = u32::try_from(
+            total_prompt
+                .saturating_add(max_new_tokens.min(512))
+                .saturating_add(64),
+        )
+        .unwrap_or(131_072);
         cache.ensure_capacity(&model.ctx, &model.pipes, tc, needed_ctx)?;
 
         let mtp_offset_aligned = match cache.mtp_layer.as_ref() {
@@ -206,7 +212,8 @@ impl MetalStreamSession {
         let mut freq_map: HashMap<u32, u32> = HashMap::new();
         if sampling.has_penalties() {
             for &id in new_prompt_ids {
-                *freq_map.entry(id).or_insert(0) += 1;
+                let entry = freq_map.entry(id).or_insert(0);
+                *entry = entry.saturating_add(1);
             }
         }
         let rng_counter: u64 = sampling
@@ -225,15 +232,17 @@ impl MetalStreamSession {
         sorted_cps.dedup();
         let mut rel_pos = 0_usize;
         for abs_cp in sorted_cps {
-            let rel_cp = abs_cp - cached_prefix_tokens;
+            let rel_cp = abs_cp.saturating_sub(cached_prefix_tokens);
             while rel_pos < rel_cp {
-                let end = (rel_pos + PREFILL_CHUNK).min(rel_cp);
+                let end = rel_pos.saturating_add(PREFILL_CHUNK).min(rel_cp);
                 chunk_bounds.push((rel_pos, end, end == rel_cp));
                 rel_pos = end;
             }
         }
         while rel_pos < new_prompt_ids.len() {
-            let end = (rel_pos + PREFILL_CHUNK).min(new_prompt_ids.len());
+            let end = rel_pos
+                .saturating_add(PREFILL_CHUNK)
+                .min(new_prompt_ids.len());
             chunk_bounds.push((rel_pos, end, false));
             rel_pos = end;
         }
@@ -245,36 +254,49 @@ impl MetalStreamSession {
         let prefill_max_s = u32::try_from(
             chunk_bounds
                 .iter()
-                .map(|(a, b, _)| b - a)
+                .map(|(a, b, _)| b.saturating_sub(*a))
                 .max()
                 .unwrap_or(1),
         )
         .unwrap_or(1);
         let prefill_scratch = model.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
-        let ids_buf = model
-            .ctx
-            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
-        let tok_out_buf = model
-            .ctx
-            .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
-        let prob_out_buf = model
-            .ctx
-            .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
+        let ids_buf = model.ctx.alloc_buffer(
+            (prefill_max_s as usize).saturating_mul(4),
+            StorageMode::Shared,
+        )?;
+        let tok_out_buf = model.ctx.alloc_buffer(
+            4_usize.saturating_mul((m_verify as usize).max(2)),
+            StorageMode::Shared,
+        )?;
+        let prob_out_buf = model.ctx.alloc_buffer(
+            4_usize.saturating_mul((m_verify as usize).max(2)),
+            StorageMode::Shared,
+        )?;
 
         let prefill_h_buf = if keep_mtp_synced {
-            Some(model.ctx.alloc_buffer(
-                (prefill_max_s as usize) * (hc_d as usize) * 2,
-                StorageMode::PrivateUntracked,
-            )?)
+            let h_bytes = (prefill_max_s as usize)
+                .checked_mul(hc_d as usize)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| {
+                    MetalModelError::InvalidConfig("prefill_h_buf size overflow".to_owned())
+                })?;
+            Some(
+                model
+                    .ctx
+                    .alloc_buffer(h_bytes, StorageMode::PrivateUntracked)?,
+            )
         } else {
             None
         };
         let prev_chunk_last_h = if keep_mtp_synced {
+            let last_h_bytes = (hc_d as usize).checked_mul(2).ok_or_else(|| {
+                MetalModelError::InvalidConfig("prev_chunk_last_h size overflow".to_owned())
+            })?;
             Some(
                 cache.last_h.take().unwrap_or(
                     model
                         .ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
+                        .alloc_buffer(last_h_bytes, StorageMode::PrivateUntracked)?,
                 ),
             )
         } else {

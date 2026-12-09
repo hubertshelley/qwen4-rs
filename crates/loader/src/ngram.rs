@@ -32,14 +32,17 @@ impl NgramLayout {
         seed: u64,
         ple_layer_index: usize,
     ) -> Self {
-        let ngram_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
+        let ngram_heads = ngram_size.saturating_sub(1).saturating_mul(heads_per_ngram);
         let mut head_vocab_sizes = Vec::with_capacity(ngram_heads);
         let mut head_offsets = Vec::with_capacity(ngram_heads);
         let mut total: i64 = 0;
 
         for h in 0..ngram_heads {
-            let g = ple_layer_index * ngram_heads + h;
-            let size = nth_prime_after(ngram_vocab_size_base.saturating_sub(1), g + 1);
+            let g = ple_layer_index
+                .saturating_mul(ngram_heads)
+                .saturating_add(h);
+            let size =
+                nth_prime_after(ngram_vocab_size_base.saturating_sub(1), g.saturating_add(1));
             let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
             head_vocab_sizes.push(size_i64);
             head_offsets.push(total);
@@ -76,8 +79,10 @@ pub fn ngram_multipliers(vocab_size: usize, ngram_size: usize, seed: u64) -> Vec
 
     (0..ngram_size)
         .map(|i| {
-            let input = seed.wrapping_add(GAMMA.wrapping_mul((i + 1) as u64));
-            let val = 2 * (splitmix64(input) % half) + 1;
+            let input = seed.wrapping_add(GAMMA.wrapping_mul(i.saturating_add(1) as u64));
+            let val = 2_u64
+                .saturating_mul(splitmix64(input) % half)
+                .saturating_add(1);
             i64::try_from(val).unwrap_or(1)
         })
         .collect()
@@ -112,7 +117,7 @@ fn is_prime(v: u64) -> bool {
         if v.is_multiple_of(d) {
             return false;
         }
-        d += 2;
+        d = d.saturating_add(2);
     }
     true
 }

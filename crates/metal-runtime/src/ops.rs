@@ -720,9 +720,21 @@ pub fn encode_gdn_core(
     gated_out: BufferView<'_>,
     params: GdnParams,
 ) -> Result<()> {
-    let total_heads = (2 * params.hk + params.hv) as usize;
+    let total_heads = (params.hk as usize)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(params.hv as usize))
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_gdn_core",
+            reason: format!("head count overflow: hk={}, hv={}", params.hk, params.hv),
+        })?;
     // Extra simdgroup `head == total_heads` computes `(g_out, beta_out)` in parallel!
-    let grid_y_pre = (total_heads + 1).div_ceil(4) * 4;
+    let grid_y_pre = total_heads
+        .checked_add(1)
+        .and_then(|v| v.div_ceil(4).checked_mul(4))
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_gdn_core",
+            reason: format!("grid_y overflow for total_heads={total_heads}"),
+        })?;
     batch.set_pipeline(&pipes.gdn_pre_gbeta)?;
     batch.set_buffer(0, proj_all)?;
     batch.set_buffer(1, prev_conv_state)?;
@@ -897,6 +909,22 @@ pub fn encode_moe_gate_up_swiglu_4b(
     inter_out: BufferView<'_>,
     params: MoeParams,
 ) -> Result<()> {
+    let num_sgs = (params.i as usize).div_ceil(2);
+    let grid_y = num_sgs
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_moe_gate_up_swiglu_4b",
+            reason: format!("grid_y overflow for i={}", params.i),
+        })?;
+    let grid_z = params
+        .s
+        .checked_mul(params.top_k)
+        .map(|v| v as usize)
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_moe_gate_up_swiglu_4b",
+            reason: format!("grid_z overflow: s={}, top_k={}", params.s, params.top_k),
+        })?;
     batch.set_pipeline(&pipes.moe_gate_up_swiglu_4b)?;
     batch.set_buffer(0, x)?;
     batch.set_buffer(1, top_idx)?;
@@ -908,9 +936,7 @@ pub fn encode_moe_gate_up_swiglu_4b(
     batch.set_buffer(7, up_b)?;
     batch.set_buffer(8, inter_out)?;
     batch.set_bytes(9, &params)?;
-    let num_sgs = (params.i as usize).div_ceil(2);
-    let grid_y = num_sgs.div_ceil(4) * 4;
-    batch.dispatch_threads((32, grid_y, (params.s * params.top_k) as usize), (32, 4, 1))
+    batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
 }
 
 /// Encodes fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + sigmoid(shared_gate) *
@@ -946,7 +972,13 @@ pub fn encode_moe_down_combine_4b(
     batch.set_buffer(8, out)?;
     batch.set_bytes(9, &params)?;
     let num_sgs = (params.d as usize).div_ceil(4);
-    let grid_y = num_sgs.div_ceil(4) * 4;
+    let grid_y = num_sgs
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_moe_down_combine_4b",
+            reason: format!("grid_y overflow for d={}", params.d),
+        })?;
     batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
 }
 
@@ -1092,6 +1124,14 @@ pub fn encode_qsa_dense_gated(
     gated_out: BufferView<'_>,
     params: QsaParams,
 ) -> Result<()> {
+    let qk_grid_y = (params.hk as usize)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(params.hq as usize))
+        .and_then(|v| v.div_ceil(4).checked_mul(4))
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_qsa_dense_gated",
+            reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
+        })?;
     batch.set_pipeline(&pipes.qsa_qk_rope_kv)?;
     batch.set_buffer(0, proj_all)?;
     batch.set_buffer(1, q_w)?;
@@ -1100,11 +1140,10 @@ pub fn encode_qsa_dense_gated(
     batch.set_buffer(4, k_cache)?;
     batch.set_buffer(5, v_cache)?;
     batch.set_bytes(6, &params)?;
-    let qk_grid_y = ((params.hq + 2 * params.hk) as usize).div_ceil(4) * 4;
     batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))?;
     batch.barrier()?;
 
-    let use_gqa8 = params.s >= 8 && params.hq == params.hk * 8 && params.d == 256;
+    let use_gqa8 = params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
     if use_gqa8 {
         batch.set_pipeline(&pipes.qsa_dense_sdpa_prefill_gqa8)?;
     } else {
@@ -1236,6 +1275,14 @@ pub fn encode_ple_gate_and_conv(
     conv_in_buf: BufferView<'_>,
     params: PleGateParams,
 ) -> Result<()> {
+    let dim = params
+        .hc
+        .checked_mul(params.d)
+        .map(|v| v as usize)
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_ple_gate_and_conv",
+            reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+        })?;
     batch.set_pipeline(&pipes.ple_gate_norm)?;
     batch.set_buffer(0, key_raw)?;
     batch.set_buffer(1, val_raw)?;
@@ -1260,7 +1307,6 @@ pub fn encode_ple_gate_and_conv(
     batch.set_buffer(4, new_conv_state)?;
     batch.set_buffer(5, hidden_inout)?;
     batch.set_bytes(6, &params)?;
-    let dim = (params.hc * params.d) as usize;
     batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
 }
 
@@ -1870,6 +1916,12 @@ pub fn encode_qsa_indexer_update(
     block_keys: BufferView<'_>,
     params: IndexerParams,
 ) -> Result<()> {
+    if params.r == 0 {
+        return Err(MetalError::InvalidArgs {
+            kernel: "encode_qsa_indexer_update",
+            reason: "compress ratio r must be positive".to_owned(),
+        });
+    }
     let prev_blocks = params.prev_offset / params.r;
     let new_blocks = params.n_blocks.saturating_sub(prev_blocks).max(1) as usize;
     batch.set_pipeline(&pipes.qsa_indexer_update)?;
@@ -1912,6 +1964,38 @@ pub fn encode_qsa_indexed_gated(
         base: QsaParams,
         sel_k: u32,
     }
+    let qk_grid_y = (qsa_params.hk as usize)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(qsa_params.hq as usize))
+        .and_then(|v| v.div_ceil(4).checked_mul(4))
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_qsa_indexed_gated",
+            reason: format!(
+                "qk grid_y overflow: hq={}, hk={}",
+                qsa_params.hq, qsa_params.hk
+            ),
+        })?;
+    let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
+    let score_grid_y =
+        block_groups
+            .div_ceil(4)
+            .checked_mul(4)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "encode_qsa_indexed_gated",
+                reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
+            })?;
+    let sel_k = idx_params
+        .block_topk
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(idx_params.r))
+        .ok_or_else(|| MetalError::InvalidArgs {
+            kernel: "encode_qsa_indexed_gated",
+            reason: format!(
+                "sel_k overflow: block_topk={}, r={}",
+                idx_params.block_topk, idx_params.r
+            ),
+        })?;
+
     // 1. Q/K RMSNorm + RoPE + direct KV append (runs concurrently with `indexer_update` &
     //    `prep_q`!)
     batch.set_pipeline(&pipes.qsa_qk_rope_kv)?;
@@ -1922,7 +2006,6 @@ pub fn encode_qsa_indexed_gated(
     batch.set_buffer(4, k_cache)?;
     batch.set_buffer(5, v_cache)?;
     batch.set_bytes(6, &qsa_params)?;
-    let qk_grid_y = ((qsa_params.hq + 2 * qsa_params.hk) as usize).div_ceil(4) * 4;
     batch.dispatch_threads((32, qk_grid_y, qsa_params.s as usize), (32, 4, 1))?;
 
     // 2a. Precompute normalized + NeoX-RoPE'd + scaled indexer queries `q_idx[S, 4, 128]` ONCE.
@@ -1945,9 +2028,7 @@ pub fn encode_qsa_indexed_gated(
     batch.set_buffer(1, block_keys)?;
     batch.set_buffer(2, block_scores)?;
     batch.set_bytes(3, &idx_params)?;
-    let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
-    let grid_y = block_groups.div_ceil(4) * 4;
-    batch.dispatch_threads((32, grid_y, idx_params.s as usize), (32, 4, 1))?;
+    batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))?;
     batch.barrier()?;
 
     // 3. Top-512 block selection + token index expansion
@@ -1959,8 +2040,9 @@ pub fn encode_qsa_indexed_gated(
     batch.barrier()?;
 
     // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
-    let sel_k = (idx_params.block_topk + 1) * idx_params.r;
-    let use_gqa8 = qsa_params.s >= 8 && qsa_params.hq == qsa_params.hk * 8 && qsa_params.d == 256;
+    let use_gqa8 = qsa_params.s >= 8
+        && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
+        && qsa_params.d == 256;
     if use_gqa8 {
         batch.set_pipeline(&pipes.qsa_indexed_sdpa_prefill_gqa8)?;
     } else {
@@ -2002,14 +2084,17 @@ mod tests {
     };
 
     use super::{
-        GdnParams, HcMixParams, HcNormParams, MoeParams, NativePipelines, PleHashParams, QsaParams,
-        SampleParams, encode_argmax_bf16, encode_argmax_bf16_mapped, encode_gdn_core,
-        encode_hc_inject_and_norm, encode_hc_post_mix, encode_hc_scale_silu,
-        encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
-        encode_moe_gate_up_swiglu_4b, encode_moe_router_topk, encode_ple_hash_lookup,
-        encode_qsa_dense_gated, encode_sample_top_p_mapped, encode_target_prob_of_token_mapped,
+        GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, NativePipelines,
+        PleGateParams, PleHashParams, QsaParams, SampleParams, encode_argmax_bf16,
+        encode_argmax_bf16_mapped, encode_gdn_core, encode_hc_inject_and_norm, encode_hc_post_mix,
+        encode_hc_scale_silu, encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
+        encode_moe_gate_up_swiglu_4b, encode_moe_router_topk, encode_ple_gate_and_conv,
+        encode_ple_hash_lookup, encode_qsa_dense_gated, encode_qsa_indexed_gated,
+        encode_qsa_indexer_update, encode_sample_top_p_mapped, encode_target_prob_of_token_mapped,
     };
-    use crate::{MetalBuffer, MetalContext, StorageMode, encode_moe_grouped_prefill_4b};
+    use crate::{
+        MetalBuffer, MetalContext, MetalError, StorageMode, encode_moe_grouped_prefill_4b,
+    };
 
     fn to_u16(a: &Array) -> Result<Vec<u16>> {
         let f = a.contiguous()?.as_dtype(Dtype::Float32)?;
@@ -3264,6 +3349,146 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_reject_zero_compress_ratio_and_grid_overflow_in_ops() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipes = NativePipelines::load(&ctx)?;
+        let dummy = ctx.alloc_buffer(64, StorageMode::Shared)?;
+        let v = dummy.view();
+        let mut batch = ctx.begin_batch()?;
+
+        let idx_zero_r = IndexerParams {
+            s: 1,
+            in_stride: 128,
+            idx_off: 0,
+            n_heads: 4,
+            head_dim: 128,
+            rotary_dim: 64,
+            r: 0,
+            prev_offset: 16,
+            n_blocks: 4,
+            block_topk: 2,
+            eps: 1e-6,
+            log_theta_inv: -1.0,
+            scale: 1.0,
+        };
+        assert!(matches!(
+            encode_qsa_indexer_update(&mut batch, &pipes, v, v, v, v, idx_zero_r),
+            Err(MetalError::InvalidArgs {
+                kernel: "encode_qsa_indexer_update",
+                ..
+            })
+        ));
+
+        let qsa_ok = QsaParams {
+            s: 1,
+            hq: 16,
+            hk: 2,
+            d: 256,
+            rotary_dim: 64,
+            in_stride: 128,
+            k_off: 0,
+            v_off: 0,
+            offset: 0,
+            max_ctx: 64,
+            eps: 1e-6,
+            log_theta_inv: -1.0,
+            scale: 1.0,
+        };
+        let idx_overflow = IndexerParams {
+            r: 4,
+            block_topk: u32::MAX,
+            ..idx_zero_r
+        };
+        assert!(matches!(
+            encode_qsa_indexed_gated(
+                &mut batch,
+                &pipes,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                qsa_ok,
+                idx_overflow,
+            ),
+            Err(MetalError::InvalidArgs {
+                kernel: "encode_qsa_indexed_gated",
+                ..
+            })
+        ));
+
+        let moe_overflow = MoeParams {
+            s: u32::MAX,
+            d: 2048,
+            i: 512,
+            e: 256,
+            top_k: 8,
+            g: 64,
+        };
+        assert!(matches!(
+            encode_moe_gate_up_swiglu_4b(
+                &mut batch,
+                &pipes,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                moe_overflow
+            ),
+            Err(MetalError::InvalidArgs {
+                kernel: "encode_moe_gate_up_swiglu_4b",
+                ..
+            })
+        ));
+
+        let ple_overflow = PleGateParams {
+            s: 1,
+            hc: u32::MAX,
+            d: 2,
+            conv_k: 3,
+            dilation: 3,
+            eps: 1e-6,
+        };
+        assert!(matches!(
+            encode_ple_gate_and_conv(
+                &mut batch,
+                &pipes,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                v,
+                ple_overflow,
+            ),
+            Err(MetalError::InvalidArgs {
+                kernel: "encode_ple_gate_and_conv",
+                ..
+            })
+        ));
+
+        batch.commit_and_wait()?;
         Ok(())
     }
 }

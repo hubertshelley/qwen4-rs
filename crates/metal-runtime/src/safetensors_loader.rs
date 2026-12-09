@@ -91,7 +91,8 @@ impl OwnedQuantWeight {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if `max_rows == 0 || max_rows > self.out_dim`.
+    /// Returns [`MetalError::InvalidArgs`] if `max_rows == 0 || max_rows > self.out_dim`,
+    /// `self.group_size == 0`, or the computed byte sizes overflow `usize`.
     pub fn slice_rows_view(&self, max_rows: u32) -> Result<QuantWeightView<'_>> {
         if max_rows == 0 || max_rows > self.out_dim {
             return Err(MetalError::InvalidArgs {
@@ -102,8 +103,35 @@ impl OwnedQuantWeight {
                 ),
             });
         }
-        let w_bytes = ((max_rows as usize) * (self.in_dim as usize) * (self.bits as usize)) / 8;
-        let sb_bytes = (max_rows as usize) * ((self.in_dim / self.group_size) as usize) * 2;
+        let groups_per_row =
+            self.in_dim
+                .checked_div(self.group_size)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "OwnedQuantWeight::slice_rows_view",
+                    reason: "group_size must be non-zero".to_owned(),
+                })?;
+        let w_bits = (max_rows as usize)
+            .checked_mul(self.in_dim as usize)
+            .and_then(|v| v.checked_mul(self.bits as usize))
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                reason: format!(
+                    "weight byte size overflow for max_rows={max_rows}, in_dim={}, bits={}",
+                    self.in_dim, self.bits
+                ),
+            })?;
+        let w_bytes = w_bits / 8;
+        let sb_bytes = (max_rows as usize)
+            .checked_mul(groups_per_row as usize)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                reason: format!(
+                    "scale/bias byte size overflow for max_rows={max_rows}, in_dim={}, \
+                     group_size={}",
+                    self.in_dim, self.group_size
+                ),
+            })?;
         Ok(QuantWeightView {
             w_q: self.w_q.slice(0, w_bytes)?,
             scales: self.scales.slice(0, sb_bytes)?,
@@ -221,6 +249,12 @@ impl OwnedQuantWeight {
                 reason: format!("in_dim={} must be a multiple of 64", self.in_dim),
             });
         }
+        if self.group_size == 0 {
+            return Err(MetalError::InvalidArgs {
+                kernel: "requantize_affine_g64",
+                reason: "source group_size must be positive".to_owned(),
+            });
+        }
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -232,9 +266,28 @@ impl OwnedQuantWeight {
             dst_bits: u32,
         }
 
-        let dst_w_bytes =
-            ((max_rows as usize) * (self.in_dim as usize) * (target_bits as usize)) / 8;
-        let dst_sb_bytes = (max_rows as usize) * ((self.in_dim / 64) as usize) * 2;
+        let dst_w_bytes = (max_rows as usize)
+            .checked_mul(self.in_dim as usize)
+            .and_then(|v| v.checked_mul(target_bits as usize))
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "requantize_affine_g64",
+                reason: format!(
+                    "weight byte size overflow: max_rows={max_rows}, in_dim={}, \
+                     target_bits={target_bits}",
+                    self.in_dim
+                ),
+            })?
+            / 8;
+        let dst_sb_bytes = (max_rows as usize)
+            .checked_mul((self.in_dim / 64) as usize)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: "requantize_affine_g64",
+                reason: format!(
+                    "scales/biases byte size overflow: max_rows={max_rows}, in_dim={}",
+                    self.in_dim
+                ),
+            })?;
         let dst_w = ctx.alloc_buffer(dst_w_bytes, StorageMode::Shared)?;
         let dst_s = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
         let dst_b = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
@@ -314,9 +367,34 @@ impl OwnedQuantWeight {
             if w.bits <= target_bits || !w.in_dim.is_multiple_of(64) {
                 continue;
             }
-            let dst_w_bytes =
-                ((w.out_dim as usize) * (w.in_dim as usize) * (target_bits as usize)) / 8;
-            let dst_sb_bytes = (w.out_dim as usize) * ((w.in_dim / 64) as usize) * 2;
+            if w.group_size == 0 {
+                return Err(MetalError::InvalidArgs {
+                    kernel: "requantize_affine_g64",
+                    reason: "source group_size must be positive".to_owned(),
+                });
+            }
+            let dst_w_bytes = (w.out_dim as usize)
+                .checked_mul(w.in_dim as usize)
+                .and_then(|v| v.checked_mul(target_bits as usize))
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "requantize_affine_g64",
+                    reason: format!(
+                        "weight byte size overflow: out_dim={}, in_dim={}, \
+                         target_bits={target_bits}",
+                        w.out_dim, w.in_dim
+                    ),
+                })?
+                / 8;
+            let dst_sb_bytes = (w.out_dim as usize)
+                .checked_mul((w.in_dim / 64) as usize)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: "requantize_affine_g64",
+                    reason: format!(
+                        "scales/biases byte size overflow: out_dim={}, in_dim={}",
+                        w.out_dim, w.in_dim
+                    ),
+                })?;
             let dst_w = ctx.alloc_buffer(dst_w_bytes, StorageMode::Shared)?;
             let dst_s = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
             let dst_b = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
@@ -393,23 +471,74 @@ impl OwnedQuantWeight {
     /// Returns [`MetalError::InvalidArgs`] if `keep_orig_ids` is empty or any index is out of
     /// bounds (`>= self.out_dim`).
     pub fn compact_rows(&self, ctx: &MetalContext, keep_orig_ids: &[u32]) -> Result<Self> {
+        const NAME: &str = "OwnedQuantWeight::compact_rows";
         if keep_orig_ids.is_empty() {
             return Err(MetalError::InvalidArgs {
-                kernel: "OwnedQuantWeight::compact_rows",
+                kernel: NAME,
                 reason: "keep_orig_ids must be non-empty".to_owned(),
             });
         }
+        if self.group_size == 0 {
+            return Err(MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: "group_size must be positive".to_owned(),
+            });
+        }
         let new_rows = keep_orig_ids.len();
-        let w_row_bytes = ((self.in_dim as usize) * (self.bits as usize)) / 8;
-        let sb_row_bytes = ((self.in_dim / self.group_size) as usize) * 2;
+        let w_row_bytes = (self.in_dim as usize)
+            .checked_mul(self.bits as usize)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "weight row size overflow: in_dim={}, bits={}",
+                    self.in_dim, self.bits
+                ),
+            })?
+            / 8;
+        let groups =
+            self.in_dim
+                .checked_div(self.group_size)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!(
+                        "group count overflow: in_dim={}, group_size={}",
+                        self.in_dim, self.group_size
+                    ),
+                })? as usize;
+        let sb_row_bytes = groups
+            .checked_mul(2)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!("scales/biases row size overflow: groups={groups}"),
+            })?;
+        let total_w_bytes =
+            new_rows
+                .checked_mul(w_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!(
+                        "compacted weight size overflow: new_rows={new_rows}, \
+                         w_row_bytes={w_row_bytes}"
+                    ),
+                })?;
+        let total_sb_bytes =
+            new_rows
+                .checked_mul(sb_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!(
+                        "compacted scales/biases size overflow: new_rows={new_rows}, \
+                         sb_row_bytes={sb_row_bytes}"
+                    ),
+                })?;
 
         let src_w = self.w_q.as_bytes()?;
         let src_s = self.scales.as_bytes()?;
         let src_b = self.biases.as_bytes()?;
 
-        let mut dst_w = ctx.alloc_buffer(new_rows * w_row_bytes, StorageMode::Shared)?;
-        let mut dst_s = ctx.alloc_buffer(new_rows * sb_row_bytes, StorageMode::Shared)?;
-        let mut dst_b = ctx.alloc_buffer(new_rows * sb_row_bytes, StorageMode::Shared)?;
+        let mut dst_w = ctx.alloc_buffer(total_w_bytes, StorageMode::Shared)?;
+        let mut dst_s = ctx.alloc_buffer(total_sb_bytes, StorageMode::Shared)?;
+        let mut dst_b = ctx.alloc_buffer(total_sb_bytes, StorageMode::Shared)?;
 
         let dw = dst_w.as_mut_bytes()?;
         let ds = dst_s.as_mut_bytes()?;
@@ -418,7 +547,7 @@ impl OwnedQuantWeight {
         for (dst_idx, &orig_id) in keep_orig_ids.iter().enumerate() {
             if orig_id >= self.out_dim {
                 return Err(MetalError::InvalidArgs {
-                    kernel: "OwnedQuantWeight::compact_rows",
+                    kernel: NAME,
                     reason: format!(
                         "orig_id={orig_id} out of bounds for out_dim={}",
                         self.out_dim
@@ -426,14 +555,59 @@ impl OwnedQuantWeight {
                 });
             }
             let r = orig_id as usize;
-            let sw0 = r * w_row_bytes;
+            let sw0 = r
+                .checked_mul(w_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("source weight row offset overflow for orig_id={orig_id}"),
+                })?;
+            let sw1 = sw0
+                .checked_add(w_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("source weight row end overflow for orig_id={orig_id}"),
+                })?;
             let dw0 = dst_idx * w_row_bytes;
-            dw[dw0..dw0 + w_row_bytes].copy_from_slice(&src_w[sw0..sw0 + w_row_bytes]);
+            let src_w_row = src_w.get(sw0..sw1).ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "source weight buffer too small ({}B) for row {orig_id}",
+                    src_w.len()
+                ),
+            })?;
+            dw[dw0..dw0 + w_row_bytes].copy_from_slice(src_w_row);
 
-            let ss0 = r * sb_row_bytes;
+            let ss0 = r
+                .checked_mul(sb_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!(
+                        "source scales/biases row offset overflow for orig_id={orig_id}"
+                    ),
+                })?;
+            let ss1 = ss0
+                .checked_add(sb_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("source scales/biases row end overflow for orig_id={orig_id}"),
+                })?;
             let ds0 = dst_idx * sb_row_bytes;
-            ds[ds0..ds0 + sb_row_bytes].copy_from_slice(&src_s[ss0..ss0 + sb_row_bytes]);
-            db[ds0..ds0 + sb_row_bytes].copy_from_slice(&src_b[ss0..ss0 + sb_row_bytes]);
+            let src_s_row = src_s.get(ss0..ss1).ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "source scales buffer too small ({}B) for row {orig_id}",
+                    src_s.len()
+                ),
+            })?;
+            let src_b_row = src_b.get(ss0..ss1).ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "source biases buffer too small ({}B) for row {orig_id}",
+                    src_b.len()
+                ),
+            })?;
+            ds[ds0..ds0 + sb_row_bytes].copy_from_slice(src_s_row);
+            db[ds0..ds0 + sb_row_bytes].copy_from_slice(src_b_row);
         }
 
         Ok(Self {
@@ -441,7 +615,7 @@ impl OwnedQuantWeight {
             scales: dst_s,
             biases: dst_b,
             out_dim: u32::try_from(new_rows).map_err(|_| MetalError::InvalidArgs {
-                kernel: "OwnedQuantWeight::compact_rows",
+                kernel: NAME,
                 reason: format!("new_rows={new_rows} exceeds u32::MAX"),
             })?,
             in_dim: self.in_dim,
@@ -735,10 +909,17 @@ impl SafetensorsRepo {
         src_bits: u32,
         src_g: u32,
     ) -> Result<(MetalBuffer, MetalBuffer, MetalBuffer)> {
+        const NAME: &str = "load_concat_ple_requantized_3bit";
         if !head_dim.is_multiple_of(64) {
             return Err(MetalError::InvalidArgs {
-                kernel: "load_concat_ple_requantized_3bit",
+                kernel: NAME,
                 reason: format!("head_dim={head_dim} must be a multiple of 64"),
+            });
+        }
+        if src_g == 0 || !head_dim.is_multiple_of(src_g) {
+            return Err(MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!("src_g={src_g} must be positive and divide head_dim={head_dim}"),
             });
         }
         let mut total_rows = 0_usize;
@@ -747,19 +928,57 @@ impl SafetensorsRepo {
             let meta =
                 self.meta(&format!("{pfx}.weight"))
                     .ok_or_else(|| MetalError::InvalidArgs {
-                        kernel: "load_concat_ple_requantized_3bit",
+                        kernel: NAME,
                         reason: format!("missing tensor '{pfx}.weight'"),
                     })?;
             let rows = *meta.shape.first().unwrap_or(&0);
             shard_rows.push(rows);
-            total_rows += rows;
+            total_rows = total_rows
+                .checked_add(rows)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("total PLE row count overflow at shard '{pfx}'"),
+                })?;
         }
 
-        let dst_w_row_bytes = ((head_dim as usize) * 3) / 8;
-        let dst_sb_row_bytes = ((head_dim / 64) as usize) * 2;
-        let dst_w = ctx.alloc_buffer(total_rows * dst_w_row_bytes, StorageMode::Shared)?;
-        let dst_s = ctx.alloc_buffer(total_rows * dst_sb_row_bytes, StorageMode::Shared)?;
-        let dst_b = ctx.alloc_buffer(total_rows * dst_sb_row_bytes, StorageMode::Shared)?;
+        let dst_w_row_bytes =
+            (head_dim as usize)
+                .checked_mul(3)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("dst weight row size overflow for head_dim={head_dim}"),
+                })?
+                / 8;
+        let dst_sb_row_bytes =
+            ((head_dim / 64) as usize)
+                .checked_mul(2)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("dst scales/biases row size overflow for head_dim={head_dim}"),
+                })?;
+        let dst_w_bytes =
+            total_rows
+                .checked_mul(dst_w_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!(
+                        "dst weight buffer size overflow: total_rows={total_rows}, \
+                         row_bytes={dst_w_row_bytes}"
+                    ),
+                })?;
+        let dst_sb_bytes =
+            total_rows
+                .checked_mul(dst_sb_row_bytes)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!(
+                        "dst scales/biases buffer size overflow: total_rows={total_rows}, \
+                         row_bytes={dst_sb_row_bytes}"
+                    ),
+                })?;
+        let dst_w = ctx.alloc_buffer(dst_w_bytes, StorageMode::Shared)?;
+        let dst_s = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
+        let dst_b = ctx.alloc_buffer(dst_sb_bytes, StorageMode::Shared)?;
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -771,8 +990,28 @@ impl SafetensorsRepo {
             dst_bits: u32,
         }
         let pipe = ctx.pipeline("requantize_affine_g64")?;
-        let src_w_row_bytes = ((head_dim as usize) * (src_bits as usize)) / 8;
-        let src_sb_row_bytes = ((head_dim / src_g) as usize) * 2;
+        let src_w_row_bytes = (head_dim as usize)
+            .checked_mul(src_bits as usize)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "src weight row size overflow: head_dim={head_dim}, src_bits={src_bits}"
+                ),
+            })?
+            / 8;
+        let src_groups = head_dim
+            .checked_div(src_g)
+            .ok_or_else(|| MetalError::InvalidArgs {
+                kernel: NAME,
+                reason: format!("invalid src_g={src_g}"),
+            })? as usize;
+        let src_sb_row_bytes =
+            src_groups
+                .checked_mul(2)
+                .ok_or_else(|| MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("src scales/biases row size overflow: groups={src_groups}"),
+                })?;
 
         // Keep each Metal dispatch chunk bounded (<= 2M rows) to stay well within GPU watchdog.
         const MAX_CHUNK_ROWS: usize = 2_000_000;
@@ -793,38 +1032,36 @@ impl SafetensorsRepo {
                     src_g,
                     dst_bits: 3,
                 };
+                let slice_err = || MetalError::InvalidArgs {
+                    kernel: NAME,
+                    reason: format!("PLE chunk byte offset overflow at shard '{pfx}'"),
+                };
+                let src_w_off = off.checked_mul(src_w_row_bytes).ok_or_else(slice_err)?;
+                let src_w_len = cnt.checked_mul(src_w_row_bytes).ok_or_else(slice_err)?;
+                let src_sb_off = off.checked_mul(src_sb_row_bytes).ok_or_else(slice_err)?;
+                let src_sb_len = cnt.checked_mul(src_sb_row_bytes).ok_or_else(slice_err)?;
+                let dst_row = dst_row_cursor.checked_add(off).ok_or_else(slice_err)?;
+                let dst_w_off = dst_row.checked_mul(dst_w_row_bytes).ok_or_else(slice_err)?;
+                let dst_w_len = cnt.checked_mul(dst_w_row_bytes).ok_or_else(slice_err)?;
+                let dst_sb_off = dst_row
+                    .checked_mul(dst_sb_row_bytes)
+                    .ok_or_else(slice_err)?;
+                let dst_sb_len = cnt.checked_mul(dst_sb_row_bytes).ok_or_else(slice_err)?;
+
                 let mut batch = ctx.begin_batch()?;
                 batch.set_pipeline(&pipe)?;
-                batch.set_buffer(0, sw.slice(off * src_w_row_bytes, cnt * src_w_row_bytes)?)?;
-                batch.set_buffer(1, ss.slice(off * src_sb_row_bytes, cnt * src_sb_row_bytes)?)?;
-                batch.set_buffer(2, sb.slice(off * src_sb_row_bytes, cnt * src_sb_row_bytes)?)?;
-                batch.set_buffer(
-                    3,
-                    dst_w.slice(
-                        (dst_row_cursor + off) * dst_w_row_bytes,
-                        cnt * dst_w_row_bytes,
-                    )?,
-                )?;
-                batch.set_buffer(
-                    4,
-                    dst_s.slice(
-                        (dst_row_cursor + off) * dst_sb_row_bytes,
-                        cnt * dst_sb_row_bytes,
-                    )?,
-                )?;
-                batch.set_buffer(
-                    5,
-                    dst_b.slice(
-                        (dst_row_cursor + off) * dst_sb_row_bytes,
-                        cnt * dst_sb_row_bytes,
-                    )?,
-                )?;
+                batch.set_buffer(0, sw.slice(src_w_off, src_w_len)?)?;
+                batch.set_buffer(1, ss.slice(src_sb_off, src_sb_len)?)?;
+                batch.set_buffer(2, sb.slice(src_sb_off, src_sb_len)?)?;
+                batch.set_buffer(3, dst_w.slice(dst_w_off, dst_w_len)?)?;
+                batch.set_buffer(4, dst_s.slice(dst_sb_off, dst_sb_len)?)?;
+                batch.set_buffer(5, dst_b.slice(dst_sb_off, dst_sb_len)?)?;
                 batch.set_bytes(6, &params)?;
                 batch.dispatch_threads((32, (head_dim / 64) as usize, cnt), (32, 1, 1))?;
                 batch.commit_and_wait()?;
-                off += cnt;
+                off = off.saturating_add(cnt);
             }
-            dst_row_cursor += rows;
+            dst_row_cursor = dst_row_cursor.saturating_add(rows);
         }
 
         Ok((dst_w, dst_s, dst_b))
@@ -925,6 +1162,8 @@ impl SafetensorsRepo {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use anyhow::Result;
     use half::bf16;
     use mlx_rs::{
@@ -935,8 +1174,79 @@ mod tests {
         random, transforms,
     };
 
-    use super::OwnedQuantWeight;
-    use crate::{MetalContext, QuantPipelines, StorageMode, encode_qmv_or_qmm};
+    use super::{OwnedQuantWeight, SafetensorsRepo};
+    use crate::{MetalContext, MetalError, QuantPipelines, StorageMode, encode_qmv_or_qmm};
+
+    #[test]
+    fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let make_weight = |out_dim, in_dim, bits, group_size| -> Result<OwnedQuantWeight> {
+            Ok(OwnedQuantWeight {
+                w_q: ctx.alloc_buffer(64, StorageMode::Shared)?,
+                scales: ctx.alloc_buffer(64, StorageMode::Shared)?,
+                biases: ctx.alloc_buffer(64, StorageMode::Shared)?,
+                out_dim,
+                in_dim,
+                bits,
+                group_size,
+            })
+        };
+
+        let zero_group = make_weight(16, 64, 4, 0)?;
+        assert!(matches!(
+            zero_group.slice_rows_view(4),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                ..
+            })
+        ));
+
+        let weight_overflow = make_weight(u32::MAX, u32::MAX, 8, 64)?;
+        assert!(matches!(
+            weight_overflow.slice_rows_view(u32::MAX),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                ..
+            })
+        ));
+
+        let scale_bias_overflow = make_weight(u32::MAX, u32::MAX, 1, 1)?;
+        assert!(matches!(
+            scale_bias_overflow.slice_rows_view(u32::MAX),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::slice_rows_view",
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            zero_group.requantize_rows_gpu(&ctx, 4, 4),
+            Err(MetalError::InvalidArgs {
+                kernel: "requantize_affine_g64",
+                ..
+            })
+        ));
+        assert!(matches!(
+            zero_group.compact_rows(&ctx, &[0]),
+            Err(MetalError::InvalidArgs {
+                kernel: "OwnedQuantWeight::compact_rows",
+                ..
+            })
+        ));
+
+        let repo = SafetensorsRepo {
+            shards: Vec::new(),
+            tensors: HashMap::new(),
+        };
+        assert!(matches!(
+            repo.load_concat_ple_requantized_3bit(&ctx, &[], 128, 4, 0),
+            Err(MetalError::InvalidArgs {
+                kernel: "load_concat_ple_requantized_3bit",
+                ..
+            })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately() -> Result<()> {

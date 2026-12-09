@@ -333,11 +333,16 @@ impl TextConfig {
         }
         if self.layer_types.is_empty() {
             let k = self.full_attention_interval.max(1);
-            return Ok(if (layer_idx + 1).is_multiple_of(k) {
-                LayerKind::FullAttention
-            } else {
-                LayerKind::LinearAttention
-            });
+            return Ok(
+                if layer_idx
+                    .checked_add(1)
+                    .is_some_and(|n| n.is_multiple_of(k))
+                {
+                    LayerKind::FullAttention
+                } else {
+                    LayerKind::LinearAttention
+                },
+            );
         }
         let Some(ty) = self.layer_types.get(layer_idx) else {
             return Err(LoaderError::InvalidConfig(format!(
@@ -360,7 +365,7 @@ impl TextConfig {
     /// Note: `ple_layer_ids` in `config.json` is **1-indexed** (`[2]` maps to `layer_idx = 1`).
     #[must_use]
     pub fn ple_index_for_layer(&self, layer_idx: usize) -> Option<usize> {
-        let one_based = layer_idx + 1;
+        let one_based = layer_idx.checked_add(1)?;
         self.ple_layer_ids.iter().position(|&id| id == one_based)
     }
 
@@ -527,10 +532,14 @@ mod tests {
         assert_eq!(cfg.text_config.ple_index_for_layer(0), None);
         assert_eq!(cfg.text_config.ple_index_for_layer(1), Some(0));
         assert_eq!(cfg.text_config.ple_index_for_layer(2), None);
+        assert_eq!(cfg.text_config.ple_index_for_layer(usize::MAX), None);
         assert_eq!(
             cfg.text_config.layer_kind(3).expect("layer 3"),
             LayerKind::FullAttention
         );
+        let mut fallback_cfg = cfg.text_config.clone();
+        fallback_cfg.layer_types.clear();
+        assert!(fallback_cfg.layer_kind(usize::MAX).is_err());
         assert_eq!(cfg.all_eos_token_ids(), vec![248_044, 248_046]);
 
         let q = cfg.quantization().expect("quant config");

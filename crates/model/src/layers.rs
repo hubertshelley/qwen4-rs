@@ -214,9 +214,18 @@ impl GatedDeltaNet {
         cfg: &TextConfig,
         quant_cfg: Option<&QuantizationConfig>,
     ) -> Result<Self> {
-        let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
-        let value_dim = cfg.linear_value_head_dim * cfg.linear_num_value_heads;
-        let conv_dim = key_dim * 2 + value_dim;
+        let key_dim = cfg
+            .linear_key_head_dim
+            .checked_mul(cfg.linear_num_key_heads)
+            .ok_or_else(|| ModelError::InvalidInput("GDN key_dim overflow".to_owned()))?;
+        let value_dim = cfg
+            .linear_value_head_dim
+            .checked_mul(cfg.linear_num_value_heads)
+            .ok_or_else(|| ModelError::InvalidInput("GDN value_dim overflow".to_owned()))?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(value_dim))
+            .ok_or_else(|| ModelError::InvalidInput("GDN conv_dim overflow".to_owned()))?;
 
         let conv1d_weight = take_weight(weights, &format!("{prefix}.conv1d.weight"))?;
         let qkv = LinearLayer::load(weights, &format!("{prefix}.in_proj_qkv"), quant_cfg)?;
@@ -225,8 +234,12 @@ impl GatedDeltaNet {
         let a = LinearLayer::load(weights, &format!("{prefix}.in_proj_a"), quant_cfg)?;
         let in_proj = if let Some(proj) = LinearLayer::try_concat_rows(&[&qkv, &z, &b, &a])? {
             let d0 = qkv.out_dim();
-            let d1 = d0 + z.out_dim();
-            let d2 = d1 + b.out_dim();
+            let d1 = d0.checked_add(z.out_dim()).ok_or_else(|| {
+                ModelError::InvalidInput("GDN in_proj split d1 overflow".to_owned())
+            })?;
+            let d2 = d1.checked_add(b.out_dim()).ok_or_else(|| {
+                ModelError::InvalidInput("GDN in_proj split d2 overflow".to_owned())
+            })?;
             GdnInProj::Fused {
                 proj,
                 splits: [d0, d1, d2],
@@ -277,7 +290,7 @@ impl GatedDeltaNet {
         let shape = x.shape();
         let (b, s) = (*shape.first().unwrap_or(&1), *shape.get(1).unwrap_or(&1));
 
-        let keep = self.conv_kernel_size - 1;
+        let keep = self.conv_kernel_size.saturating_sub(1).max(0);
         let conv_state = match &cache.conv_state {
             Some(st) => st.clone(),
             None => ops::zeros_dtype(&[b, keep, self.conv_dim], x.dtype())?,
@@ -333,7 +346,7 @@ impl GatedDeltaNet {
                 let total_len = *conv_input.shape().get(1).unwrap_or(&keep);
                 cache.conv_state = Some(
                     conv_input
-                        .try_index((.., (total_len - keep)..total_len, ..))?
+                        .try_index((.., total_len.saturating_sub(keep)..total_len, ..))?
                         .contiguous()?,
                 );
                 let conv_out = nn::silu(&ops::conv1d(
@@ -344,7 +357,8 @@ impl GatedDeltaNet {
                     1,
                     self.conv_dim,
                 )?)?;
-                let parts = conv_out.split_at_indices(&[self.key_dim, 2 * self.key_dim], -1)?;
+                let parts = conv_out
+                    .split_at_indices(&[self.key_dim, self.key_dim.saturating_mul(2)], -1)?;
                 let (Some(q_raw), Some(k_raw), Some(v_raw)) =
                     (parts.first(), parts.get(1), parts.get(2))
                 else {
@@ -401,7 +415,7 @@ impl GatedDeltaNet {
                     let total_len = *conv_input.shape().get(1).unwrap_or(&keep);
                     cache.conv_state = Some(
                         conv_input
-                            .try_index((.., (total_len - keep)..total_len, ..))?
+                            .try_index((.., total_len.saturating_sub(keep)..total_len, ..))?
                             .contiguous()?,
                     );
                     let conv_out = nn::silu(&ops::conv1d(
@@ -412,7 +426,8 @@ impl GatedDeltaNet {
                         1,
                         self.conv_dim,
                     )?)?;
-                    let parts = conv_out.split_at_indices(&[self.key_dim, 2 * self.key_dim], -1)?;
+                    let parts = conv_out
+                        .split_at_indices(&[self.key_dim, self.key_dim.saturating_mul(2)], -1)?;
                     let (Some(q_raw), Some(k_raw), Some(v_raw)) =
                         (parts.first(), parts.get(1), parts.get(2))
                     else {
@@ -526,6 +541,18 @@ impl QsaIndexer {
         cfg: &TextConfig,
         quant_cfg: Option<&QuantizationConfig>,
     ) -> Result<Self> {
+        if cfg.indexer_compress_ratio <= 0 {
+            return Err(ModelError::InvalidInput(format!(
+                "invalid indexer_compress_ratio={}: must be positive",
+                cfg.indexer_compress_ratio
+            )));
+        }
+        let block_topk = cfg
+            .indexer_budget
+            .checked_div(cfg.indexer_compress_ratio)
+            .ok_or_else(|| {
+                ModelError::InvalidInput("indexer block_topk division overflow".to_owned())
+            })?;
         let index_qk_proj =
             LinearLayer::load(weights, &format!("{prefix}.index_qk_proj"), quant_cfg)?;
         let q_layernorm = RmsNorm::load(
@@ -545,7 +572,7 @@ impl QsaIndexer {
             head_dim: cfg.indexer_head_dim,
             token_budget: cfg.indexer_budget,
             compress_ratio: cfg.indexer_compress_ratio,
-            block_topk: cfg.indexer_budget / cfg.indexer_compress_ratio,
+            block_topk,
             rotary_dim: cfg.rotary_dim(),
             rope_theta: cfg.rope_parameters.rope_theta,
             index_qk_proj: Some(index_qk_proj),
@@ -578,7 +605,10 @@ impl QsaIndexer {
         let r = self.compress_ratio;
         let offset = cache.offset();
 
-        let split = self.n_heads * self.head_dim;
+        let split = self
+            .n_heads
+            .checked_mul(self.head_dim)
+            .ok_or_else(|| ModelError::InvalidInput("indexer qk split dim overflow".to_owned()))?;
         let q = qk
             .try_index((.., .., ..split))?
             .reshape(&[b, s, self.n_heads, self.head_dim])?;
@@ -632,12 +662,20 @@ impl QsaIndexer {
         )?
         .multiply(&inv_sqrt_d)?;
 
-        let q_arange = ops::arange::<i32, i32>(offset + 1, offset + 1 + s, 1)?;
+        let q_start = offset
+            .checked_add(1)
+            .ok_or_else(|| ModelError::InvalidInput("indexer query offset overflow".to_owned()))?;
+        let q_end = q_start
+            .checked_add(s)
+            .ok_or_else(|| ModelError::InvalidInput("indexer query range overflow".to_owned()))?;
+        let q_arange = ops::arange::<i32, i32>(q_start, q_end, 1)?;
         let n_complete = q_arange
             .floor_divide(Array::from_int(r))?
             .reshape(&[1, s])?;
         let n_complete = ops::broadcast_to(&n_complete, &[b, s])?;
-        let all_visible = offset + 1 >= n_blocks * r;
+        let all_visible = n_blocks
+            .checked_mul(r)
+            .is_some_and(|total_tokens| q_start >= total_tokens);
 
         let k = self.block_topk.min(n_blocks);
         let zero_in = Array::from_f32(0.0).as_dtype(q_dtype)?;
@@ -653,8 +691,8 @@ impl QsaIndexer {
             let scores = ops::maximum(&ops::matmul(&q, &kb)?, &zero_in)?
                 .sum_axis(1, false)?
                 .as_dtype(Dtype::Float32)?;
-            let top =
-                ops::argpartition_axis(&scores.negative()?, k - 1, -1)?.try_index((.., .., ..k))?;
+            let top = ops::argpartition_axis(&scores.negative()?, k.saturating_sub(1), -1)?
+                .try_index((.., .., ..k))?;
             (top, None)
         } else {
             let step = if s <= 16 {
@@ -668,10 +706,10 @@ impl QsaIndexer {
 
             let mut s0 = 0_i32;
             while s0 < n_blocks {
-                let s1 = (s0 + step).min(n_blocks);
+                let s1 = s0.saturating_add(step).min(n_blocks);
                 let kb = block_keys
                     .try_index((.., s0..s1, ..))?
-                    .reshape(&[b, 1, s1 - s0, self.head_dim])?
+                    .reshape(&[b, 1, s1.saturating_sub(s0), self.head_dim])?
                     .swap_axes(-1, -2)?;
                 let mut scores = ops::maximum(&ops::matmul(&q, &kb)?, &zero_in)?
                     .sum_axis(1, false)?
@@ -692,7 +730,7 @@ impl QsaIndexer {
                     ),
                     _ => (scores, cols),
                 };
-                let top = ops::argpartition_axis(&cat_scores.negative()?, k - 1, -1)?
+                let top = ops::argpartition_axis(&cat_scores.negative()?, k.saturating_sub(1), -1)?
                     .try_index((.., .., ..k))?;
                 let next_b = take_along_axis(&cat_scores, &top, -1)?;
                 let next_i = take_along_axis(&cat_cols, &top, -1)?;
@@ -717,13 +755,20 @@ impl QsaIndexer {
         let tail_id = n_complete.reshape(&[b, s, 1])?;
         let all_ids = ops::concatenate(&[&picked_ids, &tail_id], -1)?;
         let r_range = ops::arange::<i32, i32>(0, r, 1)?;
+        let k_plus_1 = k
+            .checked_add(1)
+            .ok_or_else(|| ModelError::InvalidInput("indexer topk + 1 overflow".to_owned()))?;
+        let sel_k = k_plus_1.checked_mul(r).ok_or_else(|| {
+            ModelError::InvalidInput("indexer selected token count overflow".to_owned())
+        })?;
         let tok = all_ids
-            .reshape(&[b, s, k + 1, 1])?
+            .reshape(&[b, s, k_plus_1, 1])?
             .multiply(Array::from_int(r))?
             .add(&r_range)?
-            .reshape(&[b, s, (k + 1) * r])?;
+            .reshape(&[b, s, sel_k])?;
 
-        let q_pos = ops::arange::<i32, i32>(kv_len - s, kv_len, 1)?.reshape(&[1, s, 1])?;
+        let q_pos =
+            ops::arange::<i32, i32>(kv_len.saturating_sub(s), kv_len, 1)?.reshape(&[1, s, 1])?;
         let valid = if let Some(picked_ok) = picked_ok_opt {
             let tail_ok = ops::ones::<bool>(&[b, s, 1])?;
             let all_picked = ops::concatenate(&[&picked_ok, &tail_ok], -1)?;
@@ -1291,7 +1336,7 @@ impl NGramEmbedding {
         cache: &mut DeltaNetLayerCache,
         trace_history: Option<&mut Option<(Array, i32)>>,
     ) -> Result<Array> {
-        let prev_len = self.ngram_size - 1;
+        let prev_len = self.ngram_size.saturating_sub(1).max(0);
         let ids_i32 = ids.as_dtype(Dtype::Int32)?;
         let batch = *ids_i32.shape().first().unwrap_or(&1);
         let prev = match &cache.ple_ngram_tail {
@@ -1302,7 +1347,7 @@ impl NGramEmbedding {
         let hist_len = *history.shape().get(1).unwrap_or(&prev_len);
         cache.ple_ngram_tail = Some(
             history
-                .try_index((.., (hist_len - prev_len)..hist_len))?
+                .try_index((.., hist_len.saturating_sub(prev_len)..hist_len))?
                 .contiguous()?,
         );
 
@@ -1444,20 +1489,23 @@ impl PleLayer {
         let gate = ops::maximum(&ops::abs(&gate)?, &eps_arr)?
             .sqrt()?
             .multiply(&ops::sign(&gate)?)?;
+        let hc_d = self.hc.checked_mul(self.d).ok_or_else(|| {
+            ModelError::InvalidInput("PLE hidden dimension hc * d overflow".to_owned())
+        })?;
         let gated = ops::sigmoid(&gate)?
             .multiply(&value)?
-            .reshape(&[b, s, self.hc * self.d])?;
+            .reshape(&[b, s, hc_d])?;
 
         let conv_in = self.norm_conv.forward(&gated)?;
         let n = self.short_conv_state_len;
         let state = match &cache.ple_conv_state {
             Some(st) => st.clone(),
-            None => ops::zeros_dtype(&[b, n, self.hc * self.d], gated.dtype())?,
+            None => ops::zeros_dtype(&[b, n, hc_d], gated.dtype())?,
         };
         let full = ops::concatenate(&[&state, &conv_in], 1)?;
         let full_len = *full.shape().get(1).unwrap_or(&n);
         cache.ple_conv_state = Some(
-            full.try_index((.., (full_len - n)..full_len, ..))?
+            full.try_index((.., full_len.saturating_sub(n)..full_len, ..))?
                 .contiguous()?,
         );
         let short_conv = nn::silu(&ops::conv1d(
@@ -1466,7 +1514,7 @@ impl PleLayer {
             1,
             0,
             self.dilation,
-            self.hc * self.d,
+            hc_d,
         )?)?;
 
         if let (Some(slot), Some((ngram_history, ngram_keep))) = (trace_out, ngram_trace) {
@@ -2049,5 +2097,89 @@ impl DecoderLayer {
             h = inject_residual(&h, px, pinj)?;
         }
         Ok(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use qwen4_rs_loader::{EosTokenIds, RopeParameters, TextConfig};
+
+    use super::{GatedDeltaNet, QsaIndexer};
+    use crate::ModelError;
+
+    fn sample_text_config() -> TextConfig {
+        TextConfig {
+            hidden_size: 2048,
+            num_hidden_layers: 4,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            vocab_size: 248_320,
+            rms_norm_eps: 1e-6,
+            rope_parameters: RopeParameters {
+                rope_theta: 10_000_000.0,
+                partial_rotary_factor: 0.25,
+            },
+            eos_token_id: EosTokenIds::Single(248_044),
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 512,
+            shared_expert_intermediate_size: 512,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            ngram_vocab_size_base: 10_000_000,
+            ple_embed_dim: 2048,
+            ple_layer_ids: vec![2],
+            ple_conv_kernel_size: 4,
+            seed: 1234,
+            layer_types: Vec::new(),
+            full_attention_interval: 4,
+            output_gate_type: None,
+            hidden_act: "silu".to_owned(),
+            tie_word_embeddings: false,
+        }
+    }
+
+    #[test]
+    fn test_should_reject_non_positive_compress_ratio_in_qsa_indexer_load() {
+        let mut weights = HashMap::new();
+        let mut cfg = sample_text_config();
+        cfg.indexer_compress_ratio = 0;
+        assert!(matches!(
+            QsaIndexer::load(&mut weights, "indexer", &cfg, None),
+            Err(ModelError::InvalidInput(_))
+        ));
+
+        cfg.indexer_compress_ratio = -4;
+        assert!(matches!(
+            QsaIndexer::load(&mut weights, "indexer", &cfg, None),
+            Err(ModelError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn test_should_reject_dimension_overflow_in_gated_delta_net_load() {
+        let mut weights = HashMap::new();
+        let mut cfg = sample_text_config();
+        cfg.linear_key_head_dim = i32::MAX;
+        cfg.linear_num_key_heads = 2;
+        assert!(matches!(
+            GatedDeltaNet::load(&mut weights, "linear_attn", &cfg, None),
+            Err(ModelError::InvalidInput(_))
+        ));
     }
 }

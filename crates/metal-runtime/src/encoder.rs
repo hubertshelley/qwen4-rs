@@ -117,7 +117,7 @@ impl CommandBatch {
         if self.concurrent && self.dispatches_since_barrier > 0 {
             let enc = self.enc()?;
             enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            self.barrier_count += 1;
+            self.barrier_count = self.barrier_count.saturating_add(1);
             self.dispatches_since_barrier = 0;
         }
         Ok(())
@@ -203,8 +203,8 @@ impl CommandBatch {
                 depth: tg.2,
             },
         );
-        self.dispatch_count += 1;
-        self.dispatches_since_barrier += 1;
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        self.dispatches_since_barrier = self.dispatches_since_barrier.saturating_add(1);
         Ok(())
     }
 
@@ -231,8 +231,8 @@ impl CommandBatch {
                 depth: tg.2,
             },
         );
-        self.dispatch_count += 1;
-        self.dispatches_since_barrier += 1;
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        self.dispatches_since_barrier = self.dispatches_since_barrier.saturating_add(1);
         Ok(())
     }
 
@@ -293,5 +293,48 @@ impl CommittedBatch {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use crate::{MetalContext, StorageMode};
+
+    #[test]
+    fn test_should_saturate_command_batch_counters_at_usize_max() -> Result<()> {
+        let ctx = MetalContext::new()?;
+        let pipe = ctx.pipeline("mtp_copy_bf16_slice_native")?;
+        let src = ctx.alloc_buffer(64, StorageMode::Shared)?;
+        let dst = ctx.alloc_buffer(64, StorageMode::Shared)?;
+
+        let mut batch = ctx.begin_concurrent_batch(true)?;
+        batch.set_pipeline(&pipe)?;
+        batch.set_buffer(0, src.view())?;
+        batch.set_buffer(1, dst.view())?;
+        let params: [u32; 3] = [0, 0, 1];
+        batch.set_bytes(2, &params)?;
+
+        batch.dispatch_count = usize::MAX;
+        batch.dispatches_since_barrier = usize::MAX;
+        batch.barrier_count = usize::MAX;
+
+        batch.dispatch_threads((1, 1, 1), (1, 1, 1))?;
+        assert_eq!(batch.dispatch_count(), usize::MAX);
+        assert_eq!(batch.dispatches_since_barrier, usize::MAX);
+
+        batch.barrier()?;
+        assert_eq!(batch.barrier_count, usize::MAX);
+        assert_eq!(batch.dispatches_since_barrier, 0);
+
+        batch.dispatch_count = usize::MAX;
+        batch.dispatches_since_barrier = usize::MAX;
+        batch.dispatch_threadgroups((1, 1, 1), (1, 1, 1))?;
+        assert_eq!(batch.dispatch_count(), usize::MAX);
+        assert_eq!(batch.dispatches_since_barrier, usize::MAX);
+
+        batch.commit_and_wait()?;
+        Ok(())
     }
 }

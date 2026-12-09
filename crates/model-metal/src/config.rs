@@ -265,7 +265,7 @@ impl TextConfig {
     #[must_use]
     pub fn is_full_attention(&self, idx: usize) -> bool {
         if self.layer_types.is_empty() {
-            return (idx + 1).is_multiple_of(4);
+            return idx.checked_add(1).is_some_and(|n| n.is_multiple_of(4));
         }
         self.layer_types
             .get(idx)
@@ -277,7 +277,7 @@ impl TextConfig {
     /// Note: `ple_layer_ids` in `config.json` is **1-indexed** (`[2]` maps to `idx = 1`).
     #[must_use]
     pub fn ple_index_for_layer(&self, idx: usize) -> Option<usize> {
-        let one_based = idx + 1;
+        let one_based = idx.checked_add(1)?;
         self.ple_layer_ids.iter().position(|&id| id == one_based)
     }
 
@@ -342,7 +342,7 @@ impl NgramLayout {
                 if v.is_multiple_of(d) {
                     return false;
                 }
-                d += 2;
+                d = d.saturating_add(2);
             }
             true
         };
@@ -357,15 +357,17 @@ impl NgramLayout {
             p
         };
 
-        let ngram_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
+        let ngram_heads = ngram_size.saturating_sub(1).saturating_mul(heads_per_ngram);
         let mut head_vocab_sizes = Vec::with_capacity(ngram_heads);
         let mut head_offsets = Vec::with_capacity(ngram_heads);
         let mut total = 0_i64;
         for h in 0..ngram_heads {
-            let g = ple_layer_index * ngram_heads + h;
+            let g = ple_layer_index
+                .saturating_mul(ngram_heads)
+                .saturating_add(h);
             let sz = i64::try_from(nth_prime_after(
                 ngram_vocab_size_base.saturating_sub(1),
-                g + 1,
+                g.saturating_add(1),
             ))
             .unwrap_or(i64::MAX);
             head_vocab_sizes.push(sz);
@@ -378,8 +380,10 @@ impl NgramLayout {
         let half = ((i64::MAX as u64) / denom).max(1);
         let multipliers = (0..ngram_size)
             .map(|i| {
-                let input = layer_seed.wrapping_add(GAMMA.wrapping_mul((i + 1) as u64));
-                let val = 2 * (splitmix64(input) % half) + 1;
+                let input = layer_seed.wrapping_add(GAMMA.wrapping_mul(i.saturating_add(1) as u64));
+                let val = 2_u64
+                    .saturating_mul(splitmix64(input) % half)
+                    .saturating_add(1);
                 i64::try_from(val).unwrap_or(1)
             })
             .collect();
@@ -443,4 +447,35 @@ const fn default_idx_budget() -> u32 {
 }
 const fn default_idx_ratio() -> u32 {
     4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextConfig;
+
+    #[test]
+    fn test_should_not_overflow_on_usize_max_layer_index() {
+        let json = r#"{
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "ple_layer_ids": [2]
+        }"#;
+        let cfg: TextConfig = serde_json::from_str(json).expect("valid text config");
+        assert!(!cfg.is_full_attention(usize::MAX));
+        assert!(cfg.is_full_attention(3));
+        assert_eq!(cfg.ple_index_for_layer(1), Some(0));
+        assert_eq!(cfg.ple_index_for_layer(usize::MAX), None);
+    }
 }

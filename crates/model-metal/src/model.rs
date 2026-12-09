@@ -691,7 +691,9 @@ impl MetalQwen4Model {
             return Ok(true);
         }
         let tc = &self.config.text_config;
-        let hc_d = tc.hc_count * tc.hidden_size;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
         let needed = cache
             .processed_tokens
             .saturating_add(u32::try_from(token_ids.len()).unwrap_or(0))
@@ -983,6 +985,15 @@ impl MetalQwen4Model {
         let d = tc.hidden_size;
         let hc = tc.hc_count;
         let lr = tc.hc_lowrank_dim;
+        let down_dim = lr
+            .checked_add(hc)
+            .ok_or_else(|| MetalModelError::InvalidConfig("hc lowrank + hc overflow".to_owned()))?;
+        let hc_d = hc.checked_mul(d).ok_or_else(|| {
+            MetalModelError::InvalidConfig("hc * hidden_size overflow".to_owned())
+        })?;
+        let s_hc_d = s.checked_mul(hc_d).ok_or_else(|| {
+            MetalModelError::InvalidInput(format!("s * hc * d overflow: s={s}, hc_d={hc_d}"))
+        })?;
         let a = &scratch.arena;
 
         let h_view = a.view(scratch.h_stream)?;
@@ -1049,7 +1060,7 @@ impl MetalQwen4Model {
                             hc,
                             d,
                             lowrank: lr,
-                            down_dim: lr + hc,
+                            down_dim,
                             emit_inject: 0,
                         },
                     )?;
@@ -1291,7 +1302,7 @@ impl MetalQwen4Model {
             // End-to-End Fused 256-Expert MoE + Shared Expert -> block_out[S, D]
             encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
         }
-        cache.processed_tokens += s;
+        cache.processed_tokens = cache.processed_tokens.saturating_add(s);
 
         // Fast exit for non-last prefill chunks & `prefill_only` (`clade:RFC-69`):
         // skip `final_hc + lm_head + argmax` completely!
@@ -1308,12 +1319,12 @@ impl MetalQwen4Model {
                         hc,
                         d,
                         lowrank: lr,
-                        down_dim: lr + hc,
+                        down_dim,
                         emit_inject: 0,
                     },
                 )?;
                 batch.barrier()?;
-                encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s * hc * d)?;
+                encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s_hc_d)?;
                 batch.barrier()?;
             }
             return Ok(());
@@ -1332,7 +1343,7 @@ impl MetalQwen4Model {
                     hc,
                     d,
                     lowrank: lr,
-                    down_dim: lr + hc,
+                    down_dim,
                     emit_inject: 0,
                 },
             )?;
@@ -1343,12 +1354,21 @@ impl MetalQwen4Model {
         };
 
         let (proj_s, h_tail, bo_tail, inj_tail) = if last_only && s > 1 {
-            let last = (s - 1) as usize;
+            let tail_err = || {
+                MetalModelError::InvalidInput("final tail subslice byte offset overflow".to_owned())
+            };
+            let last = s.saturating_sub(1) as usize;
+            let hc_d_bytes = (hc_d as usize).checked_mul(2).ok_or_else(tail_err)?;
+            let d_bytes = (d as usize).checked_mul(2).ok_or_else(tail_err)?;
+            let hc_bytes = (hc as usize).checked_mul(2).ok_or_else(tail_err)?;
             (
                 1_u32,
-                h_view.subslice(last * (hc * d) as usize * 2, (hc * d) as usize * 2)?,
-                block_out_v.subslice(last * d as usize * 2, d as usize * 2)?,
-                pending_inj.subslice(last * hc as usize * 2, hc as usize * 2)?,
+                h_view.subslice(
+                    last.checked_mul(hc_d_bytes).ok_or_else(tail_err)?,
+                    hc_d_bytes,
+                )?,
+                block_out_v.subslice(last.checked_mul(d_bytes).ok_or_else(tail_err)?, d_bytes)?,
+                pending_inj.subslice(last.checked_mul(hc_bytes).ok_or_else(tail_err)?, hc_bytes)?,
             )
         } else {
             (s, h_view, block_out_v, pending_inj)
@@ -1381,7 +1401,7 @@ impl MetalQwen4Model {
 
         // Concurrent: `[copy h_view -> save_h_out || lm_head]`!
         if let Some(h_dst) = save_h_out {
-            encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s * hc * d)?;
+            encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s_hc_d)?;
         }
 
         encode_qmv_or_qmm(
@@ -1492,7 +1512,13 @@ impl MetalQwen4Model {
             ));
         }
 
-        let max_ctx = u32::try_from(prompt_ids.len() + max_new_tokens + 16).unwrap_or(4096);
+        let max_ctx = u32::try_from(
+            prompt_ids
+                .len()
+                .saturating_add(max_new_tokens)
+                .saturating_add(16),
+        )
+        .unwrap_or(4096);
         let mut cache = self.new_cache(max_ctx)?;
 
         let prefill_start = Instant::now();
@@ -1510,12 +1536,13 @@ impl MetalQwen4Model {
         const PREFILL_CHUNK: usize = 512;
         let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
-        let mut ids_buf = self
-            .ctx
-            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
+        let mut ids_buf = self.ctx.alloc_buffer(
+            (prefill_max_s as usize).saturating_mul(4),
+            StorageMode::Shared,
+        )?;
         let total_chunks = prompt_i32.chunks(PREFILL_CHUNK).len();
         for (ci, chunk) in prompt_i32.chunks(PREFILL_CHUNK).enumerate() {
-            let is_last_chunk = ci + 1 == total_chunks;
+            let is_last_chunk = ci.saturating_add(1) == total_chunks;
             ids_buf.write_slice(chunk)?;
             let mut batch = self.ctx.begin_concurrent_batch(true)?;
             self.encode_forward_impl(
@@ -1663,7 +1690,13 @@ impl MetalQwen4Model {
         draft_depth: usize,
         sampling: MetalSamplingConfig,
     ) -> Result<MetalMtpReport> {
-        let max_ctx = u32::try_from(prompt_ids.len() + max_new_tokens + 64).unwrap_or(8192);
+        let max_ctx = u32::try_from(
+            prompt_ids
+                .len()
+                .saturating_add(max_new_tokens)
+                .saturating_add(64),
+        )
+        .unwrap_or(8192);
         let mut cache = self.new_cache(max_ctx)?;
         let mut tokens = Vec::with_capacity(max_new_tokens);
         self.generate_streaming_with_cache(
@@ -1717,7 +1750,9 @@ impl MetalQwen4Model {
         }
 
         let tc = &self.config.text_config;
-        let hc_d = tc.hc_count * tc.hidden_size;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
         let use_mtp = self.mtp.is_some()
             && draft_depth > 0
             && grammar_mask_fn.is_none()
@@ -2650,11 +2685,13 @@ impl MetalQwen4Model {
         committed_len: u32,
     ) {
         for (li, lcache) in cache.layers.iter_mut().enumerate() {
-            if let MetalLayerCache::Qsa { offset, .. } = lcache {
-                *offset = prev_qsa_offsets[li] + committed_len;
+            if let (MetalLayerCache::Qsa { offset, .. }, Some(&prev_off)) =
+                (lcache, prev_qsa_offsets.get(li))
+            {
+                *offset = prev_off.saturating_add(committed_len);
             }
         }
-        cache.processed_tokens = prev_processed + committed_len;
+        cache.processed_tokens = prev_processed.saturating_add(committed_len);
     }
 
     /// Encodes all 30 DeltaNet + 1 PLE partial-accept rollbacks directly into `batch` (0.00 ms
@@ -2673,7 +2710,9 @@ impl MetalQwen4Model {
         let conv_dim =
             (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
         let conv_keep = tc.linear_conv_kernel_dim - 1;
-        let hc_d = tc.hc_count * tc.hidden_size;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
         let ple_keep = (tc.ple_conv_kernel_size - 1) * u32::try_from(tc.ngram_size).unwrap_or(3);
         let tail_len = u32::try_from(tc.ngram_size.saturating_sub(1)).unwrap_or(2);
         let y_scratch = trace.y_scratch.view();
@@ -3645,7 +3684,9 @@ pub(crate) fn load_hc(
     fold_one: bool,
     emit_inject: bool,
 ) -> Result<MetalGatedResidual> {
-    let hc_d = tc.hc_count * tc.hidden_size;
+    let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+        MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+    })?;
     let hc_norm = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.hc_norm.weight"), fold_one)?;
     let down_base = load_quant_linear(ctx, repo, &format!("{prefix}.input_mix_weight_down"), hc_d)?;
     let down = if emit_inject
@@ -3683,23 +3724,29 @@ fn load_gdn(
     let z = load_quant_linear(ctx, repo, &format!("{prefix}.in_proj_z"), d)?;
     let b = load_quant_linear(ctx, repo, &format!("{prefix}.in_proj_b"), d)?;
     let a = load_quant_linear(ctx, repo, &format!("{prefix}.in_proj_a"), d)?;
-    let splits = [
-        qkv.out_dim,
-        qkv.out_dim + z.out_dim,
-        qkv.out_dim + z.out_dim + b.out_dim,
-    ];
+    let s1 = qkv
+        .out_dim
+        .checked_add(z.out_dim)
+        .ok_or_else(|| MetalModelError::InvalidConfig("GDN in_proj split1 overflow".to_owned()))?;
+    let s2 = s1
+        .checked_add(b.out_dim)
+        .ok_or_else(|| MetalModelError::InvalidConfig("GDN in_proj split2 overflow".to_owned()))?;
+    let splits = [qkv.out_dim, s1, s2];
     let in_proj = OwnedQuantWeight::concat_rows(ctx, &[&qkv, &z, &b, &a])?;
     let (_, conv_w) = repo.load_buffer(ctx, &format!("{prefix}.conv1d.weight"))?;
     let a_log = repo.load_f32_buffer(ctx, &format!("{prefix}.A_log"))?;
     let dt_bias = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.dt_bias"), false)?;
     // Note: `linear_attn.norm.weight` is NEVER `1 + w` folded!
     let norm_w = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm.weight"), false)?;
-    let out_proj = load_quant_linear(
-        ctx,
-        repo,
-        &format!("{prefix}.out_proj"),
-        tc.linear_num_value_heads * tc.linear_value_head_dim,
-    )?;
+    let out_in_dim = tc
+        .linear_num_value_heads
+        .checked_mul(tc.linear_value_head_dim)
+        .ok_or_else(|| {
+            MetalModelError::InvalidConfig(
+                "GDN linear_num_value_heads * linear_value_head_dim overflow".to_owned(),
+            )
+        })?;
+    let out_proj = load_quant_linear(ctx, repo, &format!("{prefix}.out_proj"), out_in_dim)?;
     Ok(MetalGdn {
         in_proj,
         splits,
@@ -3723,11 +3770,14 @@ pub(crate) fn load_qsa(
     let k = load_quant_linear(ctx, repo, &format!("{prefix}.k_proj"), d)?;
     let v = load_quant_linear(ctx, repo, &format!("{prefix}.v_proj"), d)?;
     let idx = load_quant_linear(ctx, repo, &format!("{prefix}.indexer.index_qk_proj"), d)?;
-    let splits = [
-        q.out_dim,
-        q.out_dim + k.out_dim,
-        q.out_dim + k.out_dim + v.out_dim,
-    ];
+    let s1 = q
+        .out_dim
+        .checked_add(k.out_dim)
+        .ok_or_else(|| MetalModelError::InvalidConfig("QSA in_proj split1 overflow".to_owned()))?;
+    let s2 = s1
+        .checked_add(v.out_dim)
+        .ok_or_else(|| MetalModelError::InvalidConfig("QSA in_proj split2 overflow".to_owned()))?;
+    let splits = [q.out_dim, s1, s2];
     let in_proj = OwnedQuantWeight::concat_rows(ctx, &[&q, &k, &v, &idx])?;
     let q_norm = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.q_norm.weight"), fold_one)?;
     let k_norm = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.k_norm.weight"), fold_one)?;
@@ -3741,12 +3791,13 @@ pub(crate) fn load_qsa(
         &format!("{prefix}.indexer.k_layernorm.weight"),
         fold_one,
     )?;
-    let o_proj = load_quant_linear(
-        ctx,
-        repo,
-        &format!("{prefix}.o_proj"),
-        tc.num_attention_heads * tc.head_dim,
-    )?;
+    let o_in_dim = tc
+        .num_attention_heads
+        .checked_mul(tc.head_dim)
+        .ok_or_else(|| {
+            MetalModelError::InvalidConfig("QSA num_attention_heads * head_dim overflow".to_owned())
+        })?;
+    let o_proj = load_quant_linear(ctx, repo, &format!("{prefix}.o_proj"), o_in_dim)?;
     Ok(MetalQsa {
         in_proj,
         splits,

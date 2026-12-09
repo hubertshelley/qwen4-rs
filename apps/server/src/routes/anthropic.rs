@@ -1013,7 +1013,7 @@ fn convert_anthropic_messages(
     system: Option<AnthropicSystem>,
     messages: Vec<AnthropicMessage>,
 ) -> Result<Vec<ChatMessage>, ApiError> {
-    let mut out = Vec::with_capacity(messages.len() + 1);
+    let mut out = Vec::with_capacity(messages.len().saturating_add(1));
     if let Some(sys) = system {
         let sys_text = match sys {
             AnthropicSystem::Text(s) => s,

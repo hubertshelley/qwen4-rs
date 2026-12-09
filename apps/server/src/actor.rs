@@ -333,7 +333,8 @@ impl MetalActor {
         metrics: Arc<ServerMetrics>,
         message_end_tokens: Vec<u32>,
     ) -> anyhow::Result<Self> {
-        let (cmd_tx, cmd_rx) = flume::bounded::<ActorCommand>(cfg.max_concurrency.max(8) * 2);
+        let (cmd_tx, cmd_rx) =
+            flume::bounded::<ActorCommand>(cfg.max_concurrency.max(8).saturating_mul(2));
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<EngineInfo>>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);

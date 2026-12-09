@@ -116,6 +116,7 @@ pub fn encode_qmv_or_qmm(
     if m == 0
         || w.out_dim == 0
         || w.in_dim == 0
+        || w.group_size == 0
         || !matches!(w.group_size, 64 | 128)
         || !w.in_dim.is_multiple_of(w.group_size)
         || !matches!(w.bits, 3 | 4 | 6 | 8)
@@ -129,10 +130,34 @@ pub fn encode_qmv_or_qmm(
         });
     }
 
-    let x_need = (m as usize) * (w.in_dim as usize) * 2;
-    let y_need = (m as usize) * (w.out_dim as usize) * 2;
-    let w_need = ((w.out_dim as usize) * (w.in_dim as usize) * (w.bits as usize)) / 8;
-    let sb_need = (w.out_dim as usize) * ((w.in_dim / w.group_size) as usize) * 2;
+    let overflow_err = || MetalError::InvalidArgs {
+        kernel: NAME,
+        reason: format!(
+            "buffer size overflow: M={m}, N={}, K={}, bits={}, G={}",
+            w.out_dim, w.in_dim, w.bits, w.group_size
+        ),
+    };
+    let x_need = (m as usize)
+        .checked_mul(w.in_dim as usize)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow_err)?;
+    let y_need = (m as usize)
+        .checked_mul(w.out_dim as usize)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow_err)?;
+    let w_need = (w.out_dim as usize)
+        .checked_mul(w.in_dim as usize)
+        .and_then(|v| v.checked_mul(w.bits as usize))
+        .ok_or_else(overflow_err)?
+        / 8;
+    let groups = w
+        .in_dim
+        .checked_div(w.group_size)
+        .ok_or_else(overflow_err)? as usize;
+    let sb_need = (w.out_dim as usize)
+        .checked_mul(groups)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(overflow_err)?;
     if x.len_bytes() < x_need
         || y.len_bytes() < y_need
         || w.w_q.len_bytes() < w_need
@@ -183,7 +208,10 @@ pub fn encode_qmv_or_qmm(
         batch.set_buffer(4, y)?;
         batch.set_bytes(5, &params)?;
         let num_sgs = (w.out_dim as usize).div_ceil(nr);
-        let grid_y = num_sgs.div_ceil(4) * 4;
+        let grid_y = num_sgs
+            .div_ceil(4)
+            .checked_mul(4)
+            .ok_or_else(overflow_err)?;
         batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))?;
     } else if m <= 8 {
         let (pipe, nr) = match m {
@@ -200,7 +228,10 @@ pub fn encode_qmv_or_qmm(
         batch.set_buffer(4, y)?;
         batch.set_bytes(5, &params)?;
         let num_sgs = (w.out_dim as usize).div_ceil(nr);
-        let grid_y = num_sgs.div_ceil(4) * 4;
+        let grid_y = num_sgs
+            .div_ceil(4)
+            .checked_mul(4)
+            .ok_or_else(overflow_err)?;
         batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))?;
     } else {
         let pipe = &pipelines.nax[slot];

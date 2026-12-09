@@ -715,7 +715,7 @@ fn push_sse_event(
     mut body: Value,
 ) {
     let cur = *seq;
-    *seq += 1;
+    *seq = seq.saturating_add(1);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("type".to_owned(), json!(event_type));
         obj.insert("sequence_number".to_owned(), json!(cur));

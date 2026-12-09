@@ -36,13 +36,19 @@ impl ScratchArena {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
+    /// Returns [`MetalError::Allocation`] if aligning `capacity_bytes` overflows or Metal
+    /// allocation fails.
     pub fn new(
         device: &ProtocolObject<dyn MTLDevice>,
         capacity_bytes: usize,
         mode: StorageMode,
     ) -> Result<Self> {
-        let cap = align_up(capacity_bytes.max(ARENA_ALIGN), ARENA_ALIGN);
+        let cap =
+            checked_align_up(capacity_bytes.max(ARENA_ALIGN), ARENA_ALIGN).ok_or_else(|| {
+                MetalError::Allocation(format!(
+                    "ScratchArena capacity overflow: requested {capacity_bytes}B"
+                ))
+            })?;
         let buf = MetalBuffer::alloc(device, cap, mode)?;
         Ok(Self {
             buf,
@@ -55,10 +61,16 @@ impl ScratchArena {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Allocation`] if the arena runs out of space.
+    /// Returns [`MetalError::Allocation`] if alignment/cursor arithmetic overflows or the arena
+    /// runs out of space.
     pub fn reserve(&mut self, len_bytes: usize) -> Result<ArenaSlot> {
-        let start = align_up(self.cursor, ARENA_ALIGN);
-        let aligned_len = align_up(len_bytes.max(16), ARENA_ALIGN);
+        let start = checked_align_up(self.cursor, ARENA_ALIGN)
+            .ok_or_else(|| MetalError::Allocation("ScratchArena cursor overflow".to_owned()))?;
+        let aligned_len = checked_align_up(len_bytes.max(16), ARENA_ALIGN).ok_or_else(|| {
+            MetalError::Allocation(format!(
+                "ScratchArena allocation size overflow: requested {len_bytes}B"
+            ))
+        })?;
         let end = start
             .checked_add(aligned_len)
             .ok_or_else(|| MetalError::Allocation("ScratchArena cursor overflow".to_owned()))?;
@@ -126,6 +138,69 @@ impl ScratchArena {
 }
 
 #[inline]
-const fn align_up(val: usize, align: usize) -> usize {
-    (val + align - 1) & !(align - 1)
+const fn checked_align_up(val: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    match val.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use super::{ARENA_ALIGN, ScratchArena, checked_align_up};
+    use crate::{MetalContext, MetalError, StorageMode};
+
+    #[test]
+    fn test_should_reject_invalid_align_and_overflow_in_checked_align_up() {
+        assert_eq!(checked_align_up(0, 0), None);
+        assert_eq!(checked_align_up(128, 0), None);
+        assert_eq!(checked_align_up(128, 3), None);
+        assert_eq!(checked_align_up(128, 6), None);
+
+        let max_aligned = usize::MAX - (ARENA_ALIGN - 1);
+        assert_eq!(checked_align_up(0, ARENA_ALIGN), Some(0));
+        assert_eq!(checked_align_up(1, ARENA_ALIGN), Some(ARENA_ALIGN));
+        assert_eq!(
+            checked_align_up(ARENA_ALIGN, ARENA_ALIGN),
+            Some(ARENA_ALIGN)
+        );
+        assert_eq!(
+            checked_align_up(ARENA_ALIGN + 1, ARENA_ALIGN),
+            Some(ARENA_ALIGN * 2)
+        );
+        assert_eq!(checked_align_up(usize::MAX, 1), Some(usize::MAX));
+        assert_eq!(
+            checked_align_up(max_aligned, ARENA_ALIGN),
+            Some(max_aligned)
+        );
+        assert_eq!(checked_align_up(max_aligned + 1, ARENA_ALIGN), None);
+        assert_eq!(checked_align_up(usize::MAX, ARENA_ALIGN), None);
+    }
+
+    #[test]
+    fn test_should_return_allocation_error_on_arena_new_and_reserve_overflow() -> Result<()> {
+        let ctx = MetalContext::new()?;
+
+        let new_overflow = ScratchArena::new(ctx.device(), usize::MAX, StorageMode::Shared);
+        assert!(matches!(new_overflow, Err(MetalError::Allocation(_))));
+
+        let mut arena = ScratchArena::new(ctx.device(), 1024, StorageMode::Shared)?;
+        assert!(matches!(
+            arena.reserve(usize::MAX),
+            Err(MetalError::Allocation(_))
+        ));
+
+        arena.rewind_to(usize::MAX);
+        assert!(matches!(arena.reserve(16), Err(MetalError::Allocation(_))));
+
+        arena.rewind_to(usize::MAX - (ARENA_ALIGN - 1));
+        assert!(matches!(arena.reserve(16), Err(MetalError::Allocation(_))));
+        Ok(())
+    }
 }

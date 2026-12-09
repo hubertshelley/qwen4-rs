@@ -29,6 +29,32 @@ const INDEXER_BLOCK_STEP: i32 = 64;
 /// (`<= 16` tokens) without storing full 128K `raw_k` history.
 const INDEXER_RECENT_RAW_KEEP: i32 = 32;
 
+/// Computes `ceil(value.max(0) / divisor.max(1))` in `i32` without overflow or division by zero.
+#[inline]
+const fn ceil_div_i32_nonneg(value: i32, divisor: i32) -> i32 {
+    if value <= 0 {
+        return 0;
+    }
+    let d = if divisor <= 0 { 1 } else { divisor };
+    (value - 1) / d + 1
+}
+
+/// Rounds `value.max(0)` up to the next multiple of `step.max(1)`, saturating at the largest
+/// multiple of `step.max(1)` representable in `i32` so arithmetic never overflows.
+#[inline]
+const fn align_up_i32_saturating(value: i32, step: i32) -> i32 {
+    if value <= 0 {
+        return 0;
+    }
+    let s = if step <= 0 { 1 } else { step };
+    let max_aligned = i32::MAX - (i32::MAX % s);
+    let chunks = ceil_div_i32_nonneg(value, s);
+    match chunks.checked_mul(s) {
+        Some(aligned) => aligned,
+        None => max_aligned,
+    }
+}
+
 /// Chunk-allocated KV cache (`[B, H, capacity, D]`) with active length `offset` and optional
 /// one-shot pre-allocation via [`ChunkedKvCache::reserve`] to eliminate O(S^2) reallocations
 /// during 128K prefill.
@@ -61,7 +87,7 @@ impl ChunkedKvCache {
     /// Hints the minimum token capacity to allocate on the next grow, avoiding repeated
     /// `concatenate` reallocations during long-context (32K–128K) chunked prefill.
     pub fn reserve(&mut self, min_capacity: i32) {
-        let aligned = ((min_capacity.max(0) + KV_CHUNK_STEP - 1) / KV_CHUNK_STEP) * KV_CHUNK_STEP;
+        let aligned = align_up_i32_saturating(min_capacity, KV_CHUNK_STEP);
         if aligned > self.reserved_capacity {
             self.reserved_capacity = aligned;
         }
@@ -76,7 +102,7 @@ impl ChunkedKvCache {
     /// Rewinds the active cache length to `new_offset` in O(1) without copying buffers
     /// (used for Lightning MTP speculative rejection rollback).
     pub fn trim_to(&mut self, new_offset: i32) {
-        self.offset = new_offset.clamp(0, self.offset);
+        self.offset = new_offset.clamp(0, self.offset.max(0));
     }
 
     /// Appends `new_keys` and `new_values` (`[B, H, S, D]`) and returns active views
@@ -110,10 +136,10 @@ impl ChunkedKvCache {
             // Grow either to the pre-reserved prefill capacity in ONE allocation, or double
             // smoothly (capped at +4096 step) during long decoding to keep O(S) total copy cost.
             let min_needed = required.max(self.reserved_capacity);
-            let aligned_needed = ((min_needed + KV_CHUNK_STEP - 1) / KV_CHUNK_STEP) * KV_CHUNK_STEP;
+            let aligned_needed = align_up_i32_saturating(min_needed, KV_CHUNK_STEP);
             let target_cap = if cur_cap == 0 || aligned_needed > cur_cap {
                 let exp_cap = if cur_cap > 0 {
-                    cur_cap + cur_cap.clamp(KV_CHUNK_STEP, 4096)
+                    cur_cap.saturating_add(cur_cap.clamp(KV_CHUNK_STEP, 4096))
                 } else {
                     0
                 };
@@ -237,8 +263,8 @@ impl IndexerCache {
     pub fn reserve_tokens(&mut self, min_tokens: i32, compress_ratio: i32) {
         let r = compress_ratio.max(1);
         self.compress_ratio = r;
-        let blocks = (min_tokens.max(0) + r - 1) / r;
-        let aligned = ((blocks + INDEXER_BLOCK_STEP - 1) / INDEXER_BLOCK_STEP) * INDEXER_BLOCK_STEP;
+        let blocks = ceil_div_i32_nonneg(min_tokens, r);
+        let aligned = align_up_i32_saturating(blocks, INDEXER_BLOCK_STEP);
         if aligned > self.reserved_blocks {
             self.reserved_blocks = aligned;
         }
@@ -258,11 +284,11 @@ impl IndexerCache {
 
     /// Rewinds the indexer cache to `new_offset` in O(1) (for Lightning MTP rollback).
     pub fn trim_to(&mut self, new_offset: i32) {
-        let target = new_offset.clamp(0, self.offset);
+        let target = new_offset.clamp(0, self.offset.max(0));
         self.offset = target;
         self.n_blocks = target / self.compress_ratio.max(1);
         if let Some(ref raw) = self.recent_raw_k {
-            let keep = (target - self.recent_start).max(0);
+            let keep = target.saturating_sub(self.recent_start).max(0);
             let cur_len = *raw.shape().get(1).unwrap_or(&0);
             if keep == 0 {
                 self.recent_raw_k = None;
@@ -343,10 +369,9 @@ impl IndexerCache {
 
             if required_blocks > cur_cap {
                 let min_needed = required_blocks.max(self.reserved_blocks);
-                let aligned_needed = ((min_needed + INDEXER_BLOCK_STEP - 1) / INDEXER_BLOCK_STEP)
-                    * INDEXER_BLOCK_STEP;
+                let aligned_needed = align_up_i32_saturating(min_needed, INDEXER_BLOCK_STEP);
                 let target_cap = if cur_cap > 0 {
-                    let exp_cap = cur_cap + cur_cap.clamp(INDEXER_BLOCK_STEP, 1024);
+                    let exp_cap = cur_cap.saturating_add(cur_cap.clamp(INDEXER_BLOCK_STEP, 1024));
                     aligned_needed.max(exp_cap)
                 } else {
                     aligned_needed
@@ -559,7 +584,7 @@ impl VerifyTrace {
         if accepted >= self.verify_len {
             return Ok(());
         }
-        cache.processed_tokens = self.prev_processed + accepted;
+        cache.processed_tokens = self.prev_processed.saturating_add(accepted);
 
         for (layer_cache, maybe_trace) in cache.layers.iter_mut().zip(self.layers) {
             let Some(trace) = maybe_trace else {
@@ -567,7 +592,7 @@ impl VerifyTrace {
             };
             match (layer_cache, trace) {
                 (LayerCache::Qsa { kv, indexer }, LayerVerifyTrace::Qsa { prev_offset }) => {
-                    let target = prev_offset + accepted;
+                    let target = prev_offset.saturating_add(accepted);
                     kv.trim_to(target);
                     indexer.trim_to(target);
                 }
@@ -576,10 +601,10 @@ impl VerifyTrace {
                     // partial reject; zero concat cost on full accept).
                     let acc_qkv = t.conv_qkv_src.try_index((.., ..accepted, ..t.conv_dim))?;
                     let conv_cat = ops::concatenate(&[&t.prev_conv_state, &acc_qkv], 1)?;
-                    let total_c = t.conv_keep + accepted;
+                    let total_c = t.conv_keep.saturating_add(accepted);
                     dn.conv_state = Some(
                         conv_cat
-                            .try_index((.., (total_c - t.conv_keep)..total_c, ..))?
+                            .try_index((.., total_c.saturating_sub(t.conv_keep)..total_c, ..))?
                             .contiguous()?,
                     );
                     // Replay only the `accepted` steps from `prev_state` using packed Metal kernel.
@@ -603,12 +628,16 @@ impl VerifyTrace {
                     if let Some(ple) = t.ple {
                         dn.ple_conv_state = Some(
                             ple.conv_full
-                                .try_index((.., accepted..(accepted + ple.conv_keep), ..))?
+                                .try_index((
+                                    ..,
+                                    accepted..accepted.saturating_add(ple.conv_keep),
+                                    ..,
+                                ))?
                                 .contiguous()?,
                         );
                         dn.ple_ngram_tail = Some(
                             ple.ngram_history
-                                .try_index((.., accepted..(accepted + ple.ngram_keep)))?
+                                .try_index((.., accepted..accepted.saturating_add(ple.ngram_keep)))?
                                 .contiguous()?,
                         );
                     }
@@ -795,9 +824,109 @@ mod tests {
     use mlx_rs::{Array, Dtype, ops, random, transforms};
 
     use super::{
-        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, HybridModelCache, IndexerCache,
-        LayerCache, LayerVerifyTrace, PleVerifyTrace, VerifyTrace,
+        ChunkedKvCache, DeltaNetLayerCache, DeltaNetVerifyTrace, HybridModelCache,
+        INDEXER_BLOCK_STEP, IndexerCache, KV_CHUNK_STEP, LayerCache, LayerVerifyTrace,
+        PleVerifyTrace, VerifyTrace,
     };
+
+    #[test]
+    fn test_should_saturate_without_overflow_in_chunked_kv_cache_reserve() {
+        let max_kv_aligned = i32::MAX - (i32::MAX % KV_CHUNK_STEP);
+        assert_eq!(max_kv_aligned, 2_147_483_392);
+
+        let mut kv = ChunkedKvCache::new();
+        kv.reserve(i32::MIN);
+        assert_eq!(kv.reserved_capacity, 0);
+        kv.reserve(-1);
+        assert_eq!(kv.reserved_capacity, 0);
+        kv.reserve(0);
+        assert_eq!(kv.reserved_capacity, 0);
+
+        kv.reserve(1);
+        assert_eq!(kv.reserved_capacity, 256);
+        kv.reserve(256);
+        assert_eq!(kv.reserved_capacity, 256);
+        kv.reserve(257);
+        assert_eq!(kv.reserved_capacity, 512);
+
+        kv.reserve(max_kv_aligned);
+        assert_eq!(kv.reserved_capacity, max_kv_aligned);
+        kv.reserve(2_147_483_646);
+        assert_eq!(kv.reserved_capacity, max_kv_aligned);
+        kv.reserve(i32::MAX);
+        assert_eq!(kv.reserved_capacity, max_kv_aligned);
+    }
+
+    #[test]
+    fn test_should_handle_zero_ratio_and_i32_max_in_indexer_cache_reserve_tokens() {
+        let max_block_aligned = i32::MAX - (i32::MAX % INDEXER_BLOCK_STEP);
+        assert_eq!(max_block_aligned, 2_147_483_584);
+
+        let mut idx = IndexerCache::new();
+        idx.reserve_tokens(i32::MIN, i32::MIN);
+        assert_eq!(idx.reserved_blocks, 0);
+        assert_eq!(idx.compress_ratio, 1);
+
+        idx.reserve_tokens(-10, 0);
+        assert_eq!(idx.reserved_blocks, 0);
+        assert_eq!(idx.compress_ratio, 1);
+
+        idx.reserve_tokens(1, i32::MAX);
+        assert_eq!(idx.reserved_blocks, 64);
+        assert_eq!(idx.compress_ratio, i32::MAX);
+
+        let mut idx_normal = IndexerCache::new();
+        idx_normal.reserve_tokens(30, 4);
+        assert_eq!(idx_normal.reserved_blocks, 64);
+        idx_normal.reserve_tokens(257, 4);
+        assert_eq!(idx_normal.reserved_blocks, 128);
+        idx_normal.reserve_tokens(i32::MAX, 4);
+        assert_eq!(idx_normal.reserved_blocks, 536_870_912);
+
+        let mut idx_one = IndexerCache::new();
+        idx_one.reserve_tokens(i32::MAX, 1);
+        assert_eq!(idx_one.reserved_blocks, max_block_aligned);
+
+        let mut idx_zero_ratio = IndexerCache::new();
+        idx_zero_ratio.reserve_tokens(i32::MAX, 0);
+        assert_eq!(idx_zero_ratio.reserved_blocks, max_block_aligned);
+        assert_eq!(idx_zero_ratio.compress_ratio, 1);
+
+        let mut idx_neg_ratio = IndexerCache::new();
+        idx_neg_ratio.reserve_tokens(i32::MAX, -4);
+        assert_eq!(idx_neg_ratio.reserved_blocks, max_block_aligned);
+        assert_eq!(idx_neg_ratio.compress_ratio, 1);
+    }
+
+    #[test]
+    fn test_should_not_panic_on_negative_offset_or_zero_ratio_in_trim_to() {
+        let mut kv = ChunkedKvCache::new();
+        kv.offset = -5;
+        kv.trim_to(10);
+        assert_eq!(kv.offset(), 0);
+        kv.offset = -5;
+        kv.trim_to(-10);
+        assert_eq!(kv.offset(), 0);
+
+        let mut idx = IndexerCache::new();
+        idx.offset = -8;
+        idx.compress_ratio = 0;
+        idx.trim_to(4);
+        assert_eq!(idx.offset(), 0);
+        assert_eq!(idx.n_blocks(), 0);
+
+        idx.offset = 12;
+        idx.compress_ratio = 0;
+        idx.trim_to(8);
+        assert_eq!(idx.offset(), 8);
+        assert_eq!(idx.n_blocks(), 8);
+
+        idx.offset = 12;
+        idx.compress_ratio = -4;
+        idx.trim_to(8);
+        assert_eq!(idx.offset(), 8);
+        assert_eq!(idx.n_blocks(), 8);
+    }
 
     #[test]
     fn test_should_rollback_hybrid_state_exact_on_partial_accept() -> Result<()> {
