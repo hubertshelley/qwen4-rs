@@ -505,8 +505,10 @@ const fn default_wired_limit_gib() -> usize {
     48
 }
 
+/// Default MTP draft depth (`K=3` verifies `K+1=4` tokens per step, aligned with Metal 4-row
+/// verify tiles and Pareto-optimal for the 2026-12-07 updated Qwen4 MTP weights).
 const fn default_mtp_depth() -> usize {
-    2
+    3
 }
 
 const fn default_max_body_bytes() -> usize {

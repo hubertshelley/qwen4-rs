@@ -280,7 +280,7 @@ async fn test_should_serve_health_metrics_and_virtual_models() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.yaml");
     let loaded = ServerConfig::load(Some(&yaml_path)).expect("config/server.yaml must parse");
     assert_eq!(loaded.wired_limit_gib, 48);
-    assert_eq!(loaded.mtp_draft_depth, 2);
+    assert_eq!(loaded.mtp_draft_depth, 3);
     assert!(loaded.aliases.contains_key("qwen4-instant"));
     assert!(loaded.aliases.contains_key("qwen4-reasoner"));
 }

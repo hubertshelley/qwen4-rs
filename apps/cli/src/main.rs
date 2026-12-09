@@ -195,6 +195,11 @@ struct PullArgs {
     #[arg(long, default_value = "main")]
     revision: String,
 
+    /// Check Hugging Face Hub for a newer commit on this revision and incrementally download only
+    /// changed weight shards (reusing unchanged local blobs).
+    #[arg(short = 'u', long)]
+    update: bool,
+
     /// Hugging Face Hub endpoint / mirror (e.g. `https://hf-mirror.com`).
     #[arg(long, env = "HF_ENDPOINT")]
     hf_endpoint: Option<String>,
@@ -436,19 +441,22 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
 async fn cmd_pull(args: PullArgs) -> Result<()> {
     let mut hub_opts = HubOptions::from_env(args.hf_endpoint, false);
     hub_opts.revision = args.revision;
+    hub_opts.check_updates = args.update;
 
     let resolved = resolve_or_download_model(&args.model, None, None, &hub_opts).await?;
     let mut out = io::stdout().lock();
-    writeln!(
-        out,
-        "Ready ({}): {}",
-        if resolved.from_cache {
-            "already cached"
+    let status = if resolved.from_cache {
+        if args.update {
+            "already up to date"
         } else {
-            "downloaded"
-        },
-        resolved.source_label
-    )?;
+            "already cached; pass --update to check Hugging Face for newer weights"
+        }
+    } else if args.update {
+        "updated"
+    } else {
+        "downloaded"
+    };
+    writeln!(out, "Ready ({status}): {}", resolved.source_label)?;
     writeln!(out, "  model_dir     : {}", resolved.model_dir.display())?;
     writeln!(
         out,

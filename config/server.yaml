@@ -13,9 +13,9 @@ modelDir: ""
 # Wired GPU memory limit in GiB (48 GiB recommended on 64 GB Apple M5 Pro)
 wiredLimitGib: 48
 
-# Lightning MTP speculative decoding (K=2 is Pareto-optimal on M5 Pro 307 GB/s)
+# Lightning MTP speculative decoding (K=3 is Pareto-optimal with the 2026-12-07 MTP weights on Apple Silicon)
 mtpEnabled: true
-mtpDraftDepth: 2
+mtpDraftDepth: 3
 
 # HTTP & concurrency guardrails
 maxBodyBytes: 8388608

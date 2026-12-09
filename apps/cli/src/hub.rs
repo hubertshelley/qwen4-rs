@@ -107,6 +107,9 @@ pub struct HubOptions {
     pub cache_dir: Option<PathBuf>,
     /// When `true`, fail instead of attempting network downloads when files are missing.
     pub offline: bool,
+    /// When `true`, query Hugging Face Hub for the latest commit on `revision` even if a local
+    /// snapshot already exists, reusing unchanged files from `blobs/` via symlinks.
+    pub check_updates: bool,
 }
 
 impl std::fmt::Debug for HubOptions {
@@ -117,6 +120,7 @@ impl std::fmt::Debug for HubOptions {
             .field("revision", &self.revision)
             .field("cache_dir", &self.cache_dir)
             .field("offline", &self.offline)
+            .field("check_updates", &self.check_updates)
             .finish()
     }
 }
@@ -141,6 +145,7 @@ impl HubOptions {
             revision: "main".to_owned(),
             cache_dir: None,
             offline,
+            check_updates: false,
         }
     }
 
@@ -332,7 +337,14 @@ pub async fn resolve_or_download_model(
             (trimmed.to_owned(), Some(DEFAULT_TOKENIZER_REPO))
         };
 
-        if let Some((cached_dir, _)) = find_cached_snapshot(&cache_dir, &repo_id, &opts.revision) {
+        if opts.check_updates && opts.offline {
+            bail!("cannot combine `--update` with `--offline`");
+        }
+
+        if !opts.check_updates
+            && let Some((cached_dir, _)) =
+                find_cached_snapshot(&cache_dir, &repo_id, &opts.revision)
+        {
             tracing::info!(
                 repo = %repo_id,
                 dir = %cached_dir.display(),
@@ -347,13 +359,13 @@ pub async fn resolve_or_download_model(
                     cache_dir.display()
                 );
             }
-            let downloaded =
+            let (downloaded, was_already_latest) =
                 download_repo_files(&repo_id, &cache_dir, opts, DownloadFilter::FullModel)
                     .await
                     .with_context(|| {
                         format!("failed to download model `{repo_id}` from Hugging Face")
                     })?;
-            (downloaded, companion, repo_id, false)
+            (downloaded, companion, repo_id, was_already_latest)
         }
     };
 
@@ -367,7 +379,9 @@ pub async fn resolve_or_download_model(
         model_dir.join("tokenizer.json")
     } else {
         let tok_repo = companion_repo.unwrap_or(DEFAULT_TOKENIZER_REPO);
-        if let Some(cached_tok) = find_cached_tokenizer(&cache_dir, tok_repo, "main") {
+        if !opts.check_updates
+            && let Some(cached_tok) = find_cached_tokenizer(&cache_dir, tok_repo, "main")
+        {
             tracing::info!(
                 repo = %tok_repo,
                 path = %cached_tok.display(),
@@ -382,10 +396,9 @@ pub async fn resolve_or_download_model(
                     model_dir.display()
                 );
             }
-            from_cache = false;
             let mut tok_opts = opts.clone();
             tok_opts.revision = "main".to_owned();
-            let tok_dir = download_repo_files(
+            let (tok_dir, tok_was_cached) = download_repo_files(
                 tok_repo,
                 &cache_dir,
                 &tok_opts,
@@ -393,6 +406,9 @@ pub async fn resolve_or_download_model(
             )
             .await
             .with_context(|| format!("failed to download companion tokenizer from `{tok_repo}`"))?;
+            if !tok_was_cached {
+                from_cache = false;
+            }
             let tok_file = tok_dir.join("tokenizer.json");
             if !tok_file.is_file() {
                 bail!(
@@ -446,8 +462,111 @@ struct HfRepoInfo {
 }
 
 #[derive(Debug, Deserialize)]
+struct HfLfsInfo {
+    sha256: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct HfSibling {
     rfilename: String,
+    #[serde(rename = "blobId", default)]
+    blob_id: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    lfs: Option<HfLfsInfo>,
+}
+
+impl HfSibling {
+    /// Returns the content-addressed blob identifier (`lfs.sha256` for LFS files or git `blobId`
+    /// for regular files) and optional expected size, matching `huggingface_hub`'s `blobs/` cache.
+    fn blob_key_and_size(&self) -> Option<(&str, Option<u64>)> {
+        if let Some(ref lfs) = self.lfs
+            && validate_blob_id(&lfs.sha256).is_ok()
+        {
+            return Some((lfs.sha256.as_str(), lfs.size.or(self.size)));
+        }
+        if let Some(ref bid) = self.blob_id
+            && validate_blob_id(bid).is_ok()
+        {
+            return Some((bid.as_str(), self.size));
+        }
+        None
+    }
+}
+
+async fn commit_hf_ref(repo_dir: &Path, revision: &str, sha: &str) {
+    let ref_path = repo_dir.join("refs").join(revision);
+    if let Some(parent) = ref_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let ref_tmp = part_path_for(&ref_path);
+    if let Err(err) = tokio::fs::write(&ref_tmp, sha).await {
+        tracing::warn!(path = %ref_path.display(), error = %err, "failed writing HF ref tmp file");
+    } else if let Err(err) = tokio::fs::rename(&ref_tmp, &ref_path).await {
+        tracing::warn!(path = %ref_path.display(), error = %err, "failed committing HF ref file");
+    }
+}
+
+fn is_snapshot_complete_for_filter(dir: &Path, filter: DownloadFilter) -> bool {
+    match filter {
+        DownloadFilter::FullModel => is_complete_model_snapshot(dir),
+        DownloadFilter::TokenizerOnly => dir.join("tokenizer.json").is_file(),
+    }
+}
+
+/// Ensures `dest` (inside `snapshots/<sha>/<rel_name>`) links to `blobs/<blob_key>` using the
+/// standard relative symlink layout of `huggingface_hub`.
+async fn link_snapshot_to_blob(dest: &Path, rel_name: &str, blob_key: &str) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // Depth from `snapshots/<sha>/<sub...>/<file>` up to `repo_dir` is `2 + subdir_count`.
+    let subdir_depth = rel_name.matches('/').count();
+    let mut rel_target = PathBuf::new();
+    for _ in 0..subdir_depth.saturating_add(2) {
+        rel_target.push("..");
+    }
+    rel_target.push("blobs");
+    rel_target.push(blob_key);
+
+    if tokio::fs::symlink_metadata(dest).await.is_ok() {
+        if let Ok(existing) = tokio::fs::read_link(dest).await
+            && existing == rel_target
+        {
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+
+    #[cfg(unix)]
+    {
+        tokio::fs::symlink(&rel_target, dest)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed creating symlink {} -> {}",
+                    dest.display(),
+                    rel_target.display()
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let blob_abs = dest.parent().unwrap_or(dest).join(&rel_target);
+        tokio::fs::hard_link(&blob_abs, dest)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed linking {} -> {}",
+                    dest.display(),
+                    blob_abs.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 async fn download_repo_files(
@@ -455,7 +574,7 @@ async fn download_repo_files(
     cache_dir: &Path,
     opts: &HubOptions,
     filter: DownloadFilter,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, bool)> {
     validate_repo_id(repo_id)?;
     validate_revision(&opts.revision)?;
     let base_url = validate_endpoint(&opts.endpoint)?;
@@ -491,11 +610,10 @@ async fn download_repo_files(
         .context("failed to parse Hugging Face repository metadata JSON")?;
     validate_snapshot_sha(&info.sha)?;
 
-    let files: Vec<String> = info
+    let files: Vec<HfSibling> = info
         .siblings
         .into_iter()
-        .map(|s| s.rfilename)
-        .filter(|name| should_download_file(name, filter))
+        .filter(|s| should_download_file(&s.rfilename, filter))
         .collect();
     if files.is_empty() {
         bail!("no matching files found in `{repo_id}` for download filter {filter:?}");
@@ -503,62 +621,114 @@ async fn download_repo_files(
 
     let repo_dir = cache_dir.join(repo_cache_dirname(repo_id));
     let snapshot_dir = repo_dir.join("snapshots").join(&info.sha);
+    let blobs_dir = repo_dir.join("blobs");
+
+    // Fast path when remote revision SHA is already complete locally (e.g. `qwen4 pull --update`
+    // when nothing changed upstream).
+    if is_snapshot_complete_for_filter(&snapshot_dir, filter) {
+        commit_hf_ref(&repo_dir, &opts.revision, &info.sha).await;
+        return Ok((snapshot_dir, true));
+    }
+
     tokio::fs::create_dir_all(&snapshot_dir)
         .await
         .with_context(|| format!("failed to create snapshot dir {}", snapshot_dir.display()))?;
 
-    let total_files = files.len();
+    let mut reused_files = 0_usize;
+    let mut reused_bytes = 0_u64;
+    let mut to_download: Vec<&HfSibling> = Vec::new();
+
+    for sib in &files {
+        validate_rel_filename(&sib.rfilename)?;
+        let dest = snapshot_dir.join(&sib.rfilename);
+        if let Some((blob_key, expected_size)) = sib.blob_key_and_size() {
+            let blob_path = blobs_dir.join(blob_key);
+            if let Ok(meta) = tokio::fs::metadata(&blob_path).await
+                && meta.is_file()
+                && meta.len() > 0
+                && expected_size.is_none_or(|sz| meta.len() == sz)
+            {
+                link_snapshot_to_blob(&dest, &sib.rfilename, blob_key).await?;
+                reused_files += 1;
+                reused_bytes = reused_bytes.saturating_add(meta.len());
+                continue;
+            }
+        } else if tokio::fs::metadata(&dest)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            reused_files += 1;
+            continue;
+        }
+        to_download.push(sib);
+    }
+
     let label = match filter {
         DownloadFilter::FullModel => "model",
         DownloadFilter::TokenizerOnly => "tokenizer",
     };
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(
-        stderr,
-        "Downloading {label} `{repo_id}` ({total_files} files) -> {}",
-        snapshot_dir.display()
-    );
-    drop(stderr);
+    let download_count = to_download.len();
+    {
+        let mut stderr = std::io::stderr().lock();
+        if reused_files > 0 {
+            let _ = writeln!(
+                stderr,
+                "Updating {label} `{repo_id}` (reusing {reused_files} unchanged files [{}], \
+                 downloading {download_count} changed files) -> {}",
+                format_bytes(reused_bytes),
+                snapshot_dir.display()
+            );
+        } else {
+            let _ = writeln!(
+                stderr,
+                "Downloading {label} `{repo_id}` ({download_count} files) -> {}",
+                snapshot_dir.display()
+            );
+        }
+    }
 
-    for (idx, rel_name) in files.iter().enumerate() {
-        validate_rel_filename(rel_name)?;
+    for (idx, sib) in to_download.iter().enumerate() {
+        let rel_name = &sib.rfilename;
         let dest = snapshot_dir.join(rel_name);
-        if tokio::fs::metadata(&dest)
-            .await
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-        {
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
         let file_url = build_hf_resolve_url(&base_url, repo_id, &info.sha, rel_name)?;
-        download_single_file(
-            &client,
-            &file_url,
-            &dest,
-            opts.token.as_ref(),
-            idx + 1,
-            total_files,
-            rel_name,
-        )
-        .await
-        .with_context(|| format!("failed downloading `{rel_name}` from `{repo_id}`"))?;
+
+        if let Some((blob_key, _expected_size)) = sib.blob_key_and_size() {
+            tokio::fs::create_dir_all(&blobs_dir).await?;
+            let blob_path = blobs_dir.join(blob_key);
+            download_single_file(
+                &client,
+                &file_url,
+                &blob_path,
+                opts.token.as_ref(),
+                idx + 1,
+                download_count,
+                rel_name,
+            )
+            .await
+            .with_context(|| format!("failed downloading `{rel_name}` from `{repo_id}`"))?;
+            link_snapshot_to_blob(&dest, rel_name, blob_key).await?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            download_single_file(
+                &client,
+                &file_url,
+                &dest,
+                opts.token.as_ref(),
+                idx + 1,
+                download_count,
+                rel_name,
+            )
+            .await
+            .with_context(|| format!("failed downloading `{rel_name}` from `{repo_id}`"))?;
+        }
     }
 
     // Atomically record refs/<revision> = <sha> (compatible with huggingface_hub cache layout).
-    let ref_path = repo_dir.join("refs").join(&opts.revision);
-    if let Some(parent) = ref_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let ref_tmp = part_path_for(&ref_path);
-    if let Err(err) = tokio::fs::write(&ref_tmp, &info.sha).await {
-        tracing::warn!(path = %ref_path.display(), error = %err, "failed writing HF ref tmp file");
-    } else if let Err(err) = tokio::fs::rename(&ref_tmp, &ref_path).await {
-        tracing::warn!(path = %ref_path.display(), error = %err, "failed committing HF ref file");
-    }
+    commit_hf_ref(&repo_dir, &opts.revision, &info.sha).await;
 
-    Ok(snapshot_dir)
+    Ok((snapshot_dir, download_count == 0))
 }
 
 async fn download_single_file(
@@ -866,6 +1036,7 @@ fn build_hf_api_url(base: &Url, repo_id: &str, revision: &str) -> Result<Url> {
             .push("revision")
             .push(revision);
     }
+    url.set_query(Some("blobs=true"));
     Ok(url)
 }
 
@@ -1001,6 +1172,18 @@ pub fn validate_repo_id(repo_id: &str) -> Result<()> {
         {
             bail!("invalid Hugging Face repo segment `{seg}` in `{repo_id}`");
         }
+    }
+    Ok(())
+}
+
+/// Validates a content-addressed Hugging Face blob ID (40-hex git SHA1 or 64-hex LFS SHA256).
+///
+/// # Errors
+///
+/// Returns an error if `blob_id` is not a strict lowercase/uppercase hex digest.
+pub fn validate_blob_id(blob_id: &str) -> Result<()> {
+    if !(40..=64).contains(&blob_id.len()) || !blob_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid Hugging Face blob ID `{blob_id}`");
     }
     Ok(())
 }
@@ -1266,6 +1449,7 @@ mod tests {
             revision: "main".to_owned(),
             cache_dir: Some(temp_cache.clone()),
             offline: false,
+            check_updates: false,
         };
 
         // 1. Cold auto-download: fetches model + companion tokenizer (skipping companion weights)
@@ -1296,6 +1480,196 @@ mod tests {
         if let Ok(res2) = second {
             assert!(res2.from_cache);
         }
+
+        server_task.abort();
+        let _ = tokio::fs::remove_dir_all(&temp_cache).await;
+    }
+
+    #[tokio::test]
+    async fn test_should_incrementally_update_snapshot_reusing_unchanged_blobs() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let sha_v1 = "1111111111111111111111111111111111111111";
+        let sha_v2 = "2222222222222222222222222222222222222222";
+        let sha_tok = "3333333333333333333333333333333333333333";
+
+        let cfg_body = r#"{"model_type":"qwen4_moe"}"#;
+        let idx_body = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#;
+
+        let blob_cfg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob_idx = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let blob_s1 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let blob_s2_v1 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let blob_s2_v2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        let rev_phase = Arc::new(AtomicUsize::new(1));
+        let s1_hits = Arc::new(AtomicUsize::new(0));
+        let s2_hits = Arc::new(AtomicUsize::new(0));
+
+        let phase_meta = Arc::clone(&rev_phase);
+        let s1_v1 = Arc::clone(&s1_hits);
+        let s1_v2 = Arc::clone(&s1_hits);
+        let s2_v1 = Arc::clone(&s2_hits);
+        let s2_v2 = Arc::clone(&s2_hits);
+
+        let mock_hub = Router::new()
+            .route(
+                "/api/models/org/test-mtp/revision/main",
+                get(move || {
+                    let phase = phase_meta.load(Ordering::SeqCst);
+                    async move {
+                        let (sha, s2_blob) = if phase == 1 {
+                            (sha_v1, blob_s2_v1)
+                        } else {
+                            (sha_v2, blob_s2_v2)
+                        };
+                        axum::Json(json!({
+                            "sha": sha,
+                            "siblings": [
+                                { "rfilename": "config.json", "blobId": blob_cfg, "size": cfg_body.len() },
+                                { "rfilename": "model.safetensors.index.json", "blobId": blob_idx, "size": idx_body.len() },
+                                {
+                                    "rfilename": "model-00001-of-00002.safetensors",
+                                    "lfs": { "sha256": blob_s1, "size": 12 }
+                                },
+                                {
+                                    "rfilename": "model-00002-of-00002.safetensors",
+                                    "lfs": { "sha256": s2_blob, "size": 12 }
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/org/test-mtp/resolve/1111111111111111111111111111111111111111/config.json",
+                get(move || async move { cfg_body }),
+            )
+            .route(
+                "/org/test-mtp/resolve/1111111111111111111111111111111111111111/model.safetensors.\
+                 index.json",
+                get(move || async move { idx_body }),
+            )
+            .route(
+                "/org/test-mtp/resolve/1111111111111111111111111111111111111111/\
+                 model-00001-of-00002.safetensors",
+                get(move || {
+                    s1_v1.fetch_add(1, Ordering::SeqCst);
+                    async { "SHARD1_BYTES" }
+                }),
+            )
+            .route(
+                "/org/test-mtp/resolve/1111111111111111111111111111111111111111/\
+                 model-00002-of-00002.safetensors",
+                get(move || {
+                    s2_v1.fetch_add(1, Ordering::SeqCst);
+                    async { "SHARD2_OLD_1" }
+                }),
+            )
+            .route(
+                "/org/test-mtp/resolve/2222222222222222222222222222222222222222/\
+                 model-00001-of-00002.safetensors",
+                get(move || {
+                    s1_v2.fetch_add(1, Ordering::SeqCst);
+                    async { "SHARD1_BYTES" }
+                }),
+            )
+            .route(
+                "/org/test-mtp/resolve/2222222222222222222222222222222222222222/\
+                 model-00002-of-00002.safetensors",
+                get(move || {
+                    s2_v2.fetch_add(1, Ordering::SeqCst);
+                    async { "SHARD2_NEW_2" }
+                }),
+            )
+            .route(
+                "/api/models/mlx-community/Qwen4-35B-A3B-4bit-text/revision/main",
+                get(move || async move {
+                    axum::Json(json!({
+                        "sha": sha_tok,
+                        "siblings": [
+                            { "rfilename": "tokenizer.json", "blobId": "ffffffffffffffffffffffffffffffffffffffff", "size": 17 }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/mlx-community/Qwen4-35B-A3B-4bit-text/resolve/\
+                 3333333333333333333333333333333333333333/tokenizer.json",
+                get(|| async { r#"{"version":"1.0"}"# }),
+            );
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hub).await;
+        });
+
+        let temp_cache = std::env::temp_dir().join(format!(
+            "qwen4_hub_update_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+
+        let mut opts = HubOptions {
+            endpoint: format!("http://{addr}"),
+            token: None,
+            revision: "main".to_owned(),
+            cache_dir: Some(temp_cache.clone()),
+            offline: false,
+            check_updates: false,
+        };
+
+        // 1. Initial pull downloads v1 shards into content-addressed `blobs/`.
+        let first = resolve_or_download_model("org/test-mtp", None, None, &opts).await;
+        assert!(first.is_ok(), "v1 pull failed: {first:?}");
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Upstream updates to v2 where only shard 2 changed.
+        rev_phase.store(2, Ordering::SeqCst);
+        opts.check_updates = true;
+        let second = resolve_or_download_model("org/test-mtp", None, None, &opts).await;
+        assert!(second.is_ok(), "v2 incremental update failed: {second:?}");
+        if let Ok(res2) = second {
+            assert!(!res2.from_cache);
+            assert!(res2.model_dir.ends_with(sha_v2));
+            assert_eq!(
+                tokio::fs::read_to_string(res2.model_dir.join("model-00001-of-00002.safetensors"))
+                    .await
+                    .ok()
+                    .as_deref(),
+                Some("SHARD1_BYTES")
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(res2.model_dir.join("model-00002-of-00002.safetensors"))
+                    .await
+                    .ok()
+                    .as_deref(),
+                Some("SHARD2_NEW_2")
+            );
+        }
+        // Shard 1 MUST have been reused from `blobs/` without a second HTTP download!
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 2);
+
+        // 3. Re-running `--update` when already on v2 must be a zero-download no-op.
+        let third = resolve_or_download_model("org/test-mtp", None, None, &opts).await;
+        assert!(third.is_ok(), "no-op update check failed: {third:?}");
+        if let Ok(res3) = third {
+            assert!(res3.from_cache);
+        }
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 2);
 
         server_task.abort();
         let _ = tokio::fs::remove_dir_all(&temp_cache).await;
