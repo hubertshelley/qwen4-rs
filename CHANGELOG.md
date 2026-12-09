@@ -2,6 +2,14 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.5.3] - 2026-12-08
+
+### Fixed & Improved
+- **Web Studio Concurrent Multi-Tab Conversations & Free Tab Switching (`apps/web/src/App.tsx`, #9)**:
+  - Replaced the single global streaming lock (`streamingMsgId` / `abortRef`) with per-conversation streaming state and abort controllers so switching sidebar tabs, clicking **New chat**, and running concurrent chats across multiple tabs all work seamlessly while one or more conversations are generating.
+  - Added per-conversation composer drafts (`draftsByConv`), automatic scroll-to-bottom on tab switch, sidebar live activity indicators (`N active` badge, spinning emblem, inline per-tab Stop button), and an unread completion dot when a background chat finishes while viewing another tab.
+  - Updated SQLite persistence to save every mutated conversation as soon as its own stream finishes (including background tabs) while guarding against deleted-conversation write races, and debounced `localStorage` writes to keep multi-stream rendering smooth.
+
 ## [0.5.2] - 2026-12-08
 
 ### Added
