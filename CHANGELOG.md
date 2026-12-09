@@ -2,6 +2,15 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.5.4] - 2026-12-08
+
+### Added & Improved
+- **Incremental Hugging Face Model Updates (`qwen4 pull --update` / `-u`, #11)**:
+  - Queries `/api/models/<org>/<repo>/revision/<rev>?blobs=true` to inspect LFS SHA256 and git `blobId` digests, stores files under content-addressed `blobs/<digest>`, and links `snapshots/<sha>/` using standard `huggingface_hub`-compatible relative symlinks.
+  - Upgrading `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` to the 2026-12-07 MTP weight refresh reuses all 8 unchanged files (18.88 GiB) instantly with zero re-download and zero duplicate disk usage, downloading only the 3 updated MTP shards.
+- **Default Lightning MTP Depth `K=3` (`crates/core/src/config.rs`, `config/server.yaml`, #11)**:
+  - Raised default `mtp_draft_depth` from `2` to `3` (`K+1=4` tokens per verify step, aligned with Metal 4-row verify tiles) to take full advantage of the 2026-12-07 Qwen4 MTP weights (up to 149.3 tok/s on Rust refactoring and 126.4 tok/s on Chinese explanation on Apple M5 Pro; pass `--mtp-depth 2` if running older 2026-12-04 checkpoints).
+
 ## [0.5.3] - 2026-12-08
 
 ### Fixed & Improved
