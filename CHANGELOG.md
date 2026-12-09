@@ -2,6 +2,14 @@
 
 All notable changes to `qwen4-rs` are documented in this file.
 
+## [0.5.5] - 2026-12-09
+
+### Fixed & Hardened
+- **Workspace-Wide Arithmetic, Alignment, Buffer-Slicing & Division-by-Zero Hardening (#13)**:
+  - Hardened Metal GPU runtime (`arena.rs`, `buffer.rs`, `ops.rs`, `quant.rs`, `encoder.rs`, `safetensors_loader.rs`) with `checked_align_up`, `checked_add` on buffer/view offsets, zero-divisor guards (`params.r == 0`, `group_size == 0`, `src_g == 0`), checked GPU dispatch grid & byte-size multiplications, and saturating command-batch counters.
+  - Hardened model, loader, and cache arithmetic (`crates/loader`, `crates/model`, `crates/model-metal`) with overflow-free `ceil_div_i32_nonneg` / `align_up_i32_saturating`, safe `trim_to` clamping on negative offsets and non-positive `compress_ratio`, `checked_add(1)` on layer indices, and checked/saturating dimension, capacity, and token-count calculations.
+  - Hardened server capacity and SSE sequence-number arithmetic (`apps/server`) with saturating operations, verified locally with Lean 4 whole-repo scanning (`cargo anneal scan`, 0 refuted bugs across all 10 crates) and expanded boundary unit tests.
+
 ## [0.5.4] - 2026-12-08
 
 ### Added & Improved
