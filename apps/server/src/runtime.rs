@@ -178,6 +178,14 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
             None
         }
     };
+    let has_guidance = guidance.is_some();
+    let model_label = cfg
+        .model_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .or_else(|| alias_names.first().cloned())
+        .unwrap_or_else(|| "qwen4".to_owned());
     let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
     let config_arc = Arc::new(ArcSwap::from_pointee(cfg));
     let state = AppState {
@@ -203,6 +211,27 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
     });
 
     let router = build_router_with_web(state, opts.embedded_web_fallback);
+
+    let _registry_guard = match crate::registry::EndpointRegistryGuard::register(
+        bound_addr,
+        model_label,
+        info.chip_brand.clone(),
+        has_guidance,
+    )
+    .await
+    {
+        Ok(guard) => {
+            tracing::info!(path = %guard.path().display(), "registered qwen4 runtime endpoint");
+            Some(guard)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to register qwen4 runtime endpoint; continuing without registry file"
+            );
+            None
+        }
+    };
 
     tracing::info!(
         version = VERSION,

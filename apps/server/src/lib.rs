@@ -9,6 +9,7 @@
 pub mod actor;
 pub mod metrics;
 pub mod middleware;
+pub mod registry;
 pub(crate) mod routes;
 pub mod runtime;
 pub mod store;
