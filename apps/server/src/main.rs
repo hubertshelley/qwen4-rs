@@ -23,7 +23,8 @@ struct Cli {
     #[arg(short, long, env = "QWEN4_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Path to the Qwen4 MLX weights directory (e.g. `Qwen4-35B-A3B-oQ4e-mtp`).
+    /// Path to the Qwen4 MLX-format quantized safetensors directory (e.g.
+    /// `Qwen4-35B-A3B-oQ4e-mtp`).
     #[arg(long, env = "QWEN4_MODEL_DIR")]
     model_dir: Option<PathBuf>,
 

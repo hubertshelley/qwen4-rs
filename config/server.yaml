@@ -3,7 +3,7 @@
 
 listenAddr: "127.0.0.1:8080"
 
-# Path to local Qwen4 MLX weights directory (e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp)
+# Path to local Qwen4 MLX-format quantized safetensors directory (e.g. mlx-community/Qwen4-35B-A3B-oQ4e-mtp)
 modelDir: ""
 
 # Optional explicit paths when tokenizer.json / chat_template.jinja live in a sibling snapshot

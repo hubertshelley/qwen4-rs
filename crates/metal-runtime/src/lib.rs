@@ -13,6 +13,8 @@ pub mod error;
 pub mod ops;
 pub mod quant;
 pub mod safetensors_loader;
+#[cfg(test)]
+mod test_support;
 
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
 pub use buffer::{BufferView, MetalBuffer, StorageMode};

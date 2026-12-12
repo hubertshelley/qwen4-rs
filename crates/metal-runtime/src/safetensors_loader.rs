@@ -1165,17 +1165,12 @@ mod tests {
     use std::collections::HashMap;
 
     use anyhow::Result;
-    use half::bf16;
-    use mlx_rs::{
-        Dtype,
-        ops::{
-            QuantizationMode, QuantizeOptions, QuantizedMatmulOptions, quantize, quantized_matmul,
-        },
-        random, transforms,
-    };
+    use qwen4_rs_reference::{AffineQuant, Rng, ops};
 
     use super::{OwnedQuantWeight, SafetensorsRepo};
-    use crate::{MetalContext, MetalError, QuantPipelines, StorageMode, encode_qmv_or_qmm};
+    use crate::{
+        MetalContext, MetalError, QuantPipelines, StorageMode, encode_qmv_or_qmm, test_support,
+    };
 
     #[test]
     fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Result<()> {
@@ -1254,55 +1249,15 @@ mod tests {
         let pipes = QuantPipelines::load(&ctx)?;
         let (n, k) = (256_u32, 1024_u32);
 
-        let w_raw = random::normal::<f32>(&[n as i32, k as i32], None, Some(0.1), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let x_mlx = random::normal::<f32>(&[1, k as i32], None, Some(0.25), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let (wq8, sc8, bi8) = quantize(
-            &w_raw,
-            QuantizeOptions {
-                group_size: Some(64),
-                bits: Some(8),
-                mode: QuantizationMode::Affine,
-            },
-        )?;
-        let bi8 = bi8.ok_or_else(|| anyhow::anyhow!("missing bias"))?;
-        let y_ref_mlx = quantized_matmul(
-            &x_mlx,
-            &wq8,
-            &sc8,
-            Some(&bi8),
-            QuantizedMatmulOptions {
-                transpose: true,
-                group_size: Some(64),
-                bits: Some(8),
-                mode: QuantizationMode::Affine,
-            },
-        )?
-        .as_dtype(Dtype::Float32)?;
-        transforms::eval([&x_mlx, &wq8, &sc8, &bi8, &y_ref_mlx])?;
+        let mut rng = Rng::new(0x5245_5155);
+        let (nu, ku) = (n as usize, k as usize);
+        let q8 = AffineQuant::quantize(&rng.normal(nu * ku, 0.1), nu, ku, 8, 64)?;
+        let x = rng.normal(ku, 0.25);
+        let y_ref = ops::quantized_matmul_nt(&x, 1, &q8)?;
 
-        let to_u16 = |a: &mlx_rs::Array| -> Result<Vec<u16>> {
-            let f = a.contiguous()?.as_dtype(Dtype::Float32)?;
-            transforms::eval([&f])?;
-            Ok(f.as_slice::<f32>()
-                .iter()
-                .map(|&v| bf16::from_f32(v).to_bits())
-                .collect())
-        };
-
-        let w8 = OwnedQuantWeight {
-            w_q: ctx.buffer_from_slice(wq8.contiguous()?.as_slice::<u32>())?,
-            scales: ctx.buffer_from_slice(&to_u16(&sc8)?)?,
-            biases: ctx.buffer_from_slice(&to_u16(&bi8)?)?,
-            out_dim: n,
-            in_dim: k,
-            bits: 8,
-            group_size: 64,
-        };
-        let x_buf = ctx.buffer_from_slice(&to_u16(&x_mlx)?)?;
-        let y_buf = ctx.alloc_buffer((n as usize) * 2, StorageMode::Shared)?;
-        let y_ref = y_ref_mlx.as_slice::<f32>();
+        let w8 = test_support::upload_quant(&ctx, &q8)?;
+        let x_buf = test_support::bf16_buffer(&ctx, &x)?;
+        let y_buf = ctx.alloc_buffer(nu * 2, StorageMode::Shared)?;
 
         for (target_bits, tol) in [(6_u32, 0.15_f32), (4_u32, 0.5_f32), (3_u32, 1.0_f32)] {
             let wt = w8.requantize_gpu(&ctx, target_bits)?;
@@ -1316,13 +1271,12 @@ mod tests {
                 1,
             )?;
             batch.commit_and_wait()?;
-            let got = y_buf.to_vec::<u16>()?;
+            let got = test_support::read_bf16(&y_buf)?;
             // Cosine similarity should stay very high (> 0.999 for 6b, > 0.99 for 4b, > 0.97 for
             // 3b).
             let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
             let mut max_d = 0.0_f32;
-            for (&u, &r) in got.iter().zip(y_ref.iter()) {
-                let g = bf16::from_bits(u).to_f32();
+            for (&g, &r) in got.iter().zip(y_ref.iter()) {
                 dot += f64::from(g) * f64::from(r);
                 na += f64::from(g) * f64::from(g);
                 nb += f64::from(r) * f64::from(r);

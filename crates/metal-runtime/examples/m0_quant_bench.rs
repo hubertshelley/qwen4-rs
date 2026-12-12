@@ -1,39 +1,29 @@
-//! Phase M0 (`clade:DES-398`) bandwidth & latency gate comparing native Metal 4 AOT kernels
-//! (`qmv_affine`, `qmm_small_m`, `qmm_nax`) against MLX `quantized_matmul` on exact Qwen4-35B-A3B
-//! projection geometries.
+//! Phase M0 (`clade:DES-398`) bandwidth & latency profile of the native Metal 4 AOT affine
+//! quantized kernels (`qmv_affine`, `qmm_small_m`, `qmm_nax`) on exact Qwen4-35B-A3B projection
+//! geometries.
+//!
+//! Weights are random valid MLX-packed tensors ([`AffineQuant::random`]). Each row also reports
+//! the max abs diff against the `qwen4-rs-reference` CPU oracle over the first
+//! [`PARITY_ROWS`] output features as a sanity check.
 
 use std::time::Instant;
 
 use anyhow::Result;
-use half::bf16;
-use mlx_rs::{
-    Dtype,
-    ops::{QuantizationMode, QuantizeOptions, QuantizedMatmulOptions, quantize, quantized_matmul},
-    random, transforms,
-};
 use qwen4_rs_metal_runtime::{
     MetalContext, QuantPipelines, QuantWeightView, StorageMode, encode_qmv_or_qmm,
 };
+use qwen4_rs_reference::{AffineQuant, Rng, bf16, ops};
 
-fn to_u16(arr: &mlx_rs::Array) -> Result<Vec<u16>> {
-    let f = arr.contiguous()?.as_dtype(Dtype::Float32)?;
-    transforms::eval([&f])?;
-    Ok(f.as_slice::<f32>()
-        .iter()
-        .map(|&v| bf16::from_f32(v).to_bits())
-        .collect())
-}
+/// Output features checked against the CPU reference per geometry.
+const PARITY_ROWS: usize = 64;
+const BATCH: usize = 16;
+const ITERS: usize = 8;
 
-fn to_u32(arr: &mlx_rs::Array) -> Result<Vec<u32>> {
-    let c = arr.contiguous()?;
-    transforms::eval([&c])?;
-    Ok(c.as_slice::<u32>().to_vec())
-}
-
-#[allow(clippy::print_stdout)]
+#[allow(clippy::print_stdout, clippy::cast_precision_loss)]
 fn main() -> Result<()> {
     let ctx = MetalContext::new()?;
     let pipes = QuantPipelines::load(&ctx)?;
+    let mut rng = Rng::new(0x4d30_5142);
     println!(
         "Native Metal 4 AOT Runtime: device={} metallib={} KB\n",
         ctx.device_name(),
@@ -41,12 +31,12 @@ fn main() -> Result<()> {
     );
 
     println!(
-        "{:<34} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8}",
-        "Qwen4 Projection (M x N x K)", "MLX (us)", "M4 (us)", "M4 GB/s", "Speedup", "MaxDiff"
+        "{:<34} | {:>9} | {:>9} | {:>8}",
+        "Qwen4 Projection (M x N x K)", "M4 (us)", "M4 GB/s", "MaxDiff"
     );
-    println!("{}", "-".repeat(94));
+    println!("{}", "-".repeat(70));
 
-    let benches: &[(&str, i32, i32, u32, u32, u32)] = &[
+    let benches: &[(&str, u32, u32, u32, u32, u32)] = &[
         ("GDN in_proj S=1 8b g64", 8, 64, 1, 12352, 2048),
         ("GDN in_proj S=1 4b g64", 4, 64, 1, 12352, 2048),
         ("GDN in_proj S=3 8b g64", 8, 64, 3, 12352, 2048),
@@ -60,96 +50,39 @@ fn main() -> Result<()> {
         ("draft_head 151K S=1 3b g64", 3, 64, 1, 151680, 2048),
     ];
 
-    const BATCH: usize = 16;
-    const ITERS: usize = 8;
-
     for &(label, bits, g, m, n, k) in benches {
-        let x_mlx = random::normal::<f32>(&[m as i32, k as i32], None, Some(0.25), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let w_raw = random::normal::<f32>(&[n as i32, k as i32], None, Some(0.1), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let (wq_mlx, sc_mlx, bi_mlx) = quantize(
-            &w_raw,
-            QuantizeOptions {
-                group_size: Some(g),
-                bits: Some(bits),
-                mode: QuantizationMode::Affine,
-            },
-        )?;
-        let bi_mlx = bi_mlx.ok_or_else(|| anyhow::anyhow!("missing bias"))?;
-        transforms::eval([&x_mlx, &wq_mlx, &sc_mlx, &bi_mlx])?;
+        let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+        let x = rng.normal(mu * ku, 0.25);
+        let q = AffineQuant::random(&mut rng, nu, ku, bits, g, 0.3)?;
 
-        let qmm_opts = QuantizedMatmulOptions {
-            transpose: true,
-            group_size: Some(g),
-            bits: Some(bits),
-            mode: QuantizationMode::Affine,
-        };
-
-        // Reference parity
-        let y_ref_mlx = quantized_matmul(&x_mlx, &wq_mlx, &sc_mlx, Some(&bi_mlx), qmm_opts)?
-            .as_dtype(Dtype::Float32)?;
-        transforms::eval([&y_ref_mlx])?;
-        let y_ref = y_ref_mlx.as_slice::<f32>();
-
-        // Benchmark MLX (batched 16x per sync to amortize host wait)
-        let batch_n = if m >= 512 || n >= 150_000 { 4 } else { BATCH };
-        for _ in 0..2 {
-            let mut outs = Vec::with_capacity(batch_n);
-            for _ in 0..batch_n {
-                outs.push(quantized_matmul(
-                    &x_mlx,
-                    &wq_mlx,
-                    &sc_mlx,
-                    Some(&bi_mlx),
-                    qmm_opts,
-                )?);
-            }
-            transforms::eval(outs.iter())?;
-        }
-        let t0 = Instant::now();
-        for _ in 0..ITERS {
-            let mut outs = Vec::with_capacity(batch_n);
-            for _ in 0..batch_n {
-                outs.push(quantized_matmul(
-                    &x_mlx,
-                    &wq_mlx,
-                    &sc_mlx,
-                    Some(&bi_mlx),
-                    qmm_opts,
-                )?);
-            }
-            transforms::eval(outs.iter())?;
-        }
-        let mlx_us = t0.elapsed().as_secs_f64() * 1e6 / (ITERS * batch_n) as f64;
-
-        // Upload to Native Metal 4 buffers
-        let x_buf = ctx.buffer_from_slice(&to_u16(&x_mlx)?)?;
-        let wq_buf = ctx.buffer_from_slice(&to_u32(&wq_mlx)?)?;
-        let sc_buf = ctx.buffer_from_slice(&to_u16(&sc_mlx)?)?;
-        let bi_buf = ctx.buffer_from_slice(&to_u16(&bi_mlx)?)?;
-        let y_buf = ctx.alloc_buffer((m as usize) * (n as usize) * 2, StorageMode::Shared)?;
+        let x_buf = ctx.buffer_from_slice(&bf16::to_bits(&x))?;
+        let wq_buf = ctx.buffer_from_slice(q.packed())?;
+        let sc_buf = ctx.buffer_from_slice(q.scales_bits())?;
+        let bi_buf = ctx.buffer_from_slice(q.biases_bits())?;
+        let y_buf = ctx.alloc_buffer(mu * nu * 2, StorageMode::Shared)?;
         let w_view = QuantWeightView {
             w_q: wq_buf.view(),
             scales: sc_buf.view(),
             biases: bi_buf.view(),
             out_dim: n,
             in_dim: k,
-            bits: bits as u32,
-            group_size: g as u32,
+            bits,
+            group_size: g,
         };
 
-        // Warmup + parity check
+        // Warmup + parity sanity check on the first PARITY_ROWS output features.
         let mut b0 = ctx.begin_batch()?;
         encode_qmv_or_qmm(&mut b0, &pipes, x_buf.view(), w_view, y_buf.view(), m)?;
         b0.commit_and_wait()?;
-        let got_u16 = y_buf.to_vec::<u16>()?;
-        let max_diff = got_u16
-            .iter()
-            .zip(y_ref.iter())
-            .map(|(&u, &r)| (bf16::from_bits(u).to_f32() - r).abs())
+        let rows = PARITY_ROWS.min(nu);
+        let y_ref = ops::matmul_nt(&x, mu, ku, &q.dequantize_rows(0, rows)?, rows)?;
+        let got = bf16::from_bits(&y_buf.to_vec::<u16>()?);
+        let max_diff = (0..mu)
+            .flat_map(|t| (0..rows).map(move |r| (t, r)))
+            .map(|(t, r)| (got[t * nu + r] - y_ref[t * rows + r]).abs())
             .fold(0.0_f32, f32::max);
 
+        let batch_n = if m >= 512 || n >= 150_000 { 4 } else { BATCH };
         for _ in 0..2 {
             let mut b = ctx.begin_batch()?;
             for _ in 0..batch_n {
@@ -167,15 +100,10 @@ fn main() -> Result<()> {
         }
         let m4_us = t1.elapsed().as_secs_f64() * 1e6 / (ITERS * batch_n) as f64;
 
-        let weight_bytes = (n as f64) * (k as f64) * (bits as f64) / 8.0
-            + (n as f64) * (k as f64 / g as f64) * 4.0;
+        let weight_bytes = (q.packed().len() + 2 * q.scales_bits().len() * 2) as f64;
         let gb_s = (weight_bytes / 1e9) / (m4_us / 1e6);
-        let speedup = mlx_us / m4_us;
 
-        println!(
-            "{label:<34} | {:>9.1} | {:>9.1} | {:>9.1} | {:>8.2}x | {:>8.4}",
-            mlx_us, m4_us, gb_s, speedup, max_diff
-        );
+        println!("{label:<34} | {m4_us:>9.1} | {gb_s:>9.1} | {max_diff:>8.4}");
     }
     Ok(())
 }

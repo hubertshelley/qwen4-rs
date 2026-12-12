@@ -365,7 +365,8 @@ pub struct ServerConfig {
     /// Socket address to bind (defaults to `127.0.0.1:8080`).
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
-    /// Local path to the Qwen4 MLX weights directory (e.g. `Qwen4-35B-A3B-oQ4e-mtp`).
+    /// Local path to the Qwen4 MLX-format quantized safetensors directory (e.g.
+    /// `Qwen4-35B-A3B-oQ4e-mtp`).
     #[serde(default)]
     pub model_dir: PathBuf,
     /// Optional explicit path to `tokenizer.json` (defaults to `<model_dir>/tokenizer.json`).

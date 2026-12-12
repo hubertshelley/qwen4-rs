@@ -37,7 +37,7 @@ pub const DEFAULT_MODEL_PRESET: &str = "oq4e-mtp";
 /// Companion repo providing `tokenizer.json` + `chat_template.jinja` for weights-only MTP repos.
 pub const DEFAULT_TOKENIZER_REPO: &str = "mlx-community/Qwen4-35B-A3B-4bit-text";
 
-/// Built-in Qwen4 MLX model preset metadata.
+/// Built-in Qwen4 model preset metadata (MLX-format quantized checkpoints on Hugging Face).
 #[derive(Debug, Clone, Copy)]
 pub struct ModelPreset {
     /// Short CLI name (e.g. `oq4e-mtp`).

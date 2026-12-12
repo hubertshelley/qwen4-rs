@@ -1,20 +1,24 @@
 build:
 	@cargo build --workspace
 
-bench-m0:
-	@cargo run --release -p qwen4-rs-mlx-bridge --example m0_bench
+bench-quant:
+	@cargo run --release -p qwen4-rs-metal-runtime --example m0_quant_bench
 
-m1-generate:
-	@cargo run --release -p qwen4-rs-model --example m1_generate -- $(MODEL_DIR) $(or $(MAX_TOKENS),128)
+bench-ops:
+	@cargo run --release -p qwen4-rs-metal-runtime --example m1_ops_bench
 
-m2-mtp:
-	@cargo run --release -p qwen4-rs-model --example m2_mtp_bench -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(MAX_TOKENS),256) $(or $(DEPTHS),3,4,5)
+bench-decode:
+	@cargo run --release -p qwen4-rs-model-metal --example m2_greedy_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(MAX_TOKENS),256)
 
-m4-mxfp4:
-	@cargo run --release -p qwen4-rs-model --example m4_mxfp4_nax_bench
+bench-mtp:
+	@cargo run --release -p qwen4-rs-model-metal --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
 
-m4-batch:
-	@cargo run --release -p qwen4-rs-model --example bench_batch_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(STEPS),48)
+golden-check:
+	@QWEN4_MODEL_DIR=$(MODEL_DIR) cargo test --release -p qwen4-rs-model-metal --test golden_greedy -- --ignored
+
+golden-record:
+	@QWEN4_MODEL_DIR=$(MODEL_DIR) QWEN4_TOKENIZER_JSON=$(TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 \
+		cargo test --release -p qwen4-rs-model-metal --test golden_greedy -- --ignored
 
 web-install:
 	@cd apps/web && pnpm install
@@ -54,16 +58,6 @@ serve:
 		$(if $(TOKENIZER),--tokenizer $(TOKENIZER),) \
 		$(if $(LISTEN),--listen $(LISTEN),) \
 		$(if $(WEB_DIR),--web-dir $(WEB_DIR),)
-
-setup-mlx-0325:
-	@if [ ! -d vendors/mlx-rs ]; then \
-		mkdir -p vendors && \
-		git clone --depth 1 https://github.com/oxiglade/mlx-rs.git vendors/mlx-rs && \
-		git -C vendors/mlx-rs submodule update --init --depth 1 mlx-sys/src/mlx-c && \
-		git -C vendors/mlx-rs/mlx-sys/src/mlx-c fetch --depth 1 origin main && \
-		git -C vendors/mlx-rs/mlx-sys/src/mlx-c checkout 663004b70284 && \
-		git -C vendors/mlx-rs apply $(CURDIR)/patches/mlx-rs-0.32.5.patch; \
-	fi
 
 check:
 	@cargo check --workspace --all-targets --all-features
@@ -121,4 +115,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build m4-mxfp4 m4-batch web-install web-dev web-build build-cli install package-release serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build bench-quant bench-ops bench-decode bench-mtp golden-check golden-record web-install web-dev web-build build-cli install package-release serve check fmt lint test audit ci doc-backend check-agent-sync release update-submodule

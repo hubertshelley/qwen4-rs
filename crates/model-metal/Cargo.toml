@@ -21,9 +21,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-mlx-rs.workspace = true
-qwen4-rs-mlx-bridge.workspace = true
-qwen4-rs-model.workspace = true
 tokenizers.workspace = true
 tracing-subscriber.workspace = true
 

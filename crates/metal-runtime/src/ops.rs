@@ -2073,14 +2073,9 @@ pub fn encode_qsa_indexed_gated(
 mod tests {
     use anyhow::Result;
     use half::bf16;
-    use mlx_rs::{
-        Array, Dtype, fast, nn, ops,
-        ops::{
-            GatherQmmOptions, QuantizationMode, QuantizeOptions, gather_qmm,
-            indexing::{TryIndexOp, argmax_axis, take_along_axis},
-            quantize,
-        },
-        random, transforms,
+    use qwen4_rs_reference::{
+        self as reference, AffineQuant, Rng,
+        ops::{sigmoid, silu},
     };
 
     use super::{
@@ -2094,136 +2089,138 @@ mod tests {
     };
     use crate::{
         MetalBuffer, MetalContext, MetalError, StorageMode, encode_moe_grouped_prefill_4b,
+        test_support::{bf16_buffer, read_bf16, upload_quant},
     };
 
-    fn to_u16(a: &Array) -> Result<Vec<u16>> {
-        let f = a.contiguous()?.as_dtype(Dtype::Float32)?;
-        transforms::eval([&f])?;
-        Ok(f.as_slice::<f32>()
-            .iter()
-            .map(|&v| bf16::from_f32(v).to_bits())
-            .collect())
+    /// Rounds to bf16 precision (the dtype every intermediate GPU buffer stores).
+    fn rb(v: f32) -> f32 {
+        reference::bf16::round(v)
     }
 
-    fn to_u32(a: &Array) -> Result<Vec<u32>> {
-        let c = a.contiguous()?;
-        transforms::eval([&c])?;
-        Ok(c.as_slice::<u32>().to_vec())
+    /// CPU reference for the routed 256-expert 4-bit MoE block plus sigmoid-gated shared expert,
+    /// rounding intermediates to bf16 exactly where the GPU pipeline stores bf16 buffers.
+    struct MoeReference<'a> {
+        router_w: &'a [f32],
+        gate: &'a AffineQuant,
+        up: &'a AffineQuant,
+        down: &'a AffineQuant,
+        d: usize,
+        inter: usize,
+        experts: usize,
+        top_k: usize,
     }
 
-    fn max_bf16_diff(got_u16: &[u16], ref_f32: &[f32]) -> f32 {
-        got_u16
-            .iter()
-            .zip(ref_f32.iter())
-            .map(|(&u, &r)| (bf16::from_bits(u).to_f32() - r).abs())
-            .fold(0.0_f32, f32::max)
+    impl MoeReference<'_> {
+        fn forward(
+            &self,
+            x: &[f32],
+            s: usize,
+            shared_out: &[f32],
+            shared_gate: &[f32],
+        ) -> Result<Vec<f32>> {
+            let (d, inter) = (self.d, self.inter);
+            let logits = reference::ops::matmul_nt(x, s, d, self.router_w, self.experts)?;
+            let mut out = Vec::with_capacity(s * d);
+            for t in 0..s {
+                let x_t = &x[t * d..(t + 1) * d];
+                let row = &logits[t * self.experts..(t + 1) * self.experts];
+                let idx = reference::ops::top_k(row, self.top_k)?;
+                let top_l: Vec<f32> = idx.iter().map(|&e| row[e]).collect();
+                let weights = reference::ops::softmax(&top_l);
+                let mut acc = vec![0.0_f32; d];
+                for (&e, &w) in idx.iter().zip(&weights) {
+                    let g = reference::ops::matmul_nt(
+                        x_t,
+                        1,
+                        d,
+                        &self.gate.dequantize_rows(e * inter, inter)?,
+                        inter,
+                    )?;
+                    let u = reference::ops::matmul_nt(
+                        x_t,
+                        1,
+                        d,
+                        &self.up.dequantize_rows(e * inter, inter)?,
+                        inter,
+                    )?;
+                    let act: Vec<f32> = g
+                        .iter()
+                        .zip(&u)
+                        .map(|(&g, &u)| rb(rb(silu(rb(g))) * rb(u)))
+                        .collect();
+                    let routed = reference::ops::matmul_nt(
+                        &act,
+                        1,
+                        inter,
+                        &self.down.dequantize_rows(e * d, d)?,
+                        d,
+                    )?;
+                    acc.iter_mut()
+                        .zip(&routed)
+                        .for_each(|(a, &r)| *a += w * rb(r));
+                }
+                let gate = rb(sigmoid(shared_gate[t]));
+                out.extend(
+                    acc.iter()
+                        .zip(&shared_out[t * d..(t + 1) * d])
+                        .map(|(&a, &so)| rb(rb(a) + rb(gate * so))),
+                );
+            }
+            Ok(out)
+        }
     }
 
     #[test]
-    fn test_should_match_mlx_for_fused_256_expert_moe_s1_and_s3() -> Result<()> {
+    fn test_should_match_reference_for_fused_256_expert_moe_s1_and_s3() -> Result<()> {
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
-        let (d, i_dim, e, top_k) = (2048_i32, 512_i32, 256_i32, 8_i32);
+        let (d, i_dim, e, top_k) = (2048_usize, 512_usize, 256_usize, 8_usize);
+        let mut rng = Rng::new(0x4d6f_4531);
 
-        let gate_w =
-            random::normal::<f32>(&[e, d], None, Some(0.05), None)?.as_dtype(Dtype::Bfloat16)?;
-        let qopts = QuantizeOptions {
-            group_size: Some(64),
-            bits: Some(4),
-            mode: QuantizationMode::Affine,
+        let gate_w = rng.normal(e * d, 0.05);
+        let gq = AffineQuant::random(&mut rng, e * i_dim, d, 4, 64, 0.15)?;
+        let uq = AffineQuant::random(&mut rng, e * i_dim, d, 4, 64, 0.15)?;
+        let dq = AffineQuant::random(&mut rng, e * d, i_dim, 4, 64, 0.15)?;
+        let moe_ref = MoeReference {
+            router_w: &gate_w,
+            gate: &gq,
+            up: &uq,
+            down: &dq,
+            d,
+            inter: i_dim,
+            experts: e,
+            top_k,
         };
-        let (gw, gs, gb) = quantize(
-            &random::normal::<f32>(&[e, i_dim, d], None, Some(0.05), None)?
-                .as_dtype(Dtype::Bfloat16)?,
-            qopts,
-        )?;
-        let (uw, us, ub) = quantize(
-            &random::normal::<f32>(&[e, i_dim, d], None, Some(0.05), None)?
-                .as_dtype(Dtype::Bfloat16)?,
-            qopts,
-        )?;
-        let (dw, ds, db) = quantize(
-            &random::normal::<f32>(&[e, d, i_dim], None, Some(0.05), None)?
-                .as_dtype(Dtype::Bfloat16)?,
-            qopts,
-        )?;
-        let (gb, ub, db) = (
-            gb.ok_or_else(|| anyhow::anyhow!("gb"))?,
-            ub.ok_or_else(|| anyhow::anyhow!("ub"))?,
-            db.ok_or_else(|| anyhow::anyhow!("db"))?,
+
+        let gate_w_buf = bf16_buffer(&ctx, &gate_w)?;
+        let (g, u, dn) = (
+            upload_quant(&ctx, &gq)?,
+            upload_quant(&ctx, &uq)?,
+            upload_quant(&ctx, &dq)?,
         );
-        transforms::eval([&gate_w, &gw, &gs, &gb, &uw, &us, &ub, &dw, &ds, &db])?;
 
-        let gate_w_buf = ctx.buffer_from_slice(&to_u16(&gate_w)?)?;
-        let gw_buf = ctx.buffer_from_slice(&to_u32(&gw)?)?;
-        let gs_buf = ctx.buffer_from_slice(&to_u16(&gs)?)?;
-        let gb_buf = ctx.buffer_from_slice(&to_u16(&gb)?)?;
-        let uw_buf = ctx.buffer_from_slice(&to_u32(&uw)?)?;
-        let us_buf = ctx.buffer_from_slice(&to_u16(&us)?)?;
-        let ub_buf = ctx.buffer_from_slice(&to_u16(&ub)?)?;
-        let dw_buf = ctx.buffer_from_slice(&to_u32(&dw)?)?;
-        let ds_buf = ctx.buffer_from_slice(&to_u16(&ds)?)?;
-        let db_buf = ctx.buffer_from_slice(&to_u16(&db)?)?;
-
-        for s in [1_i32, 3_i32] {
-            let x = random::normal::<f32>(&[1, s, d], None, Some(0.25), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let shared_out = random::normal::<f32>(&[1, s, d], None, Some(0.2), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let shared_gate = random::normal::<f32>(&[1, s, 1], None, Some(0.5), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-
-            // MLX reference
-            let logits = ops::matmul(
-                &x.as_dtype(Dtype::Float32)?,
-                &gate_w.as_dtype(Dtype::Float32)?.transpose()?,
-            )?;
-            let idx = ops::argpartition_axis(&logits.negative()?, top_k - 1, -1)?.try_index((
-                ..,
-                ..,
-                ..top_k,
-            ))?;
-            let top_l = take_along_axis(&logits, &idx, -1)?;
-            let w_ref = ops::softmax_axis(&top_l, -1, false)?;
-            let gqmm = GatherQmmOptions {
-                lhs_indices: None,
-                rhs_indices: Some(&idx),
-                transpose: true,
-                group_size: Some(64),
-                bits: Some(4),
-                mode: QuantizationMode::Affine,
-                sorted_indices: false,
-            };
-            let x_exp = x.reshape(&[1, s, 1, 1, d])?;
-            let g_out = gather_qmm(&x_exp, &gw, &gs, Some(&gb), gqmm)?;
-            let u_out = gather_qmm(&x_exp, &uw, &us, Some(&ub), gqmm)?;
-            let act = nn::silu(&g_out)?.multiply(&u_out)?;
-            let routed = gather_qmm(&act, &dw, &ds, Some(&db), gqmm)?.reshape(&[1, s, top_k, d])?;
-            let out_ref = routed
-                .multiply(&w_ref.reshape(&[1, s, top_k, 1])?)?
-                .sum_axis(-2, false)?
-                .as_dtype(Dtype::Bfloat16)?
-                .add(&ops::sigmoid(&shared_gate)?.multiply(&shared_out)?)?
-                .as_dtype(Dtype::Float32)?;
-            transforms::eval([&out_ref])?;
+        for s in [1_usize, 3_usize] {
+            let x = rng.normal(s * d, 0.25);
+            let shared_out = rng.normal(s * d, 0.2);
+            let shared_gate = rng.normal(s, 0.5);
+            let out_ref = moe_ref.forward(&x, s, &shared_out, &shared_gate)?;
 
             // Native Metal 4 fused MoE
-            let x_buf = ctx.buffer_from_slice(&to_u16(&x)?)?;
-            let sh_buf = ctx.buffer_from_slice(&to_u16(&shared_out)?)?;
-            let sg_buf = ctx.buffer_from_slice(&to_u16(&shared_gate)?)?;
-            let logits_buf = ctx.alloc_buffer((s * e) as usize * 4, StorageMode::Private)?;
-            let idx_buf = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
-            let wt_buf = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
-            let inter_buf =
-                ctx.alloc_buffer((s * top_k * i_dim) as usize * 2, StorageMode::Shared)?;
-            let out_buf = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+            let x_buf = bf16_buffer(&ctx, &x)?;
+            let sh_buf = bf16_buffer(&ctx, &shared_out)?;
+            let sg_buf = bf16_buffer(&ctx, &shared_gate)?;
+            let logits_buf = ctx.alloc_buffer(s * e * 4, StorageMode::Private)?;
+            let idx_buf = ctx.alloc_buffer(s * top_k * 4, StorageMode::Shared)?;
+            let wt_buf = ctx.alloc_buffer(s * top_k * 4, StorageMode::Shared)?;
+            let inter_buf = ctx.alloc_buffer(s * top_k * i_dim * 2, StorageMode::Shared)?;
+            let out_buf = ctx.alloc_buffer(s * d * 2, StorageMode::Shared)?;
 
             let params = MoeParams {
-                s: s as u32,
-                d: d as u32,
-                i: i_dim as u32,
-                e: e as u32,
-                top_k: top_k as u32,
+                s: u32::try_from(s)?,
+                d: u32::try_from(d)?,
+                i: u32::try_from(i_dim)?,
+                e: u32::try_from(e)?,
+                top_k: u32::try_from(top_k)?,
                 g: 64,
             };
             let mut batch = ctx.begin_batch()?;
@@ -2242,12 +2239,12 @@ mod tests {
                 &pipes,
                 x_buf.view(),
                 idx_buf.view(),
-                gw_buf.view(),
-                gs_buf.view(),
-                gb_buf.view(),
-                uw_buf.view(),
-                us_buf.view(),
-                ub_buf.view(),
+                g.w_q.view(),
+                g.scales.view(),
+                g.biases.view(),
+                u.w_q.view(),
+                u.scales.view(),
+                u.biases.view(),
                 inter_buf.view(),
                 params,
             )?;
@@ -2257,9 +2254,9 @@ mod tests {
                 inter_buf.view(),
                 idx_buf.view(),
                 wt_buf.view(),
-                dw_buf.view(),
-                ds_buf.view(),
-                db_buf.view(),
+                dn.w_q.view(),
+                dn.scales.view(),
+                dn.biases.view(),
                 sh_buf.view(),
                 sg_buf.view(),
                 out_buf.view(),
@@ -2267,57 +2264,65 @@ mod tests {
             )?;
             batch.commit_and_wait()?;
 
-            let diff = max_bf16_diff(&out_buf.to_vec::<u16>()?, out_ref.as_slice::<f32>());
+            let diff = reference::bf16::max_abs_diff(&out_buf.to_vec::<u16>()?, &out_ref);
             assert!(diff < 3e-2, "fused MoE mismatch s={s}: max_diff={diff}");
         }
         Ok(())
     }
 
     #[test]
-    fn test_should_match_mlx_for_hc_gdn_qsa_and_argmax() -> Result<()> {
+    fn test_should_match_reference_for_hc_gdn_qsa_and_argmax() -> Result<()> {
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
+        let mut rng = Rng::new(0x4843_4744);
 
         // 1. Hyper-Connections (inject_and_norm + scale_silu + post_mix)
         {
             let (s, hc, d, lr) = (3_i32, 4_i32, 2048_i32, 256_i32);
-            let h = random::normal::<f32>(&[1, s, hc * d], None, Some(0.2), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let px = random::normal::<f32>(&[1, s, d], None, Some(0.2), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let pinj = random::normal::<f32>(&[1, s, hc], None, Some(0.5), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let nw = ops::ones::<f32>(&[hc * d])?.as_dtype(Dtype::Bfloat16)?;
-            let down = random::normal::<f32>(&[1, s, lr + hc], None, Some(0.3), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let up = random::normal::<f32>(&[1, s, hc * d], None, Some(0.3), None)?
-                .as_dtype(Dtype::Bfloat16)?;
+            let (su, hcu, du) = (s as usize, hc as usize, d as usize);
+            let h = rng.normal(su * hcu * du, 0.2);
+            let px = rng.normal(su * du, 0.2);
+            let pinj = rng.normal(su * hcu, 0.5);
+            let nw = vec![1.0_f32; hcu * du];
+            let down = rng.normal(su * (lr + hc) as usize, 0.3);
+            let up = rng.normal(su * hcu * du, 0.3);
 
-            // Reference
-            let h_upd_ref = h.reshape(&[1, s, hc, d])?.add(
-                &pinj
-                    .reshape(&[1, s, hc, 1])?
-                    .multiply(&px.reshape(&[1, s, 1, d])?)?,
-            )?;
-            let normed_ref = fast::rms_norm(&h_upd_ref, None, 1e-6)?
-                .multiply(&nw.reshape(&[1, 1, hc, d])?)?
-                .reshape(&[1, s, hc * d])?;
-            let inv_hc = Array::from_f32(1.0 / hc as f32);
-            let up_gate = ops::sigmoid(&up.as_dtype(Dtype::Float32)?)?;
-            let mixed_ref = up_gate
-                .multiply(&normed_ref.as_dtype(Dtype::Float32)?)?
-                .reshape(&[1, s, hc, d])?
-                .sum_axis(2, false)?
-                .multiply(&inv_hc)?;
-            transforms::eval([&normed_ref, &mixed_ref])?;
+            // Reference: h_upd = h + pinj ⊗ px (bf16), normed = rms_norm(h_upd) * nw (bf16),
+            // mixed = mean_j(sigmoid(up) * normed) (f32).
+            let h_upd: Vec<f32> = (0..su * hcu * du)
+                .map(|i| {
+                    let (t, j, c) = (i / (hcu * du), (i / du) % hcu, i % du);
+                    rb(h[i] + rb(pinj[t * hcu + j] * px[t * du + c]))
+                })
+                .collect();
+            let normed_ref: Vec<f32> =
+                reference::ops::rms_norm(&h_upd, su * hcu, du, &vec![1.0; du], 1e-6)?
+                    .into_iter()
+                    .zip(nw.iter().cycle())
+                    .map(|(v, &w)| rb(rb(v) * w))
+                    .collect();
+            #[allow(clippy::cast_precision_loss)]
+            let inv_hc = 1.0 / hc as f32;
+            let mixed_ref: Vec<f32> = (0..su * du)
+                .map(|i| {
+                    let (t, c) = (i / du, i % du);
+                    (0..hcu)
+                        .map(|j| {
+                            let k = (t * hcu + j) * du + c;
+                            sigmoid(up[k]) * normed_ref[k]
+                        })
+                        .sum::<f32>()
+                        * inv_hc
+                })
+                .collect();
 
-            let h_buf = ctx.buffer_from_slice(&to_u16(&h)?)?;
-            let px_buf = ctx.buffer_from_slice(&to_u16(&px)?)?;
-            let pinj_buf = ctx.buffer_from_slice(&to_u16(&pinj)?)?;
-            let nw_buf = ctx.buffer_from_slice(&to_u16(&nw)?)?;
+            let h_buf = bf16_buffer(&ctx, &h)?;
+            let px_buf = bf16_buffer(&ctx, &px)?;
+            let pinj_buf = bf16_buffer(&ctx, &pinj)?;
+            let nw_buf = bf16_buffer(&ctx, &nw)?;
             let normed_buf = ctx.alloc_buffer((s * hc * d) as usize * 2, StorageMode::Shared)?;
-            let down_buf = ctx.buffer_from_slice(&to_u16(&down)?)?;
-            let up_buf = ctx.buffer_from_slice(&to_u16(&up)?)?;
+            let down_buf = bf16_buffer(&ctx, &down)?;
+            let up_buf = bf16_buffer(&ctx, &up)?;
             let w_buf = ctx.alloc_buffer((s * lr) as usize * 2, StorageMode::Shared)?;
             let mixed_buf = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
             let inj_out_buf = ctx.alloc_buffer((s * hc) as usize * 2, StorageMode::Shared)?;
@@ -2359,7 +2364,7 @@ mod tests {
             )?;
             b.commit_and_wait()?;
 
-            let d_mixed = max_bf16_diff(&mixed_buf.to_vec::<u16>()?, mixed_ref.as_slice::<f32>());
+            let d_mixed = reference::bf16::max_abs_diff(&mixed_buf.to_vec::<u16>()?, &mixed_ref);
             assert!(d_mixed < 5e-2, "HC post_mix diff={d_mixed}");
         }
 
@@ -2368,23 +2373,13 @@ mod tests {
             let (s, hk, hv, d, ck) = (3_u32, 16_u32, 32_u32, 128_u32, 4_u32);
             let conv_dim = (2 * hk + hv) * d;
             let stride = conv_dim + hv * d + 2 * hv;
-            let proj = ctx.buffer_from_slice(&to_u16(
-                &random::normal::<f32>(&[s as i32, stride as i32], None, Some(0.1), None)?
-                    .as_dtype(Dtype::Bfloat16)?,
-            )?)?;
+            let proj = bf16_buffer(&ctx, &rng.normal((s * stride) as usize, 0.1))?;
             let cs0 = ctx.alloc_buffer(3 * conv_dim as usize * 2, StorageMode::Shared)?;
             let cs1 = ctx.alloc_buffer(3 * conv_dim as usize * 2, StorageMode::Shared)?;
-            let cw = ctx.buffer_from_slice(&to_u16(
-                &random::normal::<f32>(&[conv_dim as i32, ck as i32], None, Some(0.1), None)?
-                    .as_dtype(Dtype::Bfloat16)?,
-            )?)?;
+            let cw = bf16_buffer(&ctx, &rng.normal((conv_dim * ck) as usize, 0.1))?;
             let alog = ctx.buffer_from_slice(&vec![0.0_f32; hv as usize])?;
-            let dtb = ctx.buffer_from_slice(&to_u16(
-                &ops::zeros::<f32>(&[hv as i32])?.as_dtype(Dtype::Bfloat16)?,
-            )?)?;
-            let nw = ctx.buffer_from_slice(&to_u16(
-                &ops::ones::<f32>(&[d as i32])?.as_dtype(Dtype::Bfloat16)?,
-            )?)?;
+            let dtb = bf16_buffer(&ctx, &vec![0.0; hv as usize])?;
+            let nw = bf16_buffer(&ctx, &vec![1.0; d as usize])?;
             let st = ctx.alloc_buffer((hv * d * d) as usize * 4, StorageMode::Shared)?;
             let qb = ctx.alloc_buffer((s * hk * d) as usize * 2, StorageMode::Shared)?;
             let kb = ctx.alloc_buffer((s * hk * d) as usize * 2, StorageMode::Shared)?;
@@ -2440,16 +2435,9 @@ mod tests {
         {
             let (s, hq, hk, d, max_ctx) = (3_u32, 16_u32, 2_u32, 256_u32, 64_u32);
             let stride = hq * 2 * d + hk * d + hk * d + 640;
-            let proj = ctx.buffer_from_slice(&to_u16(
-                &random::normal::<f32>(&[s as i32, stride as i32], None, Some(0.2), None)?
-                    .as_dtype(Dtype::Bfloat16)?,
-            )?)?;
-            let qw = ctx.buffer_from_slice(&to_u16(
-                &ops::ones::<f32>(&[d as i32])?.as_dtype(Dtype::Bfloat16)?,
-            )?)?;
-            let kw = ctx.buffer_from_slice(&to_u16(
-                &ops::ones::<f32>(&[d as i32])?.as_dtype(Dtype::Bfloat16)?,
-            )?)?;
+            let proj = bf16_buffer(&ctx, &rng.normal((s * stride) as usize, 0.2))?;
+            let qw = bf16_buffer(&ctx, &vec![1.0; d as usize])?;
+            let kw = bf16_buffer(&ctx, &vec![1.0; d as usize])?;
             let qbuf = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
             let kc = ctx.alloc_buffer((hk * max_ctx * d) as usize * 2, StorageMode::Shared)?;
             let vc = ctx.alloc_buffer((hk * max_ctx * d) as usize * 2, StorageMode::Shared)?;
@@ -2490,29 +2478,22 @@ mod tests {
             );
         }
 
-        // 4. Vectorized BF16 Argmax over 248,320 vocab (exact ID parity vs MLX)
+        // 4. Vectorized BF16 Argmax over 248,320 vocab (exact ID parity vs reference)
         {
-            let (s, v) = (3_i32, 248_320_i32);
-            let logits =
-                random::normal::<f32>(&[s, v], None, Some(2.0), None)?.as_dtype(Dtype::Bfloat16)?;
-            let ref_ids = argmax_axis(&logits, -1, false)?;
-            transforms::eval([&ref_ids])?;
+            let (s, v) = (3_u32, 248_320_u32);
+            let logits = rng.normal((s * v) as usize, 2.0);
+            let ref_ids = logits
+                .chunks_exact(v as usize)
+                .map(|row| Ok(u32::try_from(reference::ops::argmax(row)?)?))
+                .collect::<Result<Vec<u32>>>()?;
 
-            let l_buf = ctx.buffer_from_slice(&to_u16(&logits)?)?;
-            let out_ids = ctx.alloc_buffer((s as usize) * 4, StorageMode::Shared)?;
+            let l_buf = bf16_buffer(&ctx, &logits)?;
+            let out_ids = ctx.alloc_buffer(s as usize * 4, StorageMode::Shared)?;
             let mut b = ctx.begin_batch()?;
-            encode_argmax_bf16(
-                &mut b,
-                &pipes,
-                l_buf.view(),
-                out_ids.view(),
-                s as u32,
-                v as u32,
-            )?;
+            encode_argmax_bf16(&mut b, &pipes, l_buf.view(), out_ids.view(), s, v)?;
             b.commit_and_wait()?;
 
-            let got = out_ids.to_vec::<u32>()?;
-            assert_eq!(got, ref_ids.as_slice::<u32>());
+            assert_eq!(out_ids.to_vec::<u32>()?, ref_ids);
         }
 
         Ok(())
@@ -2531,43 +2512,25 @@ mod tests {
             top_k,
             g,
         };
+        let mut rng = Rng::new(0x4752_5550);
+        let (su, du, eu) = (s as usize, d as usize, e as usize);
 
-        let x_mlx = random::normal::<f32>(&[s as i32, d as i32], None, Some(0.25), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let gate_w_mlx = random::normal::<f32>(&[e as i32, d as i32], None, Some(0.15), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let sh_out_mlx = random::normal::<f32>(&[s as i32, d as i32], None, Some(0.2), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let sh_gate_mlx =
-            random::normal::<f32>(&[s as i32], None, Some(0.5), None)?.as_dtype(Dtype::Bfloat16)?;
+        let x_buf = bf16_buffer(&ctx, &rng.normal(su * du, 0.25))?;
+        let router_w = bf16_buffer(&ctx, &rng.normal(eu * du, 0.15))?;
+        let sh_out = bf16_buffer(&ctx, &rng.normal(su * du, 0.2))?;
+        let sh_gate = bf16_buffer(&ctx, &rng.normal(su, 0.5))?;
 
-        let qopts = QuantizeOptions {
-            group_size: Some(g as i32),
-            bits: Some(4),
-            mode: QuantizationMode::Affine,
-        };
-        let quant_3d =
-            |rows: i32, cols: i32| -> anyhow::Result<(MetalBuffer, MetalBuffer, MetalBuffer)> {
-                let w_f = random::normal::<f32>(&[e as i32, rows, cols], None, Some(0.1), None)?
-                    .as_dtype(Dtype::Bfloat16)?;
-                let (wq, sc, bi_opt) = quantize(&w_f, qopts)?;
-                let bi = bi_opt.ok_or_else(|| anyhow::anyhow!("missing affine bias"))?;
-                transforms::eval([&wq, &sc, &bi])?;
-                Ok((
-                    ctx.buffer_from_slice(&to_u32(&wq)?)?,
-                    ctx.buffer_from_slice(&to_u16(&sc)?)?,
-                    ctx.buffer_from_slice(&to_u16(&bi)?)?,
-                ))
+        let mut quant_3d =
+            |rows: u32, cols: u32| -> Result<(MetalBuffer, MetalBuffer, MetalBuffer)> {
+                let (rows, cols) = (eu * rows as usize, cols as usize);
+                let q = AffineQuant::random(&mut rng, rows, cols, 4, g, 0.2)?;
+                let w = upload_quant(&ctx, &q)?;
+                Ok((w.w_q, w.scales, w.biases))
             };
 
-        let (gw, gs, gb) = quant_3d(inter as i32, d as i32)?;
-        let (uw, us, ub) = quant_3d(inter as i32, d as i32)?;
-        let (dw, ds, db) = quant_3d(d as i32, inter as i32)?;
-
-        let x_buf = ctx.buffer_from_slice(&to_u16(&x_mlx)?)?;
-        let router_w = ctx.buffer_from_slice(&to_u16(&gate_w_mlx)?)?;
-        let sh_out = ctx.buffer_from_slice(&to_u16(&sh_out_mlx)?)?;
-        let sh_gate = ctx.buffer_from_slice(&to_u16(&sh_gate_mlx)?)?;
+        let (gw, gs, gb) = quant_3d(inter, d)?;
+        let (uw, us, ub) = quant_3d(inter, d)?;
+        let (dw, ds, db) = quant_3d(d, inter)?;
 
         let logits = ctx.alloc_buffer((s * e) as usize * 4, StorageMode::Shared)?;
         let top_idx = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
@@ -2646,16 +2609,8 @@ mod tests {
         )?;
         b.commit_and_wait()?;
 
-        let ref_v: Vec<f32> = out_ref
-            .to_vec::<u16>()?
-            .into_iter()
-            .map(|u| bf16::from_bits(u).to_f32())
-            .collect();
-        let grp_v: Vec<f32> = out_grp
-            .to_vec::<u16>()?
-            .into_iter()
-            .map(|u| bf16::from_bits(u).to_f32())
-            .collect();
+        let ref_v: Vec<f32> = read_bf16(&out_ref)?;
+        let grp_v: Vec<f32> = read_bf16(&out_grp)?;
 
         let mut max_err = 0.0_f32;
         let mut sum_err = 0.0_f64;
@@ -2680,30 +2635,11 @@ mod tests {
         let pipes = NativePipelines::load(&ctx)?;
         let (s, hq, hk, d, max_ctx) = (16_u32, 16_u32, 2_u32, 256_u32, 128_u32);
         let in_stride = hq * 2 * d + 2 * hk * d;
-        let q = random::normal::<f32>(&[s as i32, hq as i32, d as i32], None, Some(0.3), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let kc = random::normal::<f32>(
-            &[hk as i32, max_ctx as i32, d as i32],
-            None,
-            Some(0.3),
-            None,
-        )?
-        .as_dtype(Dtype::Bfloat16)?;
-        let vc = random::normal::<f32>(
-            &[hk as i32, max_ctx as i32, d as i32],
-            None,
-            Some(0.3),
-            None,
-        )?
-        .as_dtype(Dtype::Bfloat16)?;
-        let proj = random::normal::<f32>(&[s as i32, in_stride as i32], None, Some(0.3), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        transforms::eval([&q, &kc, &vc, &proj])?;
-
-        let q_buf = ctx.buffer_from_slice(&to_u16(&q)?)?;
-        let kc_buf = ctx.buffer_from_slice(&to_u16(&kc)?)?;
-        let vc_buf = ctx.buffer_from_slice(&to_u16(&vc)?)?;
-        let proj_buf = ctx.buffer_from_slice(&to_u16(&proj)?)?;
+        let mut rng = Rng::new(0x4751_4138);
+        let q_buf = bf16_buffer(&ctx, &rng.normal((s * hq * d) as usize, 0.3))?;
+        let kc_buf = bf16_buffer(&ctx, &rng.normal((hk * max_ctx * d) as usize, 0.3))?;
+        let vc_buf = bf16_buffer(&ctx, &rng.normal((hk * max_ctx * d) as usize, 0.3))?;
+        let proj_buf = bf16_buffer(&ctx, &rng.normal((s * in_stride) as usize, 0.3))?;
         let out_ref = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
         let out_gqa8 = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
 
@@ -2823,28 +2759,13 @@ mod tests {
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
         let (full_v, d) = (128_u32, 256_u32);
-        let qopts = QuantizeOptions {
-            group_size: Some(64),
-            bits: Some(6),
-            mode: QuantizationMode::Affine,
-        };
-        let w_full = random::normal::<f32>(&[full_v as i32, d as i32], None, Some(0.1), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let (wq, ws, wb) = quantize(&w_full, qopts)?;
-        let wb = wb.ok_or_else(|| anyhow::anyhow!("missing biases"))?;
-        let x = random::normal::<f32>(&[1, d as i32], None, Some(0.4), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        transforms::eval([&wq, &ws, &wb, &x])?;
-
-        let owned = crate::OwnedQuantWeight {
-            w_q: ctx.buffer_from_slice(&to_u32(&wq)?)?,
-            scales: ctx.buffer_from_slice(&to_u16(&ws)?)?,
-            biases: ctx.buffer_from_slice(&to_u16(&wb)?)?,
-            out_dim: full_v,
-            in_dim: d,
-            bits: 6,
-            group_size: 64,
-        };
+        let mut rng = Rng::new(0x434f_4d50);
+        let (vu, du) = (full_v as usize, d as usize);
+        let owned = upload_quant(
+            &ctx,
+            &AffineQuant::quantize(&rng.normal(vu * du, 0.1), vu, du, 6, 64)?,
+        )?;
+        let x = rng.normal(du, 0.4);
         // Keep only even rows (64 out of 128) -> compact row `c` corresponds to orig ID `2*c`.
         let keep: Vec<u32> = (0..full_v).filter(|id| id % 2 == 0).collect();
         let compact_v = keep.len() as u32;
@@ -2855,7 +2776,7 @@ mod tests {
         let compacted = owned.compact_rows(&ctx, &keep)?;
         assert_eq!(compacted.out_dim, compact_v);
 
-        let x_buf = ctx.buffer_from_slice(&to_u16(&x)?)?;
+        let x_buf = bf16_buffer(&ctx, &x)?;
         let map_c2o = ctx.buffer_from_slice(&keep)?;
         let map_o2c = ctx.buffer_from_slice(&orig_to_compact)?;
         let logits_full = ctx.alloc_buffer(full_v as usize * 2, StorageMode::Shared)?;
@@ -2892,16 +2813,8 @@ mod tests {
         )?;
         batch.commit_and_wait()?;
 
-        let full_l: Vec<f32> = logits_full
-            .to_vec::<u16>()?
-            .into_iter()
-            .map(|u| bf16::from_bits(u).to_f32())
-            .collect();
-        let comp_l: Vec<f32> = logits_comp
-            .to_vec::<u16>()?
-            .into_iter()
-            .map(|u| bf16::from_bits(u).to_f32())
-            .collect();
+        let full_l: Vec<f32> = read_bf16(&logits_full)?;
+        let comp_l: Vec<f32> = read_bf16(&logits_comp)?;
         for (c, &orig) in keep.iter().enumerate() {
             assert_eq!(
                 comp_l[c].to_bits(),
@@ -2995,26 +2908,9 @@ mod tests {
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
         let (rows, head_dim) = (256_u32, 128_u32);
-        let qopts = QuantizeOptions {
-            group_size: Some(32),
-            bits: Some(4),
-            mode: QuantizationMode::Affine,
-        };
-        let table = random::normal::<f32>(&[rows as i32, head_dim as i32], None, Some(0.25), None)?
-            .as_dtype(Dtype::Bfloat16)?;
-        let (tw, ts, tb) = quantize(&table, qopts)?;
-        let tb = tb.ok_or_else(|| anyhow::anyhow!("missing ple biases"))?;
-        transforms::eval([&tw, &ts, &tb])?;
-
-        let owned4 = crate::OwnedQuantWeight {
-            w_q: ctx.buffer_from_slice(&to_u32(&tw)?)?,
-            scales: ctx.buffer_from_slice(&to_u16(&ts)?)?,
-            biases: ctx.buffer_from_slice(&to_u16(&tb)?)?,
-            out_dim: rows,
-            in_dim: head_dim,
-            bits: 4,
-            group_size: 32,
-        };
+        let (ru, hu) = (rows as usize, head_dim as usize);
+        let table = Rng::new(0x504c_4533).normal(ru * hu, 0.25);
+        let owned4 = upload_quant(&ctx, &AffineQuant::quantize(&table, ru, hu, 4, 32)?)?;
         let owned3 = owned4.requantize_gpu(&ctx, 3)?;
         assert_eq!(owned3.bits, 3);
         assert_eq!(owned3.group_size, 64);
@@ -3080,16 +2976,8 @@ mod tests {
         batch.commit_and_wait()?;
 
         assert_eq!(new_tail4.to_vec::<i32>()?, new_tail3.to_vec::<i32>()?);
-        let v4: Vec<f32> = out4
-            .to_vec::<u16>()?
-            .into_iter()
-            .map(|u| bf16::from_bits(u).to_f32())
-            .collect();
-        let v3: Vec<f32> = out3
-            .to_vec::<u16>()?
-            .into_iter()
-            .map(|u| bf16::from_bits(u).to_f32())
-            .collect();
+        let v4: Vec<f32> = read_bf16(&out4)?;
+        let v3: Vec<f32> = read_bf16(&out3)?;
         let dot: f64 = v4
             .iter()
             .zip(v3.iter())
@@ -3118,44 +3006,27 @@ mod tests {
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
 
+        let mut rng = Rng::new(0x534d_414c);
+
         // 1. Small-M fused HC `scale_silu + up_proj + post_mix + inject` (`s = 1..=4`, `8b/6b/4b`).
         let (hc, d, lr, down_dim) = (4_u32, 2048_u32, 256_u32, 260_u32);
         for bits in [8_u32, 6_u32, 4_u32] {
-            let qopts = QuantizeOptions {
-                group_size: Some(64),
-                bits: Some(bits as i32),
-                mode: QuantizationMode::Affine,
-            };
-            let (uw, us, ub) = quantize(
-                &random::normal::<f32>(&[(hc * d) as i32, lr as i32], None, Some(0.05), None)?
-                    .as_dtype(Dtype::Bfloat16)?,
-                qopts,
+            let (up_rows, up_cols) = ((hc * d) as usize, lr as usize);
+            let up_w = upload_quant(
+                &ctx,
+                &AffineQuant::quantize(
+                    &rng.normal(up_rows * up_cols, 0.05),
+                    up_rows,
+                    up_cols,
+                    bits,
+                    64,
+                )?,
             )?;
-            let ub = ub.ok_or_else(|| anyhow::anyhow!("ub"))?;
-            transforms::eval([&uw, &us, &ub])?;
-            let uw_b = ctx.buffer_from_slice(&to_u32(&uw)?)?;
-            let us_b = ctx.buffer_from_slice(&to_u16(&us)?)?;
-            let ub_b = ctx.buffer_from_slice(&to_u16(&ub)?)?;
-            let up_view = crate::QuantWeightView {
-                w_q: uw_b.view(),
-                scales: us_b.view(),
-                biases: ub_b.view(),
-                out_dim: hc * d,
-                in_dim: lr,
-                bits,
-                group_size: 64,
-            };
+            let up_view = up_w.as_view();
 
             for s in 1_u32..=4_u32 {
-                let down =
-                    random::normal::<f32>(&[s as i32, down_dim as i32], None, Some(0.3), None)?
-                        .as_dtype(Dtype::Bfloat16)?;
-                let normed =
-                    random::normal::<f32>(&[s as i32, (hc * d) as i32], None, Some(0.3), None)?
-                        .as_dtype(Dtype::Bfloat16)?;
-                transforms::eval([&down, &normed])?;
-                let down_b = ctx.buffer_from_slice(&to_u16(&down)?)?;
-                let normed_b = ctx.buffer_from_slice(&to_u16(&normed)?)?;
+                let down_b = bf16_buffer(&ctx, &rng.normal((s * down_dim) as usize, 0.3))?;
+                let normed_b = bf16_buffer(&ctx, &rng.normal((s * hc * d) as usize, 0.3))?;
 
                 let w_tmp = ctx.alloc_buffer((s * lr) as usize * 2, StorageMode::Private)?;
                 let up_tmp = ctx.alloc_buffer((s * hc * d) as usize * 2, StorageMode::Private)?;
@@ -3211,18 +3082,10 @@ mod tests {
                 )?;
                 batch.commit_and_wait()?;
 
-                let mr: Vec<f32> = mix_ref
-                    .to_vec::<u16>()?
-                    .into_iter()
-                    .map(|u| bf16::from_bits(u).to_f32())
-                    .collect();
-                let ir: Vec<f32> = inj_ref
-                    .to_vec::<u16>()?
-                    .into_iter()
-                    .map(|u| bf16::from_bits(u).to_f32())
-                    .collect();
-                let d_mix = max_bf16_diff(&mix_got.to_vec::<u16>()?, &mr);
-                let d_inj = max_bf16_diff(&inj_got.to_vec::<u16>()?, &ir);
+                let mr: Vec<f32> = read_bf16(&mix_ref)?;
+                let ir: Vec<f32> = read_bf16(&inj_ref)?;
+                let d_mix = reference::bf16::max_abs_diff(&mix_got.to_vec::<u16>()?, &mr);
+                let d_inj = reference::bf16::max_abs_diff(&inj_got.to_vec::<u16>()?, &ir);
                 assert!(
                     d_mix < 2e-2 && d_inj < 1e-2,
                     "hc_up_post_mix_fused_m mismatch bits={bits} s={s}: d_mix={d_mix} \
@@ -3234,56 +3097,19 @@ mod tests {
         // 2. Small-M fused MoE shared expert `gate_up + SwiGLU + shared_gate` (`s = 1..=4`).
         let inter = 512_u32;
         for bits in [8_u32, 6_u32, 4_u32] {
-            let qopts = QuantizeOptions {
-                group_size: Some(64),
-                bits: Some(bits as i32),
-                mode: QuantizationMode::Affine,
-            };
-            let (guw, gus, gub) = quantize(
-                &random::normal::<f32>(&[(2 * inter) as i32, d as i32], None, Some(0.05), None)?
-                    .as_dtype(Dtype::Bfloat16)?,
-                qopts,
+            let (gu_rows, du) = ((2 * inter) as usize, d as usize);
+            let gu_w = upload_quant(
+                &ctx,
+                &AffineQuant::quantize(&rng.normal(gu_rows * du, 0.05), gu_rows, du, bits, 64)?,
             )?;
-            let (sgw, sgs, sgb) = quantize(
-                &random::normal::<f32>(&[1, d as i32], None, Some(0.05), None)?
-                    .as_dtype(Dtype::Bfloat16)?,
-                qopts,
+            let sg_w = upload_quant(
+                &ctx,
+                &AffineQuant::quantize(&rng.normal(du, 0.05), 1, du, bits, 64)?,
             )?;
-            let (gub, sgb) = (
-                gub.ok_or_else(|| anyhow::anyhow!("gub"))?,
-                sgb.ok_or_else(|| anyhow::anyhow!("sgb"))?,
-            );
-            transforms::eval([&guw, &gus, &gub, &sgw, &sgs, &sgb])?;
-            let guw_b = ctx.buffer_from_slice(&to_u32(&guw)?)?;
-            let gus_b = ctx.buffer_from_slice(&to_u16(&gus)?)?;
-            let gub_b = ctx.buffer_from_slice(&to_u16(&gub)?)?;
-            let sgw_b = ctx.buffer_from_slice(&to_u32(&sgw)?)?;
-            let sgs_b = ctx.buffer_from_slice(&to_u16(&sgs)?)?;
-            let sgb_b = ctx.buffer_from_slice(&to_u16(&sgb)?)?;
-            let gu_view = crate::QuantWeightView {
-                w_q: guw_b.view(),
-                scales: gus_b.view(),
-                biases: gub_b.view(),
-                out_dim: 2 * inter,
-                in_dim: d,
-                bits,
-                group_size: 64,
-            };
-            let sg_view = crate::QuantWeightView {
-                w_q: sgw_b.view(),
-                scales: sgs_b.view(),
-                biases: sgb_b.view(),
-                out_dim: 1,
-                in_dim: d,
-                bits,
-                group_size: 64,
-            };
+            let (gu_view, sg_view) = (gu_w.as_view(), sg_w.as_view());
 
             for s in 1_u32..=4_u32 {
-                let x = random::normal::<f32>(&[s as i32, d as i32], None, Some(0.25), None)?
-                    .as_dtype(Dtype::Bfloat16)?;
-                transforms::eval([&x])?;
-                let x_b = ctx.buffer_from_slice(&to_u16(&x)?)?;
+                let x_b = bf16_buffer(&ctx, &rng.normal((s * d) as usize, 0.25))?;
                 let gu_tmp =
                     ctx.alloc_buffer((s * 2 * inter) as usize * 2, StorageMode::Private)?;
                 let act_ref = ctx.alloc_buffer((s * inter) as usize * 2, StorageMode::Shared)?;
@@ -3331,18 +3157,10 @@ mod tests {
                 )?;
                 batch.commit_and_wait()?;
 
-                let ar: Vec<f32> = act_ref
-                    .to_vec::<u16>()?
-                    .into_iter()
-                    .map(|u| bf16::from_bits(u).to_f32())
-                    .collect();
-                let gr: Vec<f32> = gate_ref
-                    .to_vec::<u16>()?
-                    .into_iter()
-                    .map(|u| bf16::from_bits(u).to_f32())
-                    .collect();
-                let d_act = max_bf16_diff(&act_got.to_vec::<u16>()?, &ar);
-                let d_gate = max_bf16_diff(&gate_got.to_vec::<u16>()?, &gr);
+                let ar: Vec<f32> = read_bf16(&act_ref)?;
+                let gr: Vec<f32> = read_bf16(&gate_ref)?;
+                let d_act = reference::bf16::max_abs_diff(&act_got.to_vec::<u16>()?, &ar);
+                let d_gate = reference::bf16::max_abs_diff(&gate_got.to_vec::<u16>()?, &gr);
                 assert!(
                     d_act < 2e-2 && d_gate < 2e-2,
                     "moe_shared_fused_m mismatch bits={bits} s={s}: d_act={d_act} d_gate={d_gate}"

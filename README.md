@@ -244,6 +244,7 @@ qwen4-rs/
 ├── crates/
 │   ├── metal-runtime/  # Native Apple Metal 4 AOT runtime (466 KB embedded metallib, direct-pread loader, MTLResidencySet, QMV/NAX/MoE/GDN/QSA/PLE/Sampler kernels)
 │   ├── model-metal/    # #![forbid(unsafe_code)] Zero-MLX 40-layer Qwen4-35B-A3B engine, single-CB Lightning MTP, QSA sparse indexer, GPU cache cloning
+│   ├── reference/      # Backend-agnostic pure Rust CPU oracle (MLX-compatible affine quantization, matmul, softmax, top-k, RMSNorm) for GPU kernel parity tests
 │   ├── core/           # Config, typed errors, sampling params, DenseBits, virtual model aliases, validation
 │   └── tokenizer/      # HF tokenizer, Qwen4 MiniJinja chat template, llguidance grammar factory
 ```

@@ -52,8 +52,6 @@ jobs:
       - name: Build embedded Web UI
         working-directory: apps/web
         run: pnpm install --frozen-lockfile && pnpm build
-      - name: Setup MLX 0.32.5 vendor patch
-        run: make setup-mlx-0325
       - name: Install Rust (pinned in rust-toolchain.toml)
         run: rustup toolchain install
       - name: Install nightly rustfmt
@@ -62,11 +60,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-deny
-      - name: Cache MLX compiled metallib
-        uses: actions/cache@v4
-        with:
-          path: ~/.mlx
-          key: mlx-0325-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/mlx-rs-0.32.5.patch', 'Makefile') }}
       - uses: Swatinem/rust-cache@v2
       - name: Check code format
         run: cargo +nightly fmt --all -- --check
@@ -76,11 +69,11 @@ jobs:
         run: >-
           cargo nextest run
           -p qwen4-rs-core
-          -p qwen4-rs-mlx-bridge
+          -p qwen4-rs-reference
           -p qwen4-rs-tokenizer
           -p qwen4-rs-server
           -p qwen4-rs-cli
       - name: Execute doc tests
-        run: cargo test -p qwen4-rs-core --doc
+        run: cargo test -p qwen4-rs-core -p qwen4-rs-reference --doc
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check

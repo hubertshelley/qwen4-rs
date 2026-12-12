@@ -25,7 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-mlx-rs.workspace = true
+qwen4-rs-reference.workspace = true
 
 # Isolated unsafe FFI boundary crate for objc2-metal / memmap2 zero-copy GPU buffers
 # (`clade:DES-398`). All higher-level crates (`crates/model-metal`, `apps/*`) keep

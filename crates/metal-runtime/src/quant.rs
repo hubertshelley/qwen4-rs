@@ -252,43 +252,22 @@ pub fn encode_qmv_or_qmm(
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use half::bf16;
-    use mlx_rs::{
-        Dtype,
-        ops::{
-            QuantizationMode, QuantizeOptions, QuantizedMatmulOptions, quantize, quantized_matmul,
-        },
-        random, transforms,
-    };
+    use qwen4_rs_reference::{AffineQuant, Rng, bf16, ops};
 
-    use super::{QuantPipelines, QuantWeightView, encode_qmv_or_qmm};
-    use crate::{MetalContext, StorageMode};
-
-    fn array_to_u16_vec(arr: &mlx_rs::Array) -> Result<Vec<u16>> {
-        let contig = arr.contiguous()?;
-        transforms::eval([&contig])?;
-        // View bf16 raw bits by casting via `view` or reading f32 -> bf16.
-        let f32_arr = contig.as_dtype(Dtype::Float32)?;
-        transforms::eval([&f32_arr])?;
-        let vals = f32_arr.as_slice::<f32>();
-        Ok(vals.iter().map(|&v| bf16::from_f32(v).to_bits()).collect())
-    }
-
-    fn array_to_u32_vec(arr: &mlx_rs::Array) -> Result<Vec<u32>> {
-        let contig = arr.contiguous()?;
-        transforms::eval([&contig])?;
-        Ok(contig.as_slice::<u32>().to_vec())
-    }
+    use super::{QuantPipelines, encode_qmv_or_qmm};
+    use crate::{MetalContext, StorageMode, test_support};
 
     #[test]
-    fn test_should_match_mlx_quantized_matmul_across_all_bits_groups_and_m_regimes() -> Result<()> {
+    fn test_should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes()
+    -> Result<()> {
         let ctx = MetalContext::new()?;
         let pipes = QuantPipelines::load(&ctx)?;
+        let mut rng = Rng::new(0x5155_414e);
 
         // Cover every Qwen4 bit-width {8, 6, 4, 3}, group_size {64, 128}, and all 3 kernel
         // regimes: S=1 (qmv_affine), S=3 (qmm_small_m), and S=48 (qmm_nax M5 tensor_ops).
         let cases = [
-            (8_i32, 64_i32, 1_u32, 512_u32, 2048_u32),
+            (8_u32, 64_u32, 1_u32, 512_u32, 2048_u32),
             (6, 64, 1, 512, 2048),
             (4, 64, 1, 512, 2048),
             (3, 64, 1, 512, 2048),
@@ -305,64 +284,27 @@ mod tests {
         ];
 
         for (bits, group_size, m, n, k) in cases {
-            let x_mlx = random::normal::<f32>(&[m as i32, k as i32], None, Some(0.25), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let w_raw = random::normal::<f32>(&[n as i32, k as i32], None, Some(0.1), None)?
-                .as_dtype(Dtype::Bfloat16)?;
-            let qopts = QuantizeOptions {
-                group_size: Some(group_size),
-                bits: Some(bits),
-                mode: QuantizationMode::Affine,
-            };
-            let (wq_mlx, sc_mlx, bi_mlx) = quantize(&w_raw, qopts)?;
-            let bi_mlx = bi_mlx.ok_or_else(|| anyhow::anyhow!("missing affine biases"))?;
+            let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+            let x = rng.normal(mu * ku, 0.25);
+            let q = AffineQuant::quantize(&rng.normal(nu * ku, 0.1), nu, ku, bits, group_size)?;
+            let y_ref = ops::quantized_matmul_nt(&x, mu, &q)?;
 
-            let qmm_opts = QuantizedMatmulOptions {
-                transpose: true,
-                group_size: Some(group_size),
-                bits: Some(bits),
-                mode: QuantizationMode::Affine,
-            };
-            let y_ref_mlx = quantized_matmul(&x_mlx, &wq_mlx, &sc_mlx, Some(&bi_mlx), qmm_opts)?
-                .as_dtype(Dtype::Float32)?;
-            transforms::eval([&y_ref_mlx])?;
-            let y_ref = y_ref_mlx.as_slice::<f32>();
-
-            let x_buf = ctx.buffer_from_slice(&array_to_u16_vec(&x_mlx)?)?;
-            let wq_buf = ctx.buffer_from_slice(&array_to_u32_vec(&wq_mlx)?)?;
-            let sc_buf = ctx.buffer_from_slice(&array_to_u16_vec(&sc_mlx)?)?;
-            let bi_buf = ctx.buffer_from_slice(&array_to_u16_vec(&bi_mlx)?)?;
-            let y_buf = ctx.alloc_buffer((m as usize) * (n as usize) * 2, StorageMode::Shared)?;
+            let w = test_support::upload_quant(&ctx, &q)?;
+            let x_buf = test_support::bf16_buffer(&ctx, &x)?;
+            let y_buf = ctx.alloc_buffer(mu * nu * 2, StorageMode::Shared)?;
 
             let mut batch = ctx.begin_batch()?;
             encode_qmv_or_qmm(
                 &mut batch,
                 &pipes,
                 x_buf.view(),
-                QuantWeightView {
-                    w_q: wq_buf.view(),
-                    scales: sc_buf.view(),
-                    biases: bi_buf.view(),
-                    out_dim: n,
-                    in_dim: k,
-                    bits: bits as u32,
-                    group_size: group_size as u32,
-                },
+                w.as_view(),
                 y_buf.view(),
                 m,
             )?;
             batch.commit_and_wait()?;
 
-            let y_got_bits = y_buf.to_vec::<u16>()?;
-            assert_eq!(y_got_bits.len(), y_ref.len());
-            let mut max_diff = 0.0_f32;
-            for (&bits_u16, &ref_v) in y_got_bits.iter().zip(y_ref.iter()) {
-                let got_v = bf16::from_bits(bits_u16).to_f32();
-                let d = (got_v - ref_v).abs();
-                if d > max_diff {
-                    max_diff = d;
-                }
-            }
+            let max_diff = bf16::max_abs_diff(&y_buf.to_vec::<u16>()?, &y_ref);
             assert!(
                 max_diff < 5e-2,
                 "parity mismatch bits={bits} g={group_size} M={m} N={n} K={k}: \

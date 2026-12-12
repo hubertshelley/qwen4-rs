@@ -244,6 +244,7 @@ qwen4-rs/
 ├── crates/
 │   ├── metal-runtime/  # 原生 Apple Metal 4 AOT 运行时（内嵌 466 KB metallib、并行直读 pread、MTLResidencySet、全套自研内核）
 │   ├── model-metal/    # #![forbid(unsafe_code)] 零 MLX 40 层 Qwen4-35B-A3B 引擎、单 CB Lightning MTP、QSA 稀疏索引与 GPU 状态克隆
+│   ├── reference/      # 与后端无关的纯 Rust CPU 参照实现（兼容 MLX 的 affine 量化、matmul、softmax、top-k、RMSNorm），用于 GPU kernel 对比测试
 │   ├── core/           # 配置管理、强类型错误、采样参数、DenseBits、虚拟模型别名与输入校验
 │   └── tokenizer/      # HF 分词器、Qwen4 MiniJinja 对话模板与 llguidance 语法引擎
 ```
