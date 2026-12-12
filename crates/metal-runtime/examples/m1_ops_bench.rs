@@ -9,12 +9,11 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use qwen4_rs_metal_runtime::{
-    GdnParams, IndexerParams, MetalBuffer, MetalContext, MoeParams, NativePipelines, QsaParams,
-    StorageMode, encode_gdn_core, encode_moe_down_combine_4b, encode_moe_gate_up_swiglu_4b,
-    encode_moe_grouped_prefill_4b, encode_moe_router_topk, encode_qsa_indexed_gated,
-    encode_qsa_indexer_update,
+use qwen4_rs_backend::{
+    Backend, CommandList, DeviceBuffer, GdnParams, IndexerParams, MoeParams, Placement, QsaParams,
+    Qwen4Kernels,
 };
+use qwen4_rs_metal_runtime::{MetalBuffer, MetalContext};
 use qwen4_rs_reference::{AffineQuant, Rng, bf16};
 
 fn bf16_buffer(ctx: &MetalContext, values: &[f32]) -> Result<MetalBuffer> {
@@ -39,7 +38,7 @@ fn random_experts(
 #[allow(clippy::print_stdout)]
 fn main() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let pipes = NativePipelines::load(&ctx)?;
+    let pipes = ctx.load_kernels()?;
     let (d, i_dim, e, top_k) = (2048_i32, 512_i32, 256_i32, 8_i32);
 
     let mut rng = Rng::new(0x4d31_4f50);
@@ -63,11 +62,11 @@ fn main() -> Result<()> {
         let x_buf = bf16_buffer(&ctx, &rng.normal(su * du, 0.25))?;
         let sh_buf = bf16_buffer(&ctx, &rng.normal(su * du, 0.2))?;
         let sg_buf = bf16_buffer(&ctx, &rng.normal(su, 0.5))?;
-        let logits_buf = ctx.alloc_buffer((s * e) as usize * 4, StorageMode::Private)?;
-        let idx_buf = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Private)?;
-        let wt_buf = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Private)?;
-        let inter_buf = ctx.alloc_buffer((s * top_k * i_dim) as usize * 2, StorageMode::Private)?;
-        let out_buf = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Private)?;
+        let logits_buf = ctx.alloc_buffer((s * e) as usize * 4, Placement::Device)?;
+        let idx_buf = ctx.alloc_buffer((s * top_k) as usize * 4, Placement::Device)?;
+        let wt_buf = ctx.alloc_buffer((s * top_k) as usize * 4, Placement::Device)?;
+        let inter_buf = ctx.alloc_buffer((s * top_k * i_dim) as usize * 2, Placement::Device)?;
+        let out_buf = ctx.alloc_buffer((s * d) as usize * 2, Placement::Device)?;
         let params = MoeParams {
             s: s as u32,
             d: d as u32,
@@ -80,9 +79,8 @@ fn main() -> Result<()> {
         for _ in 0..2 {
             let mut batch = ctx.begin_batch()?;
             for _ in 0..B {
-                encode_moe_router_topk(
+                pipes.moe_router_topk(
                     &mut batch,
-                    &pipes,
                     x_buf.view(),
                     gate_w_buf.view(),
                     logits_buf.view(),
@@ -90,9 +88,8 @@ fn main() -> Result<()> {
                     wt_buf.view(),
                     params,
                 )?;
-                encode_moe_gate_up_swiglu_4b(
+                pipes.moe_gate_up_swiglu_4b(
                     &mut batch,
-                    &pipes,
                     x_buf.view(),
                     idx_buf.view(),
                     gw_buf.view(),
@@ -104,9 +101,8 @@ fn main() -> Result<()> {
                     inter_buf.view(),
                     params,
                 )?;
-                encode_moe_down_combine_4b(
+                pipes.moe_down_combine_4b(
                     &mut batch,
-                    &pipes,
                     inter_buf.view(),
                     idx_buf.view(),
                     wt_buf.view(),
@@ -125,9 +121,8 @@ fn main() -> Result<()> {
         for _ in 0..ITERS {
             let mut batch = ctx.begin_batch()?;
             for _ in 0..B {
-                encode_moe_router_topk(
+                pipes.moe_router_topk(
                     &mut batch,
-                    &pipes,
                     x_buf.view(),
                     gate_w_buf.view(),
                     logits_buf.view(),
@@ -135,9 +130,8 @@ fn main() -> Result<()> {
                     wt_buf.view(),
                     params,
                 )?;
-                encode_moe_gate_up_swiglu_4b(
+                pipes.moe_gate_up_swiglu_4b(
                     &mut batch,
-                    &pipes,
                     x_buf.view(),
                     idx_buf.view(),
                     gw_buf.view(),
@@ -149,9 +143,8 @@ fn main() -> Result<()> {
                     inter_buf.view(),
                     params,
                 )?;
-                encode_moe_down_combine_4b(
+                pipes.moe_down_combine_4b(
                     &mut batch,
-                    &pipes,
                     inter_buf.view(),
                     idx_buf.view(),
                     wt_buf.view(),
@@ -184,21 +177,20 @@ fn main() -> Result<()> {
         let x_buf = bf16_buffer(&ctx, &rng.normal(su * du, 0.25))?;
         let sh_buf = bf16_buffer(&ctx, &rng.normal(su * du, 0.2))?;
         let sg_buf = bf16_buffer(&ctx, &rng.normal(su, 0.5))?;
-        let logits_buf = ctx.alloc_buffer((s as usize) * (e as usize) * 4, StorageMode::Private)?;
-        let idx_buf =
-            ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, StorageMode::Private)?;
-        let wt_buf = ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, StorageMode::Private)?;
+        let logits_buf = ctx.alloc_buffer((s as usize) * (e as usize) * 4, Placement::Device)?;
+        let idx_buf = ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, Placement::Device)?;
+        let wt_buf = ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, Placement::Device)?;
         let inter_buf = ctx.alloc_buffer(
             (s as usize) * (top_k as usize) * (i_dim as usize) * 2,
-            StorageMode::Private,
+            Placement::Device,
         )?;
-        let out_buf = ctx.alloc_buffer((s as usize) * (d as usize) * 2, StorageMode::Private)?;
-        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, StorageMode::Private)?;
+        let out_buf = ctx.alloc_buffer((s as usize) * (d as usize) * 2, Placement::Device)?;
+        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, Placement::Device)?;
         let sorted_slots =
-            ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, StorageMode::Private)?;
+            ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, Placement::Device)?;
         let expert_out = ctx.alloc_buffer(
             (s as usize) * (top_k as usize) * (d as usize) * 2,
-            StorageMode::Private,
+            Placement::Device,
         )?;
         let params = MoeParams {
             s,
@@ -211,9 +203,8 @@ fn main() -> Result<()> {
 
         // Warmup + time OLD QMV MoE
         let mut b = ctx.begin_batch()?;
-        encode_moe_router_topk(
+        pipes.moe_router_topk(
             &mut b,
-            &pipes,
             x_buf.view(),
             gate_w_buf.view(),
             logits_buf.view(),
@@ -224,9 +215,8 @@ fn main() -> Result<()> {
         b.commit_and_wait()?;
 
         let mut b = ctx.begin_batch()?;
-        encode_moe_gate_up_swiglu_4b(
+        pipes.moe_gate_up_swiglu_4b(
             &mut b,
-            &pipes,
             x_buf.view(),
             idx_buf.view(),
             gw_buf.view(),
@@ -238,9 +228,8 @@ fn main() -> Result<()> {
             inter_buf.view(),
             params,
         )?;
-        encode_moe_down_combine_4b(
+        pipes.moe_down_combine_4b(
             &mut b,
-            &pipes,
             inter_buf.view(),
             idx_buf.view(),
             wt_buf.view(),
@@ -257,9 +246,8 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         for _ in 0..4 {
             let mut b = ctx.begin_batch()?;
-            encode_moe_gate_up_swiglu_4b(
+            pipes.moe_gate_up_swiglu_4b(
                 &mut b,
-                &pipes,
                 x_buf.view(),
                 idx_buf.view(),
                 gw_buf.view(),
@@ -271,9 +259,8 @@ fn main() -> Result<()> {
                 inter_buf.view(),
                 params,
             )?;
-            encode_moe_down_combine_4b(
+            pipes.moe_down_combine_4b(
                 &mut b,
-                &pipes,
                 inter_buf.view(),
                 idx_buf.view(),
                 wt_buf.view(),
@@ -291,9 +278,8 @@ fn main() -> Result<()> {
 
         // Warmup + time NEW Grouped MoE
         let mut b = ctx.begin_batch()?;
-        encode_moe_grouped_prefill_4b(
+        pipes.moe_grouped_prefill_4b(
             &mut b,
-            &pipes,
             x_buf.view(),
             idx_buf.view(),
             wt_buf.view(),
@@ -320,9 +306,8 @@ fn main() -> Result<()> {
         let t1 = Instant::now();
         for _ in 0..4 {
             let mut b = ctx.begin_batch()?;
-            encode_moe_grouped_prefill_4b(
+            pipes.moe_grouped_prefill_4b(
                 &mut b,
-                &pipes,
                 x_buf.view(),
                 idx_buf.view(),
                 wt_buf.view(),
@@ -361,21 +346,21 @@ fn main() -> Result<()> {
     {
         let s = 512_u32;
         let in_stride = 12_352_u32;
-        let proj = ctx.alloc_buffer((s * in_stride) as usize * 2, StorageMode::Private)?;
-        let conv_a = ctx.alloc_buffer(3 * 8192 * 2, StorageMode::Private)?;
-        let conv_b = ctx.alloc_buffer(3 * 8192 * 2, StorageMode::Private)?;
-        let conv_w = ctx.alloc_buffer(4 * 8192 * 2, StorageMode::Private)?;
-        let a_log = ctx.alloc_buffer(32 * 4, StorageMode::Private)?;
-        let dt_b = ctx.alloc_buffer(32 * 4, StorageMode::Private)?;
-        let nw = ctx.alloc_buffer(128 * 2, StorageMode::Private)?;
-        let st = ctx.alloc_buffer(32 * 128 * 128 * 4, StorageMode::Private)?;
-        let qb = ctx.alloc_buffer((s * 16 * 128) as usize * 2, StorageMode::Private)?;
-        let kb = ctx.alloc_buffer((s * 16 * 128) as usize * 2, StorageMode::Private)?;
-        let vb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, StorageMode::Private)?;
-        let gb = ctx.alloc_buffer((s * 32) as usize * 4, StorageMode::Private)?;
-        let bb = ctx.alloc_buffer((s * 32) as usize * 4, StorageMode::Private)?;
-        let yb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, StorageMode::Private)?;
-        let outb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, StorageMode::Private)?;
+        let proj = ctx.alloc_buffer((s * in_stride) as usize * 2, Placement::Device)?;
+        let conv_a = ctx.alloc_buffer(3 * 8192 * 2, Placement::Device)?;
+        let conv_b = ctx.alloc_buffer(3 * 8192 * 2, Placement::Device)?;
+        let conv_w = ctx.alloc_buffer(4 * 8192 * 2, Placement::Device)?;
+        let a_log = ctx.alloc_buffer(32 * 4, Placement::Device)?;
+        let dt_b = ctx.alloc_buffer(32 * 4, Placement::Device)?;
+        let nw = ctx.alloc_buffer(128 * 2, Placement::Device)?;
+        let st = ctx.alloc_buffer(32 * 128 * 128 * 4, Placement::Device)?;
+        let qb = ctx.alloc_buffer((s * 16 * 128) as usize * 2, Placement::Device)?;
+        let kb = ctx.alloc_buffer((s * 16 * 128) as usize * 2, Placement::Device)?;
+        let vb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, Placement::Device)?;
+        let gb = ctx.alloc_buffer((s * 32) as usize * 4, Placement::Device)?;
+        let bb = ctx.alloc_buffer((s * 32) as usize * 4, Placement::Device)?;
+        let yb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, Placement::Device)?;
+        let outb = ctx.alloc_buffer((s * 32 * 128) as usize * 2, Placement::Device)?;
         let gp = GdnParams {
             s,
             hk: 16,
@@ -390,9 +375,8 @@ fn main() -> Result<()> {
             eps: 1e-6,
         };
         let mut b = ctx.begin_batch()?;
-        encode_gdn_core(
+        pipes.gdn_core(
             &mut b,
-            &pipes,
             proj.view(),
             conv_a.view(),
             conv_b.view(),
@@ -415,9 +399,8 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         for _ in 0..4 {
             let mut b = ctx.begin_batch()?;
-            encode_gdn_core(
+            pipes.gdn_core(
                 &mut b,
-                &pipes,
                 proj.view(),
                 conv_a.view(),
                 conv_b.view(),
@@ -450,20 +433,20 @@ fn main() -> Result<()> {
         let max_ctx = 8192_u32;
         let offset = 6144_u32;
         let in_stride = 10_880_u32;
-        let proj = ctx.alloc_buffer((s * in_stride) as usize * 2, StorageMode::Private)?;
-        let qw = ctx.alloc_buffer(256 * 2, StorageMode::Private)?;
-        let kw = ctx.alloc_buffer(256 * 2, StorageMode::Private)?;
-        let iqw = ctx.alloc_buffer(128 * 2, StorageMode::Private)?;
-        let ikw = ctx.alloc_buffer(128 * 2, StorageMode::Private)?;
-        let qbuf = ctx.alloc_buffer((s * 16 * 256) as usize * 2, StorageMode::Private)?;
-        let qidx = ctx.alloc_buffer((s * 4 * 128) as usize * 2, StorageMode::Private)?;
-        let kc = ctx.alloc_buffer((2 * max_ctx * 256) as usize * 2, StorageMode::Private)?;
-        let vc = ctx.alloc_buffer((2 * max_ctx * 256) as usize * 2, StorageMode::Private)?;
-        let pend = ctx.alloc_buffer(4 * 128 * 2, StorageMode::Private)?;
-        let bkeys = ctx.alloc_buffer((max_ctx / 4) as usize * 128 * 2, StorageMode::Private)?;
-        let scores = ctx.alloc_buffer((s * (max_ctx / 4)) as usize * 4, StorageMode::Private)?;
-        let tids = ctx.alloc_buffer((s * 513 * 4) as usize * 4, StorageMode::Private)?;
-        let outb = ctx.alloc_buffer((s * 16 * 256) as usize * 2, StorageMode::Private)?;
+        let proj = ctx.alloc_buffer((s * in_stride) as usize * 2, Placement::Device)?;
+        let qw = ctx.alloc_buffer(256 * 2, Placement::Device)?;
+        let kw = ctx.alloc_buffer(256 * 2, Placement::Device)?;
+        let iqw = ctx.alloc_buffer(128 * 2, Placement::Device)?;
+        let ikw = ctx.alloc_buffer(128 * 2, Placement::Device)?;
+        let qbuf = ctx.alloc_buffer((s * 16 * 256) as usize * 2, Placement::Device)?;
+        let qidx = ctx.alloc_buffer((s * 4 * 128) as usize * 2, Placement::Device)?;
+        let kc = ctx.alloc_buffer((2 * max_ctx * 256) as usize * 2, Placement::Device)?;
+        let vc = ctx.alloc_buffer((2 * max_ctx * 256) as usize * 2, Placement::Device)?;
+        let pend = ctx.alloc_buffer(4 * 128 * 2, Placement::Device)?;
+        let bkeys = ctx.alloc_buffer((max_ctx / 4) as usize * 128 * 2, Placement::Device)?;
+        let scores = ctx.alloc_buffer((s * (max_ctx / 4)) as usize * 4, Placement::Device)?;
+        let tids = ctx.alloc_buffer((s * 513 * 4) as usize * 4, Placement::Device)?;
+        let outb = ctx.alloc_buffer((s * 16 * 256) as usize * 2, Placement::Device)?;
         let qp = QsaParams {
             s,
             hq: 16,
@@ -495,18 +478,16 @@ fn main() -> Result<()> {
             scale: (128.0_f32).sqrt().recip(),
         };
         let mut b = ctx.begin_batch()?;
-        encode_qsa_indexer_update(
+        pipes.qsa_indexer_update(
             &mut b,
-            &pipes,
             proj.view(),
             ikw.view(),
             pend.view(),
             bkeys.view(),
             ip,
         )?;
-        encode_qsa_indexed_gated(
+        pipes.qsa_indexed_gated(
             &mut b,
-            &pipes,
             proj.view(),
             qw.view(),
             kw.view(),
@@ -526,18 +507,16 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         for _ in 0..4 {
             let mut b = ctx.begin_batch()?;
-            encode_qsa_indexer_update(
+            pipes.qsa_indexer_update(
                 &mut b,
-                &pipes,
                 proj.view(),
                 ikw.view(),
                 pend.view(),
                 bkeys.view(),
                 ip,
             )?;
-            encode_qsa_indexed_gated(
+            pipes.qsa_indexed_gated(
                 &mut b,
-                &pipes,
                 proj.view(),
                 qw.view(),
                 kw.view(),

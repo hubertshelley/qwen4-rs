@@ -1,13 +1,19 @@
-//! Safe Rust dispatch wrappers for all Phase M1 native Metal 4 Qwen4 operators
-//! (`clade:DES-398`): Hyper-Connections, Gated DeltaNet, End-to-End Fused MoE, QSA Zero-Copy
-//! Attention, Layer-2 PLE, Quantized Embedding, and GPU Argmax.
+//! Metal implementation of the Qwen4 kernel contract ([`Qwen4Kernels`], `clade:DES-439`):
+//! Hyper-Connections, Gated DeltaNet, End-to-End Fused MoE, QSA Zero-Copy Attention, Layer-2
+//! PLE, Quantized Embedding, sampling, MTP helpers, and load-time re-quantization
+//! (`clade:DES-398`).
+
+use qwen4_rs_backend::{
+    Backend, BackendError, CommandList, DeviceBuffer, EmbedParams, GdnParams, HcMixParams,
+    HcNormParams, IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams, QuantView,
+    Qwen4Kernels, RequantParams, Result, SampleParams,
+};
 
 use crate::{
     buffer::{BufferView, MetalBuffer},
     context::{ComputePipeline, MetalContext},
     encoder::CommandBatch,
-    error::{MetalError, Result},
-    quant::QuantPipelines,
+    quant::{QuantPipelines, encode_qmv_or_qmm},
 };
 
 /// Pre-loaded collection of ALL native Metal 4 compute pipelines required to execute a complete
@@ -109,6 +115,8 @@ pub struct NativePipelines {
     pub qsa_indexer_score: ComputePipeline,
     /// QSA sparse indexer 256-bin Top-512 block selection + token index expansion.
     pub qsa_indexer_topk: ComputePipeline,
+    /// Affine re-quantization `(bits, g) -> (3|4|6, 64)` for load-time dense compression.
+    pub requantize: ComputePipeline,
     /// 4-byte dummy buffer bound when `vocab_map` is unused (`use_vocab_map == 0`).
     pub dummy_vocab_map: MetalBuffer,
 }
@@ -118,7 +126,7 @@ impl NativePipelines {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Pipeline`] if any shader function fails to load.
+    /// Returns [`BackendError::Pipeline`] if any shader function fails to load.
     pub fn load(ctx: &MetalContext) -> Result<Self> {
         Ok(Self {
             quant: QuantPipelines::load(ctx)?,
@@ -210,1885 +218,1437 @@ impl NativePipelines {
             qsa_indexer_prep_q: ctx.pipeline("qsa_indexer_prep_q_native")?,
             qsa_indexer_score: ctx.pipeline("qsa_indexer_score_blocks_native")?,
             qsa_indexer_topk: ctx.pipeline("qsa_indexer_select_topk_native")?,
+            requantize: ctx.pipeline("requantize_affine_g64")?,
             dummy_vocab_map: ctx.buffer_from_slice(&[0_u32])?,
         })
     }
 }
 
-/// Uniform parameters for [`encode_embedding_tile`].
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct EmbedParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Hidden dimension `D` (`2048`).
-    pub d: u32,
-    /// Hyper-Connections stream count `HC` (`4`).
-    pub hc: u32,
-    /// Quantization bit width (`0` = BF16, `4`/`6`/`8` = affine quantized).
-    pub bits: u32,
-    /// Quantization group size (`64` or `128`).
-    pub g: u32,
-}
-
-/// Encodes quantized embedding lookup + 4-stream HC tiling `[S] -> [S, HC * D]`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_embedding_tile(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    token_ids: BufferView<'_>,
-    w_q: BufferView<'_>,
-    scales: BufferView<'_>,
-    biases: BufferView<'_>,
-    h_out: BufferView<'_>,
-    params: EmbedParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.embed_tile)?;
-    batch.set_buffer(0, token_ids)?;
-    batch.set_buffer(1, w_q)?;
-    batch.set_buffer(2, scales)?;
-    batch.set_buffer(3, biases)?;
-    batch.set_buffer(4, h_out)?;
-    batch.set_bytes(5, &params)?;
-    let tg_x = (params.d as usize).min(256);
-    batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
-}
-
-/// Uniform parameters for Hyper-Connections grouped RMSNorm kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct HcNormParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Hyper-Connections stream count `HC` (`4`).
-    pub hc: u32,
-    /// Per-stream hidden dimension `D` (`2048`).
-    pub d: u32,
-    /// RMSNorm epsilon (`1e-6`).
-    pub eps: f32,
-}
-
-/// Encodes grouped RMSNorm `[S, HC*D] -> [S, HC*D]`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_hc_norm(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    h: BufferView<'_>,
-    w: BufferView<'_>,
-    out: BufferView<'_>,
-    params: HcNormParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.hc_norm)?;
-    batch.set_buffer(0, h)?;
-    batch.set_buffer(1, w)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
-}
-
-/// Encodes fused in-place residual inject + next grouped RMSNorm.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_hc_inject_and_norm(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    h_inout: BufferView<'_>,
-    prev_x: BufferView<'_>,
-    inject: BufferView<'_>,
-    w: BufferView<'_>,
-    normed_out: BufferView<'_>,
-    params: HcNormParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.hc_inject_norm)?;
-    batch.set_buffer(0, h_inout)?;
-    batch.set_buffer(1, prev_x)?;
-    batch.set_buffer(2, inject)?;
-    batch.set_buffer(3, w)?;
-    batch.set_buffer(4, normed_out)?;
-    batch.set_bytes(5, &params)?;
-    batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
-}
-
-/// Uniform parameters for Hyper-Connections scale/SiLU/post-mix/inject kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct HcMixParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Stream count `HC` (`4`).
-    pub hc: u32,
-    /// Per-stream hidden dimension `D` (`2048`).
-    pub d: u32,
-    /// Low-rank dimension (`256`).
-    pub lowrank: u32,
-    /// Down-projection total width (`260` when combining inject, `256` otherwise).
-    pub down_dim: u32,
-    /// Non-zero to emit `inject[S, HC] = 2 * sigmoid(down[lowrank..] / HC)`.
-    pub emit_inject: u32,
-}
-
-/// Encodes `w_out[S, lowrank] = silu(down[..lowrank] / HC)`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_hc_scale_silu(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    down: BufferView<'_>,
-    w_out: BufferView<'_>,
-    params: HcMixParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.hc_scale_silu)?;
-    batch.set_buffer(0, down)?;
-    batch.set_buffer(1, w_out)?;
-    batch.set_bytes(2, &params)?;
-    let tg_x = (params.lowrank as usize).min(256);
-    batch.dispatch_threads(
-        (params.lowrank as usize, params.s as usize, 1),
-        (tg_x, 1, 1),
-    )
-}
-
-/// Encodes Hyper-Connections post-mix (`mixed[S, D]` + optional `inject[S, HC]`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_hc_post_mix(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    up: BufferView<'_>,
-    normed: BufferView<'_>,
-    down: BufferView<'_>,
-    mixed_out: BufferView<'_>,
-    inject_out: BufferView<'_>,
-    params: HcMixParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.hc_post_mix)?;
-    batch.set_buffer(0, up)?;
-    batch.set_buffer(1, normed)?;
-    batch.set_buffer(2, down)?;
-    batch.set_buffer(3, mixed_out)?;
-    batch.set_buffer(4, inject_out)?;
-    batch.set_bytes(5, &params)?;
-    let tg_x = (params.d as usize).min(256);
-    batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
-}
-
-/// Encodes standalone in-place `h += inject * x`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_hc_inject_add(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    h_inout: BufferView<'_>,
-    x: BufferView<'_>,
-    inject: BufferView<'_>,
-    params: HcMixParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.hc_inject_add)?;
-    batch.set_buffer(0, h_inout)?;
-    batch.set_buffer(1, x)?;
-    batch.set_buffer(2, inject)?;
-    batch.set_bytes(3, &params)?;
-    let tg_x = (params.d as usize).min(256);
-    batch.dispatch_threads(
-        (params.d as usize, params.hc as usize, params.s as usize),
-        (tg_x, 1, 1),
-    )
-}
-
-/// Encodes fused SwiGLU over concatenated `gate_up[S, 2*I] -> out[S, I]`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_swiglu_split_last(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    gate_up: BufferView<'_>,
-    out: BufferView<'_>,
-    s: u32,
-    inter_dim: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SwigluParams {
-        s: u32,
-        i: u32,
+impl Qwen4Kernels<MetalContext> for NativePipelines {
+    fn qmv_or_qmm(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        w: QuantView<'_, MetalContext>,
+        y: BufferView<'_>,
+        m: u32,
+    ) -> Result<()> {
+        encode_qmv_or_qmm(batch, &self.quant, x, w, y, m)
     }
-    batch.set_pipeline(&pipes.swiglu_split)?;
-    batch.set_buffer(0, gate_up)?;
-    batch.set_buffer(1, out)?;
-    batch.set_bytes(2, &SwigluParams { s, i: inter_dim })?;
-    let tg_x = (inter_dim as usize).min(256);
-    batch.dispatch_threads((inter_dim as usize, s as usize, 1), (tg_x, 1, 1))
-}
 
-/// Encodes mega-fused `S = 1` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
-/// in ONE single dispatch (eliminating 162 dispatches/token + `[S, 8192]` DRAM traffic!).
-///
-/// # Errors
-///
-/// Returns [`MetalError::InvalidArgs`] if `up.bits` is not in `{8, 6, 4}`.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_hc_up_post_mix_fused(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    down: BufferView<'_>,
-    normed: BufferView<'_>,
-    up: crate::quant::QuantWeightView<'_>,
-    mixed_out: BufferView<'_>,
-    inject_out: BufferView<'_>,
-    hc: u32,
-    d: u32,
-    lowrank: u32,
-    down_dim: u32,
-    emit_inject: bool,
-) -> Result<()> {
-    encode_hc_up_post_mix_fused_m(
-        batch,
-        pipes,
-        down,
-        normed,
-        up,
-        mixed_out,
-        inject_out,
-        1,
-        hc,
-        d,
-        lowrank,
-        down_dim,
-        emit_inject,
-    )
-}
+    fn requantize_affine_g64(
+        &self,
+        batch: &mut CommandBatch,
+        src_w: BufferView<'_>,
+        src_s: BufferView<'_>,
+        src_b: BufferView<'_>,
+        dst_w: BufferView<'_>,
+        dst_s: BufferView<'_>,
+        dst_b: BufferView<'_>,
+        params: RequantParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.requantize)?;
+        batch.set_buffer(0, src_w)?;
+        batch.set_buffer(1, src_s)?;
+        batch.set_buffer(2, src_b)?;
+        batch.set_buffer(3, dst_w)?;
+        batch.set_buffer(4, dst_s)?;
+        batch.set_buffer(5, dst_b)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads(
+            (32, (params.k / 64) as usize, params.n as usize),
+            (32, 1, 1),
+        )
+    }
 
-/// Encodes mega-fused `S = 1..4` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
-/// in ONE single dispatch (`clade:RFC-69`), eliminating 162 dispatches/cycle and `[S, 8192]` DRAM
-/// writes during both `S=1` decode and `S=2..4` MTP verify.
-///
-/// # Errors
-///
-/// Returns [`MetalError::InvalidArgs`] if `s` is not in `1..=4` or `up.bits` is not in `{8, 6, 4}`.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_hc_up_post_mix_fused_m(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    down: BufferView<'_>,
-    normed: BufferView<'_>,
-    up: crate::quant::QuantWeightView<'_>,
-    mixed_out: BufferView<'_>,
-    inject_out: BufferView<'_>,
-    s: u32,
-    hc: u32,
-    d: u32,
-    lowrank: u32,
-    down_dim: u32,
-    emit_inject: bool,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct HcUpFusedParams {
+    fn embedding_tile(
+        &self,
+        batch: &mut CommandBatch,
+        token_ids: BufferView<'_>,
+        w_q: BufferView<'_>,
+        scales: BufferView<'_>,
+        biases: BufferView<'_>,
+        h_out: BufferView<'_>,
+        params: EmbedParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.embed_tile)?;
+        batch.set_buffer(0, token_ids)?;
+        batch.set_buffer(1, w_q)?;
+        batch.set_buffer(2, scales)?;
+        batch.set_buffer(3, biases)?;
+        batch.set_buffer(4, h_out)?;
+        batch.set_bytes(5, &params)?;
+        let tg_x = (params.d as usize).min(256);
+        batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
+    }
+
+    fn hc_norm(
+        &self,
+        batch: &mut CommandBatch,
+        h: BufferView<'_>,
+        w: BufferView<'_>,
+        out: BufferView<'_>,
+        params: HcNormParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.hc_norm)?;
+        batch.set_buffer(0, h)?;
+        batch.set_buffer(1, w)?;
+        batch.set_buffer(2, out)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    fn hc_inject_and_norm(
+        &self,
+        batch: &mut CommandBatch,
+        h_inout: BufferView<'_>,
+        prev_x: BufferView<'_>,
+        inject: BufferView<'_>,
+        w: BufferView<'_>,
+        normed_out: BufferView<'_>,
+        params: HcNormParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.hc_inject_norm)?;
+        batch.set_buffer(0, h_inout)?;
+        batch.set_buffer(1, prev_x)?;
+        batch.set_buffer(2, inject)?;
+        batch.set_buffer(3, w)?;
+        batch.set_buffer(4, normed_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    fn hc_scale_silu(
+        &self,
+        batch: &mut CommandBatch,
+        down: BufferView<'_>,
+        w_out: BufferView<'_>,
+        params: HcMixParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.hc_scale_silu)?;
+        batch.set_buffer(0, down)?;
+        batch.set_buffer(1, w_out)?;
+        batch.set_bytes(2, &params)?;
+        let tg_x = (params.lowrank as usize).min(256);
+        batch.dispatch_threads(
+            (params.lowrank as usize, params.s as usize, 1),
+            (tg_x, 1, 1),
+        )
+    }
+
+    fn hc_post_mix(
+        &self,
+        batch: &mut CommandBatch,
+        up: BufferView<'_>,
+        normed: BufferView<'_>,
+        down: BufferView<'_>,
+        mixed_out: BufferView<'_>,
+        inject_out: BufferView<'_>,
+        params: HcMixParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.hc_post_mix)?;
+        batch.set_buffer(0, up)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, down)?;
+        batch.set_buffer(3, mixed_out)?;
+        batch.set_buffer(4, inject_out)?;
+        batch.set_bytes(5, &params)?;
+        let tg_x = (params.d as usize).min(256);
+        batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
+    }
+
+    fn hc_inject_add(
+        &self,
+        batch: &mut CommandBatch,
+        h_inout: BufferView<'_>,
+        x: BufferView<'_>,
+        inject: BufferView<'_>,
+        params: HcMixParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.hc_inject_add)?;
+        batch.set_buffer(0, h_inout)?;
+        batch.set_buffer(1, x)?;
+        batch.set_buffer(2, inject)?;
+        batch.set_bytes(3, &params)?;
+        let tg_x = (params.d as usize).min(256);
+        batch.dispatch_threads(
+            (params.d as usize, params.hc as usize, params.s as usize),
+            (tg_x, 1, 1),
+        )
+    }
+
+    fn swiglu_split_last(
+        &self,
+        batch: &mut CommandBatch,
+        gate_up: BufferView<'_>,
+        out: BufferView<'_>,
+        s: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SwigluParams {
+            s: u32,
+            i: u32,
+        }
+        batch.set_pipeline(&self.swiglu_split)?;
+        batch.set_buffer(0, gate_up)?;
+        batch.set_buffer(1, out)?;
+        batch.set_bytes(2, &SwigluParams { s, i: inter_dim })?;
+        let tg_x = (inter_dim as usize).min(256);
+        batch.dispatch_threads((inter_dim as usize, s as usize, 1), (tg_x, 1, 1))
+    }
+
+    fn hc_up_post_mix_fused(
+        &self,
+        batch: &mut CommandBatch,
+        down: BufferView<'_>,
+        normed: BufferView<'_>,
+        up: QuantView<'_, MetalContext>,
+        mixed_out: BufferView<'_>,
+        inject_out: BufferView<'_>,
         hc: u32,
         d: u32,
         lowrank: u32,
         down_dim: u32,
-        g: u32,
-        emit_inject: u32,
-    }
-    if !(1..=4).contains(&s) {
-        return Err(MetalError::InvalidArgs {
-            kernel: "hc_up_post_mix_fused",
-            reason: format!("unsupported s={s} (expected 1..=4)"),
-        });
-    }
-    let slot = match up.bits {
-        8 => 0,
-        6 => 1,
-        4 => 2,
-        other => {
-            return Err(MetalError::InvalidArgs {
-                kernel: "hc_up_post_mix_fused",
-                reason: format!("unsupported bits={other}"),
-            });
-        }
-    };
-    batch.set_pipeline(&pipes.hc_up_post_mix_fused[(s - 1) as usize][slot])?;
-    batch.set_buffer(0, down)?;
-    batch.set_buffer(1, normed)?;
-    batch.set_buffer(2, up.w_q)?;
-    batch.set_buffer(3, up.scales)?;
-    batch.set_buffer(4, up.biases)?;
-    batch.set_buffer(5, mixed_out)?;
-    batch.set_buffer(6, inject_out)?;
-    batch.set_bytes(
-        7,
-        &HcUpFusedParams {
+        emit_inject: bool,
+    ) -> Result<()> {
+        self.hc_up_post_mix_fused_m(
+            batch,
+            down,
+            normed,
+            up,
+            mixed_out,
+            inject_out,
+            1,
             hc,
             d,
             lowrank,
             down_dim,
-            g: up.group_size,
-            emit_inject: u32::from(emit_inject),
-        },
-    )?;
-    // M=1..3 use NR=4 cols/simdgroup; M=4 uses NR=2 to stay spill-free.
-    let nr = if s == 4 { 2 } else { 4 };
-    let num_sgs = (d as usize).div_ceil(nr);
-    let grid_y = num_sgs.div_ceil(4) * 4;
-    batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
-}
-
-/// Encodes mega-fused `S = 1` MoE shared expert `gate_proj + up_proj + SwiGLU +
-/// shared_expert_gate` in ONE single dispatch (eliminating 80 dispatches/token!).
-///
-/// # Errors
-///
-/// Returns [`MetalError::InvalidArgs`] if `gate_up.bits != shared_gate.bits` or unsupported bits.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_moe_shared_fused(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    gate_up: crate::quant::QuantWeightView<'_>,
-    shared_gate: crate::quant::QuantWeightView<'_>,
-    act_out: BufferView<'_>,
-    gate_out: BufferView<'_>,
-    d: u32,
-    inter_dim: u32,
-) -> Result<()> {
-    encode_moe_shared_fused_m(
-        batch,
-        pipes,
-        x,
-        gate_up,
-        shared_gate,
-        act_out,
-        gate_out,
-        1,
-        d,
-        inter_dim,
-    )
-}
-
-/// Encodes mega-fused `S = 1..4` MoE shared expert `gate_proj + up_proj + SwiGLU +
-/// shared_expert_gate` in ONE single dispatch (`clade:RFC-69`), eliminating 80 dispatches AND 40
-/// catastrophic `N=1` single-simdgroup stalls per MTP verify cycle.
-///
-/// # Errors
-///
-/// Returns [`MetalError::InvalidArgs`] if `s` is not in `1..=4`, bits mismatch, or unsupported.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_moe_shared_fused_m(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    gate_up: crate::quant::QuantWeightView<'_>,
-    shared_gate: crate::quant::QuantWeightView<'_>,
-    act_out: BufferView<'_>,
-    gate_out: BufferView<'_>,
-    s: u32,
-    d: u32,
-    inter_dim: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SharedFusedParams {
-        d: u32,
-        i: u32,
-        g_gu: u32,
-        g_sg: u32,
-    }
-    if !(1..=4).contains(&s) {
-        return Err(MetalError::InvalidArgs {
-            kernel: "moe_shared_fused",
-            reason: format!("unsupported s={s} (expected 1..=4)"),
-        });
-    }
-    if gate_up.bits != shared_gate.bits {
-        return Err(MetalError::InvalidArgs {
-            kernel: "moe_shared_fused",
-            reason: format!(
-                "mismatched bits: gate_up={} vs shared_gate={}",
-                gate_up.bits, shared_gate.bits
-            ),
-        });
-    }
-    let slot = match gate_up.bits {
-        8 => 0,
-        6 => 1,
-        4 => 2,
-        other => {
-            return Err(MetalError::InvalidArgs {
-                kernel: "moe_shared_fused",
-                reason: format!("unsupported bits={other}"),
-            });
-        }
-    };
-    batch.set_pipeline(&pipes.moe_shared_fused[(s - 1) as usize][slot])?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, gate_up.w_q)?;
-    batch.set_buffer(2, gate_up.scales)?;
-    batch.set_buffer(3, gate_up.biases)?;
-    batch.set_buffer(4, shared_gate.w_q)?;
-    batch.set_buffer(5, shared_gate.scales)?;
-    batch.set_buffer(6, shared_gate.biases)?;
-    batch.set_buffer(7, act_out)?;
-    batch.set_buffer(8, gate_out)?;
-    batch.set_bytes(
-        9,
-        &SharedFusedParams {
-            d,
-            i: inter_dim,
-            g_gu: gate_up.group_size,
-            g_sg: shared_gate.group_size,
-        },
-    )?;
-    let num_sgs = (inter_dim as usize).div_ceil(2) + 1;
-    let grid_y = num_sgs.div_ceil(4) * 4;
-    batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
-}
-
-/// Uniform parameters for Gated DeltaNet native Metal 4 kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct GdnParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Key head count (`16`).
-    pub hk: u32,
-    /// Value head count (`32`).
-    pub hv: u32,
-    /// Head dimension (`128`).
-    pub d: u32,
-    /// Causal conv kernel size (`4`).
-    pub conv_k: u32,
-    /// Stride of fused `in_proj` output (`12352`).
-    pub in_stride: u32,
-    /// Offset of gate `z` inside `in_proj` (`8192`).
-    pub z_off: u32,
-    /// Offset of `b` inside `in_proj` (`12288`).
-    pub b_off: u32,
-    /// Offset of `a` inside `in_proj` (`12320`).
-    pub a_off: u32,
-    /// `0` = SiLU output gate (Qwen4), `1` = sigmoid output gate.
-    pub use_sigmoid: u32,
-    /// RMSNorm epsilon (`1e-6`).
-    pub eps: f32,
-}
-
-/// Encodes all 3 fused Gated DeltaNet kernels (post `in_proj`, pre `out_proj`), fusing
-/// `gdn_compute_g_beta` into `gdn_conv_silu_qknorm_gbeta` and inserting explicit buffer barriers
-/// for concurrent command encoders (`clade:RFC-69`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_gdn_core(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    proj_all: BufferView<'_>,
-    prev_conv_state: BufferView<'_>,
-    new_conv_state: BufferView<'_>,
-    conv_w: BufferView<'_>,
-    a_log: BufferView<'_>,
-    dt_bias: BufferView<'_>,
-    norm_w: BufferView<'_>,
-    state_in: BufferView<'_>,
-    state_out: BufferView<'_>,
-    q_buf: BufferView<'_>,
-    k_buf: BufferView<'_>,
-    v_buf: BufferView<'_>,
-    g_buf: BufferView<'_>,
-    beta_buf: BufferView<'_>,
-    y_buf: BufferView<'_>,
-    gated_out: BufferView<'_>,
-    params: GdnParams,
-) -> Result<()> {
-    let total_heads = (params.hk as usize)
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(params.hv as usize))
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_gdn_core",
-            reason: format!("head count overflow: hk={}, hv={}", params.hk, params.hv),
-        })?;
-    // Extra simdgroup `head == total_heads` computes `(g_out, beta_out)` in parallel!
-    let grid_y_pre = total_heads
-        .checked_add(1)
-        .and_then(|v| v.div_ceil(4).checked_mul(4))
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_gdn_core",
-            reason: format!("grid_y overflow for total_heads={total_heads}"),
-        })?;
-    batch.set_pipeline(&pipes.gdn_pre_gbeta)?;
-    batch.set_buffer(0, proj_all)?;
-    batch.set_buffer(1, prev_conv_state)?;
-    batch.set_buffer(2, conv_w)?;
-    batch.set_buffer(3, a_log)?;
-    batch.set_buffer(4, dt_bias)?;
-    batch.set_buffer(5, q_buf)?;
-    batch.set_buffer(6, k_buf)?;
-    batch.set_buffer(7, v_buf)?;
-    batch.set_buffer(8, new_conv_state)?;
-    batch.set_buffer(9, g_buf)?;
-    batch.set_buffer(10, beta_buf)?;
-    batch.set_bytes(11, &params)?;
-    batch.dispatch_threads((32, grid_y_pre, params.s as usize), (32, 4, 1))?;
-    batch.barrier()?;
-
-    batch.set_pipeline(&pipes.gdn_step)?;
-    batch.set_buffer(0, q_buf)?;
-    batch.set_buffer(1, k_buf)?;
-    batch.set_buffer(2, v_buf)?;
-    batch.set_buffer(3, g_buf)?;
-    batch.set_buffer(4, beta_buf)?;
-    batch.set_buffer(5, state_in)?;
-    batch.set_buffer(6, y_buf)?;
-    batch.set_buffer(7, state_out)?;
-    batch.set_bytes(8, &params)?;
-    let dv_groups = (params.d as usize).div_ceil(4);
-    batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))?;
-    batch.barrier()?;
-
-    batch.set_pipeline(&pipes.gdn_norm_gated)?;
-    batch.set_buffer(0, y_buf)?;
-    batch.set_buffer(1, proj_all)?;
-    batch.set_buffer(2, norm_w)?;
-    batch.set_buffer(3, gated_out)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threads((32, params.hv as usize, params.s as usize), (32, 4, 1))
-}
-
-/// Uniform parameters for End-to-End Fused MoE kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct MoeParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Model hidden dimension `D` (`2048`).
-    pub d: u32,
-    /// Routed expert intermediate dimension `I` (`512`).
-    pub i: u32,
-    /// Total routed experts `E` (`256`).
-    pub e: u32,
-    /// Active experts per token (`8`).
-    pub top_k: u32,
-    /// Quantization group size (`64`).
-    pub g: u32,
-}
-
-/// Encodes ONLY the parallel BF16 MoE router matvec (`logits[S, E] = x @ gate_w^T`), so callers
-/// inside a concurrent encoder can overlap it with `moe_shared_fused`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_moe_router_mv(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    gate_w_bf16: BufferView<'_>,
-    logits_scratch: BufferView<'_>,
-    params: MoeParams,
-) -> Result<()> {
-    if params.e == 0 || !params.e.is_multiple_of(32) || params.e > 512 || params.top_k > 16 {
-        return Err(MetalError::InvalidArgs {
-            kernel: "moe_router_matvec_bf16_native",
-            reason: format!("unsupported E={} top_k={}", params.e, params.top_k),
-        });
-    }
-    if params.s >= 16 && params.d.is_multiple_of(64) {
-        batch.set_pipeline(&pipes.moe_router_gemm_nax)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, gate_w_bf16)?;
-        batch.set_buffer(2, logits_scratch)?;
-        batch.set_bytes(3, &params)?;
-        batch.dispatch_threadgroups(
-            (
-                (params.e as usize).div_ceil(64),
-                (params.s as usize).div_ceil(64),
-                1,
-            ),
-            (32, 4, 1),
+            emit_inject,
         )
-    } else {
-        batch.set_pipeline(&pipes.moe_router_mv)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, gate_w_bf16)?;
-        batch.set_buffer(2, logits_scratch)?;
-        batch.set_bytes(3, &params)?;
-        let num_sgs = (params.e as usize).div_ceil(4);
-        let grid_y = num_sgs.div_ceil(4) * 4;
-        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
     }
-}
 
-/// Encodes ONLY Top-K + Softmax over `logits[S, E]` so callers inside a concurrent encoder can
-/// overlap it with `shared_down`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_moe_topk8(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_scratch: BufferView<'_>,
-    top_idx_out: BufferView<'_>,
-    top_weights_out: BufferView<'_>,
-    params: MoeParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.moe_topk8)?;
-    batch.set_buffer(0, logits_scratch)?;
-    batch.set_buffer(1, top_idx_out)?;
-    batch.set_buffer(2, top_weights_out)?;
-    batch.set_bytes(3, &params)?;
-    let tg_y = (params.s as usize).min(8);
-    batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
-}
-
-/// Encodes full-GPU parallel BF16 MoE router matvec + Top-K selection + Softmax.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_moe_router_topk(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    gate_w_bf16: BufferView<'_>,
-    logits_scratch: BufferView<'_>,
-    top_idx_out: BufferView<'_>,
-    top_weights_out: BufferView<'_>,
-    params: MoeParams,
-) -> Result<()> {
-    encode_moe_router_mv(batch, pipes, x, gate_w_bf16, logits_scratch, params)?;
-    batch.barrier()?;
-    encode_moe_topk8(
-        batch,
-        pipes,
-        logits_scratch,
-        top_idx_out,
-        top_weights_out,
-        params,
-    )
-}
-
-/// Encodes fused 4-bit g64 MoE `gate_proj + up_proj + SwiGLU` reading `x` once.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_moe_gate_up_swiglu_4b(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    top_idx: BufferView<'_>,
-    gate_w: BufferView<'_>,
-    gate_s: BufferView<'_>,
-    gate_b: BufferView<'_>,
-    up_w: BufferView<'_>,
-    up_s: BufferView<'_>,
-    up_b: BufferView<'_>,
-    inter_out: BufferView<'_>,
-    params: MoeParams,
-) -> Result<()> {
-    let num_sgs = (params.i as usize).div_ceil(2);
-    let grid_y = num_sgs
-        .div_ceil(4)
-        .checked_mul(4)
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_moe_gate_up_swiglu_4b",
-            reason: format!("grid_y overflow for i={}", params.i),
-        })?;
-    let grid_z = params
-        .s
-        .checked_mul(params.top_k)
-        .map(|v| v as usize)
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_moe_gate_up_swiglu_4b",
-            reason: format!("grid_z overflow: s={}, top_k={}", params.s, params.top_k),
-        })?;
-    batch.set_pipeline(&pipes.moe_gate_up_swiglu_4b)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, top_idx)?;
-    batch.set_buffer(2, gate_w)?;
-    batch.set_buffer(3, gate_s)?;
-    batch.set_buffer(4, gate_b)?;
-    batch.set_buffer(5, up_w)?;
-    batch.set_buffer(6, up_s)?;
-    batch.set_buffer(7, up_b)?;
-    batch.set_buffer(8, inter_out)?;
-    batch.set_bytes(9, &params)?;
-    batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
-}
-
-/// Encodes fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + sigmoid(shared_gate) *
-/// shared_out` in one dispatch (zero `[S, 8, D]` intermediate DRAM buffer!).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_moe_down_combine_4b(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    inter: BufferView<'_>,
-    top_idx: BufferView<'_>,
-    top_weights: BufferView<'_>,
-    down_w: BufferView<'_>,
-    down_s: BufferView<'_>,
-    down_b: BufferView<'_>,
-    shared_out: BufferView<'_>,
-    shared_gate_logit: BufferView<'_>,
-    out: BufferView<'_>,
-    params: MoeParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.moe_down_combine_4b)?;
-    batch.set_buffer(0, inter)?;
-    batch.set_buffer(1, top_idx)?;
-    batch.set_buffer(2, top_weights)?;
-    batch.set_buffer(3, down_w)?;
-    batch.set_buffer(4, down_s)?;
-    batch.set_buffer(5, down_b)?;
-    batch.set_buffer(6, shared_out)?;
-    batch.set_buffer(7, shared_gate_logit)?;
-    batch.set_buffer(8, out)?;
-    batch.set_bytes(9, &params)?;
-    let num_sgs = (params.d as usize).div_ceil(4);
-    let grid_y = num_sgs
-        .div_ceil(4)
-        .checked_mul(4)
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_moe_down_combine_4b",
-            reason: format!("grid_y overflow for d={}", params.d),
-        })?;
-    batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
-}
-
-/// Encodes Expert-Grouped Sorted 4-bit MoE Prefill (`S >= 8`, up to `S = 512`):
-/// 1. `moe_bucket_sort_native` -> groups all `S * top_k` token-expert pairs by expert (`< 5 us`)
-/// 2. `moe_grouped_gate_up_swiglu_4b` -> reads each expert's 4-bit `gate/up` ONCE per 16 tokens
-/// 3. `moe_grouped_down_4b` -> reads each expert's 4-bit `down` ONCE per 16 tokens
-/// 4. `moe_combine_shared_native` -> reduces `top_k` weighted outputs + `sigmoid(shared_gate) *
-///    shared_out`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_moe_grouped_prefill_4b(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    top_idx: BufferView<'_>,
-    top_weights: BufferView<'_>,
-    gate_w: BufferView<'_>,
-    gate_s: BufferView<'_>,
-    gate_b: BufferView<'_>,
-    up_w: BufferView<'_>,
-    up_s: BufferView<'_>,
-    up_b: BufferView<'_>,
-    down_w: BufferView<'_>,
-    down_s: BufferView<'_>,
-    down_b: BufferView<'_>,
-    shared_out: BufferView<'_>,
-    shared_gate_logit: BufferView<'_>,
-    expert_offsets: BufferView<'_>,
-    sorted_slots: BufferView<'_>,
-    inter_buf: BufferView<'_>,
-    expert_out_buf: BufferView<'_>,
-    out: BufferView<'_>,
-    params: MoeParams,
-) -> Result<()> {
-    // 1. Counting sort `S * top_k` slots into 256 expert buckets on GPU.
-    batch.set_pipeline(&pipes.moe_bucket_sort)?;
-    batch.set_buffer(0, top_idx)?;
-    batch.set_buffer(1, expert_offsets)?;
-    batch.set_buffer(2, sorted_slots)?;
-    batch.set_bytes(3, &params)?;
-    batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
-    batch.barrier()?;
-
-    // 2. Expert-grouped Apple M5 NAX fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
-    batch.set_pipeline(&pipes.moe_grouped_gate_up_4b)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, expert_offsets)?;
-    batch.set_buffer(2, sorted_slots)?;
-    batch.set_buffer(3, gate_w)?;
-    batch.set_buffer(4, gate_s)?;
-    batch.set_buffer(5, gate_b)?;
-    batch.set_buffer(6, up_w)?;
-    batch.set_buffer(7, up_s)?;
-    batch.set_buffer(8, up_b)?;
-    batch.set_buffer(9, inter_buf)?;
-    batch.set_bytes(10, &params)?;
-    batch.dispatch_threadgroups(
-        ((params.i as usize).div_ceil(64), 1, params.e as usize),
-        (32, 4, 1),
-    )?;
-    batch.barrier()?;
-
-    // 3. Expert-grouped Apple M5 NAX `down_proj` (`TM=32, BN=64, BK=64`).
-    batch.set_pipeline(&pipes.moe_grouped_down_4b)?;
-    batch.set_buffer(0, inter_buf)?;
-    batch.set_buffer(1, expert_offsets)?;
-    batch.set_buffer(2, sorted_slots)?;
-    batch.set_buffer(3, top_weights)?;
-    batch.set_buffer(4, down_w)?;
-    batch.set_buffer(5, down_s)?;
-    batch.set_buffer(6, down_b)?;
-    batch.set_buffer(7, expert_out_buf)?;
-    batch.set_bytes(8, &params)?;
-    batch.dispatch_threadgroups(
-        ((params.d as usize).div_ceil(64), 1, params.e as usize),
-        (32, 4, 1),
-    )?;
-    batch.barrier()?;
-
-    // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) * shared_out`.
-    batch.set_pipeline(&pipes.moe_combine_shared)?;
-    batch.set_buffer(0, expert_out_buf)?;
-    batch.set_buffer(1, shared_out)?;
-    batch.set_buffer(2, shared_gate_logit)?;
-    batch.set_buffer(3, out)?;
-    batch.set_bytes(4, &params)?;
-    let d4 = (params.d as usize) / 4;
-    batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
-}
-
-/// Uniform parameters for native Metal 4 QSA attention kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct QsaParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Query heads (`16`).
-    pub hq: u32,
-    /// KV heads (`2`).
-    pub hk: u32,
-    /// Head dimension (`256`).
-    pub d: u32,
-    /// Stride of fused `in_proj` (`10880`).
-    pub in_stride: u32,
-    /// Offset of `k` inside `in_proj` (`8192`).
-    pub k_off: u32,
-    /// Offset of `v` inside `in_proj` (`8704`).
-    pub v_off: u32,
-    /// Partial rotary dimension (`64`).
-    pub rotary_dim: u32,
-    /// Current KV cache offset before appending `s` tokens.
-    pub offset: u32,
-    /// Pre-allocated KV cache time capacity.
-    pub max_ctx: u32,
-    /// RMSNorm epsilon (`1e-6`).
-    pub eps: f32,
-    /// `-2.0 * log2(rope_theta) / rotary_dim`.
-    pub log_theta_inv: f32,
-    /// Attention scale `1.0 / sqrt(D)`.
-    pub scale: f32,
-}
-
-/// Encodes zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append, followed by
-/// causal GQA dense SDPA + fused output `mul_sigmoid` gate (only 2 launches total!).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_qsa_dense_gated(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    proj_all: BufferView<'_>,
-    q_w: BufferView<'_>,
-    k_w: BufferView<'_>,
-    q_buf: BufferView<'_>,
-    k_cache: BufferView<'_>,
-    v_cache: BufferView<'_>,
-    gated_out: BufferView<'_>,
-    params: QsaParams,
-) -> Result<()> {
-    let qk_grid_y = (params.hk as usize)
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(params.hq as usize))
-        .and_then(|v| v.div_ceil(4).checked_mul(4))
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_qsa_dense_gated",
-            reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
-        })?;
-    batch.set_pipeline(&pipes.qsa_qk_rope_kv)?;
-    batch.set_buffer(0, proj_all)?;
-    batch.set_buffer(1, q_w)?;
-    batch.set_buffer(2, k_w)?;
-    batch.set_buffer(3, q_buf)?;
-    batch.set_buffer(4, k_cache)?;
-    batch.set_buffer(5, v_cache)?;
-    batch.set_bytes(6, &params)?;
-    batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))?;
-    batch.barrier()?;
-
-    let use_gqa8 = params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
-    if use_gqa8 {
-        batch.set_pipeline(&pipes.qsa_dense_sdpa_prefill_gqa8)?;
-    } else {
-        batch.set_pipeline(&pipes.qsa_dense_sdpa_gated)?;
-    }
-    batch.set_buffer(0, q_buf)?;
-    batch.set_buffer(1, k_cache)?;
-    batch.set_buffer(2, v_cache)?;
-    batch.set_buffer(3, proj_all)?;
-    batch.set_buffer(4, gated_out)?;
-    batch.set_bytes(5, &params)?;
-    let grid_y = if use_gqa8 {
-        params.hk as usize
-    } else {
-        params.hq as usize
-    };
-    batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
-}
-
-/// Uniform parameters for PLE n-gram hash + 16-head lookup.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct PleHashParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// N-gram order (`3`).
-    pub ngram_size: u32,
-    /// Heads per n-gram order (`8`).
-    pub heads_per_ngram: u32,
-    /// Total n-gram heads (`16`).
-    pub num_heads: u32,
-    /// Per-head embedding dim (`128`).
-    pub head_dim: u32,
-    /// Quantization bits (`4`).
-    pub bits: u32,
-    /// Quantization group size (`32`).
-    pub group_size: u32,
-    /// Explicit padding matching MSL `long` 8-byte alignment.
-    pub _pad0: u32,
-    /// EOS token ID used for n-gram boundary clamping.
-    pub eos_token_id: i64,
-    /// Scalar weight scale multiplier.
-    pub weight_scale: f32,
-    /// Trailing struct alignment padding to 8 bytes.
-    pub _pad1: u32,
-}
-
-/// Uniform parameters for PLE gate + dilated short convolution.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct PleGateParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Stream count `HC` (`4`).
-    pub hc: u32,
-    /// Per-stream hidden dimension `D` (`2048`).
-    pub d: u32,
-    /// Short conv kernel size (`4`).
-    pub conv_k: u32,
-    /// Short conv dilation (`3`).
-    pub dilation: u32,
-    /// RMSNorm epsilon (`1e-6`).
-    pub eps: f32,
-}
-
-/// Encodes fused PLE n-gram hash + 16-head quantized embedding lookup + rolling tail update.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_ple_hash_lookup(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    prev_tail: BufferView<'_>,
-    token_ids: BufferView<'_>,
-    mults: BufferView<'_>,
-    head_sizes: BufferView<'_>,
-    head_row_offs: BufferView<'_>,
-    table_w: BufferView<'_>,
-    table_s: BufferView<'_>,
-    table_b: BufferView<'_>,
-    emb_out: BufferView<'_>,
-    new_tail: BufferView<'_>,
-    params: PleHashParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.ple_hash_lookup)?;
-    batch.set_buffer(0, prev_tail)?;
-    batch.set_buffer(1, token_ids)?;
-    batch.set_buffer(2, mults)?;
-    batch.set_buffer(3, head_sizes)?;
-    batch.set_buffer(4, head_row_offs)?;
-    batch.set_buffer(5, table_w)?;
-    batch.set_buffer(6, table_s)?;
-    batch.set_buffer(7, table_b)?;
-    batch.set_buffer(8, emb_out)?;
-    batch.set_buffer(9, new_tail)?;
-    batch.set_bytes(10, &params)?;
-    let tg_x = (params.head_dim as usize).min(128);
-    batch.dispatch_threads(
-        (
-            params.head_dim as usize,
-            params.num_heads as usize,
-            params.s as usize,
-        ),
-        (tg_x, 1, 1),
-    )
-}
-
-/// Encodes PLE gate/norm + dilated short-conv1d + residual add straight into `hidden_inout`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_ple_gate_and_conv(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    key_raw: BufferView<'_>,
-    val_raw: BufferView<'_>,
-    hidden_inout: BufferView<'_>,
-    w_key: BufferView<'_>,
-    w_query: BufferView<'_>,
-    w_conv: BufferView<'_>,
-    conv_w: BufferView<'_>,
-    prev_conv_state: BufferView<'_>,
-    new_conv_state: BufferView<'_>,
-    gated_buf: BufferView<'_>,
-    conv_in_buf: BufferView<'_>,
-    params: PleGateParams,
-) -> Result<()> {
-    let dim = params
-        .hc
-        .checked_mul(params.d)
-        .map(|v| v as usize)
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_ple_gate_and_conv",
-            reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
-        })?;
-    batch.set_pipeline(&pipes.ple_gate_norm)?;
-    batch.set_buffer(0, key_raw)?;
-    batch.set_buffer(1, val_raw)?;
-    batch.set_buffer(2, hidden_inout)?;
-    batch.set_buffer(3, w_key)?;
-    batch.set_buffer(4, w_query)?;
-    batch.set_buffer(5, w_conv)?;
-    batch.set_buffer(6, gated_buf)?;
-    batch.set_buffer(7, conv_in_buf)?;
-    batch.set_bytes(8, &params)?;
-    batch.dispatch_threads(
-        (32, params.hc as usize, params.s as usize),
-        (32, params.hc as usize, 1),
-    )?;
-    batch.barrier()?;
-
-    batch.set_pipeline(&pipes.ple_short_conv_add)?;
-    batch.set_buffer(0, conv_in_buf)?;
-    batch.set_buffer(1, gated_buf)?;
-    batch.set_buffer(2, prev_conv_state)?;
-    batch.set_buffer(3, conv_w)?;
-    batch.set_buffer(4, new_conv_state)?;
-    batch.set_buffer(5, hidden_inout)?;
-    batch.set_bytes(6, &params)?;
-    batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
-}
-
-/// Encodes vectorized single-pass GPU argmax over BF16 `logits[S, V] -> out_ids[S]` (`u32`),
-/// optionally remapping compact vocabulary indices to original token IDs via `vocab_map`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_argmax_bf16(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits: BufferView<'_>,
-    out_ids: BufferView<'_>,
-    s: u32,
-    vocab: u32,
-) -> Result<()> {
-    encode_argmax_bf16_mapped(batch, pipes, logits, out_ids, None, s, vocab)
-}
-
-/// Encodes GPU argmax with optional compact-to-original vocabulary index remapping
-/// (`clade:DES-399`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_argmax_bf16_mapped(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits: BufferView<'_>,
-    out_ids: BufferView<'_>,
-    vocab_map: Option<BufferView<'_>>,
-    s: u32,
-    vocab: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ArgmaxParams {
-        s: u32,
-        v: u32,
-        use_vocab_map: u32,
-    }
-    let use_vocab_map = u32::from(vocab_map.is_some());
-    let map_view = vocab_map.unwrap_or_else(|| pipes.dummy_vocab_map.view());
-    batch.set_pipeline(&pipes.argmax_bf16)?;
-    batch.set_buffer(0, logits)?;
-    batch.set_buffer(1, out_ids)?;
-    batch.set_buffer(2, map_view)?;
-    batch.set_bytes(
-        3,
-        &ArgmaxParams {
-            s,
-            v: vocab,
-            use_vocab_map,
-        },
-    )?;
-    batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
-}
-
-/// Encodes full-vector BF16 RMSNorm `[S, D]` (used by MTP `pre_fc_norm_embedding` &
-/// `pre_fc_norm_hidden`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_rms_norm_full(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    x: BufferView<'_>,
-    w: BufferView<'_>,
-    out: BufferView<'_>,
-    s: u32,
-    d: u32,
-    eps: f32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct FullRmsParams {
-        s: u32,
-        d: u32,
-        eps: f32,
-    }
-    batch.set_pipeline(&pipes.rms_norm_full)?;
-    batch.set_buffer(0, x)?;
-    batch.set_buffer(1, w)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &FullRmsParams { s, d, eps })?;
-    batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
-}
-
-/// Encodes MTP broadcast fusion `out[s, c, d] = proj_emb[s, d] + proj_hid[s, c, d]`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_mtp_add_broadcast(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    proj_emb: BufferView<'_>,
-    proj_hid: BufferView<'_>,
-    out: BufferView<'_>,
-    s: u32,
-    hc: u32,
-    d: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MtpAddParams {
+    fn hc_up_post_mix_fused_m(
+        &self,
+        batch: &mut CommandBatch,
+        down: BufferView<'_>,
+        normed: BufferView<'_>,
+        up: QuantView<'_, MetalContext>,
+        mixed_out: BufferView<'_>,
+        inject_out: BufferView<'_>,
         s: u32,
         hc: u32,
         d: u32,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcUpFusedParams {
+            hc: u32,
+            d: u32,
+            lowrank: u32,
+            down_dim: u32,
+            g: u32,
+            emit_inject: u32,
+        }
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_fused",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_post_mix_fused",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_pipeline(&self.hc_up_post_mix_fused[(s - 1) as usize][slot])?;
+        batch.set_buffer(0, down)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_buffer(6, inject_out)?;
+        batch.set_bytes(
+            7,
+            &HcUpFusedParams {
+                hc,
+                d,
+                lowrank,
+                down_dim,
+                g: up.group_size,
+                emit_inject: u32::from(emit_inject),
+            },
+        )?;
+        // M=1..3 use NR=4 cols/simdgroup; M=4 uses NR=2 to stay spill-free.
+        let nr = if s == 4 { 2 } else { 4 };
+        let num_sgs = (d as usize).div_ceil(nr);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
     }
-    batch.set_pipeline(&pipes.mtp_add_broadcast)?;
-    batch.set_buffer(0, proj_emb)?;
-    batch.set_buffer(1, proj_hid)?;
-    batch.set_buffer(2, out)?;
-    batch.set_bytes(3, &MtpAddParams { s, hc, d })?;
-    let d4 = (d / 4) as usize;
-    batch.dispatch_threads((d4, hc as usize, s as usize), (d4.min(256), 1, 1))
-}
 
-/// Encodes GPU-side token ID slot copy `dst[dst_idx] = src[src_idx]`.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_mtp_pack_token(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    src: BufferView<'_>,
-    dst: BufferView<'_>,
-    src_idx: u32,
-    dst_idx: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct PackTokParams {
+    fn moe_shared_fused(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        gate_up: QuantView<'_, MetalContext>,
+        shared_gate: QuantView<'_, MetalContext>,
+        act_out: BufferView<'_>,
+        gate_out: BufferView<'_>,
+        d: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        self.moe_shared_fused_m(
+            batch,
+            x,
+            gate_up,
+            shared_gate,
+            act_out,
+            gate_out,
+            1,
+            d,
+            inter_dim,
+        )
+    }
+
+    fn moe_shared_fused_m(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        gate_up: QuantView<'_, MetalContext>,
+        shared_gate: QuantView<'_, MetalContext>,
+        act_out: BufferView<'_>,
+        gate_out: BufferView<'_>,
+        s: u32,
+        d: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SharedFusedParams {
+            d: u32,
+            i: u32,
+            g_gu: u32,
+            g_sg: u32,
+        }
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_shared_fused",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
+        if gate_up.bits != shared_gate.bits {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_shared_fused",
+                reason: format!(
+                    "mismatched bits: gate_up={} vs shared_gate={}",
+                    gate_up.bits, shared_gate.bits
+                ),
+            });
+        }
+        let slot = match gate_up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "moe_shared_fused",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_pipeline(&self.moe_shared_fused[(s - 1) as usize][slot])?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, gate_up.w_q)?;
+        batch.set_buffer(2, gate_up.scales)?;
+        batch.set_buffer(3, gate_up.biases)?;
+        batch.set_buffer(4, shared_gate.w_q)?;
+        batch.set_buffer(5, shared_gate.scales)?;
+        batch.set_buffer(6, shared_gate.biases)?;
+        batch.set_buffer(7, act_out)?;
+        batch.set_buffer(8, gate_out)?;
+        batch.set_bytes(
+            9,
+            &SharedFusedParams {
+                d,
+                i: inter_dim,
+                g_gu: gate_up.group_size,
+                g_sg: shared_gate.group_size,
+            },
+        )?;
+        let num_sgs = (inter_dim as usize).div_ceil(2) + 1;
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
+    }
+
+    fn gdn_core(
+        &self,
+        batch: &mut CommandBatch,
+        proj_all: BufferView<'_>,
+        prev_conv_state: BufferView<'_>,
+        new_conv_state: BufferView<'_>,
+        conv_w: BufferView<'_>,
+        a_log: BufferView<'_>,
+        dt_bias: BufferView<'_>,
+        norm_w: BufferView<'_>,
+        state_in: BufferView<'_>,
+        state_out: BufferView<'_>,
+        q_buf: BufferView<'_>,
+        k_buf: BufferView<'_>,
+        v_buf: BufferView<'_>,
+        g_buf: BufferView<'_>,
+        beta_buf: BufferView<'_>,
+        y_buf: BufferView<'_>,
+        gated_out: BufferView<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let total_heads = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hv as usize))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_gdn_core",
+                reason: format!("head count overflow: hk={}, hv={}", params.hk, params.hv),
+            })?;
+        // Extra simdgroup `head == total_heads` computes `(g_out, beta_out)` in parallel!
+        let grid_y_pre = total_heads
+            .checked_add(1)
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_gdn_core",
+                reason: format!("grid_y overflow for total_heads={total_heads}"),
+            })?;
+        batch.set_pipeline(&self.gdn_pre_gbeta)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, prev_conv_state)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, q_buf)?;
+        batch.set_buffer(6, k_buf)?;
+        batch.set_buffer(7, v_buf)?;
+        batch.set_buffer(8, new_conv_state)?;
+        batch.set_buffer(9, g_buf)?;
+        batch.set_buffer(10, beta_buf)?;
+        batch.set_bytes(11, &params)?;
+        batch.dispatch_threads((32, grid_y_pre, params.s as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        batch.set_pipeline(&self.gdn_step)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        batch.set_pipeline(&self.gdn_norm_gated)?;
+        batch.set_buffer(0, y_buf)?;
+        batch.set_buffer(1, proj_all)?;
+        batch.set_buffer(2, norm_w)?;
+        batch.set_buffer(3, gated_out)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threads((32, params.hv as usize, params.s as usize), (32, 4, 1))
+    }
+
+    fn moe_router_mv(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        gate_w_bf16: BufferView<'_>,
+        logits_scratch: BufferView<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        if params.e == 0 || !params.e.is_multiple_of(32) || params.e > 512 || params.top_k > 16 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_router_matvec_bf16_native",
+                reason: format!("unsupported E={} top_k={}", params.e, params.top_k),
+            });
+        }
+        if params.s >= 16 && params.d.is_multiple_of(64) {
+            batch.set_pipeline(&self.moe_router_gemm_nax)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups(
+                (
+                    (params.e as usize).div_ceil(64),
+                    (params.s as usize).div_ceil(64),
+                    1,
+                ),
+                (32, 4, 1),
+            )
+        } else {
+            batch.set_pipeline(&self.moe_router_mv)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_bytes(3, &params)?;
+            let num_sgs = (params.e as usize).div_ceil(4);
+            let grid_y = num_sgs.div_ceil(4) * 4;
+            batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+        }
+    }
+
+    fn moe_topk8(
+        &self,
+        batch: &mut CommandBatch,
+        logits_scratch: BufferView<'_>,
+        top_idx_out: BufferView<'_>,
+        top_weights_out: BufferView<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.moe_topk8)?;
+        batch.set_buffer(0, logits_scratch)?;
+        batch.set_buffer(1, top_idx_out)?;
+        batch.set_buffer(2, top_weights_out)?;
+        batch.set_bytes(3, &params)?;
+        let tg_y = (params.s as usize).min(8);
+        batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
+    }
+
+    fn moe_router_topk(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        gate_w_bf16: BufferView<'_>,
+        logits_scratch: BufferView<'_>,
+        top_idx_out: BufferView<'_>,
+        top_weights_out: BufferView<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        self.moe_router_mv(batch, x, gate_w_bf16, logits_scratch, params)?;
+        batch.barrier()?;
+        self.moe_topk8(batch, logits_scratch, top_idx_out, top_weights_out, params)
+    }
+
+    fn moe_gate_up_swiglu_4b(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        top_idx: BufferView<'_>,
+        gate_w: BufferView<'_>,
+        gate_s: BufferView<'_>,
+        gate_b: BufferView<'_>,
+        up_w: BufferView<'_>,
+        up_s: BufferView<'_>,
+        up_b: BufferView<'_>,
+        inter_out: BufferView<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let num_sgs = (params.i as usize).div_ceil(2);
+        let grid_y =
+            num_sgs
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_moe_gate_up_swiglu_4b",
+                    reason: format!("grid_y overflow for i={}", params.i),
+                })?;
+        let grid_z = params
+            .s
+            .checked_mul(params.top_k)
+            .map(|v| v as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_moe_gate_up_swiglu_4b",
+                reason: format!("grid_z overflow: s={}, top_k={}", params.s, params.top_k),
+            })?;
+        batch.set_pipeline(&self.moe_gate_up_swiglu_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, gate_w)?;
+        batch.set_buffer(3, gate_s)?;
+        batch.set_buffer(4, gate_b)?;
+        batch.set_buffer(5, up_w)?;
+        batch.set_buffer(6, up_s)?;
+        batch.set_buffer(7, up_b)?;
+        batch.set_buffer(8, inter_out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
+    }
+
+    fn moe_down_combine_4b(
+        &self,
+        batch: &mut CommandBatch,
+        inter: BufferView<'_>,
+        top_idx: BufferView<'_>,
+        top_weights: BufferView<'_>,
+        down_w: BufferView<'_>,
+        down_s: BufferView<'_>,
+        down_b: BufferView<'_>,
+        shared_out: BufferView<'_>,
+        shared_gate_logit: BufferView<'_>,
+        out: BufferView<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.moe_down_combine_4b)?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, down_b)?;
+        batch.set_buffer(6, shared_out)?;
+        batch.set_buffer(7, shared_gate_logit)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        let num_sgs = (params.d as usize).div_ceil(4);
+        let grid_y =
+            num_sgs
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_moe_down_combine_4b",
+                    reason: format!("grid_y overflow for d={}", params.d),
+                })?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    fn moe_grouped_prefill_4b(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        top_idx: BufferView<'_>,
+        top_weights: BufferView<'_>,
+        gate_w: BufferView<'_>,
+        gate_s: BufferView<'_>,
+        gate_b: BufferView<'_>,
+        up_w: BufferView<'_>,
+        up_s: BufferView<'_>,
+        up_b: BufferView<'_>,
+        down_w: BufferView<'_>,
+        down_s: BufferView<'_>,
+        down_b: BufferView<'_>,
+        shared_out: BufferView<'_>,
+        shared_gate_logit: BufferView<'_>,
+        expert_offsets: BufferView<'_>,
+        sorted_slots: BufferView<'_>,
+        inter_buf: BufferView<'_>,
+        expert_out_buf: BufferView<'_>,
+        out: BufferView<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        // 1. Counting sort `S * top_k` slots into 256 expert buckets on GPU.
+        batch.set_pipeline(&self.moe_bucket_sort)?;
+        batch.set_buffer(0, top_idx)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        // 2. Expert-grouped Apple M5 NAX fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64,
+        //    BK=64`).
+        batch.set_pipeline(&self.moe_grouped_gate_up_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_buffer(3, gate_w)?;
+        batch.set_buffer(4, gate_s)?;
+        batch.set_buffer(5, gate_b)?;
+        batch.set_buffer(6, up_w)?;
+        batch.set_buffer(7, up_s)?;
+        batch.set_buffer(8, up_b)?;
+        batch.set_buffer(9, inter_buf)?;
+        batch.set_bytes(10, &params)?;
+        batch.dispatch_threadgroups(
+            ((params.i as usize).div_ceil(64), 1, params.e as usize),
+            (32, 4, 1),
+        )?;
+        batch.barrier()?;
+
+        // 3. Expert-grouped Apple M5 NAX `down_proj` (`TM=32, BN=64, BK=64`).
+        batch.set_pipeline(&self.moe_grouped_down_4b)?;
+        batch.set_buffer(0, inter_buf)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_buffer(3, top_weights)?;
+        batch.set_buffer(4, down_w)?;
+        batch.set_buffer(5, down_s)?;
+        batch.set_buffer(6, down_b)?;
+        batch.set_buffer(7, expert_out_buf)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threadgroups(
+            ((params.d as usize).div_ceil(64), 1, params.e as usize),
+            (32, 4, 1),
+        )?;
+        batch.barrier()?;
+
+        // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *
+        //    shared_out`.
+        batch.set_pipeline(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
+    fn qsa_dense_gated(
+        &self,
+        batch: &mut CommandBatch,
+        proj_all: BufferView<'_>,
+        q_w: BufferView<'_>,
+        k_w: BufferView<'_>,
+        q_buf: BufferView<'_>,
+        k_cache: BufferView<'_>,
+        v_cache: BufferView<'_>,
+        gated_out: BufferView<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let qk_grid_y = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_dense_gated",
+                reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
+            })?;
+        batch.set_pipeline(&self.qsa_qk_rope_kv)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        let use_gqa8 =
+            params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
+        if use_gqa8 {
+            batch.set_pipeline(&self.qsa_dense_sdpa_prefill_gqa8)?;
+        } else {
+            batch.set_pipeline(&self.qsa_dense_sdpa_gated)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        let grid_y = if use_gqa8 {
+            params.hk as usize
+        } else {
+            params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
+    }
+
+    fn ple_hash_lookup(
+        &self,
+        batch: &mut CommandBatch,
+        prev_tail: BufferView<'_>,
+        token_ids: BufferView<'_>,
+        mults: BufferView<'_>,
+        head_sizes: BufferView<'_>,
+        head_row_offs: BufferView<'_>,
+        table_w: BufferView<'_>,
+        table_s: BufferView<'_>,
+        table_b: BufferView<'_>,
+        emb_out: BufferView<'_>,
+        new_tail: BufferView<'_>,
+        params: PleHashParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.ple_hash_lookup)?;
+        batch.set_buffer(0, prev_tail)?;
+        batch.set_buffer(1, token_ids)?;
+        batch.set_buffer(2, mults)?;
+        batch.set_buffer(3, head_sizes)?;
+        batch.set_buffer(4, head_row_offs)?;
+        batch.set_buffer(5, table_w)?;
+        batch.set_buffer(6, table_s)?;
+        batch.set_buffer(7, table_b)?;
+        batch.set_buffer(8, emb_out)?;
+        batch.set_buffer(9, new_tail)?;
+        batch.set_bytes(10, &params)?;
+        let tg_x = (params.head_dim as usize).min(128);
+        batch.dispatch_threads(
+            (
+                params.head_dim as usize,
+                params.num_heads as usize,
+                params.s as usize,
+            ),
+            (tg_x, 1, 1),
+        )
+    }
+
+    fn ple_gate_and_conv(
+        &self,
+        batch: &mut CommandBatch,
+        key_raw: BufferView<'_>,
+        val_raw: BufferView<'_>,
+        hidden_inout: BufferView<'_>,
+        w_key: BufferView<'_>,
+        w_query: BufferView<'_>,
+        w_conv: BufferView<'_>,
+        conv_w: BufferView<'_>,
+        prev_conv_state: BufferView<'_>,
+        new_conv_state: BufferView<'_>,
+        gated_buf: BufferView<'_>,
+        conv_in_buf: BufferView<'_>,
+        params: PleGateParams,
+    ) -> Result<()> {
+        let dim = params
+            .hc
+            .checked_mul(params.d)
+            .map(|v| v as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_ple_gate_and_conv",
+                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+            })?;
+        batch.set_pipeline(&self.ple_gate_norm)?;
+        batch.set_buffer(0, key_raw)?;
+        batch.set_buffer(1, val_raw)?;
+        batch.set_buffer(2, hidden_inout)?;
+        batch.set_buffer(3, w_key)?;
+        batch.set_buffer(4, w_query)?;
+        batch.set_buffer(5, w_conv)?;
+        batch.set_buffer(6, gated_buf)?;
+        batch.set_buffer(7, conv_in_buf)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threads(
+            (32, params.hc as usize, params.s as usize),
+            (32, params.hc as usize, 1),
+        )?;
+        batch.barrier()?;
+
+        batch.set_pipeline(&self.ple_short_conv_add)?;
+        batch.set_buffer(0, conv_in_buf)?;
+        batch.set_buffer(1, gated_buf)?;
+        batch.set_buffer(2, prev_conv_state)?;
+        batch.set_buffer(3, conv_w)?;
+        batch.set_buffer(4, new_conv_state)?;
+        batch.set_buffer(5, hidden_inout)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
+    }
+
+    fn argmax_bf16(
+        &self,
+        batch: &mut CommandBatch,
+        logits: BufferView<'_>,
+        out_ids: BufferView<'_>,
+        s: u32,
+        vocab: u32,
+    ) -> Result<()> {
+        self.argmax_bf16_mapped(batch, logits, out_ids, None, s, vocab)
+    }
+
+    fn argmax_bf16_mapped(
+        &self,
+        batch: &mut CommandBatch,
+        logits: BufferView<'_>,
+        out_ids: BufferView<'_>,
+        vocab_map: Option<BufferView<'_>>,
+        s: u32,
+        vocab: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgmaxParams {
+            s: u32,
+            v: u32,
+            use_vocab_map: u32,
+        }
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = vocab_map.unwrap_or_else(|| self.dummy_vocab_map.view());
+        batch.set_pipeline(&self.argmax_bf16)?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, out_ids)?;
+        batch.set_buffer(2, map_view)?;
+        batch.set_bytes(
+            3,
+            &ArgmaxParams {
+                s,
+                v: vocab,
+                use_vocab_map,
+            },
+        )?;
+        batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
+    }
+
+    fn rms_norm_full(
+        &self,
+        batch: &mut CommandBatch,
+        x: BufferView<'_>,
+        w: BufferView<'_>,
+        out: BufferView<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FullRmsParams {
+            s: u32,
+            d: u32,
+            eps: f32,
+        }
+        batch.set_pipeline(&self.rms_norm_full)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w)?;
+        batch.set_buffer(2, out)?;
+        batch.set_bytes(3, &FullRmsParams { s, d, eps })?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
+    fn mtp_add_broadcast(
+        &self,
+        batch: &mut CommandBatch,
+        proj_emb: BufferView<'_>,
+        proj_hid: BufferView<'_>,
+        out: BufferView<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MtpAddParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+        }
+        batch.set_pipeline(&self.mtp_add_broadcast)?;
+        batch.set_buffer(0, proj_emb)?;
+        batch.set_buffer(1, proj_hid)?;
+        batch.set_buffer(2, out)?;
+        batch.set_bytes(3, &MtpAddParams { s, hc, d })?;
+        let d4 = (d / 4) as usize;
+        batch.dispatch_threads((d4, hc as usize, s as usize), (d4.min(256), 1, 1))
+    }
+
+    fn mtp_pack_token(
+        &self,
+        batch: &mut CommandBatch,
+        src: BufferView<'_>,
+        dst: BufferView<'_>,
         src_idx: u32,
         dst_idx: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PackTokParams {
+            src_idx: u32,
+            dst_idx: u32,
+        }
+        batch.set_pipeline(&self.mtp_pack_token)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &PackTokParams { src_idx, dst_idx })?;
+        batch.dispatch_threads((1, 1, 1), (1, 1, 1))
     }
-    batch.set_pipeline(&pipes.mtp_pack_token)?;
-    batch.set_buffer(0, src)?;
-    batch.set_buffer(1, dst)?;
-    batch.set_bytes(2, &PackTokParams { src_idx, dst_idx })?;
-    batch.dispatch_threads((1, 1, 1), (1, 1, 1))
-}
 
-/// Encodes fast vectorized BF16 slice copy (`count_elems` must be a multiple of 4).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_copy_bf16_slice(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    src: BufferView<'_>,
-    dst: BufferView<'_>,
-    src_elem_off: u32,
-    dst_elem_off: u32,
-    count_elems: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CopySliceParams {
-        src_b4_off: u32,
-        dst_b4_off: u32,
-        count_b4: u32,
+    fn copy_bf16_slice(
+        &self,
+        batch: &mut CommandBatch,
+        src: BufferView<'_>,
+        dst: BufferView<'_>,
+        src_elem_off: u32,
+        dst_elem_off: u32,
+        count_elems: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CopySliceParams {
+            src_b4_off: u32,
+            dst_b4_off: u32,
+            count_b4: u32,
+        }
+        let count_b4 = count_elems / 4;
+        batch.set_pipeline(&self.mtp_copy_bf16_slice)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(
+            2,
+            &CopySliceParams {
+                src_b4_off: src_elem_off / 4,
+                dst_b4_off: dst_elem_off / 4,
+                count_b4,
+            },
+        )?;
+        let n = count_b4 as usize;
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
     }
-    let count_b4 = count_elems / 4;
-    batch.set_pipeline(&pipes.mtp_copy_bf16_slice)?;
-    batch.set_buffer(0, src)?;
-    batch.set_buffer(1, dst)?;
-    batch.set_bytes(
-        2,
-        &CopySliceParams {
-            src_b4_off: src_elem_off / 4,
-            dst_b4_off: dst_elem_off / 4,
-            count_b4,
-        },
-    )?;
-    let n = count_b4 as usize;
-    batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
-}
 
-/// Encodes standalone Gated DeltaNet recurrence replay (`state_in -> state_out`) over `params.s`
-/// accepted tokens during partial speculative rollback.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_gdn_step_only(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    q_buf: BufferView<'_>,
-    k_buf: BufferView<'_>,
-    v_buf: BufferView<'_>,
-    g_buf: BufferView<'_>,
-    beta_buf: BufferView<'_>,
-    state_in: BufferView<'_>,
-    y_buf: BufferView<'_>,
-    state_out: BufferView<'_>,
-    params: GdnParams,
-) -> Result<()> {
-    batch.set_pipeline(&pipes.gdn_step)?;
-    batch.set_buffer(0, q_buf)?;
-    batch.set_buffer(1, k_buf)?;
-    batch.set_buffer(2, v_buf)?;
-    batch.set_buffer(3, g_buf)?;
-    batch.set_buffer(4, beta_buf)?;
-    batch.set_buffer(5, state_in)?;
-    batch.set_buffer(6, y_buf)?;
-    batch.set_buffer(7, state_out)?;
-    batch.set_bytes(8, &params)?;
-    let dv_groups = (params.d as usize).div_ceil(4);
-    batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
-}
+    fn gdn_step_only(
+        &self,
+        batch: &mut CommandBatch,
+        q_buf: BufferView<'_>,
+        k_buf: BufferView<'_>,
+        v_buf: BufferView<'_>,
+        g_buf: BufferView<'_>,
+        beta_buf: BufferView<'_>,
+        state_in: BufferView<'_>,
+        y_buf: BufferView<'_>,
+        state_out: BufferView<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        batch.set_pipeline(&self.gdn_step)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
 
-/// Encodes Gated DeltaNet Conv1d state rollback after partial speculative accept.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_gdn_conv_rollback(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    prev_conv: BufferView<'_>,
-    saved_proj: BufferView<'_>,
-    out_conv: BufferView<'_>,
-    conv_dim: u32,
-    in_stride: u32,
-    keep: u32,
-    accepted: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ConvRollbackParams {
+    fn gdn_conv_rollback(
+        &self,
+        batch: &mut CommandBatch,
+        prev_conv: BufferView<'_>,
+        saved_proj: BufferView<'_>,
+        out_conv: BufferView<'_>,
         conv_dim: u32,
         in_stride: u32,
         keep: u32,
         accepted: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ConvRollbackParams {
+            conv_dim: u32,
+            in_stride: u32,
+            keep: u32,
+            accepted: u32,
+        }
+        batch.set_pipeline(&self.gdn_conv_rollback)?;
+        batch.set_buffer(0, prev_conv)?;
+        batch.set_buffer(1, saved_proj)?;
+        batch.set_buffer(2, out_conv)?;
+        batch.set_bytes(
+            3,
+            &ConvRollbackParams {
+                conv_dim,
+                in_stride,
+                keep,
+                accepted,
+            },
+        )?;
+        batch.dispatch_threads(
+            (conv_dim as usize, 1, 1),
+            ((conv_dim as usize).min(256), 1, 1),
+        )
     }
-    batch.set_pipeline(&pipes.gdn_conv_rollback)?;
-    batch.set_buffer(0, prev_conv)?;
-    batch.set_buffer(1, saved_proj)?;
-    batch.set_buffer(2, out_conv)?;
-    batch.set_bytes(
-        3,
-        &ConvRollbackParams {
-            conv_dim,
-            in_stride,
-            keep,
-            accepted,
-        },
-    )?;
-    batch.dispatch_threads(
-        (conv_dim as usize, 1, 1),
-        ((conv_dim as usize).min(256), 1, 1),
-    )
-}
 
-/// Encodes Layer-2 PLE Conv1d + n-gram tail rollback after partial speculative accept.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_ple_rollback(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    prev_conv: BufferView<'_>,
-    saved_conv_in: BufferView<'_>,
-    out_conv: BufferView<'_>,
-    prev_tail: BufferView<'_>,
-    verify_ids: BufferView<'_>,
-    out_tail: BufferView<'_>,
-    dim: u32,
-    conv_keep: u32,
-    tail_len: u32,
-    accepted: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct PleRollbackParams {
+    fn ple_rollback(
+        &self,
+        batch: &mut CommandBatch,
+        prev_conv: BufferView<'_>,
+        saved_conv_in: BufferView<'_>,
+        out_conv: BufferView<'_>,
+        prev_tail: BufferView<'_>,
+        verify_ids: BufferView<'_>,
+        out_tail: BufferView<'_>,
         dim: u32,
         conv_keep: u32,
         tail_len: u32,
         accepted: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PleRollbackParams {
+            dim: u32,
+            conv_keep: u32,
+            tail_len: u32,
+            accepted: u32,
+        }
+        batch.set_pipeline(&self.ple_rollback)?;
+        batch.set_buffer(0, prev_conv)?;
+        batch.set_buffer(1, saved_conv_in)?;
+        batch.set_buffer(2, out_conv)?;
+        batch.set_buffer(3, prev_tail)?;
+        batch.set_buffer(4, verify_ids)?;
+        batch.set_buffer(5, out_tail)?;
+        batch.set_bytes(
+            6,
+            &PleRollbackParams {
+                dim,
+                conv_keep,
+                tail_len,
+                accepted,
+            },
+        )?;
+        batch.dispatch_threads((dim as usize, 1, 1), ((dim as usize).min(256), 1, 1))
     }
-    batch.set_pipeline(&pipes.ple_rollback)?;
-    batch.set_buffer(0, prev_conv)?;
-    batch.set_buffer(1, saved_conv_in)?;
-    batch.set_buffer(2, out_conv)?;
-    batch.set_buffer(3, prev_tail)?;
-    batch.set_buffer(4, verify_ids)?;
-    batch.set_buffer(5, out_tail)?;
-    batch.set_bytes(
-        6,
-        &PleRollbackParams {
-            dim,
-            conv_keep,
-            tail_len,
-            accepted,
-        },
-    )?;
-    batch.dispatch_threads((dim as usize, 1, 1), ((dim as usize).min(256), 1, 1))
-}
 
-/// Uniform parameters for [`encode_sample_top_p`] and [`encode_target_prob_of_token`].
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct SampleParams {
-    /// Batch/sequence rows `S`.
-    pub s: u32,
-    /// Active (possibly compacted) vocabulary size `V`.
-    pub v: u32,
-    /// `0` = BF16 logits, `1` = F32 preprocessed logits.
-    pub src_is_f32: u32,
-    /// Top-K limit (`0` = disabled).
-    pub top_k: u32,
-    /// `1.0 / temperature` (`<= 0.0` triggers greedy argmax).
-    pub inv_temp: f32,
-    /// Top-P nucleus probability threshold (`0 < top_p <= 1.0`).
-    pub top_p: f32,
-    /// Min-P relative threshold (`0.0` = disabled).
-    pub min_p: f32,
-    /// Per-step deterministic RNG seed.
-    pub rng_seed: u32,
-    /// Non-zero when a compact vocabulary map is bound at buffer(3).
-    pub use_vocab_map: u32,
-    /// Full original vocabulary size (bounds-check for `orig_to_compact`).
-    pub full_vocab: u32,
-}
-
-/// Encodes BF16 -> F32 logits conversion with optional `llguidance` u32 grammar bitmask.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_logits_bf16_to_f32_mask(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_bf16: BufferView<'_>,
-    grammar_mask: BufferView<'_>,
-    logits_f32: BufferView<'_>,
-    s: u32,
-    vocab: u32,
-    has_mask: bool,
-    mask_words: u32,
-) -> Result<()> {
-    encode_logits_bf16_to_f32_mask_mapped(
-        batch,
-        pipes,
-        logits_bf16,
-        grammar_mask,
-        logits_f32,
-        None,
-        s,
-        vocab,
-        has_mask,
-        mask_words,
-    )
-}
-
-/// Encodes BF16 -> F32 logits conversion + `llguidance` u32 bitmask with optional compact-to-orig
-/// vocabulary remapping (`clade:DES-399`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_logits_bf16_to_f32_mask_mapped(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_bf16: BufferView<'_>,
-    grammar_mask: BufferView<'_>,
-    logits_f32: BufferView<'_>,
-    vocab_map: Option<BufferView<'_>>,
-    s: u32,
-    vocab: u32,
-    has_mask: bool,
-    mask_words: u32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct PenaltyMaskParams {
+    fn logits_bf16_to_f32_mask(
+        &self,
+        batch: &mut CommandBatch,
+        logits_bf16: BufferView<'_>,
+        grammar_mask: BufferView<'_>,
+        logits_f32: BufferView<'_>,
         s: u32,
-        v: u32,
-        has_mask: u32,
+        vocab: u32,
+        has_mask: bool,
         mask_words: u32,
-        use_vocab_map: u32,
-    }
-    let use_vocab_map = u32::from(vocab_map.is_some());
-    let map_view = vocab_map.unwrap_or_else(|| pipes.dummy_vocab_map.view());
-    batch.set_pipeline(&pipes.logits_bf16_to_f32_mask)?;
-    batch.set_buffer(0, logits_bf16)?;
-    batch.set_buffer(1, grammar_mask)?;
-    batch.set_buffer(2, logits_f32)?;
-    batch.set_buffer(3, map_view)?;
-    batch.set_bytes(
-        4,
-        &PenaltyMaskParams {
+    ) -> Result<()> {
+        self.logits_bf16_to_f32_mask_mapped(
+            batch,
+            logits_bf16,
+            grammar_mask,
+            logits_f32,
+            None,
             s,
-            v: vocab,
-            has_mask: u32::from(has_mask),
+            vocab,
+            has_mask,
             mask_words,
-            use_vocab_map,
-        },
-    )?;
-    batch.dispatch_threads((vocab as usize, s as usize, 1), (256, 1, 1))
-}
+        )
+    }
 
-/// Encodes in-place repetition, presence, and frequency penalties on F32 logits.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_logits_apply_penalties(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_f32: BufferView<'_>,
-    tok_ids: BufferView<'_>,
-    tok_counts: BufferView<'_>,
-    s: u32,
-    vocab: u32,
-    unique_count: u32,
-    rep_penalty: f32,
-    presence_penalty: f32,
-    frequency_penalty: f32,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct PenaltyApplyParams {
+    fn logits_bf16_to_f32_mask_mapped(
+        &self,
+        batch: &mut CommandBatch,
+        logits_bf16: BufferView<'_>,
+        grammar_mask: BufferView<'_>,
+        logits_f32: BufferView<'_>,
+        vocab_map: Option<BufferView<'_>>,
         s: u32,
-        v: u32,
+        vocab: u32,
+        has_mask: bool,
+        mask_words: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PenaltyMaskParams {
+            s: u32,
+            v: u32,
+            has_mask: u32,
+            mask_words: u32,
+            use_vocab_map: u32,
+        }
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = vocab_map.unwrap_or_else(|| self.dummy_vocab_map.view());
+        batch.set_pipeline(&self.logits_bf16_to_f32_mask)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, grammar_mask)?;
+        batch.set_buffer(2, logits_f32)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(
+            4,
+            &PenaltyMaskParams {
+                s,
+                v: vocab,
+                has_mask: u32::from(has_mask),
+                mask_words,
+                use_vocab_map,
+            },
+        )?;
+        batch.dispatch_threads((vocab as usize, s as usize, 1), (256, 1, 1))
+    }
+
+    fn logits_apply_penalties(
+        &self,
+        batch: &mut CommandBatch,
+        logits_f32: BufferView<'_>,
+        tok_ids: BufferView<'_>,
+        tok_counts: BufferView<'_>,
+        s: u32,
+        vocab: u32,
         unique_count: u32,
         rep_penalty: f32,
         presence_penalty: f32,
         frequency_penalty: f32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PenaltyApplyParams {
+            s: u32,
+            v: u32,
+            unique_count: u32,
+            rep_penalty: f32,
+            presence_penalty: f32,
+            frequency_penalty: f32,
+        }
+        if unique_count == 0 {
+            return Ok(());
+        }
+        batch.set_pipeline(&self.logits_apply_penalties)?;
+        batch.set_buffer(0, logits_f32)?;
+        batch.set_buffer(1, tok_ids)?;
+        batch.set_buffer(2, tok_counts)?;
+        batch.set_bytes(
+            3,
+            &PenaltyApplyParams {
+                s,
+                v: vocab,
+                unique_count,
+                rep_penalty,
+                presence_penalty,
+                frequency_penalty,
+            },
+        )?;
+        let n = unique_count as usize;
+        batch.dispatch_threads((n, s as usize, 1), (n.min(256), 1, 1))
     }
-    if unique_count == 0 {
-        return Ok(());
+
+    fn sample_top_p(
+        &self,
+        batch: &mut CommandBatch,
+        logits_raw: BufferView<'_>,
+        out_ids: BufferView<'_>,
+        out_probs: BufferView<'_>,
+        params: SampleParams,
+    ) -> Result<()> {
+        self.sample_top_p_mapped(batch, logits_raw, out_ids, out_probs, None, params)
     }
-    batch.set_pipeline(&pipes.logits_apply_penalties)?;
-    batch.set_buffer(0, logits_f32)?;
-    batch.set_buffer(1, tok_ids)?;
-    batch.set_buffer(2, tok_counts)?;
-    batch.set_bytes(
-        3,
-        &PenaltyApplyParams {
-            s,
-            v: vocab,
-            unique_count,
-            rep_penalty,
-            presence_penalty,
-            frequency_penalty,
-        },
-    )?;
-    let n = unique_count as usize;
-    batch.dispatch_threads((n, s as usize, 1), (n.min(256), 1, 1))
-}
 
-/// Encodes single-kernel GPU Top-P / Top-K / Min-P / Temperature categorical sampling.
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_sample_top_p(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_raw: BufferView<'_>,
-    out_ids: BufferView<'_>,
-    out_probs: BufferView<'_>,
-    params: SampleParams,
-) -> Result<()> {
-    encode_sample_top_p_mapped(batch, pipes, logits_raw, out_ids, out_probs, None, params)
-}
-
-/// Encodes GPU Top-P sampling with optional compact-to-original vocabulary remapping
-/// (`clade:DES-399`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_sample_top_p_mapped(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_raw: BufferView<'_>,
-    out_ids: BufferView<'_>,
-    out_probs: BufferView<'_>,
-    vocab_map: Option<BufferView<'_>>,
-    mut params: SampleParams,
-) -> Result<()> {
-    params.use_vocab_map = u32::from(vocab_map.is_some());
-    let map_view = vocab_map.unwrap_or_else(|| pipes.dummy_vocab_map.view());
-    batch.set_pipeline(&pipes.sample_top_p)?;
-    batch.set_buffer(0, logits_raw)?;
-    batch.set_buffer(1, out_ids)?;
-    batch.set_buffer(2, out_probs)?;
-    batch.set_buffer(3, map_view)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
-}
-
-/// Encodes exact target-distribution probability lookup for drafted tokens (Leviathan
-/// verification).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_target_prob_of_token(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_raw: BufferView<'_>,
-    draft_ids: BufferView<'_>,
-    out_target_probs: BufferView<'_>,
-    params: SampleParams,
-) -> Result<()> {
-    encode_target_prob_of_token_mapped(
-        batch,
-        pipes,
-        logits_raw,
-        draft_ids,
-        out_target_probs,
-        None,
-        params,
-    )
-}
-
-/// Encodes exact target-distribution probability lookup with optional `orig_to_compact` mapping
-/// (`clade:DES-399`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_target_prob_of_token_mapped(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    logits_raw: BufferView<'_>,
-    draft_ids: BufferView<'_>,
-    out_target_probs: BufferView<'_>,
-    orig_to_compact: Option<BufferView<'_>>,
-    mut params: SampleParams,
-) -> Result<()> {
-    params.use_vocab_map = u32::from(orig_to_compact.is_some());
-    let map_view = orig_to_compact.unwrap_or_else(|| pipes.dummy_vocab_map.view());
-    batch.set_pipeline(&pipes.target_prob_of_token)?;
-    batch.set_buffer(0, logits_raw)?;
-    batch.set_buffer(1, draft_ids)?;
-    batch.set_buffer(2, out_target_probs)?;
-    batch.set_buffer(3, map_view)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
-}
-
-/// Uniform parameters for long-context QSA sparse indexer kernels (`kv_len > 2048`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct IndexerParams {
-    /// Sequence length `S`.
-    pub s: u32,
-    /// Fused QSA `in_proj` output stride (`10880`).
-    pub in_stride: u32,
-    /// Offset of `index_qk` inside `in_proj` (`9216`).
-    pub idx_off: u32,
-    /// Indexer query heads (`4`).
-    pub n_heads: u32,
-    /// Indexer head dimension (`128`).
-    pub head_dim: u32,
-    /// Partial rotary dim (`64`).
-    pub rotary_dim: u32,
-    /// Block compression ratio (`4`).
-    pub r: u32,
-    /// KV offset BEFORE appending `s` tokens.
-    pub prev_offset: u32,
-    /// Total completed blocks AFTER appending `s` tokens.
-    pub n_blocks: u32,
-    /// Number of top blocks selected (`512` -> `2048` tokens).
-    pub block_topk: u32,
-    /// RMSNorm epsilon (`1e-6`).
-    pub eps: f32,
-    /// `-2.0 * log2(rope_theta) / rotary_dim`.
-    pub log_theta_inv: f32,
-    /// `1.0 / sqrt(head_dim)`.
-    pub scale: f32,
-}
-
-/// Encodes QSA sparse indexer block-key update (`r=4` mean-pool + RMSNorm + RoPE).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-pub fn encode_qsa_indexer_update(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    proj_all: BufferView<'_>,
-    k_norm_w: BufferView<'_>,
-    pending_k: BufferView<'_>,
-    block_keys: BufferView<'_>,
-    params: IndexerParams,
-) -> Result<()> {
-    if params.r == 0 {
-        return Err(MetalError::InvalidArgs {
-            kernel: "encode_qsa_indexer_update",
-            reason: "compress ratio r must be positive".to_owned(),
-        });
+    fn sample_top_p_mapped(
+        &self,
+        batch: &mut CommandBatch,
+        logits_raw: BufferView<'_>,
+        out_ids: BufferView<'_>,
+        out_probs: BufferView<'_>,
+        vocab_map: Option<BufferView<'_>>,
+        mut params: SampleParams,
+    ) -> Result<()> {
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = vocab_map.unwrap_or_else(|| self.dummy_vocab_map.view());
+        batch.set_pipeline(&self.sample_top_p)?;
+        batch.set_buffer(0, logits_raw)?;
+        batch.set_buffer(1, out_ids)?;
+        batch.set_buffer(2, out_probs)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
     }
-    let prev_blocks = params.prev_offset / params.r;
-    let new_blocks = params.n_blocks.saturating_sub(prev_blocks).max(1) as usize;
-    batch.set_pipeline(&pipes.qsa_indexer_update)?;
-    batch.set_buffer(0, proj_all)?;
-    batch.set_buffer(1, k_norm_w)?;
-    batch.set_buffer(2, pending_k)?;
-    batch.set_buffer(3, block_keys)?;
-    batch.set_bytes(4, &params)?;
-    batch.dispatch_threads((32, new_blocks, 1), (32, 1, 1))
-}
 
-/// Encodes QSA sparse indexer block scoring + Top-512 selection + zero-copy Flash-Decoding sparse
-/// attention + fused `mul_sigmoid` gate (for long contexts `kv_len > 2048`).
-///
-/// # Errors
-///
-/// Propagates encoder errors.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_qsa_indexed_gated(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    proj_all: BufferView<'_>,
-    q_norm_w: BufferView<'_>,
-    k_norm_w: BufferView<'_>,
-    idx_q_norm_w: BufferView<'_>,
-    q_buf: BufferView<'_>,
-    q_idx_buf: BufferView<'_>,
-    k_cache: BufferView<'_>,
-    v_cache: BufferView<'_>,
-    block_keys: BufferView<'_>,
-    block_scores: BufferView<'_>,
-    tok_indices: BufferView<'_>,
-    gated_out: BufferView<'_>,
-    qsa_params: QsaParams,
-    idx_params: IndexerParams,
-) -> Result<()> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct QsaSparseParams {
-        base: QsaParams,
-        sel_k: u32,
+    fn target_prob_of_token(
+        &self,
+        batch: &mut CommandBatch,
+        logits_raw: BufferView<'_>,
+        draft_ids: BufferView<'_>,
+        out_target_probs: BufferView<'_>,
+        params: SampleParams,
+    ) -> Result<()> {
+        self.target_prob_of_token_mapped(
+            batch,
+            logits_raw,
+            draft_ids,
+            out_target_probs,
+            None,
+            params,
+        )
     }
-    let qk_grid_y = (qsa_params.hk as usize)
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(qsa_params.hq as usize))
-        .and_then(|v| v.div_ceil(4).checked_mul(4))
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_qsa_indexed_gated",
-            reason: format!(
-                "qk grid_y overflow: hq={}, hk={}",
-                qsa_params.hq, qsa_params.hk
-            ),
-        })?;
-    let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
-    let score_grid_y =
-        block_groups
-            .div_ceil(4)
-            .checked_mul(4)
-            .ok_or_else(|| MetalError::InvalidArgs {
+
+    fn target_prob_of_token_mapped(
+        &self,
+        batch: &mut CommandBatch,
+        logits_raw: BufferView<'_>,
+        draft_ids: BufferView<'_>,
+        out_target_probs: BufferView<'_>,
+        orig_to_compact: Option<BufferView<'_>>,
+        mut params: SampleParams,
+    ) -> Result<()> {
+        params.use_vocab_map = u32::from(orig_to_compact.is_some());
+        let map_view = orig_to_compact.unwrap_or_else(|| self.dummy_vocab_map.view());
+        batch.set_pipeline(&self.target_prob_of_token)?;
+        batch.set_buffer(0, logits_raw)?;
+        batch.set_buffer(1, draft_ids)?;
+        batch.set_buffer(2, out_target_probs)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    fn qsa_indexer_update(
+        &self,
+        batch: &mut CommandBatch,
+        proj_all: BufferView<'_>,
+        k_norm_w: BufferView<'_>,
+        pending_k: BufferView<'_>,
+        block_keys: BufferView<'_>,
+        params: IndexerParams,
+    ) -> Result<()> {
+        if params.r == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexer_update",
+                reason: "compress ratio r must be positive".to_owned(),
+            });
+        }
+        let prev_blocks = params.prev_offset / params.r;
+        let new_blocks = params.n_blocks.saturating_sub(prev_blocks).max(1) as usize;
+        batch.set_pipeline(&self.qsa_indexer_update)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, k_norm_w)?;
+        batch.set_buffer(2, pending_k)?;
+        batch.set_buffer(3, block_keys)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threads((32, new_blocks, 1), (32, 1, 1))
+    }
+
+    fn qsa_indexed_gated(
+        &self,
+        batch: &mut CommandBatch,
+        proj_all: BufferView<'_>,
+        q_norm_w: BufferView<'_>,
+        k_norm_w: BufferView<'_>,
+        idx_q_norm_w: BufferView<'_>,
+        q_buf: BufferView<'_>,
+        q_idx_buf: BufferView<'_>,
+        k_cache: BufferView<'_>,
+        v_cache: BufferView<'_>,
+        block_keys: BufferView<'_>,
+        block_scores: BufferView<'_>,
+        tok_indices: BufferView<'_>,
+        gated_out: BufferView<'_>,
+        qsa_params: QsaParams,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        let qk_grid_y = (qsa_params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(qsa_params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
                 kernel: "encode_qsa_indexed_gated",
-                reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
+                reason: format!(
+                    "qk grid_y overflow: hq={}, hk={}",
+                    qsa_params.hq, qsa_params.hk
+                ),
             })?;
-    let sel_k = idx_params
-        .block_topk
-        .checked_add(1)
-        .and_then(|v| v.checked_mul(idx_params.r))
-        .ok_or_else(|| MetalError::InvalidArgs {
-            kernel: "encode_qsa_indexed_gated",
-            reason: format!(
-                "sel_k overflow: block_topk={}, r={}",
-                idx_params.block_topk, idx_params.r
-            ),
-        })?;
+        let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
+        let score_grid_y =
+            block_groups
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_qsa_indexed_gated",
+                    reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
+                })?;
+        let sel_k = idx_params
+            .block_topk
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(idx_params.r))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_gated",
+                reason: format!(
+                    "sel_k overflow: block_topk={}, r={}",
+                    idx_params.block_topk, idx_params.r
+                ),
+            })?;
 
-    // 1. Q/K RMSNorm + RoPE + direct KV append (runs concurrently with `indexer_update` &
-    //    `prep_q`!)
-    batch.set_pipeline(&pipes.qsa_qk_rope_kv)?;
-    batch.set_buffer(0, proj_all)?;
-    batch.set_buffer(1, q_norm_w)?;
-    batch.set_buffer(2, k_norm_w)?;
-    batch.set_buffer(3, q_buf)?;
-    batch.set_buffer(4, k_cache)?;
-    batch.set_buffer(5, v_cache)?;
-    batch.set_bytes(6, &qsa_params)?;
-    batch.dispatch_threads((32, qk_grid_y, qsa_params.s as usize), (32, 4, 1))?;
+        // 1. Q/K RMSNorm + RoPE + direct KV append (runs concurrently with `indexer_update` &
+        //    `prep_q`!)
+        batch.set_pipeline(&self.qsa_qk_rope_kv)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, k_norm_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_bytes(6, &qsa_params)?;
+        batch.dispatch_threads((32, qk_grid_y, qsa_params.s as usize), (32, 4, 1))?;
 
-    // 2a. Precompute normalized + NeoX-RoPE'd + scaled indexer queries `q_idx[S, 4, 128]` ONCE.
-    batch.set_pipeline(&pipes.qsa_indexer_prep_q)?;
-    batch.set_buffer(0, proj_all)?;
-    batch.set_buffer(1, idx_q_norm_w)?;
-    batch.set_buffer(2, q_idx_buf)?;
-    batch.set_bytes(3, &idx_params)?;
-    batch.dispatch_threads(
-        (32, idx_params.n_heads as usize, idx_params.s as usize),
-        (32, idx_params.n_heads as usize, 1),
-    )?;
-    // Single barrier synchronizes `indexer_update` (if encoded right before), `qk_rope_kv`, and
-    // `prep_q`!
-    batch.barrier()?;
+        // 2a. Precompute normalized + NeoX-RoPE'd + scaled indexer queries `q_idx[S, 4, 128]` ONCE.
+        batch.set_pipeline(&self.qsa_indexer_prep_q)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, idx_q_norm_w)?;
+        batch.set_buffer(2, q_idx_buf)?;
+        batch.set_bytes(3, &idx_params)?;
+        batch.dispatch_threads(
+            (32, idx_params.n_heads as usize, idx_params.s as usize),
+            (32, idx_params.n_heads as usize, 1),
+        )?;
+        // Single barrier synchronizes `indexer_update` (if encoded right before), `qk_rope_kv`, and
+        // `prep_q`!
+        batch.barrier()?;
 
-    // 2b. Score all visible blocks via register-resident `q_idx` sweeping 16 blocks/simdgroup.
-    batch.set_pipeline(&pipes.qsa_indexer_score)?;
-    batch.set_buffer(0, q_idx_buf)?;
-    batch.set_buffer(1, block_keys)?;
-    batch.set_buffer(2, block_scores)?;
-    batch.set_bytes(3, &idx_params)?;
-    batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))?;
-    batch.barrier()?;
+        // 2b. Score all visible blocks via register-resident `q_idx` sweeping 16 blocks/simdgroup.
+        batch.set_pipeline(&self.qsa_indexer_score)?;
+        batch.set_buffer(0, q_idx_buf)?;
+        batch.set_buffer(1, block_keys)?;
+        batch.set_buffer(2, block_scores)?;
+        batch.set_bytes(3, &idx_params)?;
+        batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))?;
+        batch.barrier()?;
 
-    // 3. Top-512 block selection + token index expansion
-    batch.set_pipeline(&pipes.qsa_indexer_topk)?;
-    batch.set_buffer(0, block_scores)?;
-    batch.set_buffer(1, tok_indices)?;
-    batch.set_bytes(2, &idx_params)?;
-    batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
-    batch.barrier()?;
+        // 3. Top-512 block selection + token index expansion
+        batch.set_pipeline(&self.qsa_indexer_topk)?;
+        batch.set_buffer(0, block_scores)?;
+        batch.set_buffer(1, tok_indices)?;
+        batch.set_bytes(2, &idx_params)?;
+        batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
 
-    // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
-    let use_gqa8 = qsa_params.s >= 8
-        && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
-        && qsa_params.d == 256;
-    if use_gqa8 {
-        batch.set_pipeline(&pipes.qsa_indexed_sdpa_prefill_gqa8)?;
-    } else {
-        batch.set_pipeline(&pipes.qsa_indexed_sdpa_gated)?;
+        // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
+        let use_gqa8 = qsa_params.s >= 8
+            && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
+            && qsa_params.d == 256;
+        if use_gqa8 {
+            batch.set_pipeline(&self.qsa_indexed_sdpa_prefill_gqa8)?;
+        } else {
+            batch.set_pipeline(&self.qsa_indexed_sdpa_gated)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, tok_indices)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaSparseParams {
+                base: qsa_params,
+                sel_k,
+            },
+        )?;
+        let grid_y = if use_gqa8 {
+            qsa_params.hk as usize
+        } else {
+            qsa_params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
     }
-    batch.set_buffer(0, q_buf)?;
-    batch.set_buffer(1, k_cache)?;
-    batch.set_buffer(2, v_cache)?;
-    batch.set_buffer(3, proj_all)?;
-    batch.set_buffer(4, tok_indices)?;
-    batch.set_buffer(5, gated_out)?;
-    batch.set_bytes(
-        6,
-        &QsaSparseParams {
-            base: qsa_params,
-            sel_k,
-        },
-    )?;
-    let grid_y = if use_gqa8 {
-        qsa_params.hk as usize
-    } else {
-        qsa_params.hq as usize
-    };
-    batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
 }
 
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
     use half::bf16;
+    use qwen4_rs_backend::{
+        Backend, BackendError, CommandList, DeviceBuffer, GdnParams, HcMixParams, HcNormParams,
+        IndexerParams, MoeParams, Placement, PleGateParams, PleHashParams, QsaParams, Qwen4Kernels,
+        SampleParams,
+    };
     use qwen4_rs_reference::{
         self as reference, AffineQuant, Rng,
         ops::{sigmoid, silu},
     };
 
-    use super::{
-        GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, NativePipelines,
-        PleGateParams, PleHashParams, QsaParams, SampleParams, encode_argmax_bf16,
-        encode_argmax_bf16_mapped, encode_gdn_core, encode_hc_inject_and_norm, encode_hc_post_mix,
-        encode_hc_scale_silu, encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
-        encode_moe_gate_up_swiglu_4b, encode_moe_router_topk, encode_ple_gate_and_conv,
-        encode_ple_hash_lookup, encode_qsa_dense_gated, encode_qsa_indexed_gated,
-        encode_qsa_indexer_update, encode_sample_top_p_mapped, encode_target_prob_of_token_mapped,
-    };
+    use super::NativePipelines;
     use crate::{
-        MetalBuffer, MetalContext, MetalError, StorageMode, encode_moe_grouped_prefill_4b,
+        MetalBuffer, MetalContext,
         test_support::{bf16_buffer, read_bf16, upload_quant},
     };
 
@@ -2209,11 +1769,11 @@ mod tests {
             let x_buf = bf16_buffer(&ctx, &x)?;
             let sh_buf = bf16_buffer(&ctx, &shared_out)?;
             let sg_buf = bf16_buffer(&ctx, &shared_gate)?;
-            let logits_buf = ctx.alloc_buffer(s * e * 4, StorageMode::Private)?;
-            let idx_buf = ctx.alloc_buffer(s * top_k * 4, StorageMode::Shared)?;
-            let wt_buf = ctx.alloc_buffer(s * top_k * 4, StorageMode::Shared)?;
-            let inter_buf = ctx.alloc_buffer(s * top_k * i_dim * 2, StorageMode::Shared)?;
-            let out_buf = ctx.alloc_buffer(s * d * 2, StorageMode::Shared)?;
+            let logits_buf = ctx.alloc_buffer(s * e * 4, Placement::Device)?;
+            let idx_buf = ctx.alloc_buffer(s * top_k * 4, Placement::Host)?;
+            let wt_buf = ctx.alloc_buffer(s * top_k * 4, Placement::Host)?;
+            let inter_buf = ctx.alloc_buffer(s * top_k * i_dim * 2, Placement::Host)?;
+            let out_buf = ctx.alloc_buffer(s * d * 2, Placement::Host)?;
 
             let params = MoeParams {
                 s: u32::try_from(s)?,
@@ -2224,9 +1784,8 @@ mod tests {
                 g: 64,
             };
             let mut batch = ctx.begin_batch()?;
-            encode_moe_router_topk(
+            pipes.moe_router_topk(
                 &mut batch,
-                &pipes,
                 x_buf.view(),
                 gate_w_buf.view(),
                 logits_buf.view(),
@@ -2234,9 +1793,8 @@ mod tests {
                 wt_buf.view(),
                 params,
             )?;
-            encode_moe_gate_up_swiglu_4b(
+            pipes.moe_gate_up_swiglu_4b(
                 &mut batch,
-                &pipes,
                 x_buf.view(),
                 idx_buf.view(),
                 g.w_q.view(),
@@ -2248,9 +1806,8 @@ mod tests {
                 inter_buf.view(),
                 params,
             )?;
-            encode_moe_down_combine_4b(
+            pipes.moe_down_combine_4b(
                 &mut batch,
-                &pipes,
                 inter_buf.view(),
                 idx_buf.view(),
                 wt_buf.view(),
@@ -2320,17 +1877,16 @@ mod tests {
             let px_buf = bf16_buffer(&ctx, &px)?;
             let pinj_buf = bf16_buffer(&ctx, &pinj)?;
             let nw_buf = bf16_buffer(&ctx, &nw)?;
-            let normed_buf = ctx.alloc_buffer((s * hc * d) as usize * 2, StorageMode::Shared)?;
+            let normed_buf = ctx.alloc_buffer((s * hc * d) as usize * 2, Placement::Host)?;
             let down_buf = bf16_buffer(&ctx, &down)?;
             let up_buf = bf16_buffer(&ctx, &up)?;
-            let w_buf = ctx.alloc_buffer((s * lr) as usize * 2, StorageMode::Shared)?;
-            let mixed_buf = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
-            let inj_out_buf = ctx.alloc_buffer((s * hc) as usize * 2, StorageMode::Shared)?;
+            let w_buf = ctx.alloc_buffer((s * lr) as usize * 2, Placement::Host)?;
+            let mixed_buf = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;
+            let inj_out_buf = ctx.alloc_buffer((s * hc) as usize * 2, Placement::Host)?;
 
             let mut b = ctx.begin_batch()?;
-            encode_hc_inject_and_norm(
+            pipes.hc_inject_and_norm(
                 &mut b,
-                &pipes,
                 h_buf.view(),
                 px_buf.view(),
                 pinj_buf.view(),
@@ -2351,10 +1907,9 @@ mod tests {
                 down_dim: (lr + hc) as u32,
                 emit_inject: 1,
             };
-            encode_hc_scale_silu(&mut b, &pipes, down_buf.view(), w_buf.view(), mp)?;
-            encode_hc_post_mix(
+            pipes.hc_scale_silu(&mut b, down_buf.view(), w_buf.view(), mp)?;
+            pipes.hc_post_mix(
                 &mut b,
-                &pipes,
                 up_buf.view(),
                 normed_buf.view(),
                 down_buf.view(),
@@ -2374,25 +1929,24 @@ mod tests {
             let conv_dim = (2 * hk + hv) * d;
             let stride = conv_dim + hv * d + 2 * hv;
             let proj = bf16_buffer(&ctx, &rng.normal((s * stride) as usize, 0.1))?;
-            let cs0 = ctx.alloc_buffer(3 * conv_dim as usize * 2, StorageMode::Shared)?;
-            let cs1 = ctx.alloc_buffer(3 * conv_dim as usize * 2, StorageMode::Shared)?;
+            let cs0 = ctx.alloc_buffer(3 * conv_dim as usize * 2, Placement::Host)?;
+            let cs1 = ctx.alloc_buffer(3 * conv_dim as usize * 2, Placement::Host)?;
             let cw = bf16_buffer(&ctx, &rng.normal((conv_dim * ck) as usize, 0.1))?;
             let alog = ctx.buffer_from_slice(&vec![0.0_f32; hv as usize])?;
             let dtb = bf16_buffer(&ctx, &vec![0.0; hv as usize])?;
             let nw = bf16_buffer(&ctx, &vec![1.0; d as usize])?;
-            let st = ctx.alloc_buffer((hv * d * d) as usize * 4, StorageMode::Shared)?;
-            let qb = ctx.alloc_buffer((s * hk * d) as usize * 2, StorageMode::Shared)?;
-            let kb = ctx.alloc_buffer((s * hk * d) as usize * 2, StorageMode::Shared)?;
-            let vb = ctx.alloc_buffer((s * hv * d) as usize * 2, StorageMode::Shared)?;
-            let gb = ctx.alloc_buffer((s * hv) as usize * 4, StorageMode::Shared)?;
-            let bb = ctx.alloc_buffer((s * hv) as usize * 4, StorageMode::Shared)?;
-            let yb = ctx.alloc_buffer((s * hv * d) as usize * 2, StorageMode::Shared)?;
-            let outb = ctx.alloc_buffer((s * hv * d) as usize * 2, StorageMode::Shared)?;
+            let st = ctx.alloc_buffer((hv * d * d) as usize * 4, Placement::Host)?;
+            let qb = ctx.alloc_buffer((s * hk * d) as usize * 2, Placement::Host)?;
+            let kb = ctx.alloc_buffer((s * hk * d) as usize * 2, Placement::Host)?;
+            let vb = ctx.alloc_buffer((s * hv * d) as usize * 2, Placement::Host)?;
+            let gb = ctx.alloc_buffer((s * hv) as usize * 4, Placement::Host)?;
+            let bb = ctx.alloc_buffer((s * hv) as usize * 4, Placement::Host)?;
+            let yb = ctx.alloc_buffer((s * hv * d) as usize * 2, Placement::Host)?;
+            let outb = ctx.alloc_buffer((s * hv * d) as usize * 2, Placement::Host)?;
 
             let mut b = ctx.begin_batch()?;
-            encode_gdn_core(
+            pipes.gdn_core(
                 &mut b,
-                &pipes,
                 proj.view(),
                 cs0.view(),
                 cs1.view(),
@@ -2438,15 +1992,14 @@ mod tests {
             let proj = bf16_buffer(&ctx, &rng.normal((s * stride) as usize, 0.2))?;
             let qw = bf16_buffer(&ctx, &vec![1.0; d as usize])?;
             let kw = bf16_buffer(&ctx, &vec![1.0; d as usize])?;
-            let qbuf = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
-            let kc = ctx.alloc_buffer((hk * max_ctx * d) as usize * 2, StorageMode::Shared)?;
-            let vc = ctx.alloc_buffer((hk * max_ctx * d) as usize * 2, StorageMode::Shared)?;
-            let outb = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
+            let qbuf = ctx.alloc_buffer((s * hq * d) as usize * 2, Placement::Host)?;
+            let kc = ctx.alloc_buffer((hk * max_ctx * d) as usize * 2, Placement::Host)?;
+            let vc = ctx.alloc_buffer((hk * max_ctx * d) as usize * 2, Placement::Host)?;
+            let outb = ctx.alloc_buffer((s * hq * d) as usize * 2, Placement::Host)?;
 
             let mut b = ctx.begin_batch()?;
-            encode_qsa_dense_gated(
+            pipes.qsa_dense_gated(
                 &mut b,
-                &pipes,
                 proj.view(),
                 qw.view(),
                 kw.view(),
@@ -2488,9 +2041,9 @@ mod tests {
                 .collect::<Result<Vec<u32>>>()?;
 
             let l_buf = bf16_buffer(&ctx, &logits)?;
-            let out_ids = ctx.alloc_buffer(s as usize * 4, StorageMode::Shared)?;
+            let out_ids = ctx.alloc_buffer(s as usize * 4, Placement::Host)?;
             let mut b = ctx.begin_batch()?;
-            encode_argmax_bf16(&mut b, &pipes, l_buf.view(), out_ids.view(), s, v)?;
+            pipes.argmax_bf16(&mut b, l_buf.view(), out_ids.view(), s, v)?;
             b.commit_and_wait()?;
 
             assert_eq!(out_ids.to_vec::<u32>()?, ref_ids);
@@ -2532,22 +2085,21 @@ mod tests {
         let (uw, us, ub) = quant_3d(inter, d)?;
         let (dw, ds, db) = quant_3d(d, inter)?;
 
-        let logits = ctx.alloc_buffer((s * e) as usize * 4, StorageMode::Shared)?;
-        let top_idx = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
-        let top_w = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
-        let inter_ref = ctx.alloc_buffer((s * top_k * inter) as usize * 2, StorageMode::Shared)?;
-        let out_ref = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+        let logits = ctx.alloc_buffer((s * e) as usize * 4, Placement::Host)?;
+        let top_idx = ctx.alloc_buffer((s * top_k) as usize * 4, Placement::Host)?;
+        let top_w = ctx.alloc_buffer((s * top_k) as usize * 4, Placement::Host)?;
+        let inter_ref = ctx.alloc_buffer((s * top_k * inter) as usize * 2, Placement::Host)?;
+        let out_ref = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;
 
-        let inter_grp = ctx.alloc_buffer((s * top_k * inter) as usize * 2, StorageMode::Shared)?;
-        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, StorageMode::Shared)?;
-        let sorted_slots = ctx.alloc_buffer((s * top_k) as usize * 4, StorageMode::Shared)?;
-        let expert_out = ctx.alloc_buffer((s * top_k * d) as usize * 2, StorageMode::Shared)?;
-        let out_grp = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
+        let inter_grp = ctx.alloc_buffer((s * top_k * inter) as usize * 2, Placement::Host)?;
+        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, Placement::Host)?;
+        let sorted_slots = ctx.alloc_buffer((s * top_k) as usize * 4, Placement::Host)?;
+        let expert_out = ctx.alloc_buffer((s * top_k * d) as usize * 2, Placement::Host)?;
+        let out_grp = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;
 
         let mut b = ctx.begin_batch()?;
-        encode_moe_router_topk(
+        pipes.moe_router_topk(
             &mut b,
-            &pipes,
             x_buf.view(),
             router_w.view(),
             logits.view(),
@@ -2555,9 +2107,8 @@ mod tests {
             top_w.view(),
             moe_p,
         )?;
-        encode_moe_gate_up_swiglu_4b(
+        pipes.moe_gate_up_swiglu_4b(
             &mut b,
-            &pipes,
             x_buf.view(),
             top_idx.view(),
             gw.view(),
@@ -2569,9 +2120,8 @@ mod tests {
             inter_ref.view(),
             moe_p,
         )?;
-        encode_moe_down_combine_4b(
+        pipes.moe_down_combine_4b(
             &mut b,
-            &pipes,
             inter_ref.view(),
             top_idx.view(),
             top_w.view(),
@@ -2583,9 +2133,8 @@ mod tests {
             out_ref.view(),
             moe_p,
         )?;
-        encode_moe_grouped_prefill_4b(
+        pipes.moe_grouped_prefill_4b(
             &mut b,
-            &pipes,
             x_buf.view(),
             top_idx.view(),
             top_w.view(),
@@ -2640,8 +2189,8 @@ mod tests {
         let kc_buf = bf16_buffer(&ctx, &rng.normal((hk * max_ctx * d) as usize, 0.3))?;
         let vc_buf = bf16_buffer(&ctx, &rng.normal((hk * max_ctx * d) as usize, 0.3))?;
         let proj_buf = bf16_buffer(&ctx, &rng.normal((s * in_stride) as usize, 0.3))?;
-        let out_ref = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
-        let out_gqa8 = ctx.alloc_buffer((s * hq * d) as usize * 2, StorageMode::Shared)?;
+        let out_ref = ctx.alloc_buffer((s * hq * d) as usize * 2, Placement::Host)?;
+        let out_gqa8 = ctx.alloc_buffer((s * hq * d) as usize * 2, Placement::Host)?;
 
         let params = QsaParams {
             s,
@@ -2779,32 +2328,29 @@ mod tests {
         let x_buf = bf16_buffer(&ctx, &x)?;
         let map_c2o = ctx.buffer_from_slice(&keep)?;
         let map_o2c = ctx.buffer_from_slice(&orig_to_compact)?;
-        let logits_full = ctx.alloc_buffer(full_v as usize * 2, StorageMode::Shared)?;
-        let logits_comp = ctx.alloc_buffer(compact_v as usize * 2, StorageMode::Shared)?;
-        let logits_f32 = ctx.alloc_buffer(compact_v as usize * 4, StorageMode::Shared)?;
-        let out_id = ctx.alloc_buffer(4, StorageMode::Shared)?;
-        let out_prob = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let logits_full = ctx.alloc_buffer(full_v as usize * 2, Placement::Host)?;
+        let logits_comp = ctx.alloc_buffer(compact_v as usize * 2, Placement::Host)?;
+        let logits_f32 = ctx.alloc_buffer(compact_v as usize * 4, Placement::Host)?;
+        let out_id = ctx.alloc_buffer(4, Placement::Host)?;
+        let out_prob = ctx.alloc_buffer(4, Placement::Host)?;
 
         let mut batch = ctx.begin_batch()?;
-        crate::encode_qmv_or_qmm(
+        pipes.qmv_or_qmm(
             &mut batch,
-            &pipes.quant,
             x_buf.view(),
             owned.as_view(),
             logits_full.view(),
             1,
         )?;
-        crate::encode_qmv_or_qmm(
+        pipes.qmv_or_qmm(
             &mut batch,
-            &pipes.quant,
             x_buf.view(),
             compacted.as_view(),
             logits_comp.view(),
             1,
         )?;
-        encode_argmax_bf16_mapped(
+        pipes.argmax_bf16_mapped(
             &mut batch,
-            &pipes,
             logits_comp.view(),
             out_id.view(),
             Some(map_c2o.view()),
@@ -2854,11 +2400,10 @@ mod tests {
             full_vocab: full_v,
         };
         let draft_buf = ctx.buffer_from_slice(&[42_i32])?;
-        let tprob_buf = ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let tprob_buf = ctx.alloc_buffer(4, Placement::Host)?;
         let mut batch = ctx.begin_batch()?;
-        encode_logits_bf16_to_f32_mask_mapped(
+        pipes.logits_bf16_to_f32_mask_mapped(
             &mut batch,
-            &pipes,
             logits_comp.view(),
             mask_buf.view(),
             logits_f32.view(),
@@ -2868,18 +2413,16 @@ mod tests {
             true,
             mask.len() as u32,
         )?;
-        encode_sample_top_p_mapped(
+        pipes.sample_top_p_mapped(
             &mut batch,
-            &pipes,
             logits_f32.view(),
             out_id.view(),
             out_prob.view(),
             Some(map_c2o.view()),
             sp,
         )?;
-        encode_target_prob_of_token_mapped(
+        pipes.target_prob_of_token_mapped(
             &mut batch,
-            &pipes,
             logits_f32.view(),
             draft_buf.view(),
             tprob_buf.view(),
@@ -2911,7 +2454,7 @@ mod tests {
         let (ru, hu) = (rows as usize, head_dim as usize);
         let table = Rng::new(0x504c_4533).normal(ru * hu, 0.25);
         let owned4 = upload_quant(&ctx, &AffineQuant::quantize(&table, ru, hu, 4, 32)?)?;
-        let owned3 = owned4.requantize_gpu(&ctx, 3)?;
+        let owned3 = owned4.requantize(&ctx, &pipes, 3)?;
         assert_eq!(owned3.bits, 3);
         assert_eq!(owned3.group_size, 64);
 
@@ -2920,10 +2463,10 @@ mod tests {
         let head_offs = ctx.buffer_from_slice(&[0_i64, 64, 128, 192])?;
         let prev_tail = ctx.buffer_from_slice(&[10_i32, 20])?;
         let toks = ctx.buffer_from_slice(&[30_i32, 40, 50])?;
-        let new_tail4 = ctx.alloc_buffer(8, StorageMode::Shared)?;
-        let new_tail3 = ctx.alloc_buffer(8, StorageMode::Shared)?;
-        let out4 = ctx.alloc_buffer(3 * 4 * (head_dim as usize) * 2, StorageMode::Shared)?;
-        let out3 = ctx.alloc_buffer(3 * 4 * (head_dim as usize) * 2, StorageMode::Shared)?;
+        let new_tail4 = ctx.alloc_buffer(8, Placement::Host)?;
+        let new_tail3 = ctx.alloc_buffer(8, Placement::Host)?;
+        let out4 = ctx.alloc_buffer(3 * 4 * (head_dim as usize) * 2, Placement::Host)?;
+        let out3 = ctx.alloc_buffer(3 * 4 * (head_dim as usize) * 2, Placement::Host)?;
 
         let base_p = PleHashParams {
             s: 3,
@@ -2939,9 +2482,8 @@ mod tests {
             _pad1: 0,
         };
         let mut batch = ctx.begin_batch()?;
-        encode_ple_hash_lookup(
+        pipes.ple_hash_lookup(
             &mut batch,
-            &pipes,
             prev_tail.view(),
             toks.view(),
             mults.view(),
@@ -2954,9 +2496,8 @@ mod tests {
             new_tail4.view(),
             base_p,
         )?;
-        encode_ple_hash_lookup(
+        pipes.ple_hash_lookup(
             &mut batch,
-            &pipes,
             prev_tail.view(),
             toks.view(),
             mults.view(),
@@ -3028,12 +2569,12 @@ mod tests {
                 let down_b = bf16_buffer(&ctx, &rng.normal((s * down_dim) as usize, 0.3))?;
                 let normed_b = bf16_buffer(&ctx, &rng.normal((s * hc * d) as usize, 0.3))?;
 
-                let w_tmp = ctx.alloc_buffer((s * lr) as usize * 2, StorageMode::Private)?;
-                let up_tmp = ctx.alloc_buffer((s * hc * d) as usize * 2, StorageMode::Private)?;
-                let mix_ref = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
-                let inj_ref = ctx.alloc_buffer((s * hc) as usize * 2, StorageMode::Shared)?;
-                let mix_got = ctx.alloc_buffer((s * d) as usize * 2, StorageMode::Shared)?;
-                let inj_got = ctx.alloc_buffer((s * hc) as usize * 2, StorageMode::Shared)?;
+                let w_tmp = ctx.alloc_buffer((s * lr) as usize * 2, Placement::Device)?;
+                let up_tmp = ctx.alloc_buffer((s * hc * d) as usize * 2, Placement::Device)?;
+                let mix_ref = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;
+                let inj_ref = ctx.alloc_buffer((s * hc) as usize * 2, Placement::Host)?;
+                let mix_got = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;
+                let inj_got = ctx.alloc_buffer((s * hc) as usize * 2, Placement::Host)?;
 
                 let mix_p = HcMixParams {
                     s,
@@ -3044,20 +2585,12 @@ mod tests {
                     emit_inject: 1,
                 };
                 let mut batch = ctx.begin_concurrent_batch(true)?;
-                encode_hc_scale_silu(&mut batch, &pipes, down_b.view(), w_tmp.view(), mix_p)?;
+                pipes.hc_scale_silu(&mut batch, down_b.view(), w_tmp.view(), mix_p)?;
                 batch.barrier()?;
-                crate::encode_qmv_or_qmm(
-                    &mut batch,
-                    &pipes.quant,
-                    w_tmp.view(),
-                    up_view,
-                    up_tmp.view(),
-                    s,
-                )?;
+                pipes.qmv_or_qmm(&mut batch, w_tmp.view(), up_view, up_tmp.view(), s)?;
                 batch.barrier()?;
-                encode_hc_post_mix(
+                pipes.hc_post_mix(
                     &mut batch,
-                    &pipes,
                     up_tmp.view(),
                     normed_b.view(),
                     down_b.view(),
@@ -3065,9 +2598,8 @@ mod tests {
                     inj_ref.view(),
                     mix_p,
                 )?;
-                super::encode_hc_up_post_mix_fused_m(
+                pipes.hc_up_post_mix_fused_m(
                     &mut batch,
-                    &pipes,
                     down_b.view(),
                     normed_b.view(),
                     up_view,
@@ -3110,33 +2642,17 @@ mod tests {
 
             for s in 1_u32..=4_u32 {
                 let x_b = bf16_buffer(&ctx, &rng.normal((s * d) as usize, 0.25))?;
-                let gu_tmp =
-                    ctx.alloc_buffer((s * 2 * inter) as usize * 2, StorageMode::Private)?;
-                let act_ref = ctx.alloc_buffer((s * inter) as usize * 2, StorageMode::Shared)?;
-                let gate_ref = ctx.alloc_buffer(s as usize * 2, StorageMode::Shared)?;
-                let act_got = ctx.alloc_buffer((s * inter) as usize * 2, StorageMode::Shared)?;
-                let gate_got = ctx.alloc_buffer(s as usize * 2, StorageMode::Shared)?;
+                let gu_tmp = ctx.alloc_buffer((s * 2 * inter) as usize * 2, Placement::Device)?;
+                let act_ref = ctx.alloc_buffer((s * inter) as usize * 2, Placement::Host)?;
+                let gate_ref = ctx.alloc_buffer(s as usize * 2, Placement::Host)?;
+                let act_got = ctx.alloc_buffer((s * inter) as usize * 2, Placement::Host)?;
+                let gate_got = ctx.alloc_buffer(s as usize * 2, Placement::Host)?;
 
                 let mut batch = ctx.begin_concurrent_batch(true)?;
-                crate::encode_qmv_or_qmm(
+                pipes.qmv_or_qmm(&mut batch, x_b.view(), gu_view, gu_tmp.view(), s)?;
+                pipes.qmv_or_qmm(&mut batch, x_b.view(), sg_view, gate_ref.view(), s)?;
+                pipes.moe_shared_fused_m(
                     &mut batch,
-                    &pipes.quant,
-                    x_b.view(),
-                    gu_view,
-                    gu_tmp.view(),
-                    s,
-                )?;
-                crate::encode_qmv_or_qmm(
-                    &mut batch,
-                    &pipes.quant,
-                    x_b.view(),
-                    sg_view,
-                    gate_ref.view(),
-                    s,
-                )?;
-                super::encode_moe_shared_fused_m(
-                    &mut batch,
-                    &pipes,
                     x_b.view(),
                     gu_view,
                     sg_view,
@@ -3147,14 +2663,7 @@ mod tests {
                     inter,
                 )?;
                 batch.barrier()?;
-                super::encode_swiglu_split_last(
-                    &mut batch,
-                    &pipes,
-                    gu_tmp.view(),
-                    act_ref.view(),
-                    s,
-                    inter,
-                )?;
+                pipes.swiglu_split_last(&mut batch, gu_tmp.view(), act_ref.view(), s, inter)?;
                 batch.commit_and_wait()?;
 
                 let ar: Vec<f32> = read_bf16(&act_ref)?;
@@ -3174,7 +2683,7 @@ mod tests {
     fn test_should_reject_zero_compress_ratio_and_grid_overflow_in_ops() -> Result<()> {
         let ctx = MetalContext::new()?;
         let pipes = NativePipelines::load(&ctx)?;
-        let dummy = ctx.alloc_buffer(64, StorageMode::Shared)?;
+        let dummy = ctx.alloc_buffer(64, Placement::Host)?;
         let v = dummy.view();
         let mut batch = ctx.begin_batch()?;
 
@@ -3194,8 +2703,8 @@ mod tests {
             scale: 1.0,
         };
         assert!(matches!(
-            encode_qsa_indexer_update(&mut batch, &pipes, v, v, v, v, idx_zero_r),
-            Err(MetalError::InvalidArgs {
+            pipes.qsa_indexer_update(&mut batch, v, v, v, v, idx_zero_r),
+            Err(BackendError::InvalidArgs {
                 kernel: "encode_qsa_indexer_update",
                 ..
             })
@@ -3222,9 +2731,8 @@ mod tests {
             ..idx_zero_r
         };
         assert!(matches!(
-            encode_qsa_indexed_gated(
+            pipes.qsa_indexed_gated(
                 &mut batch,
-                &pipes,
                 v,
                 v,
                 v,
@@ -3240,7 +2748,7 @@ mod tests {
                 qsa_ok,
                 idx_overflow,
             ),
-            Err(MetalError::InvalidArgs {
+            Err(BackendError::InvalidArgs {
                 kernel: "encode_qsa_indexed_gated",
                 ..
             })
@@ -3255,21 +2763,8 @@ mod tests {
             g: 64,
         };
         assert!(matches!(
-            encode_moe_gate_up_swiglu_4b(
-                &mut batch,
-                &pipes,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                moe_overflow
-            ),
-            Err(MetalError::InvalidArgs {
+            pipes.moe_gate_up_swiglu_4b(&mut batch, v, v, v, v, v, v, v, v, v, moe_overflow),
+            Err(BackendError::InvalidArgs {
                 kernel: "encode_moe_gate_up_swiglu_4b",
                 ..
             })
@@ -3284,23 +2779,8 @@ mod tests {
             eps: 1e-6,
         };
         assert!(matches!(
-            encode_ple_gate_and_conv(
-                &mut batch,
-                &pipes,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                v,
-                ple_overflow,
-            ),
-            Err(MetalError::InvalidArgs {
+            pipes.ple_gate_and_conv(&mut batch, v, v, v, v, v, v, v, v, v, v, v, ple_overflow,),
+            Err(BackendError::InvalidArgs {
                 kernel: "encode_ple_gate_and_conv",
                 ..
             })

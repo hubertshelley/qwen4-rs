@@ -8,17 +8,17 @@ bench-ops:
 	@cargo run --release -p qwen4-rs-metal-runtime --example m1_ops_bench
 
 bench-decode:
-	@cargo run --release -p qwen4-rs-model-metal --example m2_greedy_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(MAX_TOKENS),256)
+	@cargo run --release -p qwen4-rs-engine --example m2_greedy_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(MAX_TOKENS),256)
 
 bench-mtp:
-	@cargo run --release -p qwen4-rs-model-metal --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
+	@cargo run --release -p qwen4-rs-engine --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
 
 golden-check:
-	@QWEN4_MODEL_DIR=$(MODEL_DIR) cargo test --release -p qwen4-rs-model-metal --test golden_greedy -- --ignored
+	@QWEN4_MODEL_DIR=$(MODEL_DIR) cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored
 
 golden-record:
 	@QWEN4_MODEL_DIR=$(MODEL_DIR) QWEN4_TOKENIZER_JSON=$(TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 \
-		cargo test --release -p qwen4-rs-model-metal --test golden_greedy -- --ignored
+		cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored
 
 web-install:
 	@cd apps/web && pnpm install

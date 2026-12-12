@@ -1,10 +1,11 @@
-//! Complete zero-MLX, `#![forbid(unsafe_code)]` 40-layer Native Metal 4 `MetalQwen4Model`
-//! (`clade:DES-398` Phase M2).
+//! Complete `#![forbid(unsafe_code)]` 40-layer `Qwen4Model`, generic over the GPU backend
+//! (`clade:DES-398` Phase M2, `clade:DES-439`).
 //!
 //! Encodes all 40 decoder layers (30 Gated DeltaNet, 10 QSA, Layer-1 PLE, 81 Hyper-Connections,
 //! 40 End-to-End Fused 256-Expert MoE, 6-bit `lm_head`, and GPU Argmax) into **ONE single
-//! `MTLComputeCommandEncoder`** over pre-allocated static [`crate::MetalScratch`] slots, achieving
-//! `< 0.2 ms` host CPU encoding per token and zero per-step GPU allocations.
+//! command list** (one `MTLComputeCommandEncoder` on Metal) over pre-allocated static
+//! [`crate::Scratch`] slots, achieving `< 0.2 ms` host CPU encoding per token and zero per-step GPU
+//! allocations.
 
 use std::{
     collections::HashMap,
@@ -17,38 +18,33 @@ use std::{
     time::Instant,
 };
 
-use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
-use qwen4_rs_metal_runtime::{
-    BufferView, CommandBatch, EmbedParams, GdnParams, GpuProfile, HcMixParams, HcNormParams,
-    IndexerParams, MetalBuffer, MetalContext, MetalResidencySet, MoeParams, NativePipelines,
-    OwnedQuantWeight, PleGateParams, PleHashParams, QsaParams, SafetensorsRepo, StorageMode,
-    encode_argmax_bf16_mapped, encode_copy_bf16_slice, encode_embedding_tile,
-    encode_gdn_conv_rollback, encode_gdn_core, encode_gdn_step_only, encode_hc_inject_add,
-    encode_hc_inject_and_norm, encode_hc_norm, encode_hc_post_mix, encode_hc_scale_silu,
-    encode_hc_up_post_mix_fused_m, encode_logits_apply_penalties,
-    encode_logits_bf16_to_f32_mask_mapped, encode_moe_down_combine_4b,
-    encode_moe_gate_up_swiglu_4b, encode_moe_grouped_prefill_4b, encode_moe_router_mv,
-    encode_moe_shared_fused, encode_moe_shared_fused_m, encode_moe_topk8, encode_mtp_pack_token,
-    encode_ple_gate_and_conv, encode_ple_hash_lookup, encode_ple_rollback, encode_qmv_or_qmm,
-    encode_qsa_dense_gated, encode_qsa_indexed_gated, encode_qsa_indexer_update,
-    encode_sample_top_p_mapped, encode_swiglu_split_last, encode_target_prob_of_token_mapped,
+use qwen4_rs_backend::{
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams,
+    GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PendingWork, Placement,
+    PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Kernels, ResidencySet,
+    SafetensorsRepo,
 };
+use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
 use crate::{
-    cache::{MetalLayerCache, MetalModelCache, MetalScratch, MetalVerifyTrace},
-    config::{NgramLayout, Qwen4MetalConfig, TextConfig},
-    error::{MetalModelError, Result},
+    cache::{LayerCache, ModelCache, Scratch, VerifyTrace},
+    config::{NgramLayout, Qwen4Config, TextConfig},
+    error::{EngineError, Result},
     mtp::{
-        MetalGrammarDriver, MetalMtpHead, MetalMtpReport, MetalSamplingConfig, PromptLookupDrafter,
+        GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats,
     },
-    session::{MetalStreamSession, StreamStepOutcome},
+    session::{StreamSession, StreamStepOutcome},
     vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
 
-/// Native Metal 4 generation telemetry.
+/// Device-side repetition-penalty inputs: unique token IDs, their occurrence counts, and the
+/// number of unique tokens.
+pub(crate) type PenaltyBuffers<B> = (<B as Backend>::Buffer, <B as Backend>::Buffer, u32);
+
+/// Generation telemetry.
 #[derive(Debug, Clone)]
-pub struct MetalGenReport {
+pub struct GenReport {
     /// Generated token IDs (excluding prompt).
     pub token_ids: Vec<u32>,
     /// Prompt length processed.
@@ -61,7 +57,7 @@ pub struct MetalGenReport {
     pub mean_encode_us: f64,
 }
 
-impl MetalGenReport {
+impl GenReport {
     /// Steady-state decode throughput in tokens/sec.
     #[must_use]
     pub fn decode_tok_per_sec(&self) -> f64 {
@@ -77,111 +73,111 @@ impl MetalGenReport {
 }
 
 #[derive(Debug)]
-pub(crate) struct MetalGatedResidual {
-    pub(crate) hc_norm: MetalBuffer,
-    pub(crate) down: OwnedQuantWeight,
-    pub(crate) up: OwnedQuantWeight,
+pub(crate) struct GatedResidual<B: Backend> {
+    pub(crate) hc_norm: B::Buffer,
+    pub(crate) down: QuantWeight<B>,
+    pub(crate) up: QuantWeight<B>,
     pub(crate) emit_inject: bool,
 }
 
 #[derive(Debug)]
-pub(crate) struct MetalGdn {
-    pub(crate) in_proj: OwnedQuantWeight,
+pub(crate) struct Gdn<B: Backend> {
+    pub(crate) in_proj: QuantWeight<B>,
     pub(crate) splits: [u32; 3],
-    pub(crate) conv_w: MetalBuffer,
-    pub(crate) a_log: MetalBuffer,
-    pub(crate) dt_bias: MetalBuffer,
-    pub(crate) norm_w: MetalBuffer,
-    pub(crate) out_proj: OwnedQuantWeight,
+    pub(crate) conv_w: B::Buffer,
+    pub(crate) a_log: B::Buffer,
+    pub(crate) dt_bias: B::Buffer,
+    pub(crate) norm_w: B::Buffer,
+    pub(crate) out_proj: QuantWeight<B>,
 }
 
 #[derive(Debug)]
-pub(crate) struct MetalQsa {
-    pub(crate) in_proj: OwnedQuantWeight,
+pub(crate) struct Qsa<B: Backend> {
+    pub(crate) in_proj: QuantWeight<B>,
     pub(crate) splits: [u32; 3],
-    pub(crate) q_norm: MetalBuffer,
-    pub(crate) k_norm: MetalBuffer,
-    pub(crate) idx_q_norm: MetalBuffer,
-    pub(crate) idx_k_norm: MetalBuffer,
-    pub(crate) o_proj: OwnedQuantWeight,
+    pub(crate) q_norm: B::Buffer,
+    pub(crate) k_norm: B::Buffer,
+    pub(crate) idx_q_norm: B::Buffer,
+    pub(crate) idx_k_norm: B::Buffer,
+    pub(crate) o_proj: QuantWeight<B>,
 }
 
 #[derive(Debug)]
-pub(crate) enum MetalMixer {
-    Gdn(MetalGdn),
-    Qsa(MetalQsa),
+pub(crate) enum Mixer<B: Backend> {
+    Gdn(Gdn<B>),
+    Qsa(Qsa<B>),
 }
 
 #[derive(Debug)]
-pub(crate) struct MetalPle {
-    pub(crate) mults: MetalBuffer,
-    pub(crate) head_sizes: MetalBuffer,
-    pub(crate) head_row_offs: MetalBuffer,
-    pub(crate) table_w: MetalBuffer,
-    pub(crate) table_s: MetalBuffer,
-    pub(crate) table_b: MetalBuffer,
+pub(crate) struct Ple<B: Backend> {
+    pub(crate) mults: B::Buffer,
+    pub(crate) head_sizes: B::Buffer,
+    pub(crate) head_row_offs: B::Buffer,
+    pub(crate) table_w: B::Buffer,
+    pub(crate) table_s: B::Buffer,
+    pub(crate) table_b: B::Buffer,
     pub(crate) head_dim: u32,
     pub(crate) bits: u32,
     pub(crate) group_size: u32,
     pub(crate) num_heads: u32,
-    pub(crate) key_proj: OwnedQuantWeight,
-    pub(crate) value_proj: OwnedQuantWeight,
-    pub(crate) norm_key: MetalBuffer,
-    pub(crate) norm_query: MetalBuffer,
-    pub(crate) norm_conv: MetalBuffer,
-    pub(crate) conv_w: MetalBuffer,
+    pub(crate) key_proj: QuantWeight<B>,
+    pub(crate) value_proj: QuantWeight<B>,
+    pub(crate) norm_key: B::Buffer,
+    pub(crate) norm_query: B::Buffer,
+    pub(crate) norm_conv: B::Buffer,
+    pub(crate) conv_w: B::Buffer,
 }
 
 #[derive(Debug)]
-pub(crate) struct MetalMoe {
-    pub(crate) gate_w: MetalBuffer,
-    pub(crate) switch_gate_w: MetalBuffer,
-    pub(crate) switch_gate_s: MetalBuffer,
-    pub(crate) switch_gate_b: MetalBuffer,
-    pub(crate) switch_up_w: MetalBuffer,
-    pub(crate) switch_up_s: MetalBuffer,
-    pub(crate) switch_up_b: MetalBuffer,
-    pub(crate) switch_down_w: MetalBuffer,
-    pub(crate) switch_down_s: MetalBuffer,
-    pub(crate) switch_down_b: MetalBuffer,
-    pub(crate) shared_gate_up: OwnedQuantWeight,
-    pub(crate) shared_down: OwnedQuantWeight,
-    pub(crate) shared_gate: OwnedQuantWeight,
+pub(crate) struct Moe<B: Backend> {
+    pub(crate) gate_w: B::Buffer,
+    pub(crate) switch_gate_w: B::Buffer,
+    pub(crate) switch_gate_s: B::Buffer,
+    pub(crate) switch_gate_b: B::Buffer,
+    pub(crate) switch_up_w: B::Buffer,
+    pub(crate) switch_up_s: B::Buffer,
+    pub(crate) switch_up_b: B::Buffer,
+    pub(crate) switch_down_w: B::Buffer,
+    pub(crate) switch_down_s: B::Buffer,
+    pub(crate) switch_down_b: B::Buffer,
+    pub(crate) shared_gate_up: QuantWeight<B>,
+    pub(crate) shared_down: QuantWeight<B>,
+    pub(crate) shared_gate: QuantWeight<B>,
 }
 
 #[derive(Debug)]
-pub(crate) struct MetalLayer {
-    pub(crate) ple: Option<MetalPle>,
-    pub(crate) attn_hc: MetalGatedResidual,
-    pub(crate) mixer: MetalMixer,
-    pub(crate) mlp_hc: MetalGatedResidual,
-    pub(crate) mlp: MetalMoe,
+pub(crate) struct Layer<B: Backend> {
+    pub(crate) ple: Option<Ple<B>>,
+    pub(crate) attn_hc: GatedResidual<B>,
+    pub(crate) mixer: Mixer<B>,
+    pub(crate) mlp_hc: GatedResidual<B>,
+    pub(crate) mlp: Moe<B>,
 }
 
-/// Complete 40-layer zero-MLX native Metal 4 Qwen4-35B-A3B model (+ optional embedded Lightning
+/// Complete 40-layer Qwen4-35B-A3B model on GPU backend `B` (+ optional embedded Lightning
 /// MTP speculative draft head).
 #[derive(Debug)]
-pub struct MetalQwen4Model {
-    pub(crate) ctx: MetalContext,
-    pub(crate) pipes: NativePipelines,
-    pub(crate) config: Qwen4MetalConfig,
-    pub(crate) embed: OwnedQuantWeight,
-    layers: Vec<MetalLayer>,
-    final_hc: MetalGatedResidual,
-    lm_head: OwnedQuantWeight,
-    vocab_map: Option<Arc<VocabProjectionMap>>,
-    pub(crate) mtp: Option<MetalMtpHead>,
+pub struct Qwen4Model<B: Backend> {
+    pub(crate) ctx: B,
+    pub(crate) pipes: B::Kernels,
+    pub(crate) config: Qwen4Config,
+    pub(crate) embed: QuantWeight<B>,
+    layers: Vec<Layer<B>>,
+    final_hc: GatedResidual<B>,
+    lm_head: QuantWeight<B>,
+    vocab_map: Option<Arc<VocabProjectionMap<B>>>,
+    pub(crate) mtp: Option<MtpHead<B>>,
     eos_token_id: i32,
-    _residency: Option<MetalResidencySet>,
+    _residency: Option<B::Residency>,
 }
 
-impl MetalQwen4Model {
-    /// Loads a Qwen4-35B-A3B safetensors checkpoint directly into Apple Metal 4 GPU memory with
-    /// zero MLX involvement and optional load-time GPU dense compression (`native` | `6` | `4`).
+impl<B: Backend> Qwen4Model<B> {
+    /// Loads a Qwen4-35B-A3B safetensors checkpoint directly into the GPU memory of backend
+    /// `B` and optional load-time GPU dense compression (`native` | `6` | `4`).
     ///
     /// # Errors
     ///
-    /// Returns [`MetalModelError`] on missing files/tensors or GPU allocation errors.
+    /// Returns [`EngineError`] on missing files/tensors or GPU allocation errors.
     pub fn from_dir(model_dir: &Path, dense_bits: DenseBits) -> Result<Self> {
         Self::from_dir_with_load_options(
             model_dir,
@@ -192,13 +188,13 @@ impl MetalQwen4Model {
         )
     }
 
-    /// Loads a Qwen4-35B-A3B safetensors checkpoint directly into Apple Metal 4 GPU memory with
-    /// zero MLX involvement, optional GPU dense compression (`native` | `6` | `4`), and optional
+    /// Loads a Qwen4-35B-A3B safetensors checkpoint directly into the GPU memory of backend
+    /// `B`, optional GPU dense compression (`native` | `6` | `4`), and optional
     /// embedded Lightning MTP draft head loading.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalModelError`] on missing files/tensors or GPU allocation errors.
+    /// Returns [`EngineError`] on missing files/tensors or GPU allocation errors.
     pub fn from_dir_with_options(
         model_dir: &Path,
         dense_bits: DenseBits,
@@ -219,15 +215,15 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalModelError`] on missing files/tensors, invalid tokenizer path, or GPU
+    /// Returns [`EngineError`] on missing files/tensors, invalid tokenizer path, or GPU
     /// allocation errors.
     pub fn from_dir_with_load_options(model_dir: &Path, opts: &ModelLoadOptions) -> Result<Self> {
         let dense_bits = opts.dense_bits;
         let include_mtp = opts.include_mtp;
         let t0 = Instant::now();
-        let ctx = MetalContext::new()?;
-        let pipes = NativePipelines::load(&ctx)?;
-        let config = Qwen4MetalConfig::from_dir(model_dir)?;
+        let ctx = B::open()?;
+        let pipes = ctx.load_kernels()?;
+        let config = Qwen4Config::from_dir(model_dir)?;
         let repo = SafetensorsRepo::open(model_dir)?;
         let tc = &config.text_config;
 
@@ -248,7 +244,7 @@ impl MetalQwen4Model {
         // Optional output-head language pruning (`--vocab-filter zh-en`, `clade:DES-399`):
         // compacts ONLY `lm_head` (and downstream 3-bit `draft_lm_head`) while leaving
         // `embed_tokens` and the 12.23 GiB Layer-1 PLE n-gram hash table 100% untouched!
-        let vocab_map: Option<Arc<VocabProjectionMap>> = match opts.vocab_filter {
+        let vocab_map: Option<Arc<VocabProjectionMap<B>>> = match opts.vocab_filter {
             VocabFilter::All => None,
             VocabFilter::ZhEn => {
                 let tok_path = opts
@@ -269,6 +265,7 @@ impl MetalQwen4Model {
             let ple = if let Some(ple_idx) = tc.ple_index_for_layer(i) {
                 Some(load_ple(
                     &ctx,
+                    &pipes,
                     &repo,
                     &format!("{lp}.ple"),
                     tc,
@@ -290,7 +287,7 @@ impl MetalQwen4Model {
             )?;
 
             let mixer = if tc.is_full_attention(i) {
-                MetalMixer::Qsa(load_qsa(
+                Mixer::Qsa(load_qsa(
                     &ctx,
                     &repo,
                     &format!("{lp}.self_attn"),
@@ -298,7 +295,7 @@ impl MetalQwen4Model {
                     fold_one,
                 )?)
             } else {
-                MetalMixer::Gdn(load_gdn(&ctx, &repo, &format!("{lp}.linear_attn"), tc)?)
+                Mixer::Gdn(load_gdn(&ctx, &repo, &format!("{lp}.linear_attn"), tc)?)
             };
 
             let mlp_hc = load_hc(
@@ -312,7 +309,7 @@ impl MetalQwen4Model {
 
             let mlp = load_moe(&ctx, &repo, &format!("{lp}.mlp"), tc)?;
 
-            layers.push(MetalLayer {
+            layers.push(Layer {
                 ple,
                 attn_hc,
                 mixer,
@@ -330,20 +327,20 @@ impl MetalQwen4Model {
             false,
         )?;
 
-        // Batch ALL ~360 dense-weight requantizations into ONE concurrent CommandBatch
+        // Batch ALL ~360 dense-weight requantizations into ONE concurrent B::Batch
         // (`clade:RFC-69`, eliminating 360 synchronous GPU round-trips during cold load!).
-        let compressed_count = if dense_bits != DenseBits::Native {
-            let mut to_compress: Vec<&mut OwnedQuantWeight> =
+        let compressed_count = if let Some(dense_target) = dense_bits.target_bits() {
+            let mut to_compress: Vec<&mut QuantWeight<B>> =
                 Vec::with_capacity(layers.len() * 9 + 2);
             for l in &mut layers {
                 to_compress.push(&mut l.attn_hc.down);
                 to_compress.push(&mut l.attn_hc.up);
                 match &mut l.mixer {
-                    MetalMixer::Qsa(q) => {
+                    Mixer::Qsa(q) => {
                         to_compress.push(&mut q.in_proj);
                         to_compress.push(&mut q.o_proj);
                     }
-                    MetalMixer::Gdn(g) => {
+                    Mixer::Gdn(g) => {
                         to_compress.push(&mut g.in_proj);
                         to_compress.push(&mut g.out_proj);
                     }
@@ -356,7 +353,7 @@ impl MetalQwen4Model {
             }
             to_compress.push(&mut final_hc.down);
             to_compress.push(&mut final_hc.up);
-            OwnedQuantWeight::compress_batch_in_place(&ctx, &mut to_compress, dense_bits)?
+            QuantWeight::compress_batch_in_place(&ctx, &pipes, &mut to_compress, dense_target)?
         } else {
             0
         };
@@ -365,8 +362,9 @@ impl MetalQwen4Model {
         // `draft_lm_head` BEFORE optional 4-bit `lm_head` requantization so 3-bit drafting
         // quantizes straight from the higher-precision 6-bit source (`clade:DES-399`).
         let mtp = if include_mtp {
-            MetalMtpHead::try_load(
+            MtpHead::try_load(
                 &ctx,
+                &pipes,
                 &repo,
                 tc,
                 &lm_head,
@@ -382,20 +380,20 @@ impl MetalQwen4Model {
         if let Some(target_bits) = opts.lm_head_bits.target_bits()
             && lm_head.bits > target_bits
         {
-            lm_head = lm_head.requantize_gpu(&ctx, target_bits)?;
+            lm_head = lm_head.requantize(&ctx, &pipes, target_bits)?;
         }
 
-        // Wire all active model weight buffers into a native Metal 4 `MTLResidencySet` attached
-        // to the command queue (eliminating per-token IOAccelerator wire/unwire overhead across
-        // ~1,800+ model buffers!).
+        // Keep all active model weight buffers resident through the backend residency set (a
+        // queue-attached `MTLResidencySet` on Metal, eliminating per-token IOAccelerator
+        // wire/unwire overhead across ~1,800+ model buffers!).
         let residency = {
-            let mut bufs: Vec<&MetalBuffer> = Vec::with_capacity(1900);
-            fn push_qw<'a>(v: &mut Vec<&'a MetalBuffer>, q: &'a OwnedQuantWeight) {
+            let mut bufs: Vec<&B::Buffer> = Vec::with_capacity(1900);
+            fn push_qw<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, q: &'a QuantWeight<B>) {
                 v.push(&q.w_q);
                 v.push(&q.scales);
                 v.push(&q.biases);
             }
-            fn push_hc<'a>(v: &mut Vec<&'a MetalBuffer>, h: &'a MetalGatedResidual) {
+            fn push_hc<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, h: &'a GatedResidual<B>) {
                 v.push(&h.hc_norm);
                 push_qw(v, &h.down);
                 push_qw(v, &h.up);
@@ -430,7 +428,7 @@ impl MetalQwen4Model {
                 push_hc(&mut bufs, &l.attn_hc);
                 push_hc(&mut bufs, &l.mlp_hc);
                 match &l.mixer {
-                    MetalMixer::Gdn(g) => {
+                    Mixer::Gdn(g) => {
                         push_qw(&mut bufs, &g.in_proj);
                         bufs.push(&g.conv_w);
                         bufs.push(&g.a_log);
@@ -438,7 +436,7 @@ impl MetalQwen4Model {
                         bufs.push(&g.norm_w);
                         push_qw(&mut bufs, &g.out_proj);
                     }
-                    MetalMixer::Qsa(q) => {
+                    Mixer::Qsa(q) => {
                         push_qw(&mut bufs, &q.in_proj);
                         bufs.push(&q.q_norm);
                         bufs.push(&q.k_norm);
@@ -494,7 +492,7 @@ impl MetalQwen4Model {
             fold_one,
             has_mtp = mtp.is_some(),
             wired_mib = residency.as_ref().map_or(0, |r| r.allocated_bytes() / (1024 * 1024)),
-            "loaded 40-layer Native Metal 4 Qwen4Model (zero MLX!)"
+            "loaded 40-layer Qwen4Model"
         );
 
         Ok(Self {
@@ -525,12 +523,12 @@ impl MetalQwen4Model {
     }
 
     #[inline]
-    fn vocab_c2o(&self) -> Option<BufferView<'_>> {
+    fn vocab_c2o(&self) -> Option<B::View<'_>> {
         self.vocab_map.as_ref().map(|m| m.compact_to_orig.view())
     }
 
     #[inline]
-    pub(crate) fn vocab_o2c(&self) -> Option<BufferView<'_>> {
+    pub(crate) fn vocab_o2c(&self) -> Option<B::View<'_>> {
         self.vocab_map.as_ref().map(|m| m.orig_to_compact.view())
     }
 
@@ -539,7 +537,7 @@ impl MetalQwen4Model {
     pub(crate) fn build_penalty_bufs(
         &self,
         freq_map: &HashMap<u32, u32>,
-    ) -> Result<Option<(MetalBuffer, MetalBuffer, u32)>> {
+    ) -> Result<Option<PenaltyBuffers<B>>> {
         if freq_map.is_empty() {
             return Ok(None);
         }
@@ -567,15 +565,15 @@ impl MetalQwen4Model {
         )))
     }
 
-    /// Reference to the underlying [`MetalContext`].
+    /// Reference to the underlying backend `B`.
     #[must_use]
-    pub const fn ctx(&self) -> &MetalContext {
+    pub const fn ctx(&self) -> &B {
         &self.ctx
     }
 
-    /// Reference to the preloaded [`NativePipelines`].
+    /// Reference to the preloaded `B::Kernels`.
     #[must_use]
-    pub const fn pipes(&self) -> &NativePipelines {
+    pub const fn pipes(&self) -> &B::Kernels {
         &self.pipes
     }
 
@@ -591,9 +589,9 @@ impl MetalQwen4Model {
         self.eos_token_id
     }
 
-    /// Parsed [`Qwen4MetalConfig`].
+    /// Parsed [`Qwen4Config`].
     #[must_use]
-    pub const fn config(&self) -> &Qwen4MetalConfig {
+    pub const fn config(&self) -> &Qwen4Config {
         &self.config
     }
 
@@ -603,44 +601,44 @@ impl MetalQwen4Model {
         self.ctx.device_name()
     }
 
-    /// Detected Apple Silicon GPU hardware capability & occupancy profile.
+    /// Backend-neutral hardware capabilities of the GPU running this model.
     #[must_use]
-    pub const fn gpu_profile(&self) -> GpuProfile {
-        self.ctx.gpu_profile()
+    pub fn device_caps(&self) -> DeviceCaps {
+        self.ctx.caps()
     }
 
-    /// Metal recommended maximum GPU working-set size in bytes.
+    /// Device-recommended maximum GPU working-set size in bytes.
     #[must_use]
     pub fn recommended_max_working_set_bytes(&self) -> u64 {
         self.ctx.recommended_max_working_set_bytes()
     }
 
-    /// Total weight bytes permanently wired in the Metal 4 `MTLResidencySet`.
+    /// Total weight bytes kept resident by the backend residency set.
     #[must_use]
     pub fn wired_bytes(&self) -> u64 {
         self._residency
             .as_ref()
-            .map_or(0, MetalResidencySet::allocated_bytes)
+            .map_or(0, ResidencySet::allocated_bytes)
     }
 
-    /// Current total GPU bytes allocated on the Apple Silicon Metal device.
+    /// Current total GPU bytes allocated on the device.
     #[must_use]
     pub fn current_allocated_bytes(&self) -> usize {
         self.ctx.current_allocated_bytes()
     }
 
-    /// Size in bytes of the embedded AOT Metal 4 shader library.
+    /// Size in bytes of the backend's embedded AOT kernel library.
     #[must_use]
-    pub const fn aot_metallib_bytes(&self) -> usize {
-        self.ctx.aot_metallib_bytes()
+    pub fn kernel_library_bytes(&self) -> usize {
+        self.ctx.kernel_library_bytes()
     }
 
-    /// Deep-clones an existing [`MetalModelCache`] on GPU (for `/v1/state/fork` and `PrefixCache`).
+    /// Deep-clones an existing [`ModelCache`] on GPU (for `/v1/state/fork` and `PrefixCache`).
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation or command-buffer errors.
-    pub fn clone_cache(&self, cache: &MetalModelCache) -> Result<MetalModelCache> {
+    /// Propagates GPU allocation or command-buffer errors.
+    pub fn clone_cache(&self, cache: &ModelCache<B>) -> Result<ModelCache<B>> {
         cache.clone_on_gpu(
             &self.ctx,
             &self.pipes,
@@ -654,7 +652,7 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal execution errors.
+    /// Propagates GPU execution errors.
     pub fn warmup(&self) -> Result<()> {
         let mut cache = self.new_cache(64)?;
         let prompt = [1_u32, 2, 3, 4];
@@ -666,7 +664,7 @@ impl MetalQwen4Model {
             4,
             &eos,
             depth,
-            MetalSamplingConfig::default(),
+            SamplingConfig::default(),
             None,
             |_| ControlFlow::Continue(()),
         )?;
@@ -680,11 +678,11 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal execution errors.
+    /// Propagates GPU execution errors.
     pub fn prefill_only(
         &self,
         token_ids: &[u32],
-        cache: &mut MetalModelCache,
+        cache: &mut ModelCache<B>,
         cancel: &AtomicBool,
     ) -> Result<bool> {
         if token_ids.is_empty() {
@@ -692,7 +690,7 @@ impl MetalQwen4Model {
         }
         let tc = &self.config.text_config;
         let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
-            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
         })?;
         let needed = cache
             .processed_tokens
@@ -702,21 +700,17 @@ impl MetalQwen4Model {
 
         let use_mtp = self.mtp.is_some();
         if use_mtp && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(MetalModelCache::new_qsa_layer(
-                &self.ctx,
-                tc,
-                cache.max_ctx,
-            )?);
+            cache.mtp_layer = Some(ModelCache::new_qsa_layer(&self.ctx, tc, cache.max_ctx)?);
         }
 
         const PREFILL_CHUNK: usize = 512;
         let max_s = u32::try_from(token_ids.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
         let scratch = self.new_scratch_for_ctx(max_s, cache.max_ctx)?;
-        let tok_out = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let tok_out = self.ctx.alloc_buffer(4, Placement::Host)?;
         let prefill_h = if use_mtp {
             Some(
                 self.ctx
-                    .alloc_buffer((max_s as usize) * (hc_d as usize) * 2, StorageMode::Private)?,
+                    .alloc_buffer((max_s as usize) * (hc_d as usize) * 2, Placement::Device)?,
             )
         } else {
             None
@@ -725,7 +719,7 @@ impl MetalQwen4Model {
             Some(
                 cache.last_h.take().unwrap_or(
                     self.ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::Private)?,
+                        .alloc_buffer((hc_d as usize) * 2, Placement::Device)?,
                 ),
             )
         } else {
@@ -735,7 +729,7 @@ impl MetalQwen4Model {
 
         let mut ids_buf = self
             .ctx
-            .alloc_buffer((max_s as usize) * 4, StorageMode::Shared)?;
+            .alloc_buffer((max_s as usize) * 4, Placement::Host)?;
         let ids_i32: Vec<i32> = token_ids
             .iter()
             .map(|&id| i32::try_from(id).unwrap_or(0))
@@ -755,10 +749,10 @@ impl MetalQwen4Model {
                 cache,
                 &scratch,
                 None,
-                prefill_h.as_ref().map(MetalBuffer::view),
+                prefill_h.as_ref().map(B::Buffer::view),
                 tok_out.view(),
                 None,
-                MetalSamplingConfig::default(),
+                SamplingConfig::default(),
                 0,
                 None,
                 None,
@@ -804,9 +798,8 @@ impl MetalQwen4Model {
                         None,
                     )?;
                 }
-                encode_copy_bf16_slice(
+                self.pipes.copy_bf16_slice(
                     &mut batch,
-                    &self.pipes,
                     ph.view(),
                     ph_prev.view(),
                     (cs - 1) * hc_d,
@@ -825,9 +818,9 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new_cache(&self, max_ctx: u32) -> Result<MetalModelCache> {
-        MetalModelCache::new(
+    /// Propagates GPU allocation errors.
+    pub fn new_cache(&self, max_ctx: u32) -> Result<ModelCache<B>> {
+        ModelCache::new(
             &self.ctx,
             &self.config.text_config,
             max_ctx,
@@ -835,13 +828,13 @@ impl MetalQwen4Model {
         )
     }
 
-    /// Allocates a static GPU [`MetalScratch`] arena for sequences up to `max_s`.
+    /// Allocates a static GPU [`Scratch`] arena for sequences up to `max_s`.
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new_scratch(&self, max_s: u32) -> Result<MetalScratch> {
-        MetalScratch::with_max_ctx_and_vocab(
+    /// Propagates GPU allocation errors.
+    pub fn new_scratch(&self, max_s: u32) -> Result<Scratch<B>> {
+        Scratch::with_max_ctx_and_vocab(
             &self.ctx,
             &self.config.text_config,
             max_s,
@@ -850,14 +843,14 @@ impl MetalQwen4Model {
         )
     }
 
-    /// Allocates a static GPU [`MetalScratch`] arena for sequences up to `max_s` and context
+    /// Allocates a static GPU [`Scratch`] arena for sequences up to `max_s` and context
     /// up to `max_ctx`.
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new_scratch_for_ctx(&self, max_s: u32, max_ctx: u32) -> Result<MetalScratch> {
-        MetalScratch::with_max_ctx_and_vocab(
+    /// Propagates GPU allocation errors.
+    pub fn new_scratch_for_ctx(&self, max_s: u32, max_ctx: u32) -> Result<Scratch<B>> {
+        Scratch::with_max_ctx_and_vocab(
             &self.ctx,
             &self.config.text_config,
             max_s,
@@ -870,13 +863,13 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new_verify_trace(&self, max_m: u32) -> Result<MetalVerifyTrace> {
-        MetalVerifyTrace::new(&self.ctx, &self.config.text_config, max_m)
+    /// Propagates GPU allocation errors.
+    pub fn new_verify_trace(&self, max_m: u32) -> Result<VerifyTrace<B>> {
+        VerifyTrace::new(&self.ctx, &self.config.text_config, max_m)
     }
 
     /// Encodes a complete 40-layer forward pass + final HC mixer + `lm_head` + `gpu_argmax_bf16`
-    /// into ONE single `CommandBatch` (`MTLComputeCommandEncoder`) with ZERO heap allocations!
+    /// into ONE single `B::Batch` (`MTLComputeCommandEncoder`) with ZERO heap allocations!
     ///
     /// # Errors
     ///
@@ -884,12 +877,12 @@ impl MetalQwen4Model {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_forward_and_argmax(
         &self,
-        batch: &mut CommandBatch,
-        token_ids: BufferView<'_>,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
         s: u32,
-        cache: &mut MetalModelCache,
-        scratch: &MetalScratch,
-        out_tok_ids: BufferView<'_>,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        out_tok_ids: B::View<'_>,
         last_only: bool,
     ) -> Result<()> {
         self.encode_forward_core(
@@ -902,7 +895,7 @@ impl MetalQwen4Model {
             None,
             out_tok_ids,
             None,
-            MetalSamplingConfig::default(),
+            SamplingConfig::default(),
             0,
             None,
             None,
@@ -911,30 +904,30 @@ impl MetalQwen4Model {
     }
 
     /// Full-featured 40-layer forward + sampling pass supporting:
-    /// - Optional [`MetalVerifyTrace`] (for zero-copy MTP verify & `~0.35 ms` partial rollback)
+    /// - Optional [`VerifyTrace`] (for zero-copy MTP verify & `~0.35 ms` partial rollback)
     /// - Optional `save_h_out` (captures post-layer-39 4-stream hidden state `[S, 8192]` for MTP)
     /// - Greedy argmax OR GPU Top-P/Top-K/Min-P/Temperature sampling + penalties + `llguidance`
     ///   grammar bitmask!
     ///
     /// # Errors
     ///
-    /// Propagates Metal encoder or cache-overflow errors.
+    /// Propagates GPU encoder or cache-overflow errors.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_forward_core(
         &self,
-        batch: &mut CommandBatch,
-        token_ids: BufferView<'_>,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
         s: u32,
-        cache: &mut MetalModelCache,
-        scratch: &MetalScratch,
-        trace: Option<&MetalVerifyTrace>,
-        save_h_out: Option<BufferView<'_>>,
-        out_tok_ids: BufferView<'_>,
-        out_probs: Option<BufferView<'_>>,
-        sampling: MetalSamplingConfig,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        trace: Option<&VerifyTrace<B>>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
         step_seed: u32,
-        penalty_bufs: Option<(BufferView<'_>, BufferView<'_>, u32)>,
-        grammar_mask: Option<(BufferView<'_>, u32)>,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
         last_only: bool,
     ) -> Result<()> {
         self.encode_forward_impl(
@@ -959,24 +952,24 @@ impl MetalQwen4Model {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn encode_forward_impl(
         &self,
-        batch: &mut CommandBatch,
-        token_ids: BufferView<'_>,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
         s: u32,
-        cache: &mut MetalModelCache,
-        scratch: &MetalScratch,
-        trace: Option<&MetalVerifyTrace>,
-        save_h_out: Option<BufferView<'_>>,
-        out_tok_ids: BufferView<'_>,
-        out_probs: Option<BufferView<'_>>,
-        sampling: MetalSamplingConfig,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        trace: Option<&VerifyTrace<B>>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
         step_seed: u32,
-        penalty_bufs: Option<(BufferView<'_>, BufferView<'_>, u32)>,
-        grammar_mask: Option<(BufferView<'_>, u32)>,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
         last_only: bool,
         compute_logits: bool,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
-            return Err(MetalModelError::InvalidInput(format!(
+            return Err(EngineError::InvalidInput(format!(
                 "sequence length s={s} exceeds scratch.max_s={}",
                 scratch.max_s
             )));
@@ -987,12 +980,12 @@ impl MetalQwen4Model {
         let lr = tc.hc_lowrank_dim;
         let down_dim = lr
             .checked_add(hc)
-            .ok_or_else(|| MetalModelError::InvalidConfig("hc lowrank + hc overflow".to_owned()))?;
-        let hc_d = hc.checked_mul(d).ok_or_else(|| {
-            MetalModelError::InvalidConfig("hc * hidden_size overflow".to_owned())
-        })?;
+            .ok_or_else(|| EngineError::InvalidConfig("hc lowrank + hc overflow".to_owned()))?;
+        let hc_d = hc
+            .checked_mul(d)
+            .ok_or_else(|| EngineError::InvalidConfig("hc * hidden_size overflow".to_owned()))?;
         let s_hc_d = s.checked_mul(hc_d).ok_or_else(|| {
-            MetalModelError::InvalidInput(format!("s * hc * d overflow: s={s}, hc_d={hc_d}"))
+            EngineError::InvalidInput(format!("s * hc * d overflow: s={s}, hc_d={hc_d}"))
         })?;
         let a = &scratch.arena;
 
@@ -1016,9 +1009,8 @@ impl MetalQwen4Model {
         let logits_v = a.view(scratch.logits)?;
 
         // 1. Quantized Embedding Lookup + 4-Stream HC Tile -> h_stream[S, HC*D]
-        encode_embedding_tile(
+        self.pipes.embedding_tile(
             batch,
-            &self.pipes,
             token_ids,
             self.embed.w_q.view(),
             self.embed.scales.view(),
@@ -1043,15 +1035,14 @@ impl MetalQwen4Model {
         let mut has_pending = false;
         let mut pending_inj = inj_a_v;
 
-        // 2. All 40 Decoder Layers inside ONE Concurrent Metal Compute Command Encoder!
+        // 2. All 40 Decoder Layers inside ONE concurrent command list!
         for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
             // Optional Layer-1 PLE block
             if let Some(ref ple) = layer.ple {
                 // Concurrent: `[hc_inject_add || ple_hash_lookup]`!
                 if has_pending {
-                    encode_hc_inject_add(
+                    self.pipes.hc_inject_add(
                         batch,
-                        &self.pipes,
                         h_view,
                         block_out_v,
                         pending_inj,
@@ -1066,14 +1057,14 @@ impl MetalQwen4Model {
                     )?;
                     has_pending = false;
                 }
-                let MetalLayerCache::DeltaNet {
+                let LayerCache::DeltaNet {
                     ple_conv_state: Some(ple_cs),
                     ple_ngram_tail: Some(ple_nt),
                     ple_active,
                     ..
                 } = lcache
                 else {
-                    return Err(MetalModelError::InvalidInput(
+                    return Err(EngineError::InvalidInput(
                         "missing PLE cache state on PLE layer".to_owned(),
                     ));
                 };
@@ -1087,9 +1078,8 @@ impl MetalQwen4Model {
                     .map(|tr| tr.ple_conv_in.view())
                     .unwrap_or(a.view(scratch.ple_conv_in)?);
 
-                encode_ple_hash_lookup(
+                self.pipes.ple_hash_lookup(
                     batch,
-                    &self.pipes,
                     ple_nt[cur_p].view(),
                     token_ids,
                     ple.mults.view(),
@@ -1116,26 +1106,13 @@ impl MetalQwen4Model {
                 )?;
                 batch.barrier()?;
                 // Concurrent: `[ple.key_proj || ple.value_proj]`!
-                encode_qmv_or_qmm(
-                    batch,
-                    &self.pipes.quant,
-                    ple_emb_v,
-                    ple.key_proj.as_view(),
-                    ple_key_v,
-                    s,
-                )?;
-                encode_qmv_or_qmm(
-                    batch,
-                    &self.pipes.quant,
-                    ple_emb_v,
-                    ple.value_proj.as_view(),
-                    ple_val_v,
-                    s,
-                )?;
+                self.pipes
+                    .qmv_or_qmm(batch, ple_emb_v, ple.key_proj.as_view(), ple_key_v, s)?;
+                self.pipes
+                    .qmv_or_qmm(batch, ple_emb_v, ple.value_proj.as_view(), ple_val_v, s)?;
                 batch.barrier()?;
-                encode_ple_gate_and_conv(
+                self.pipes.ple_gate_and_conv(
                     batch,
-                    &self.pipes,
                     ple_key_v,
                     ple_val_v,
                     h_view,
@@ -1161,7 +1138,7 @@ impl MetalQwen4Model {
             }
 
             // Attention Hyper-Connection (fusing previous MLP's deferred inject into norm!)
-            let next_inj = if pending_inj.offset() == inj_a_v.offset() {
+            let next_inj = if pending_inj == inj_a_v {
                 inj_b_v
             } else {
                 inj_a_v
@@ -1190,8 +1167,8 @@ impl MetalQwen4Model {
             // Sequence Mixer (Gated DeltaNet or QSA) -> block_out[S, D]
             match (&layer.mixer, lcache) {
                 (
-                    MetalMixer::Gdn(gdn),
-                    MetalLayerCache::DeltaNet {
+                    Mixer::Gdn(gdn),
+                    LayerCache::DeltaNet {
                         conv_state,
                         conv_active,
                         recurrent_state,
@@ -1206,23 +1183,16 @@ impl MetalQwen4Model {
                     let g_dst = gtr.map_or(g_v, |t| t.g.view());
                     let b_dst = gtr.map_or(beta_v, |t| t.beta.view());
 
-                    encode_qmv_or_qmm(
-                        batch,
-                        &self.pipes.quant,
-                        mixed_v,
-                        gdn.in_proj.as_view(),
-                        ip_dst,
-                        s,
-                    )?;
+                    self.pipes
+                        .qmv_or_qmm(batch, mixed_v, gdn.in_proj.as_view(), ip_dst, s)?;
                     batch.barrier()?;
                     let cur_c = *conv_active;
                     let nxt_c = 1 - cur_c;
                     // Single-copy `recurrent_state`: in-place during non-verify, staged into
                     // `gtr.rec_next` during speculative verify (`clade:RFC-69`)!
                     let rec_out = gtr.map_or_else(|| recurrent_state.view(), |t| t.rec_next.view());
-                    encode_gdn_core(
+                    self.pipes.gdn_core(
                         batch,
-                        &self.pipes,
                         ip_dst,
                         conv_state[cur_c].view(),
                         conv_state[nxt_c].view(),
@@ -1255,9 +1225,8 @@ impl MetalQwen4Model {
                     )?;
                     batch.barrier()?;
                     *conv_active = nxt_c;
-                    encode_qmv_or_qmm(
+                    self.pipes.qmv_or_qmm(
                         batch,
-                        &self.pipes.quant,
                         attn_gated_v,
                         gdn.out_proj.as_view(),
                         block_out_v,
@@ -1265,18 +1234,18 @@ impl MetalQwen4Model {
                     )?;
                     batch.barrier()?;
                 }
-                (MetalMixer::Qsa(qsa), qcache) => {
+                (Mixer::Qsa(qsa), qcache) => {
                     encode_qsa_block(batch, &self.pipes, tc, qsa, qcache, scratch, s)?;
                 }
                 _ => {
-                    return Err(MetalModelError::InvalidInput(
+                    return Err(EngineError::InvalidInput(
                         "mismatched layer mixer and cache slot".to_owned(),
                     ));
                 }
             }
 
             // MLP Hyper-Connection (fusing attention's deferred inject into norm!)
-            let mlp_inj = if pending_inj.offset() == inj_a_v.offset() {
+            let mlp_inj = if pending_inj == inj_a_v {
                 inj_b_v
             } else {
                 inj_a_v
@@ -1308,9 +1277,8 @@ impl MetalQwen4Model {
         // skip `final_hc + lm_head + argmax` completely!
         if !compute_logits {
             if let Some(h_dst) = save_h_out {
-                encode_hc_inject_add(
+                self.pipes.hc_inject_add(
                     batch,
-                    &self.pipes,
                     h_view,
                     block_out_v,
                     pending_inj,
@@ -1324,7 +1292,8 @@ impl MetalQwen4Model {
                     },
                 )?;
                 batch.barrier()?;
-                encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s_hc_d)?;
+                self.pipes
+                    .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
                 batch.barrier()?;
             }
             return Ok(());
@@ -1332,9 +1301,8 @@ impl MetalQwen4Model {
 
         // 3. Final Hyper-Connection Mixer + Optional 4-Stream Hidden Capture + lm_head
         let pending_for_final = if save_h_out.is_some() && last_only && s > 1 {
-            encode_hc_inject_add(
+            self.pipes.hc_inject_add(
                 batch,
-                &self.pipes,
                 h_view,
                 block_out_v,
                 pending_inj,
@@ -1354,9 +1322,8 @@ impl MetalQwen4Model {
         };
 
         let (proj_s, h_tail, bo_tail, inj_tail) = if last_only && s > 1 {
-            let tail_err = || {
-                MetalModelError::InvalidInput("final tail subslice byte offset overflow".to_owned())
-            };
+            let tail_err =
+                || EngineError::InvalidInput("final tail subslice byte offset overflow".to_owned());
             let last = s.saturating_sub(1) as usize;
             let hc_d_bytes = (hc_d as usize).checked_mul(2).ok_or_else(tail_err)?;
             let d_bytes = (d as usize).checked_mul(2).ok_or_else(tail_err)?;
@@ -1401,17 +1368,12 @@ impl MetalQwen4Model {
 
         // Concurrent: `[copy h_view -> save_h_out || lm_head]`!
         if let Some(h_dst) = save_h_out {
-            encode_copy_bf16_slice(batch, &self.pipes, h_view, h_dst, 0, 0, s_hc_d)?;
+            self.pipes
+                .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
         }
 
-        encode_qmv_or_qmm(
-            batch,
-            &self.pipes.quant,
-            mixed_v,
-            self.lm_head.as_view(),
-            logits_v,
-            proj_s,
-        )?;
+        self.pipes
+            .qmv_or_qmm(batch, mixed_v, self.lm_head.as_view(), logits_v, proj_s)?;
         batch.barrier()?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
@@ -1422,12 +1384,11 @@ impl MetalQwen4Model {
         if need_f32_preproc {
             let logits_f32_v = a.view(scratch.logits_f32)?;
             let (mask_v, has_mask, mask_words) = match grammar_mask {
-                Some((mv, mw)) => (mv, true, mw),
+                Some((mv, mw)) => (B::reborrow(mv), true, mw),
                 None => (logits_v, false, 0),
             };
-            encode_logits_bf16_to_f32_mask_mapped(
+            self.pipes.logits_bf16_to_f32_mask_mapped(
                 batch,
-                &self.pipes,
                 logits_v,
                 mask_v,
                 logits_f32_v,
@@ -1442,9 +1403,8 @@ impl MetalQwen4Model {
                 && unique_n > 0
                 && sampling.has_penalties()
             {
-                encode_logits_apply_penalties(
+                self.pipes.logits_apply_penalties(
                     batch,
-                    &self.pipes,
                     logits_f32_v,
                     ids_v,
                     cnts_v,
@@ -1457,10 +1417,12 @@ impl MetalQwen4Model {
                 )?;
                 batch.barrier()?;
             }
-            let prob_dst = out_probs.unwrap_or(a.view(scratch.sample_probs_dummy)?);
-            encode_sample_top_p_mapped(
+            let prob_dst = match out_probs {
+                Some(v) => B::reborrow(v),
+                None => a.view(scratch.sample_probs_dummy)?,
+            };
+            self.pipes.sample_top_p_mapped(
                 batch,
-                &self.pipes,
                 logits_f32_v,
                 out_tok_ids,
                 prob_dst,
@@ -1468,20 +1430,15 @@ impl MetalQwen4Model {
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
             )?;
         } else if sampling.is_greedy() {
-            encode_argmax_bf16_mapped(
-                batch,
-                &self.pipes,
-                logits_v,
-                out_tok_ids,
-                c2o,
-                proj_s,
-                active_v,
-            )?;
+            self.pipes
+                .argmax_bf16_mapped(batch, logits_v, out_tok_ids, c2o, proj_s, active_v)?;
         } else {
-            let prob_dst = out_probs.unwrap_or(a.view(scratch.sample_probs_dummy)?);
-            encode_sample_top_p_mapped(
+            let prob_dst = match out_probs {
+                Some(v) => B::reborrow(v),
+                None => a.view(scratch.sample_probs_dummy)?,
+            };
+            self.pipes.sample_top_p_mapped(
                 batch,
-                &self.pipes,
                 logits_v,
                 out_tok_ids,
                 prob_dst,
@@ -1494,20 +1451,20 @@ impl MetalQwen4Model {
     }
 
     /// Runs greedy decoding with chunked prompt prefill and **true double-buffered asynchronous
-    /// Metal 4 command buffers**: `step t+1` is encoded and committed to the M5 GPU (reading
+    /// command lists**: `step t+1` is encoded and committed to the GPU (reading
     /// `tok_slot[t % 2]` directly on GPU) *before* waiting on `step t`!
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime or invalid-input errors.
+    /// Propagates GPU backend or invalid-input errors.
     pub fn generate_greedy(
         &self,
         prompt_ids: &[u32],
         max_new_tokens: usize,
         eos_ids: &[u32],
-    ) -> Result<MetalGenReport> {
+    ) -> Result<GenReport> {
         if prompt_ids.is_empty() {
-            return Err(MetalModelError::InvalidInput(
+            return Err(EngineError::InvalidInput(
                 "prompt_ids must be non-empty".to_owned(),
             ));
         }
@@ -1529,17 +1486,16 @@ impl MetalQwen4Model {
 
         // Ping-pong GPU-resident scalar token buffers for zero-copy double-buffered decode.
         let tok_slots = [
-            self.ctx.alloc_buffer(4, StorageMode::Shared)?,
-            self.ctx.alloc_buffer(4, StorageMode::Shared)?,
+            self.ctx.alloc_buffer(4, Placement::Host)?,
+            self.ctx.alloc_buffer(4, Placement::Host)?,
         ];
 
         const PREFILL_CHUNK: usize = 512;
         let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
-        let mut ids_buf = self.ctx.alloc_buffer(
-            (prefill_max_s as usize).saturating_mul(4),
-            StorageMode::Shared,
-        )?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer((prefill_max_s as usize).saturating_mul(4), Placement::Host)?;
         let total_chunks = prompt_i32.chunks(PREFILL_CHUNK).len();
         for (ci, chunk) in prompt_i32.chunks(PREFILL_CHUNK).enumerate() {
             let is_last_chunk = ci.saturating_add(1) == total_chunks;
@@ -1555,7 +1511,7 @@ impl MetalQwen4Model {
                 None,
                 tok_slots[0].view(),
                 None,
-                MetalSamplingConfig::default(),
+                SamplingConfig::default(),
                 0,
                 None,
                 None,
@@ -1568,7 +1524,7 @@ impl MetalQwen4Model {
 
         let mut generated = Vec::with_capacity(max_new_tokens);
         if max_new_tokens == 0 {
-            return Ok(MetalGenReport {
+            return Ok(GenReport {
                 token_ids: generated,
                 prompt_tokens: prompt_ids.len(),
                 ttft_secs,
@@ -1580,7 +1536,7 @@ impl MetalQwen4Model {
         let first_tok = tok_slots[0].read_scalar::<u32>(0)?;
         generated.push(first_tok);
         if eos_ids.contains(&first_tok) || max_new_tokens == 1 {
-            return Ok(MetalGenReport {
+            return Ok(GenReport {
                 token_ids: generated,
                 prompt_tokens: prompt_ids.len(),
                 ttft_secs,
@@ -1658,7 +1614,7 @@ impl MetalQwen4Model {
             0.0
         };
 
-        Ok(MetalGenReport {
+        Ok(GenReport {
             token_ids: generated,
             prompt_tokens: prompt_ids.len(),
             ttft_secs,
@@ -1667,11 +1623,10 @@ impl MetalQwen4Model {
         })
     }
 
-    /// Runs **Single-CommandBuffer Native Metal 4 Lightning MTP Speculative Decoding**
+    /// Runs **Single-Command-List Lightning MTP Speculative Decoding**
     /// (`clade:DES-398` Phase M3):
     /// - Encodes ALL `K` draft steps + `M = K + 1` 40-layer main-model verify + sampling in **ONE
-    ///   SINGLE `MTLCommandBuffer`** (zero CPU sync between draft steps or between draft &
-    ///   verify!).
+    ///   SINGLE command list** (zero CPU sync between draft steps or between draft & verify!).
     /// - Zero-cost 6-gram Prompt Lookup hybrid drafter in greedy mode (0.00 ms drafting on code
     ///   refactoring & repetition!).
     /// - `0.00 ms` commit on full accept (`accepted == K`) and `~0.35 ms` GPU-only partial replay
@@ -1681,15 +1636,15 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime or invalid-input errors.
+    /// Propagates GPU backend or invalid-input errors.
     pub fn generate_mtp(
         &self,
         prompt_ids: &[u32],
         max_new_tokens: usize,
         eos_ids: &[u32],
         draft_depth: usize,
-        sampling: MetalSamplingConfig,
-    ) -> Result<MetalMtpReport> {
+        sampling: SamplingConfig,
+    ) -> Result<MtpReport> {
         let max_ctx = u32::try_from(
             prompt_ids
                 .len()
@@ -1718,7 +1673,7 @@ impl MetalQwen4Model {
         })
     }
 
-    /// Full streaming generation engine over a reusable [`MetalModelCache`] (powers both
+    /// Full streaming generation engine over a reusable [`ModelCache`] (powers both
     /// `generate_mtp` and Phase M4 `apps/server` SSE / `/v1/state/*` / `PrefixCache` /
     /// `llguidance` structured output!).
     ///
@@ -1727,31 +1682,31 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime or invalid-input errors.
+    /// Propagates GPU backend or invalid-input errors.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_streaming_with_cache<F>(
         &self,
-        cache: &mut MetalModelCache,
+        cache: &mut ModelCache<B>,
         prompt_ids: &[u32],
         max_new_tokens: usize,
         eos_ids: &[u32],
         draft_depth: usize,
-        sampling: MetalSamplingConfig,
+        sampling: SamplingConfig,
         mut grammar_mask_fn: Option<&mut dyn FnMut(Option<u32>) -> Option<Vec<u32>>>,
         mut on_token: F,
-    ) -> Result<MetalMtpReport>
+    ) -> Result<MtpReport>
     where
         F: FnMut(u32) -> ControlFlow<()>,
     {
         if prompt_ids.is_empty() {
-            return Err(MetalModelError::InvalidInput(
+            return Err(EngineError::InvalidInput(
                 "prompt_ids must be non-empty".to_owned(),
             ));
         }
 
         let tc = &self.config.text_config;
         let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
-            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
         })?;
         let use_mtp = self.mtp.is_some()
             && draft_depth > 0
@@ -1761,11 +1716,7 @@ impl MetalQwen4Model {
         let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
 
         if use_mtp && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(MetalModelCache::new_qsa_layer(
-                &self.ctx,
-                tc,
-                cache.max_ctx,
-            )?);
+            cache.mtp_layer = Some(ModelCache::new_qsa_layer(&self.ctx, tc, cache.max_ctx)?);
         }
 
         // Track history frequencies for repetition/presence/frequency penalties if enabled.
@@ -1797,18 +1748,18 @@ impl MetalQwen4Model {
         let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
         let mut ids_buf = self
             .ctx
-            .alloc_buffer((prefill_max_s as usize) * 4, StorageMode::Shared)?;
+            .alloc_buffer((prefill_max_s as usize) * 4, Placement::Host)?;
         let tok_out_buf = self
             .ctx
-            .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
+            .alloc_buffer(4 * (m_verify as usize).max(2), Placement::Host)?;
         let prob_out_buf = self
             .ctx
-            .alloc_buffer(4 * (m_verify as usize).max(2), StorageMode::Shared)?;
+            .alloc_buffer(4 * (m_verify as usize).max(2), Placement::Host)?;
 
         let prefill_h_buf = if use_mtp {
             Some(self.ctx.alloc_buffer(
                 (prefill_max_s as usize) * (hc_d as usize) * 2,
-                StorageMode::PrivateUntracked,
+                Placement::DeviceUntracked,
             )?)
         } else {
             None
@@ -1817,7 +1768,7 @@ impl MetalQwen4Model {
             Some(
                 cache.last_h.take().unwrap_or(
                     self.ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
+                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
                 ),
             )
         } else {
@@ -1857,13 +1808,13 @@ impl MetalQwen4Model {
                 cache,
                 &prefill_scratch,
                 None,
-                prefill_h_buf.as_ref().map(MetalBuffer::view),
+                prefill_h_buf.as_ref().map(B::Buffer::view),
                 tok_out_buf.view(),
                 Some(prob_out_buf.view()),
                 if is_last_chunk {
                     sampling
                 } else {
-                    MetalSamplingConfig::default()
+                    SamplingConfig::default()
                 },
                 next_seed(),
                 pen_bufs
@@ -1914,9 +1865,8 @@ impl MetalQwen4Model {
                         None,
                     )?;
                 }
-                encode_copy_bf16_slice(
+                self.pipes.copy_bf16_slice(
                     &mut batch,
-                    &self.pipes,
                     ph.view(),
                     prev_h.view(),
                     (cs - 1) * hc_d,
@@ -1931,7 +1881,7 @@ impl MetalQwen4Model {
 
         if max_new_tokens == 0 {
             cache.last_h = prev_chunk_last_h;
-            return Ok(MetalMtpReport {
+            return Ok(MtpReport {
                 token_ids: Vec::new(),
                 prompt_tokens: prompt_ids.len(),
                 ttft_secs,
@@ -1950,7 +1900,7 @@ impl MetalQwen4Model {
         }
         if let ControlFlow::Break(()) = on_token(first_tok) {
             cache.last_h = prev_chunk_last_h;
-            return Ok(MetalMtpReport {
+            return Ok(MtpReport {
                 token_ids: Vec::new(),
                 prompt_tokens: prompt_ids.len(),
                 ttft_secs,
@@ -1964,7 +1914,7 @@ impl MetalQwen4Model {
         }
         if eos_ids.contains(&first_tok) || max_new_tokens == 1 {
             cache.last_h = prev_chunk_last_h;
-            return Ok(MetalMtpReport {
+            return Ok(MtpReport {
                 token_ids: Vec::new(),
                 prompt_tokens: prompt_ids.len(),
                 ttft_secs,
@@ -1991,7 +1941,7 @@ impl MetalQwen4Model {
             let tok_slots = [
                 self.ctx
                     .buffer_from_slice(&[i32::try_from(first_tok).unwrap_or(0)])?,
-                self.ctx.alloc_buffer(4, StorageMode::Shared)?,
+                self.ctx.alloc_buffer(4, Placement::Host)?,
             ];
             let can_double_buf = grammar_mask_fn.is_none() && !sampling.has_penalties();
 
@@ -2066,7 +2016,7 @@ impl MetalQwen4Model {
                     cur_out = next_out;
                 }
             } else {
-                let mut in_buf = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
+                let mut in_buf = self.ctx.alloc_buffer(4, Placement::Host)?;
                 while emitted_count < max_new_tokens {
                     let gmask_buf = grammar_mask_fn
                         .as_mut()
@@ -2127,7 +2077,7 @@ impl MetalQwen4Model {
                 0.0
             };
             cache.last_h = prev_chunk_last_h;
-            return Ok(MetalMtpReport {
+            return Ok(MtpReport {
                 token_ids: Vec::new(),
                 prompt_tokens: prompt_ids.len(),
                 ttft_secs,
@@ -2141,11 +2091,11 @@ impl MetalQwen4Model {
         }
 
         // -------------------------------------------------------------------
-        // PATH B: Single-CommandBuffer Native Metal 4 Lightning MTP (K = draft_depth)
-        //         Zero per-cycle MTLBuffer allocs + 0.00 ms deferred concurrent rollback!
+        // PATH B: Single-Command-List Lightning MTP (K = draft_depth)
+        //         Zero per-cycle buffer allocs + 0.00 ms deferred concurrent rollback!
         // -------------------------------------------------------------------
         let mtp = self.mtp.as_ref().ok_or_else(|| {
-            MetalModelError::InvalidInput("MTP requested without loaded MTP head".to_owned())
+            EngineError::InvalidInput("MTP requested without loaded MTP head".to_owned())
         })?;
         let verify_scratch = self.new_scratch_for_ctx(m_verify, cache.max_ctx)?;
         let mut verify_trace = self.new_verify_trace(m_verify)?;
@@ -2153,41 +2103,34 @@ impl MetalQwen4Model {
         // Pre-allocated reusable GPU buffers (ZERO allocations inside decode loop!).
         let mut verify_ids_buf = self
             .ctx
-            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
+            .alloc_buffer((m_verify as usize) * 4, Placement::Host)?;
         let mut pending_toks_buf = self
             .ctx
-            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
+            .alloc_buffer((m_verify as usize) * 4, Placement::Host)?;
         let mut rollback_ids_buf = self
             .ctx
-            .alloc_buffer((m_verify as usize) * 4, StorageMode::Shared)?;
-        let draft_tok_bufs: Vec<MetalBuffer> = (0..k_depth)
-            .map(|_| self.ctx.alloc_buffer(4, StorageMode::Shared))
-            .collect::<qwen4_rs_metal_runtime::Result<Vec<_>>>()?;
-        let draft_prob_bufs: Vec<MetalBuffer> = (0..k_depth)
-            .map(|_| self.ctx.alloc_buffer(4, StorageMode::Shared))
-            .collect::<qwen4_rs_metal_runtime::Result<Vec<_>>>()?;
-        let target_draft_probs_buf = self.ctx.alloc_buffer(k_depth * 4, StorageMode::Shared)?;
+            .alloc_buffer((m_verify as usize) * 4, Placement::Host)?;
+        let draft_tok_bufs: Vec<B::Buffer> = (0..k_depth)
+            .map(|_| self.ctx.alloc_buffer(4, Placement::Host))
+            .collect::<std::result::Result<Vec<_>, BackendError>>()?;
+        let draft_prob_bufs: Vec<B::Buffer> = (0..k_depth)
+            .map(|_| self.ctx.alloc_buffer(4, Placement::Host))
+            .collect::<std::result::Result<Vec<_>, BackendError>>()?;
+        let target_draft_probs_buf = self.ctx.alloc_buffer(k_depth * 4, Placement::Host)?;
         let mtp_chain_h = [
             self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
+                .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
             self.ctx
-                .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
+                .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
         ];
         let saved_verify_h = self.ctx.alloc_buffer(
             (m_verify as usize) * (hc_d as usize) * 2,
-            StorageMode::PrivateUntracked,
+            Placement::DeviceUntracked,
         )?;
         if let Some(ref lh) = prev_chunk_last_h {
             let mut b0 = self.ctx.begin_concurrent_batch(true)?;
-            encode_copy_bf16_slice(
-                &mut b0,
-                &self.pipes,
-                lh.view(),
-                saved_verify_h.view(),
-                0,
-                0,
-                hc_d,
-            )?;
+            self.pipes
+                .copy_bf16_slice(&mut b0, lh.view(), saved_verify_h.view(), 0, 0, hc_d)?;
             b0.commit_and_wait()?;
         }
 
@@ -2207,7 +2150,7 @@ impl MetalQwen4Model {
         let mut verify_cycles = 0_usize;
         let mut prompt_lookup_cycles = 0_usize;
         let mut mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
-            Some(MetalLayerCache::Qsa { offset, .. }) => *offset,
+            Some(LayerCache::Qsa { offset, .. }) => *offset,
             _ => 0,
         };
         let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
@@ -2259,8 +2202,8 @@ impl MetalQwen4Model {
 
             for (dst, l) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
                 *dst = match l {
-                    MetalLayerCache::Qsa { offset, .. } => *offset,
-                    MetalLayerCache::DeltaNet { .. } => 0,
+                    LayerCache::Qsa { offset, .. } => *offset,
+                    LayerCache::DeltaNet { .. } => 0,
                 };
             }
             let prev_processed = cache.processed_tokens;
@@ -2316,7 +2259,7 @@ impl MetalQwen4Model {
                 prompt_lookup_cycles += 1;
             } else {
                 let mtp_c = cache.mtp_layer.as_mut().ok_or_else(|| {
-                    MetalModelError::InvalidInput("missing MTP layer cache".to_owned())
+                    EngineError::InvalidInput("missing MTP layer cache".to_owned())
                 })?;
 
                 let h_slice = saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
@@ -2339,9 +2282,8 @@ impl MetalQwen4Model {
                     )),
                 )?;
                 mtp_synced_offset += sync_len;
-                encode_mtp_pack_token(
+                self.pipes.mtp_pack_token(
                     &mut batch,
-                    &self.pipes,
                     draft_tok_bufs[0].view(),
                     verify_ids_buf.view(),
                     0,
@@ -2369,9 +2311,8 @@ impl MetalQwen4Model {
                             next_seed(),
                         )),
                     )?;
-                    encode_mtp_pack_token(
+                    self.pipes.mtp_pack_token(
                         &mut batch,
-                        &self.pipes,
                         draft_tok_bufs[j].view(),
                         verify_ids_buf.view(),
                         0,
@@ -2381,7 +2322,7 @@ impl MetalQwen4Model {
             }
 
             // Rewind MTP QSA cache back to `mtp_synced_offset`.
-            if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                 *offset = mtp_synced_offset;
             }
 
@@ -2410,9 +2351,8 @@ impl MetalQwen4Model {
             if !sampling.is_greedy() {
                 let logits_v = verify_scratch.arena.view(verify_scratch.logits)?;
                 let draft_slice_v = verify_ids_buf.slice(4, cur_k * 4)?;
-                encode_target_prob_of_token_mapped(
+                self.pipes.target_prob_of_token_mapped(
                     &mut batch,
-                    &self.pipes,
                     logits_v,
                     draft_slice_v,
                     target_draft_probs_buf.view(),
@@ -2516,7 +2456,7 @@ impl MetalQwen4Model {
         // Flush any deferred partial rollback + save final `last_h` on `cache` in ONE batch!
         let final_h = self
             .ctx
-            .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?;
+            .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?;
         let last_row_idx = u32::try_from(pending_sync_toks.len().saturating_sub(1)).unwrap_or(0);
         let mut b_end = self.ctx.begin_concurrent_batch(true)?;
         if let Some(rb_len) = pending_rollback.take() {
@@ -2528,9 +2468,8 @@ impl MetalQwen4Model {
                 rb_len,
             )?;
         }
-        encode_copy_bf16_slice(
+        self.pipes.copy_bf16_slice(
             &mut b_end,
-            &self.pipes,
             saved_verify_h.view(),
             final_h.view(),
             last_row_idx * hc_d,
@@ -2548,7 +2487,7 @@ impl MetalQwen4Model {
             0.0
         };
 
-        Ok(MetalMtpReport {
+        Ok(MtpReport {
             token_ids: Vec::new(),
             prompt_tokens: prompt_ids.len(),
             ttft_secs,
@@ -2568,28 +2507,28 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime, invalid-input, or grammar driver errors.
-    /// Creates a cooperatively preemptible [`MetalStreamSession`] over `cache` so the server
+    /// Propagates GPU backend, invalid-input, or grammar driver errors.
+    /// Creates a cooperatively preemptible [`StreamSession`] over `cache` so the server
     /// actor can interleave prefill chunks and decode quanta across concurrent agents without
     /// head-of-line blocking.
     ///
     /// # Errors
     ///
-    /// Propagates invalid-input or Metal allocation errors.
+    /// Propagates invalid-input or GPU allocation errors.
     #[allow(clippy::too_many_arguments)]
     pub fn start_stream_session(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
-        cache: &mut MetalModelCache,
+        cache: &mut ModelCache<B>,
         params: &SamplingParams,
         eos_ids: &[u32],
         mtp_enabled: bool,
         mtp_draft_depth: usize,
         has_grammar: bool,
         checkpoints: &[usize],
-    ) -> Result<MetalStreamSession> {
-        MetalStreamSession::start(
+    ) -> Result<StreamSession<B>> {
+        StreamSession::start(
             self,
             new_prompt_ids,
             cached_prefix_tokens,
@@ -2604,17 +2543,17 @@ impl MetalQwen4Model {
     }
 
     /// Production streaming generation entry point for `qwen4-rs-server` (runs a
-    /// [`MetalStreamSession`] to completion in one call).
+    /// [`StreamSession`] to completion in one call).
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime, invalid-input, or grammar driver errors.
+    /// Propagates GPU backend, invalid-input, or grammar driver errors.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_server_stream<G, F, C>(
         &self,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
-        cache: &mut MetalModelCache,
+        cache: &mut ModelCache<B>,
         params: &SamplingParams,
         eos_ids: &[u32],
         mtp_enabled: bool,
@@ -2626,9 +2565,9 @@ impl MetalQwen4Model {
         mut on_token: F,
     ) -> Result<StreamGenerationStats>
     where
-        G: MetalGrammarDriver,
+        G: GrammarDriver,
         F: FnMut(u32) -> bool,
-        C: FnMut(&MetalModelCache, usize),
+        C: FnMut(&ModelCache<B>, usize),
     {
         let mut session = self.start_stream_session(
             new_prompt_ids,
@@ -2659,13 +2598,10 @@ impl MetalQwen4Model {
 
     /// O(1) zero-copy commit after full speculative acceptance (`accepted == cur_k`): swaps the 30
     /// DeltaNet `recurrent_state` GPU buffer handles with `trace.gdn[li].rec_next` in nanoseconds!
-    pub(crate) fn swap_commit_verify_state(
-        cache: &mut MetalModelCache,
-        trace: &mut MetalVerifyTrace,
-    ) {
+    pub(crate) fn swap_commit_verify_state(cache: &mut ModelCache<B>, trace: &mut VerifyTrace<B>) {
         for (lcache, gtr_opt) in cache.layers.iter_mut().zip(trace.gdn.iter_mut()) {
             if let (
-                MetalLayerCache::DeltaNet {
+                LayerCache::DeltaNet {
                     recurrent_state, ..
                 },
                 Some(gtr),
@@ -2679,13 +2615,13 @@ impl MetalQwen4Model {
     /// O(1) CPU metadata rollback for QSA KV offsets and `processed_tokens` right after partial
     /// speculative acceptance (`committed_len = accepted + 1 <= K`).
     pub(crate) fn apply_partial_qsa_rollback(
-        cache: &mut MetalModelCache,
+        cache: &mut ModelCache<B>,
         prev_qsa_offsets: &[u32],
         prev_processed: u32,
         committed_len: u32,
     ) {
         for (li, lcache) in cache.layers.iter_mut().enumerate() {
-            if let (MetalLayerCache::Qsa { offset, .. }, Some(&prev_off)) =
+            if let (LayerCache::Qsa { offset, .. }, Some(&prev_off)) =
                 (lcache, prev_qsa_offsets.get(li))
             {
                 *offset = prev_off.saturating_add(committed_len);
@@ -2696,14 +2632,14 @@ impl MetalQwen4Model {
 
     /// Encodes all 30 DeltaNet + 1 PLE partial-accept rollbacks directly into `batch` (0.00 ms
     /// deferred rollback running CONCURRENTLY with the next cycle's MTP draft, `clade:RFC-69`!).
-    /// Uses `trace.y_scratch` so it is 100% disjoint from `MetalScratch` and `cache.mtp_layer`.
+    /// Uses `trace.y_scratch` so it is 100% disjoint from `Scratch` and `cache.mtp_layer`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_rollback_partial_verify(
         &self,
-        batch: &mut CommandBatch,
-        cache: &mut MetalModelCache,
-        trace: &MetalVerifyTrace,
-        verify_ids: BufferView<'_>,
+        batch: &mut B::Batch,
+        cache: &mut ModelCache<B>,
+        trace: &VerifyTrace<B>,
+        verify_ids: B::View<'_>,
         committed_len: u32,
     ) -> Result<()> {
         let tc = &self.config.text_config;
@@ -2711,7 +2647,7 @@ impl MetalQwen4Model {
             (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
         let conv_keep = tc.linear_conv_kernel_dim - 1;
         let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
-            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
         })?;
         let ple_keep = (tc.ple_conv_kernel_size - 1) * u32::try_from(tc.ngram_size).unwrap_or(3);
         let tail_len = u32::try_from(tc.ngram_size.saturating_sub(1)).unwrap_or(2);
@@ -2719,8 +2655,8 @@ impl MetalQwen4Model {
 
         for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
             if let (
-                MetalMixer::Gdn(gdn),
-                MetalLayerCache::DeltaNet {
+                Mixer::Gdn(gdn),
+                LayerCache::DeltaNet {
                     conv_state,
                     conv_active,
                     recurrent_state,
@@ -2735,9 +2671,8 @@ impl MetalQwen4Model {
                 };
                 // `recurrent_state` still holds the untouched pre-verify matrix (verify wrote
                 // `gtr.rec_next`!). Replay `committed_len` steps in-place!
-                encode_gdn_step_only(
+                self.pipes.gdn_step_only(
                     batch,
-                    &self.pipes,
                     gtr.q.view(),
                     gtr.k.view(),
                     gtr.v.view(),
@@ -2763,9 +2698,8 @@ impl MetalQwen4Model {
 
                 let cur_c = *conv_active;
                 let prev_c = 1 - cur_c;
-                encode_gdn_conv_rollback(
+                self.pipes.gdn_conv_rollback(
                     batch,
-                    &self.pipes,
                     conv_state[prev_c].view(),
                     gtr.in_proj.view(),
                     conv_state[cur_c].view(),
@@ -2778,9 +2712,8 @@ impl MetalQwen4Model {
                 if let (Some(ple_cs), Some(ple_nt)) = (ple_conv_state, ple_ngram_tail) {
                     let cur_p = *ple_active;
                     let prev_p = 1 - cur_p;
-                    encode_ple_rollback(
+                    self.pipes.ple_rollback(
                         batch,
-                        &self.pipes,
                         ple_cs[prev_p].view(),
                         trace.ple_conv_in.view(),
                         ple_cs[cur_p].view(),
@@ -2803,13 +2736,13 @@ impl MetalQwen4Model {
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime errors.
+    /// Propagates GPU backend errors.
     pub fn profile_decode_breakdown(&self) -> Result<Vec<(&'static str, f64)>> {
         let tc = &self.config.text_config;
         let mut cache = self.new_cache(512)?;
         let scratch = self.new_scratch(1)?;
         let tok = self.ctx.buffer_from_slice(&[42_i32])?;
-        let out_tok = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let out_tok = self.ctx.alloc_buffer(4, Placement::Host)?;
 
         // Warm up 5 steps so all weights are resident in GPU page tables.
         for _ in 0..5 {
@@ -2861,7 +2794,7 @@ impl MetalQwen4Model {
         };
         let iters = 10_usize;
 
-        let bench = |f: &mut dyn FnMut(&mut CommandBatch) -> Result<()>| -> Result<f64> {
+        let bench = |f: &mut dyn FnMut(&mut B::Batch) -> Result<()>| -> Result<f64> {
             let t0 = Instant::now();
             for _ in 0..iters {
                 let mut b = self.ctx.begin_unretained_batch()?;
@@ -2923,19 +2856,12 @@ impl MetalQwen4Model {
 
         let ms_gdn_proj = bench(&mut |b| {
             for layer in &self.layers {
-                if let MetalMixer::Gdn(gdn) = &layer.mixer {
-                    encode_qmv_or_qmm(
-                        b,
-                        &self.pipes.quant,
-                        mixed_v,
-                        gdn.in_proj.as_view(),
-                        in_proj_v,
-                        1,
-                    )?;
+                if let Mixer::Gdn(gdn) = &layer.mixer {
+                    self.pipes
+                        .qmv_or_qmm(b, mixed_v, gdn.in_proj.as_view(), in_proj_v, 1)?;
                     b.barrier()?;
-                    encode_qmv_or_qmm(
+                    self.pipes.qmv_or_qmm(
                         b,
-                        &self.pipes.quant,
                         attn_gated_v,
                         gdn.out_proj.as_view(),
                         block_out_v,
@@ -2950,17 +2876,16 @@ impl MetalQwen4Model {
         let ms_gdn_core = bench(&mut |b| {
             for (li, layer) in self.layers.iter().enumerate() {
                 if let (
-                    MetalMixer::Gdn(gdn),
-                    MetalLayerCache::DeltaNet {
+                    Mixer::Gdn(gdn),
+                    LayerCache::DeltaNet {
                         conv_state,
                         recurrent_state,
                         ..
                     },
                 ) = (&layer.mixer, &cache.layers[li])
                 {
-                    encode_gdn_core(
+                    self.pipes.gdn_core(
                         b,
-                        &self.pipes,
                         in_proj_v,
                         conv_state[0].view(),
                         conv_state[1].view(),
@@ -3000,8 +2925,8 @@ impl MetalQwen4Model {
         let ms_qsa = bench(&mut |b| {
             for (li, layer) in self.layers.iter().enumerate() {
                 if let (
-                    MetalMixer::Qsa(qsa),
-                    MetalLayerCache::Qsa {
+                    Mixer::Qsa(qsa),
+                    LayerCache::Qsa {
                         k_cache,
                         v_cache,
                         max_ctx,
@@ -3010,19 +2935,12 @@ impl MetalQwen4Model {
                     },
                 ) = (&layer.mixer, &cache.layers[li])
                 {
-                    encode_qmv_or_qmm(
-                        b,
-                        &self.pipes.quant,
-                        mixed_v,
-                        qsa.in_proj.as_view(),
-                        in_proj_v,
-                        1,
-                    )?;
+                    self.pipes
+                        .qmv_or_qmm(b, mixed_v, qsa.in_proj.as_view(), in_proj_v, 1)?;
                     b.barrier()?;
                     let rotary_dim = tc.rotary_dim();
-                    encode_qsa_dense_gated(
+                    self.pipes.qsa_dense_gated(
                         b,
-                        &self.pipes,
                         in_proj_v,
                         qsa.q_norm.view(),
                         qsa.k_norm.view(),
@@ -3048,14 +2966,8 @@ impl MetalQwen4Model {
                         },
                     )?;
                     b.barrier()?;
-                    encode_qmv_or_qmm(
-                        b,
-                        &self.pipes.quant,
-                        attn_gated_v,
-                        qsa.o_proj.as_view(),
-                        block_out_v,
-                        1,
-                    )?;
+                    self.pipes
+                        .qmv_or_qmm(b, attn_gated_v, qsa.o_proj.as_view(), block_out_v, 1)?;
                     b.barrier()?;
                 }
             }
@@ -3072,17 +2984,15 @@ impl MetalQwen4Model {
                 g: 64,
             };
             for layer in &self.layers {
-                encode_moe_router_mv(
+                self.pipes.moe_router_mv(
                     b,
-                    &self.pipes,
                     mixed_v,
                     layer.mlp.gate_w.view(),
                     moe_logits_v,
                     moe_p,
                 )?;
-                encode_moe_shared_fused(
+                self.pipes.moe_shared_fused(
                     b,
-                    &self.pipes,
                     mixed_v,
                     layer.mlp.shared_gate_up.as_view(),
                     layer.mlp.shared_gate.as_view(),
@@ -3092,19 +3002,13 @@ impl MetalQwen4Model {
                     tc.shared_expert_intermediate_size,
                 )?;
                 b.barrier()?;
-                encode_moe_topk8(b, &self.pipes, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
-                encode_qmv_or_qmm(
-                    b,
-                    &self.pipes.quant,
-                    sh_act_v,
-                    layer.mlp.shared_down.as_view(),
-                    sh_out_v,
-                    1,
-                )?;
+                self.pipes
+                    .moe_topk8(b, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+                self.pipes
+                    .qmv_or_qmm(b, sh_act_v, layer.mlp.shared_down.as_view(), sh_out_v, 1)?;
                 b.barrier()?;
-                encode_moe_gate_up_swiglu_4b(
+                self.pipes.moe_gate_up_swiglu_4b(
                     b,
-                    &self.pipes,
                     mixed_v,
                     moe_idx_v,
                     layer.mlp.switch_gate_w.view(),
@@ -3117,9 +3021,8 @@ impl MetalQwen4Model {
                     moe_p,
                 )?;
                 b.barrier()?;
-                encode_moe_down_combine_4b(
+                self.pipes.moe_down_combine_4b(
                     b,
-                    &self.pipes,
                     moe_inter_v,
                     moe_idx_v,
                     moe_w_v,
@@ -3137,18 +3040,11 @@ impl MetalQwen4Model {
         })?;
 
         let ms_lm = bench(&mut |b| {
-            encode_qmv_or_qmm(
-                b,
-                &self.pipes.quant,
-                mixed_v,
-                self.lm_head.as_view(),
-                logits_v,
-                1,
-            )?;
+            self.pipes
+                .qmv_or_qmm(b, mixed_v, self.lm_head.as_view(), logits_v, 1)?;
             b.barrier()?;
-            encode_argmax_bf16_mapped(
+            self.pipes.argmax_bf16_mapped(
                 b,
-                &self.pipes,
                 logits_v,
                 out_tok.view(),
                 self.vocab_c2o(),
@@ -3172,7 +3068,7 @@ impl MetalQwen4Model {
         })?;
 
         // Measure 20 consecutive steps with distinct token IDs (realistic PLE random-row access).
-        let mut tbuf = self.ctx.alloc_buffer(4, StorageMode::Shared)?;
+        let mut tbuf = self.ctx.alloc_buffer(4, Placement::Host)?;
         let t_rand = Instant::now();
         for step in 0..20_i32 {
             tbuf.write_slice(&[1000 + step * 997])?;
@@ -3204,49 +3100,32 @@ impl MetalQwen4Model {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_hc_block(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
-    hc: &MetalGatedResidual,
-    h_view: BufferView<'_>,
-    pending: Option<(BufferView<'_>, BufferView<'_>)>,
-    normed_v: BufferView<'_>,
-    hc_down_v: BufferView<'_>,
-    hc_w_v: BufferView<'_>,
-    hc_up_v: BufferView<'_>,
-    mixed_v: BufferView<'_>,
-    inject_out_v: BufferView<'_>,
+pub(crate) fn encode_hc_block<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &B::Kernels,
+    hc: &GatedResidual<B>,
+    h_view: B::View<'_>,
+    pending: Option<(B::View<'_>, B::View<'_>)>,
+    normed_v: B::View<'_>,
+    hc_down_v: B::View<'_>,
+    hc_w_v: B::View<'_>,
+    hc_up_v: B::View<'_>,
+    mixed_v: B::View<'_>,
+    inject_out_v: B::View<'_>,
     norm_p: HcNormParams,
     lowrank: u32,
 ) -> Result<()> {
     if let Some((px, pinj)) = pending {
-        encode_hc_inject_and_norm(
-            batch,
-            pipes,
-            h_view,
-            px,
-            pinj,
-            hc.hc_norm.view(),
-            normed_v,
-            norm_p,
-        )?;
+        pipes.hc_inject_and_norm(batch, h_view, px, pinj, hc.hc_norm.view(), normed_v, norm_p)?;
     } else {
-        encode_hc_norm(batch, pipes, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
+        pipes.hc_norm(batch, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
     }
     batch.barrier()?;
-    encode_qmv_or_qmm(
-        batch,
-        &pipes.quant,
-        normed_v,
-        hc.down.as_view(),
-        hc_down_v,
-        norm_p.s,
-    )?;
+    pipes.qmv_or_qmm(batch, normed_v, hc.down.as_view(), hc_down_v, norm_p.s)?;
     batch.barrier()?;
     if matches!(norm_p.s, 1..=4) && matches!(hc.up.bits, 8 | 6 | 4) {
-        encode_hc_up_post_mix_fused_m(
+        pipes.hc_up_post_mix_fused_m(
             batch,
-            pipes,
             hc_down_v,
             normed_v,
             hc.up.as_view(),
@@ -3270,20 +3149,12 @@ pub(crate) fn encode_hc_block(
         down_dim: hc.down.out_dim,
         emit_inject: u32::from(hc.emit_inject),
     };
-    encode_hc_scale_silu(batch, pipes, hc_down_v, hc_w_v, mix_p)?;
+    pipes.hc_scale_silu(batch, hc_down_v, hc_w_v, mix_p)?;
     batch.barrier()?;
-    encode_qmv_or_qmm(
-        batch,
-        &pipes.quant,
-        hc_w_v,
-        hc.up.as_view(),
-        hc_up_v,
-        norm_p.s,
-    )?;
+    pipes.qmv_or_qmm(batch, hc_w_v, hc.up.as_view(), hc_up_v, norm_p.s)?;
     batch.barrier()?;
-    encode_hc_post_mix(
+    pipes.hc_post_mix(
         batch,
-        pipes,
         hc_up_v,
         normed_v,
         hc_down_v,
@@ -3299,16 +3170,16 @@ pub(crate) fn encode_hc_block(
 /// updates compact `IndexerCache` (`r=4` block keys) and automatically switches from dense
 /// Flash-Decoding (`kv_len <= 2048`) to zero-copy sparse Top-512 Flash-Decoding (`kv_len > 2048`)!
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_qsa_block(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
+pub(crate) fn encode_qsa_block<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &B::Kernels,
     tc: &TextConfig,
-    qsa: &MetalQsa,
-    qcache: &mut MetalLayerCache,
-    scratch: &MetalScratch,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
     s: u32,
 ) -> Result<()> {
-    let MetalLayerCache::Qsa {
+    let LayerCache::Qsa {
         k_cache,
         v_cache,
         pending_k,
@@ -3317,12 +3188,12 @@ pub(crate) fn encode_qsa_block(
         offset,
     } = qcache
     else {
-        return Err(MetalModelError::InvalidInput(
+        return Err(EngineError::InvalidInput(
             "expected QSA cache slot for QSA layer".to_owned(),
         ));
     };
     if *offset + s > *max_ctx {
-        return Err(MetalModelError::InvalidInput(format!(
+        return Err(EngineError::InvalidInput(format!(
             "QSA KV cache overflow: offset={} + s={s} > max_ctx={}",
             *offset, *max_ctx
         )));
@@ -3334,14 +3205,7 @@ pub(crate) fn encode_qsa_block(
     let attn_gated_v = a.view(scratch.attn_gated)?;
     let block_out_v = a.view(scratch.block_out)?;
 
-    encode_qmv_or_qmm(
-        batch,
-        &pipes.quant,
-        mixed_v,
-        qsa.in_proj.as_view(),
-        in_proj_v,
-        s,
-    )?;
+    pipes.qmv_or_qmm(batch, mixed_v, qsa.in_proj.as_view(), in_proj_v, s)?;
     batch.barrier()?;
 
     let rotary_dim = tc.rotary_dim();
@@ -3383,9 +3247,8 @@ pub(crate) fn encode_qsa_block(
 
     // Always maintain compact block keys (`~2 us`), so long contexts (> 2048) are ready
     // immediately.
-    encode_qsa_indexer_update(
+    pipes.qsa_indexer_update(
         batch,
-        pipes,
         in_proj_v,
         qsa.idx_k_norm.view(),
         pending_k.view(),
@@ -3397,9 +3260,8 @@ pub(crate) fn encode_qsa_block(
         let q_idx_v = a.view(scratch.k_buf)?;
         let scores_v = a.view(scratch.idx_scores)?;
         let tok_idx_v = a.view(scratch.idx_tok_ids)?;
-        encode_qsa_indexed_gated(
+        pipes.qsa_indexed_gated(
             batch,
-            pipes,
             in_proj_v,
             qsa.q_norm.view(),
             qsa.k_norm.view(),
@@ -3416,9 +3278,8 @@ pub(crate) fn encode_qsa_block(
             idx_p,
         )?;
     } else {
-        encode_qsa_dense_gated(
+        pipes.qsa_dense_gated(
             batch,
-            pipes,
             in_proj_v,
             qsa.q_norm.view(),
             qsa.k_norm.view(),
@@ -3432,26 +3293,19 @@ pub(crate) fn encode_qsa_block(
 
     *offset = new_offset;
     batch.barrier()?;
-    encode_qmv_or_qmm(
-        batch,
-        &pipes.quant,
-        attn_gated_v,
-        qsa.o_proj.as_view(),
-        block_out_v,
-        s,
-    )?;
+    pipes.qmv_or_qmm(batch, attn_gated_v, qsa.o_proj.as_view(), block_out_v, s)?;
     batch.barrier()?;
     Ok(())
 }
 
 /// Encodes one end-to-end fused 256-expert MoE + shared expert block (reused by both the 40 main
 /// layers and the 1-layer Lightning MTP head).
-pub(crate) fn encode_moe_block(
-    batch: &mut CommandBatch,
-    pipes: &NativePipelines,
+pub(crate) fn encode_moe_block<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &B::Kernels,
     tc: &TextConfig,
-    mlp: &MetalMoe,
-    scratch: &MetalScratch,
+    mlp: &Moe<B>,
+    scratch: &Scratch<B>,
     s: u32,
 ) -> Result<()> {
     let d = tc.hidden_size;
@@ -3480,18 +3334,10 @@ pub(crate) fn encode_moe_block(
         && matches!(mlp.shared_gate_up.bits, 8 | 6 | 4);
 
     // Concurrent Stage 1: `[router || shared_fused (or shared_gate_up || shared_gate)]`!
-    encode_moe_router_mv(
-        batch,
-        pipes,
-        mixed_v,
-        mlp.gate_w.view(),
-        moe_logits_v,
-        moe_p,
-    )?;
+    pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
     if use_fused_shared {
-        encode_moe_shared_fused_m(
+        pipes.moe_shared_fused_m(
             batch,
-            pipes,
             mixed_v,
             mlp.shared_gate_up.as_view(),
             mlp.shared_gate.as_view(),
@@ -3502,40 +3348,18 @@ pub(crate) fn encode_moe_block(
             tc.shared_expert_intermediate_size,
         )?;
     } else {
-        encode_qmv_or_qmm(
-            batch,
-            &pipes.quant,
-            mixed_v,
-            mlp.shared_gate_up.as_view(),
-            sh_gu_v,
-            s,
-        )?;
-        encode_qmv_or_qmm(
-            batch,
-            &pipes.quant,
-            mixed_v,
-            mlp.shared_gate.as_view(),
-            sh_gate_v,
-            s,
-        )?;
+        pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate_up.as_view(), sh_gu_v, s)?;
+        pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
     }
     batch.barrier()?;
 
     // Concurrent Stage 2: `[moe_topk8 || shared_down (or swiglu_split_last)]`!
-    encode_moe_topk8(batch, pipes, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+    pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
     if use_fused_shared {
-        encode_qmv_or_qmm(
-            batch,
-            &pipes.quant,
-            sh_act_v,
-            mlp.shared_down.as_view(),
-            sh_out_v,
-            s,
-        )?;
+        pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
     } else {
-        encode_swiglu_split_last(
+        pipes.swiglu_split_last(
             batch,
-            pipes,
             sh_gu_v,
             sh_act_v,
             s,
@@ -3547,22 +3371,14 @@ pub(crate) fn encode_moe_block(
     // Stage 3: if `!use_fused_shared`, launch `shared_down` concurrently with routed experts
     // (`shared_out` is not read until the final `combine` step!).
     if !use_fused_shared {
-        encode_qmv_or_qmm(
-            batch,
-            &pipes.quant,
-            sh_act_v,
-            mlp.shared_down.as_view(),
-            sh_out_v,
-            s,
-        )?;
+        pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
     }
     if s >= 8 && scratch.max_s >= 8 {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
         let expert_out_v = a.view(scratch.moe_expert_out)?;
-        encode_moe_grouped_prefill_4b(
+        pipes.moe_grouped_prefill_4b(
             batch,
-            pipes,
             mixed_v,
             moe_idx_v,
             moe_w_v,
@@ -3585,9 +3401,8 @@ pub(crate) fn encode_moe_block(
             moe_p,
         )?;
     } else {
-        encode_moe_gate_up_swiglu_4b(
+        pipes.moe_gate_up_swiglu_4b(
             batch,
-            pipes,
             mixed_v,
             moe_idx_v,
             mlp.switch_gate_w.view(),
@@ -3600,9 +3415,8 @@ pub(crate) fn encode_moe_block(
             moe_p,
         )?;
         batch.barrier()?;
-        encode_moe_down_combine_4b(
+        pipes.moe_down_combine_4b(
             batch,
-            pipes,
             moe_inter_v,
             moe_idx_v,
             moe_w_v,
@@ -3646,17 +3460,17 @@ fn detect_prefix_and_fold(repo: &SafetensorsRepo) -> Result<(String, String, boo
     if repo.meta("model.embed_tokens.weight").is_some() {
         return Ok(("model.".to_owned(), "lm_head".to_owned(), false));
     }
-    Err(MetalModelError::InvalidConfig(
+    Err(EngineError::InvalidConfig(
         "could not detect Qwen4 tensor prefix in safetensors repo".to_owned(),
     ))
 }
 
-pub(crate) fn load_quant_linear(
-    ctx: &MetalContext,
+pub(crate) fn load_quant_linear<B: Backend>(
+    ctx: &B,
     repo: &SafetensorsRepo,
     prefix: &str,
     in_dim: u32,
-) -> Result<OwnedQuantWeight> {
+) -> Result<QuantWeight<B>> {
     let (w_meta, w_q) = repo.load_buffer(ctx, &format!("{prefix}.weight"))?;
     let (s_meta, scales) = repo.load_buffer(ctx, &format!("{prefix}.scales"))?;
     let (_, biases) = repo.load_buffer(ctx, &format!("{prefix}.biases"))?;
@@ -3665,7 +3479,7 @@ pub(crate) fn load_quant_linear(
     let s_cols = u32::try_from(*s_meta.shape.get(1).unwrap_or(&1)).unwrap_or(1);
     let group_size = in_dim / s_cols.max(1);
     let bits = (w_cols * 32) / in_dim.max(1);
-    Ok(OwnedQuantWeight {
+    Ok(QuantWeight {
         w_q,
         scales,
         biases,
@@ -3676,17 +3490,18 @@ pub(crate) fn load_quant_linear(
     })
 }
 
-pub(crate) fn load_hc(
-    ctx: &MetalContext,
+pub(crate) fn load_hc<B: Backend>(
+    ctx: &B,
     repo: &SafetensorsRepo,
     prefix: &str,
     tc: &TextConfig,
     fold_one: bool,
     emit_inject: bool,
-) -> Result<MetalGatedResidual> {
-    let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
-        MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
-    })?;
+) -> Result<GatedResidual<B>> {
+    let hc_d = tc
+        .hc_count
+        .checked_mul(tc.hidden_size)
+        .ok_or_else(|| EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned()))?;
     let hc_norm = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.hc_norm.weight"), fold_one)?;
     let down_base = load_quant_linear(ctx, repo, &format!("{prefix}.input_mix_weight_down"), hc_d)?;
     let down = if emit_inject
@@ -3695,7 +3510,7 @@ pub(crate) fn load_hc(
             .is_some()
     {
         let inj = load_quant_linear(ctx, repo, &format!("{prefix}.block_inject_weight"), hc_d)?;
-        OwnedQuantWeight::concat_rows(ctx, &[&down_base, &inj])?
+        QuantWeight::concat_rows(ctx, &[&down_base, &inj])?
     } else {
         down_base
     };
@@ -3705,7 +3520,7 @@ pub(crate) fn load_hc(
         &format!("{prefix}.input_mix_weight_up"),
         tc.hc_lowrank_dim,
     )?;
-    Ok(MetalGatedResidual {
+    Ok(GatedResidual {
         hc_norm,
         down,
         up,
@@ -3713,12 +3528,12 @@ pub(crate) fn load_hc(
     })
 }
 
-fn load_gdn(
-    ctx: &MetalContext,
+fn load_gdn<B: Backend>(
+    ctx: &B,
     repo: &SafetensorsRepo,
     prefix: &str,
     tc: &TextConfig,
-) -> Result<MetalGdn> {
+) -> Result<Gdn<B>> {
     let d = tc.hidden_size;
     let qkv = load_quant_linear(ctx, repo, &format!("{prefix}.in_proj_qkv"), d)?;
     let z = load_quant_linear(ctx, repo, &format!("{prefix}.in_proj_z"), d)?;
@@ -3727,12 +3542,12 @@ fn load_gdn(
     let s1 = qkv
         .out_dim
         .checked_add(z.out_dim)
-        .ok_or_else(|| MetalModelError::InvalidConfig("GDN in_proj split1 overflow".to_owned()))?;
+        .ok_or_else(|| EngineError::InvalidConfig("GDN in_proj split1 overflow".to_owned()))?;
     let s2 = s1
         .checked_add(b.out_dim)
-        .ok_or_else(|| MetalModelError::InvalidConfig("GDN in_proj split2 overflow".to_owned()))?;
+        .ok_or_else(|| EngineError::InvalidConfig("GDN in_proj split2 overflow".to_owned()))?;
     let splits = [qkv.out_dim, s1, s2];
-    let in_proj = OwnedQuantWeight::concat_rows(ctx, &[&qkv, &z, &b, &a])?;
+    let in_proj = QuantWeight::concat_rows(ctx, &[&qkv, &z, &b, &a])?;
     let (_, conv_w) = repo.load_buffer(ctx, &format!("{prefix}.conv1d.weight"))?;
     let a_log = repo.load_f32_buffer(ctx, &format!("{prefix}.A_log"))?;
     let dt_bias = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.dt_bias"), false)?;
@@ -3742,12 +3557,12 @@ fn load_gdn(
         .linear_num_value_heads
         .checked_mul(tc.linear_value_head_dim)
         .ok_or_else(|| {
-            MetalModelError::InvalidConfig(
+            EngineError::InvalidConfig(
                 "GDN linear_num_value_heads * linear_value_head_dim overflow".to_owned(),
             )
         })?;
     let out_proj = load_quant_linear(ctx, repo, &format!("{prefix}.out_proj"), out_in_dim)?;
-    Ok(MetalGdn {
+    Ok(Gdn {
         in_proj,
         splits,
         conv_w,
@@ -3758,13 +3573,13 @@ fn load_gdn(
     })
 }
 
-pub(crate) fn load_qsa(
-    ctx: &MetalContext,
+pub(crate) fn load_qsa<B: Backend>(
+    ctx: &B,
     repo: &SafetensorsRepo,
     prefix: &str,
     tc: &TextConfig,
     fold_one: bool,
-) -> Result<MetalQsa> {
+) -> Result<Qsa<B>> {
     let d = tc.hidden_size;
     let q = load_quant_linear(ctx, repo, &format!("{prefix}.q_proj"), d)?;
     let k = load_quant_linear(ctx, repo, &format!("{prefix}.k_proj"), d)?;
@@ -3773,12 +3588,12 @@ pub(crate) fn load_qsa(
     let s1 = q
         .out_dim
         .checked_add(k.out_dim)
-        .ok_or_else(|| MetalModelError::InvalidConfig("QSA in_proj split1 overflow".to_owned()))?;
+        .ok_or_else(|| EngineError::InvalidConfig("QSA in_proj split1 overflow".to_owned()))?;
     let s2 = s1
         .checked_add(v.out_dim)
-        .ok_or_else(|| MetalModelError::InvalidConfig("QSA in_proj split2 overflow".to_owned()))?;
+        .ok_or_else(|| EngineError::InvalidConfig("QSA in_proj split2 overflow".to_owned()))?;
     let splits = [q.out_dim, s1, s2];
-    let in_proj = OwnedQuantWeight::concat_rows(ctx, &[&q, &k, &v, &idx])?;
+    let in_proj = QuantWeight::concat_rows(ctx, &[&q, &k, &v, &idx])?;
     let q_norm = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.q_norm.weight"), fold_one)?;
     let k_norm = repo.load_bf16_norm_weight(ctx, &format!("{prefix}.k_norm.weight"), fold_one)?;
     let idx_q_norm = repo.load_bf16_norm_weight(
@@ -3795,10 +3610,10 @@ pub(crate) fn load_qsa(
         .num_attention_heads
         .checked_mul(tc.head_dim)
         .ok_or_else(|| {
-            MetalModelError::InvalidConfig("QSA num_attention_heads * head_dim overflow".to_owned())
+            EngineError::InvalidConfig("QSA num_attention_heads * head_dim overflow".to_owned())
         })?;
     let o_proj = load_quant_linear(ctx, repo, &format!("{prefix}.o_proj"), o_in_dim)?;
-    Ok(MetalQsa {
+    Ok(Qsa {
         in_proj,
         splits,
         q_norm,
@@ -3809,12 +3624,12 @@ pub(crate) fn load_qsa(
     })
 }
 
-pub(crate) fn load_moe(
-    ctx: &MetalContext,
+pub(crate) fn load_moe<B: Backend>(
+    ctx: &B,
     repo: &SafetensorsRepo,
     prefix: &str,
     tc: &TextConfig,
-) -> Result<MetalMoe> {
+) -> Result<Moe<B>> {
     let d = tc.hidden_size;
     let (_, gate_w) = repo.load_buffer(ctx, &format!("{prefix}.gate.weight"))?;
     let (_, switch_gate_w) =
@@ -3835,7 +3650,7 @@ pub(crate) fn load_moe(
 
     let sh_g = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert.gate_proj"), d)?;
     let sh_u = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert.up_proj"), d)?;
-    let shared_gate_up = OwnedQuantWeight::concat_rows(ctx, &[&sh_g, &sh_u])?;
+    let shared_gate_up = QuantWeight::concat_rows(ctx, &[&sh_g, &sh_u])?;
     let shared_down = load_quant_linear(
         ctx,
         repo,
@@ -3844,7 +3659,7 @@ pub(crate) fn load_moe(
     )?;
     let shared_gate = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert_gate"), d)?;
 
-    Ok(MetalMoe {
+    Ok(Moe {
         gate_w,
         switch_gate_w,
         switch_gate_s,
@@ -3861,15 +3676,17 @@ pub(crate) fn load_moe(
     })
 }
 
-fn load_ple(
-    ctx: &MetalContext,
+#[allow(clippy::too_many_arguments)]
+fn load_ple<B: Backend>(
+    ctx: &B,
+    kernels: &B::Kernels,
     repo: &SafetensorsRepo,
     prefix: &str,
     tc: &TextConfig,
     ple_idx: usize,
     fold_one: bool,
     ple_bits: PleBits,
-) -> Result<MetalPle> {
+) -> Result<Ple<B>> {
     let layout = NgramLayout::build(
         tc.vocab_size as usize,
         tc.ngram_size,
@@ -3909,10 +3726,10 @@ fn load_ple(
 
     let m0 = repo
         .meta(&first_w)
-        .ok_or_else(|| MetalModelError::InvalidConfig(format!("missing {first_w}")))?;
+        .ok_or_else(|| EngineError::InvalidConfig(format!("missing {first_w}")))?;
     let s0 = repo
         .meta(&first_s)
-        .ok_or_else(|| MetalModelError::InvalidConfig(format!("missing {first_s}")))?;
+        .ok_or_else(|| EngineError::InvalidConfig(format!("missing {first_s}")))?;
     let w_cols = *m0.shape.get(1).unwrap_or(&16) as u32;
     let s_cols = *s0.shape.get(1).unwrap_or(&4) as u32;
     let head_dim = tc.hidden_size / u32::try_from(layout.ngram_heads).unwrap_or(16);
@@ -3923,6 +3740,7 @@ fn load_ple(
         if ple_bits == PleBits::Bits3 && src_bits > 3 {
             let (tw, ts, tb) = repo.load_concat_ple_requantized_3bit(
                 ctx,
+                kernels,
                 &prefixes,
                 head_dim,
                 src_bits,
@@ -3930,7 +3748,7 @@ fn load_ple(
             )?;
             (tw, ts, tb, 3_u32, 64_u32)
         } else {
-            let load_part = |part: &str| -> Result<MetalBuffer> {
+            let load_part = |part: &str| -> Result<B::Buffer> {
                 let names: Vec<String> = prefixes.iter().map(|p| format!("{p}.{part}")).collect();
                 Ok(repo.load_concat_parallel(ctx, &names)?)
             };
@@ -3953,7 +3771,7 @@ fn load_ple(
         repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_conv.weight"), fold_one)?;
     let (_, conv_w) = repo.load_buffer(ctx, &format!("{prefix}.conv1d.weight"))?;
 
-    Ok(MetalPle {
+    Ok(Ple {
         mults,
         head_sizes,
         head_row_offs,

@@ -17,7 +17,7 @@ use tokio::{
 
 use crate::{
     AppState,
-    actor::MetalActor,
+    actor::EngineActor,
     build_router_with_web,
     metrics::ServerMetrics,
     middleware,
@@ -137,7 +137,7 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
     let actor_cfg = cfg.clone();
     let actor_metrics = Arc::clone(&metrics);
     let actor = task::spawn_blocking(move || {
-        MetalActor::spawn(actor_cfg, actor_metrics, message_end_tokens)
+        EngineActor::spawn(actor_cfg, actor_metrics, message_end_tokens)
     })
     .await
     .context("Metal actor startup task panicked")??;

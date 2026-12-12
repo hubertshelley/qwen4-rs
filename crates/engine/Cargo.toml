@@ -1,6 +1,6 @@
 [package]
-name = "qwen4-rs-model-metal"
-description = "Zero-MLX, forbid(unsafe_code) native Apple Metal 4 40-layer Qwen4-35B-A3B inference engine"
+name = "qwen4-rs-engine"
+description = "Backend-generic, forbid(unsafe_code) 40-layer Qwen4-35B-A3B inference engine (Metal today, CUDA next)"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -13,13 +13,14 @@ readme.workspace = true
 [dependencies]
 half.workspace = true
 qwen4-rs-core.workspace = true
-qwen4-rs-metal-runtime.workspace = true
+qwen4-rs-backend.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+qwen4-rs-metal-runtime.workspace = true
 anyhow.workspace = true
 tokenizers.workspace = true
 tracing-subscriber.workspace = true

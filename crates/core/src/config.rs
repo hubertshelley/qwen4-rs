@@ -77,7 +77,7 @@ pub enum DenseBits {
 impl DenseBits {
     /// Returns the target bit-width (`Some(6)` / `Some(4)`), or `None` for [`Self::Native`].
     #[must_use]
-    pub const fn target_bits(self) -> Option<i32> {
+    pub const fn target_bits(self) -> Option<u32> {
         match self {
             Self::Native => None,
             Self::Bits6 => Some(6),

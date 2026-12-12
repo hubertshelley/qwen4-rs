@@ -6,7 +6,8 @@ use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use qwen4_rs_core::DenseBits;
-use qwen4_rs_model_metal::MetalQwen4Model;
+use qwen4_rs_engine::Qwen4Model;
+use qwen4_rs_metal_runtime::MetalContext;
 use tokenizers::Tokenizer;
 
 const DEFAULT_PROMPT: &str = "<|im_start|>user\nWrite a complete, idiomatic Rust implementation \
@@ -49,12 +50,13 @@ fn main() -> Result<()> {
         .to_vec();
 
     let t_load = Instant::now();
-    let model = MetalQwen4Model::from_dir(&model_dir, dense_bits).with_context(|| {
-        format!(
-            "failed to load Native Metal 4 model from {}",
-            model_dir.display()
-        )
-    })?;
+    let model =
+        Qwen4Model::<MetalContext>::from_dir(&model_dir, dense_bits).with_context(|| {
+            format!(
+                "failed to load Native Metal 4 model from {}",
+                model_dir.display()
+            )
+        })?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let eos_ids = model.config().all_eos_token_ids();
 

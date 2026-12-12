@@ -69,11 +69,12 @@ jobs:
         run: >-
           cargo nextest run
           -p qwen4-rs-core
+          -p qwen4-rs-backend
           -p qwen4-rs-reference
           -p qwen4-rs-tokenizer
           -p qwen4-rs-server
           -p qwen4-rs-cli
       - name: Execute doc tests
-        run: cargo test -p qwen4-rs-core -p qwen4-rs-reference --doc
+        run: cargo test -p qwen4-rs-core -p qwen4-rs-backend -p qwen4-rs-reference --doc
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check

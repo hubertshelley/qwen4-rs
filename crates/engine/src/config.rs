@@ -5,11 +5,11 @@ use std::{collections::HashMap, path::Path};
 
 use serde::Deserialize;
 
-use crate::error::{MetalModelError, Result};
+use crate::error::{EngineError, Result};
 
 /// Top-level `config.json` wrapper (handles both nested `text_config` and flat configs).
 #[derive(Debug, Clone, Deserialize)]
-pub struct Qwen4MetalConfig {
+pub struct Qwen4Config {
     /// Text decoder architecture parameters.
     pub text_config: TextConfig,
     /// Quantization defaults & per-module overrides.
@@ -191,23 +191,23 @@ impl QuantConfig {
     }
 }
 
-impl Qwen4MetalConfig {
+impl Qwen4Config {
     /// Parses `config.json` from `model_dir`.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalModelError`] on I/O or JSON schema errors.
+    /// Returns [`EngineError`] on I/O or JSON schema errors.
     #[allow(clippy::disallowed_methods)]
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(model_dir.join("config.json"))?;
         let val: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| MetalModelError::InvalidConfig(format!("invalid config.json: {e}")))?;
+            .map_err(|e| EngineError::InvalidConfig(format!("invalid config.json: {e}")))?;
         if val.get("text_config").is_some() {
             serde_json::from_value(val)
-                .map_err(|e| MetalModelError::InvalidConfig(format!("config parse error: {e}")))
+                .map_err(|e| EngineError::InvalidConfig(format!("config parse error: {e}")))
         } else {
             let tc: TextConfig = serde_json::from_value(val.clone())
-                .map_err(|e| MetalModelError::InvalidConfig(format!("flat config error: {e}")))?;
+                .map_err(|e| EngineError::InvalidConfig(format!("flat config error: {e}")))?;
             let quantization = val
                 .get("quantization")
                 .cloned()
