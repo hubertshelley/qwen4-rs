@@ -517,6 +517,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cudarc"
+version = "0.19.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "daachorse"
 version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1380,6 +1389,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1861,6 +1880,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen4-rs-backend-cuda"
+version = "0.5.5"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "qwen4-rs-backend",
+ "qwen4-rs-conformance",
+ "tracing",
+]
+
+[[package]]
 name = "qwen4-rs-cli"
 version = "0.5.5"
 dependencies = [
@@ -1870,8 +1900,9 @@ dependencies = [
  "futures-util",
  "indicatif",
  "mime_guess",
+ "qwen4-rs-backend",
  "qwen4-rs-core",
- "qwen4-rs-metal-runtime",
+ "qwen4-rs-engine",
  "qwen4-rs-server",
  "qwen4-rs-tokenizer",
  "reqwest",
@@ -1882,6 +1913,16 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "qwen4-rs-conformance"
+version = "0.5.5"
+dependencies = [
+ "anyhow",
+ "half",
+ "qwen4-rs-backend",
+ "qwen4-rs-reference",
 ]
 
 [[package]]
@@ -1904,6 +1945,7 @@ dependencies = [
  "anyhow",
  "half",
  "qwen4-rs-backend",
+ "qwen4-rs-backend-cuda",
  "qwen4-rs-core",
  "qwen4-rs-metal-runtime",
  "serde",
@@ -1925,6 +1967,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "qwen4-rs-backend",
+ "qwen4-rs-conformance",
  "qwen4-rs-reference",
  "thiserror",
  "tracing",
@@ -1951,7 +1994,6 @@ dependencies = [
  "governor",
  "qwen4-rs-core",
  "qwen4-rs-engine",
- "qwen4-rs-metal-runtime",
  "qwen4-rs-tokenizer",
  "rusqlite",
  "secrecy",

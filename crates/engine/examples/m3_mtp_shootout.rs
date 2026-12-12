@@ -1,12 +1,12 @@
-//! Phase M3 (`clade:DES-398`) Native Metal 4 (Zero-MLX!) Lightning MTP + Stochastic Sampler +
+//! Phase M3 (`clade:DES-398`) Lightning MTP + Stochastic Sampler +
 //! Long-Context QSA Sparse Indexer benchmark shootout on real `Qwen4-35B-A3B-oQ4e-mtp`.
 
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
+use qwen4_rs_backend::Backend;
 use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
-use qwen4_rs_engine::{ModelLoadOptions, Qwen4Model, SamplingConfig};
-use qwen4_rs_metal_runtime::MetalContext;
+use qwen4_rs_engine::{DefaultBackend, ModelLoadOptions, Qwen4Model, SamplingConfig};
 use tokenizers::Tokenizer;
 
 const PROMPT_ZH: &str = "<|im_start|>user\n请用简明清晰的中文解释 Rust \
@@ -93,20 +93,16 @@ fn main() -> Result<()> {
         tokenizer_path: Some(tok_path.clone()),
         include_mtp: true,
     };
-    let model = Qwen4Model::<MetalContext>::from_dir_with_load_options(&model_dir, &load_opts)
-        .with_context(|| {
-            format!(
-                "failed to load Native Metal 4 model from {}",
-                model_dir.display()
-            )
-        })?;
+    let model = Qwen4Model::<DefaultBackend>::from_dir_with_load_options(&model_dir, &load_opts)
+        .with_context(|| format!("failed to load the model from {}", model_dir.display()))?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let eos_ids = model.config().all_eos_token_ids();
 
     println!("\n================================================================================");
     println!(
-        " Native Metal 4 Shootout | dense={dense_bits} | vocab={vocab_filter} ({}) | lm_head={}b \
-         | ple={ple_bits} (res={ple_resident}) | K={k} | load={load_secs:.2}s | wired={} MiB",
+        " {} Shootout | dense={dense_bits} | vocab={vocab_filter} ({}) | lm_head={}b | \
+         ple={ple_bits} (res={ple_resident}) | K={k} | load={load_secs:.2}s | wired={} MiB",
+        DefaultBackend::NAME,
         model.active_vocab(),
         model.lm_head_bits(),
         model.wired_bytes() / (1024 * 1024),

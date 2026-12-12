@@ -5,9 +5,9 @@
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
+use qwen4_rs_backend::Backend;
 use qwen4_rs_core::DenseBits;
-use qwen4_rs_engine::Qwen4Model;
-use qwen4_rs_metal_runtime::MetalContext;
+use qwen4_rs_engine::{DefaultBackend, Qwen4Model};
 use tokenizers::Tokenizer;
 
 const DEFAULT_PROMPT: &str = "<|im_start|>user\nWrite a complete, idiomatic Rust implementation \
@@ -50,13 +50,8 @@ fn main() -> Result<()> {
         .to_vec();
 
     let t_load = Instant::now();
-    let model =
-        Qwen4Model::<MetalContext>::from_dir(&model_dir, dense_bits).with_context(|| {
-            format!(
-                "failed to load Native Metal 4 model from {}",
-                model_dir.display()
-            )
-        })?;
+    let model = Qwen4Model::<DefaultBackend>::from_dir(&model_dir, dense_bits)
+        .with_context(|| format!("failed to load the model from {}", model_dir.display()))?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let eos_ids = model.config().all_eos_token_ids();
 
@@ -70,7 +65,10 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     println!("\n========================================================================");
-    println!(" Native Metal 4 (Zero-MLX!) | dense_bits={dense_bits} | load={load_secs:.2}s");
+    println!(
+        " {} | dense_bits={dense_bits} | load={load_secs:.2}s",
+        DefaultBackend::NAME
+    );
     println!("========================================================================");
     println!(
         " Prompt={} tok | Gen={} tok | TTFT={:.1} ms",

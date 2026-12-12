@@ -159,7 +159,7 @@ pub(crate) struct Layer<B: Backend> {
 #[derive(Debug)]
 pub struct Qwen4Model<B: Backend> {
     pub(crate) ctx: B,
-    pub(crate) pipes: B::Kernels,
+    pub(crate) pipes: Qwen4Kernels<B>,
     pub(crate) config: Qwen4Config,
     pub(crate) embed: QuantWeight<B>,
     layers: Vec<Layer<B>>,
@@ -222,7 +222,7 @@ impl<B: Backend> Qwen4Model<B> {
         let include_mtp = opts.include_mtp;
         let t0 = Instant::now();
         let ctx = B::open()?;
-        let pipes = ctx.load_kernels()?;
+        let pipes = Qwen4Kernels::load(&ctx)?;
         let config = Qwen4Config::from_dir(model_dir)?;
         let repo = SafetensorsRepo::open(model_dir)?;
         let tc = &config.text_config;
@@ -571,9 +571,9 @@ impl<B: Backend> Qwen4Model<B> {
         &self.ctx
     }
 
-    /// Reference to the preloaded `B::Kernels`.
+    /// Reference to the preloaded kernel set.
     #[must_use]
-    pub const fn pipes(&self) -> &B::Kernels {
+    pub const fn pipes(&self) -> &Qwen4Kernels<B> {
         &self.pipes
     }
 
@@ -1450,6 +1450,107 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(())
     }
 
+    /// Prefills `prompt` in 512-token chunks and writes the greedy next token after the last
+    /// prompt position to `out_tok`.
+    fn prefill_greedy(
+        &self,
+        prompt: &[i32],
+        cache: &mut ModelCache<B>,
+        out_tok: B::View<'_>,
+    ) -> Result<()> {
+        const PREFILL_CHUNK: usize = 512;
+        let prefill_max_s = u32::try_from(prompt.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
+        let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_buffer((prefill_max_s as usize).saturating_mul(4), Placement::Host)?;
+        let total_chunks = prompt.chunks(PREFILL_CHUNK).len();
+        for (ci, chunk) in prompt.chunks(PREFILL_CHUNK).enumerate() {
+            let is_last_chunk = ci.saturating_add(1) == total_chunks;
+            ids_buf.write_slice(chunk)?;
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
+                &mut batch,
+                ids_buf.view(),
+                u32::try_from(chunk.len()).unwrap_or(1),
+                cache,
+                &prefill_scratch,
+                None,
+                None,
+                B::reborrow(out_tok),
+                None,
+                SamplingConfig::default(),
+                0,
+                None,
+                None,
+                true,
+                is_last_chunk,
+            )?;
+            batch.commit_and_wait()?;
+        }
+        Ok(())
+    }
+
+    /// Teacher-forced greedy predictions: prefills `prompt_ids`, then feeds `forced_ids` one
+    /// token at a time through the same `S = 1` decode path as [`Self::generate_greedy`] and
+    /// returns the greedy prediction made before each forced token (`forced_ids.len()` entries).
+    ///
+    /// Comparing these predictions with `forced_ids` measures how often a backend picks the same
+    /// top-1 token as the run that produced `forced_ids`, without letting one early divergence
+    /// change every later context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] for an empty prompt; propagates GPU errors.
+    pub fn teacher_forced_greedy(
+        &self,
+        prompt_ids: &[u32],
+        forced_ids: &[u32],
+    ) -> Result<Vec<u32>> {
+        if prompt_ids.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "prompt_ids must be non-empty".to_owned(),
+            ));
+        }
+        let max_ctx = u32::try_from(
+            prompt_ids
+                .len()
+                .saturating_add(forced_ids.len())
+                .saturating_add(16),
+        )
+        .unwrap_or(4096);
+        let mut cache = self.new_cache(max_ctx)?;
+        let prompt_i32: Vec<i32> = prompt_ids
+            .iter()
+            .map(|&id| i32::try_from(id).unwrap_or(0))
+            .collect();
+        let mut tok_in = self.ctx.alloc_buffer(4, Placement::Host)?;
+        let tok_out = self.ctx.alloc_buffer(4, Placement::Host)?;
+        let mut predictions = Vec::with_capacity(forced_ids.len());
+        if forced_ids.is_empty() {
+            return Ok(predictions);
+        }
+        self.prefill_greedy(&prompt_i32, &mut cache, tok_out.view())?;
+        predictions.push(tok_out.read_scalar::<u32>(0)?);
+        let decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
+        for &forced in forced_ids.iter().take(forced_ids.len().saturating_sub(1)) {
+            tok_in.write_slice(&[i32::try_from(forced).unwrap_or(0)])?;
+            let mut batch = self.ctx.begin_unretained_batch()?;
+            self.encode_forward_and_argmax(
+                &mut batch,
+                tok_in.view(),
+                1,
+                &mut cache,
+                &decode_scratch,
+                tok_out.view(),
+                true,
+            )?;
+            batch.commit_and_wait()?;
+            predictions.push(tok_out.read_scalar::<u32>(0)?);
+        }
+        Ok(predictions)
+    }
+
     /// Runs greedy decoding with chunked prompt prefill and **true double-buffered asynchronous
     /// command lists**: `step t+1` is encoded and committed to the GPU (reading
     /// `tok_slot[t % 2]` directly on GPU) *before* waiting on `step t`!
@@ -1490,36 +1591,7 @@ impl<B: Backend> Qwen4Model<B> {
             self.ctx.alloc_buffer(4, Placement::Host)?,
         ];
 
-        const PREFILL_CHUNK: usize = 512;
-        let prefill_max_s = u32::try_from(prompt_i32.len().clamp(1, PREFILL_CHUNK)).unwrap_or(1);
-        let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
-        let mut ids_buf = self
-            .ctx
-            .alloc_buffer((prefill_max_s as usize).saturating_mul(4), Placement::Host)?;
-        let total_chunks = prompt_i32.chunks(PREFILL_CHUNK).len();
-        for (ci, chunk) in prompt_i32.chunks(PREFILL_CHUNK).enumerate() {
-            let is_last_chunk = ci.saturating_add(1) == total_chunks;
-            ids_buf.write_slice(chunk)?;
-            let mut batch = self.ctx.begin_concurrent_batch(true)?;
-            self.encode_forward_impl(
-                &mut batch,
-                ids_buf.view(),
-                u32::try_from(chunk.len()).unwrap_or(1),
-                &mut cache,
-                &prefill_scratch,
-                None,
-                None,
-                tok_slots[0].view(),
-                None,
-                SamplingConfig::default(),
-                0,
-                None,
-                None,
-                true,
-                is_last_chunk,
-            )?;
-            batch.commit_and_wait()?;
-        }
+        self.prefill_greedy(&prompt_i32, &mut cache, tok_slots[0].view())?;
         let ttft_secs = prefill_start.elapsed().as_secs_f64();
 
         let mut generated = Vec::with_capacity(max_new_tokens);
@@ -3102,7 +3174,7 @@ impl<B: Backend> Qwen4Model<B> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_hc_block<B: Backend>(
     batch: &mut B::Batch,
-    pipes: &B::Kernels,
+    pipes: &Qwen4Kernels<B>,
     hc: &GatedResidual<B>,
     h_view: B::View<'_>,
     pending: Option<(B::View<'_>, B::View<'_>)>,
@@ -3172,7 +3244,7 @@ pub(crate) fn encode_hc_block<B: Backend>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_qsa_block<B: Backend>(
     batch: &mut B::Batch,
-    pipes: &B::Kernels,
+    pipes: &Qwen4Kernels<B>,
     tc: &TextConfig,
     qsa: &Qsa<B>,
     qcache: &mut LayerCache<B>,
@@ -3302,7 +3374,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 /// layers and the 1-layer Lightning MTP head).
 pub(crate) fn encode_moe_block<B: Backend>(
     batch: &mut B::Batch,
-    pipes: &B::Kernels,
+    pipes: &Qwen4Kernels<B>,
     tc: &TextConfig,
     mlp: &Moe<B>,
     scratch: &Scratch<B>,
@@ -3679,7 +3751,7 @@ pub(crate) fn load_moe<B: Backend>(
 #[allow(clippy::too_many_arguments)]
 fn load_ple<B: Backend>(
     ctx: &B,
-    kernels: &B::Kernels,
+    kernels: &Qwen4Kernels<B>,
     repo: &SafetensorsRepo,
     prefix: &str,
     tc: &TextConfig,

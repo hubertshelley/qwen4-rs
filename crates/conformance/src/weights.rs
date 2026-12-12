@@ -1,5 +1,4 @@
-//! GPU-backed tests for the backend-neutral weight transforms, loader, and scratch arena running on
-//! the Metal backend.
+//! Conformance checks for the backend-neutral weight transforms, loader, and scratch arena.
 #![allow(
     clippy::disallowed_methods,
     reason = "synchronous std::fs fixture setup in tests; no async runtime here"
@@ -12,13 +11,18 @@ use qwen4_rs_backend::{
 };
 use qwen4_rs_reference::{AffineQuant, Rng, ops};
 
-use crate::{MetalContext, test_support};
+use crate::support;
 
-#[test]
-fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Result<()> {
-    let ctx = MetalContext::new()?;
-    let pipes = ctx.load_kernels()?;
-    let make_weight = |out_dim, in_dim, bits, group_size| -> Result<QuantWeight<MetalContext>> {
+/// Conformance check `should_reject_zero_group_size_and_overflow_in_slice_rows_view`.
+///
+/// # Errors
+///
+/// Returns an error when the backend's result diverges from the CPU reference.
+pub fn should_reject_zero_group_size_and_overflow_in_slice_rows_view<B: Backend>(
+    ctx: &B,
+) -> Result<()> {
+    let pipes = Qwen4Kernels::load(ctx)?;
+    let make_weight = |out_dim, in_dim, bits, group_size| -> Result<QuantWeight<B>> {
         Ok(QuantWeight {
             w_q: ctx.alloc_buffer(64, Placement::Host)?,
             scales: ctx.alloc_buffer(64, Placement::Host)?,
@@ -58,14 +62,14 @@ fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Resul
     ));
 
     assert!(matches!(
-        zero_group.requantize_rows(&ctx, &pipes, 4, 4),
+        zero_group.requantize_rows(ctx, &pipes, 4, 4),
         Err(BackendError::InvalidArgs {
             kernel: "requantize_affine_g64",
             ..
         })
     ));
     assert!(matches!(
-        zero_group.compact_rows(&ctx, &[0]),
+        zero_group.compact_rows(ctx, &[0]),
         Err(BackendError::InvalidArgs {
             kernel: "QuantWeight::compact_rows",
             ..
@@ -82,7 +86,7 @@ fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Resul
     std::fs::remove_dir_all(&dir)?;
     assert!(repo.is_empty());
     assert!(matches!(
-        repo.load_concat_ple_requantized_3bit(&ctx, &pipes, &[], 128, 4, 0),
+        repo.load_concat_ple_requantized_3bit(ctx, &pipes, &[], 128, 4, 0),
         Err(BackendError::InvalidArgs {
             kernel: "load_concat_ple_requantized_3bit",
             ..
@@ -91,10 +95,15 @@ fn test_should_reject_zero_group_size_and_overflow_in_slice_rows_view() -> Resul
     Ok(())
 }
 
-#[test]
-fn test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately() -> Result<()> {
-    let ctx = MetalContext::new()?;
-    let pipes = ctx.load_kernels()?;
+/// Conformance check `should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately`.
+///
+/// # Errors
+///
+/// Returns an error when the backend's result diverges from the CPU reference.
+pub fn should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately<B: Backend>(
+    ctx: &B,
+) -> Result<()> {
+    let pipes = Qwen4Kernels::load(ctx)?;
     let (n, k) = (256_u32, 1024_u32);
 
     let mut rng = Rng::new(0x5245_5155);
@@ -103,16 +112,16 @@ fn test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately() -> Result<(
     let x = rng.normal(ku, 0.25);
     let y_ref = ops::quantized_matmul_nt(&x, 1, &q8)?;
 
-    let w8 = test_support::upload_quant(&ctx, &q8)?;
-    let x_buf = test_support::bf16_buffer(&ctx, &x)?;
+    let w8 = support::upload_quant(ctx, &q8)?;
+    let x_buf = support::bf16_buffer(ctx, &x)?;
     let y_buf = ctx.alloc_buffer(nu * 2, Placement::Host)?;
 
     for (target_bits, tol) in [(6_u32, 0.15_f32), (4_u32, 0.5_f32), (3_u32, 1.0_f32)] {
-        let wt = w8.requantize(&ctx, &pipes, target_bits)?;
+        let wt = w8.requantize(ctx, &pipes, target_bits)?;
         let mut batch = ctx.begin_batch()?;
         pipes.qmv_or_qmm(&mut batch, x_buf.view(), wt.as_view(), y_buf.view(), 1)?;
         batch.commit_and_wait()?;
-        let got = test_support::read_bf16(&y_buf)?;
+        let got = support::read_bf16::<B>(&y_buf)?;
         // Cosine similarity should stay very high (> 0.999 for 6b, > 0.99 for 4b, > 0.97 for
         // 3b).
         let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -137,14 +146,18 @@ fn test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately() -> Result<(
     Ok(())
 }
 
-#[test]
-fn test_should_return_allocation_error_on_arena_new_and_reserve_overflow() -> Result<()> {
-    let ctx = MetalContext::new()?;
-
-    let new_overflow = ScratchArena::new(&ctx, usize::MAX, Placement::Host);
+/// Conformance check `should_return_allocation_error_on_arena_new_and_reserve_overflow`.
+///
+/// # Errors
+///
+/// Returns an error when the backend's result diverges from the CPU reference.
+pub fn should_return_allocation_error_on_arena_new_and_reserve_overflow<B: Backend>(
+    ctx: &B,
+) -> Result<()> {
+    let new_overflow = ScratchArena::new(ctx, usize::MAX, Placement::Host);
     assert!(matches!(new_overflow, Err(BackendError::Allocation(_))));
 
-    let mut arena = ScratchArena::new(&ctx, 1024, Placement::Host)?;
+    let mut arena = ScratchArena::new(ctx, 1024, Placement::Host)?;
     assert!(matches!(
         arena.reserve(usize::MAX),
         Err(BackendError::Allocation(_))

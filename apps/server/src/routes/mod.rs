@@ -308,7 +308,7 @@ impl Drop for RequestGuard {
     }
 }
 
-/// `GET /health` readiness endpoint reporting live Metal actor status, hardware, NAX, and loaded
+/// `GET /health` readiness endpoint reporting live GPU actor status, hardware, NAX, and loaded
 /// model info (`clade:REV-57` N4: returns `503 Service Unavailable` if the actor thread exited).
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     if !state.actor.is_alive() {

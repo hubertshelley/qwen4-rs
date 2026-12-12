@@ -13,9 +13,12 @@ use objc2_metal::{
     MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLSize,
 };
-use qwen4_rs_backend::{BackendError, CommandList, PendingWork, Result};
+use qwen4_rs_backend::{BackendError, CommandList, KernelEncoder, PendingWork, Result};
 
-use crate::{buffer::BufferView, context::ComputePipeline};
+use crate::{
+    buffer::BufferView,
+    context::{ComputePipeline, MetalContext},
+};
 
 /// One in-flight `MTLCommandBuffer` paired with an open `MTLComputeCommandEncoder` (either serial
 /// or `MTLDispatchType::Concurrent` with explicit buffer barriers, `clade:RFC-69`).
@@ -94,19 +97,21 @@ impl CommandBatch {
     pub const fn is_concurrent(&self) -> bool {
         self.concurrent
     }
+}
 
+impl KernelEncoder<MetalContext> for CommandBatch {
     /// Sets the active compute pipeline state on the encoder, deduplicating consecutive bindings
     /// of the exact same pipeline.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
-    pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) -> Result<()> {
-        let ptr: *const ProtocolObject<dyn MTLComputePipelineState> = pipeline.raw();
+    fn set_kernel(&mut self, kernel: &ComputePipeline) -> Result<()> {
+        let ptr: *const ProtocolObject<dyn MTLComputePipelineState> = kernel.raw();
         if self.last_pipeline == Some(ptr) {
             return Ok(());
         }
-        self.enc()?.setComputePipelineState(pipeline.raw());
+        self.enc()?.setComputePipelineState(kernel.raw());
         self.last_pipeline = Some(ptr);
         Ok(())
     }
@@ -116,7 +121,7 @@ impl CommandBatch {
     /// # Errors
     ///
     /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
-    pub fn set_buffer(&mut self, index: usize, view: BufferView<'_>) -> Result<()> {
+    fn set_buffer(&mut self, index: usize, view: BufferView<'_>) -> Result<()> {
         let enc = self.enc()?;
         // SAFETY: `view.raw()` is a valid `MTLBuffer` and `view.offset()` is bounds-checked at
         // `BufferView` construction time.
@@ -133,7 +138,7 @@ impl CommandBatch {
     /// # Errors
     ///
     /// Returns [`BackendError::InvalidArgs`] if `size_of::<T>() > 4096`.
-    pub fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()> {
+    fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()> {
         let len = std::mem::size_of::<T>();
         if len > 4096 {
             return Err(BackendError::InvalidArgs {
@@ -157,7 +162,7 @@ impl CommandBatch {
     /// # Errors
     ///
     /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
-    pub fn dispatch_threads(
+    fn dispatch_threads(
         &mut self,
         grid: (usize, usize, usize),
         tg: (usize, usize, usize),
@@ -185,7 +190,7 @@ impl CommandBatch {
     /// # Errors
     ///
     /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
-    pub fn dispatch_threadgroups(
+    fn dispatch_threadgroups(
         &mut self,
         tgs: (usize, usize, usize),
         tg: (usize, usize, usize),
@@ -301,7 +306,7 @@ impl PendingWork for CommittedBatch {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
+    use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, KernelEncoder, Placement};
 
     use crate::MetalContext;
 
@@ -313,7 +318,7 @@ mod tests {
         let dst = ctx.alloc_buffer(64, Placement::Host)?;
 
         let mut batch = ctx.begin_concurrent_batch(true)?;
-        batch.set_pipeline(&pipe)?;
+        batch.set_kernel(&pipe)?;
         batch.set_buffer(0, src.view())?;
         batch.set_buffer(1, dst.view())?;
         let params: [u32; 3] = [0, 0, 1];

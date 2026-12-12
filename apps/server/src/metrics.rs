@@ -90,7 +90,7 @@ impl ServerMetrics {
         self.active_states.store(count, Ordering::Relaxed);
     }
 
-    /// Updates the latest Metal 4 GPU memory snapshot gauges.
+    /// Updates the latest GPU memory snapshot gauges.
     pub fn set_gpu_memory(&self, active_bytes: usize, peak_bytes: usize) {
         self.last_active_gpu_bytes
             .store(active_bytes as u64, Ordering::Relaxed);

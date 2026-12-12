@@ -1,0 +1,582 @@
+// CUDA port of crates/metal-runtime/shaders/qsa_ops.metal (QSA: Qwen Sparse Attention).
+//   1. qsa_qk_norm_rope_kv_write_native: Q/K RMSNorm + partial NeoX RoPE from the fused
+//      in_proj, writes q_out[S, HQ, D] and appends K/V straight into kv_cache[HK, max_ctx, D].
+//   2. qsa_dense_sdpa_gated_native / qsa_indexed_sdpa_gated_native: single-pass flash-decoding
+//      GQA attention (8 warps split the KV positions, shared-memory online-softmax merge) with the
+//      fused out * sigmoid(gate) epilogue; the indexed variant attends only to tok_indices rows.
+//   3. qsa_dense_sdpa_prefill_gqa8_native / qsa_indexed_sdpa_prefill_gqa8_native: one block per
+//      (KV head, token); the 8 warps own the 8 query heads of the GQA group and share K/V tiles
+//      staged in shared memory (D == 256, group == 8).
+#include "common.cuh"
+
+namespace qsa_ops_detail {
+
+typedef unsigned long long usize;
+
+// Byte-identical to the Rust #[repr(C)] QsaParams (crates/backend/src/params.rs).
+struct QsaParams {
+    uint S;
+    uint HQ;
+    uint HK;
+    uint D;
+    uint in_stride;
+    uint k_off;
+    uint v_off;
+    uint rotary_dim;
+    uint offset;
+    uint max_ctx;
+    float eps;
+    float log_theta_inv;
+    float scale;
+};
+
+// Matches the launcher-local #[repr(C)] QsaSparseParams { base, sel_k }.
+struct QsaSparseParams {
+    QsaParams base;
+    uint sel_k;
+};
+
+constexpr uint NSG = 8;
+constexpr float LOG2E = 1.4426950408889634f;
+
+struct F4 {
+    float x, y, z, w;
+};
+
+__device__ __forceinline__ float neg_inf() { return __uint_as_float(0xff800000u); }
+
+__device__ __forceinline__ float bf_lo(uint w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float bf_hi(uint w) { return __uint_as_float(w & 0xffff0000u); }
+
+// Metal bfloat4 load (8-byte aligned, the same alignment the Metal kernel relies on).
+__device__ __forceinline__ F4 load_bf16x4(const bfloat* ptr) {
+    const uint2 u = *reinterpret_cast<const uint2*>(ptr);
+    return F4{bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y)};
+}
+
+__device__ __forceinline__ void store_bf16x4(bfloat* ptr, float a, float b, float c, float d) {
+    uint2 u;
+    u.x = static_cast<uint>(q4_f32_to_bf16(a)) | (static_cast<uint>(q4_f32_to_bf16(b)) << 16);
+    u.y = static_cast<uint>(q4_f32_to_bf16(c)) | (static_cast<uint>(q4_f32_to_bf16(d)) << 16);
+    *reinterpret_cast<uint2*>(ptr) = u;
+}
+
+__device__ __forceinline__ void copy_bf16x4(bfloat* dst, const bfloat* src) {
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+}
+
+__device__ __forceinline__ float dot8(const float* q, F4 a, F4 b) {
+    return fmaf(q[0], a.x, fmaf(q[1], a.y, fmaf(q[2], a.z, fmaf(q[3], a.w,
+           fmaf(q[4], b.x, fmaf(q[5], b.y, fmaf(q[6], b.z, q[7] * b.w)))))));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Q/K RMSNorm + partial NeoX RoPE + direct KV-cache write. One warp per (head slot, token).
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ void qk_norm_rope_kv_write(const bfloat* __restrict__ proj_all,
+                                                      const bfloat* __restrict__ q_w,
+                                                      const bfloat* __restrict__ k_w,
+                                                      bfloat* __restrict__ q_out,
+                                                      bfloat* __restrict__ k_cache,
+                                                      bfloat* __restrict__ v_cache,
+                                                      const QsaParams& p, uint lane,
+                                                      uint head_slot, uint s) {
+    const usize tok_base = usize(s) * usize(p.in_stride);
+    const uint kv_pos = p.offset + s;
+
+    if (head_slot >= p.HQ + p.HK) {
+        // V head: 4-wide bf16 copy into v_cache[vh, offset + s, 0..D].
+        const uint vh = head_slot - (p.HQ + p.HK);
+        const bfloat* v_in = proj_all + tok_base + p.v_off + usize(vh) * usize(p.D);
+        bfloat* v_dst = v_cache + (usize(vh) * usize(p.max_ctx) + usize(kv_pos)) * usize(p.D);
+        const uint d4 = p.D >> 2;
+        for (uint i = lane; i < d4; i += 32) {
+            copy_bf16x4(v_dst + i * 4u, v_in + i * 4u);
+        }
+        return;
+    }
+
+    const bool is_q = head_slot < p.HQ;
+    const uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
+    const bfloat* in_ptr = is_q ? (proj_all + tok_base + usize(h_idx) * usize(2 * p.D))
+                                : (proj_all + tok_base + p.k_off + usize(h_idx) * usize(p.D));
+    const bfloat* w_ptr = is_q ? q_w : k_w;
+    bfloat* out_ptr = is_q
+        ? (q_out + (usize(s) * usize(p.HQ) + usize(h_idx)) * usize(p.D))
+        : (k_cache + (usize(h_idx) * usize(p.max_ctx) + usize(kv_pos)) * usize(p.D));
+
+    if (p.D == 256 && p.rotary_dim == 64) {
+        // Fast path: the 8 input values per lane stay in registers.
+        float xv[8];
+        float sq = 0.0f;
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            const float v = in_ptr[lane + i * 32];
+            xv[i] = v;
+            sq = fmaf(v, v, sq);
+        }
+        const float inv_rms = rsqrtf(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
+        const float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
+        const float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32]);
+        const float angle = float(kv_pos) * exp2f(float(lane) * p.log_theta_inv);
+        float s_val;
+        float c_val;
+        sincosf(angle, &s_val, &c_val);
+        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[lane + 32] = bfloat(x0 * s_val + x1 * c_val);
+#pragma unroll
+        for (uint i = 2; i < 8; ++i) {
+            const uint d = lane + i * 32;
+            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint d = lane; d < p.D; d += 32) {
+        const float v = in_ptr[d];
+        sq = fmaf(v, v, sq);
+    }
+    const float inv_rms = rsqrtf(simd_sum(sq) / float(p.D) + p.eps);
+
+    const float pos = float(kv_pos);
+    const uint half_rot = p.rotary_dim >> 1;
+    for (uint j = lane; j < half_rot; j += 32) {
+        const float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
+        const float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
+        const float angle = pos * exp2f(float(j) * p.log_theta_inv);
+        float s_val;
+        float c_val;
+        sincosf(angle, &s_val, &c_val);
+        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
+    }
+    for (uint d = p.rotary_dim + lane; d < p.D; d += 32) {
+        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Flash-decoding GQA attention + fused sigmoid gate. Block = 8 warps for one (query head,
+//    token); warp sg_id handles KV positions sg_id, sg_id + 8, ... (dense) or selected slots
+//    j = sg_id, sg_id + 8, ... of tok_indices (indexed), then the partial softmax states are
+//    merged through shared memory by warp 0.
+// ---------------------------------------------------------------------------------------------
+template <bool INDEXED>
+__device__ __forceinline__ void sdpa_decode_gated(const bfloat* __restrict__ q_in,
+                                                  const bfloat* __restrict__ k_cache,
+                                                  const bfloat* __restrict__ v_cache,
+                                                  const bfloat* __restrict__ proj_all,
+                                                  const int* __restrict__ tok_indices,
+                                                  bfloat* __restrict__ out, const QsaParams& p,
+                                                  uint sel_k, uint3 tgid) {
+    __shared__ float tg_m[NSG];
+    __shared__ float tg_l[NSG];
+    __shared__ float tg_o[NSG][256];
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint hq = tgid.y;
+    const uint s = tgid.z;
+    if (hq >= p.HQ || s >= p.S) {
+        return;  // uniform across the block
+    }
+
+    const uint group = p.HQ / p.HK;
+    const uint hk = hq / group;
+    const uint elems = p.D >> 5;  // 8 for D = 256, 4 for D = 128
+    const uint d_off = lane * elems;
+
+    const bfloat* q_ptr = q_in + (usize(s) * usize(p.HQ) + usize(hq)) * usize(p.D);
+    float qv[8];
+    float o_acc[8];
+#pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        qv[i] = 0.0f;
+        o_acc[i] = 0.0f;
+    }
+    if (p.D == 256) {
+        const F4 q0 = load_bf16x4(q_ptr + d_off);
+        const F4 q1 = load_bf16x4(q_ptr + d_off + 4);
+        qv[0] = q0.x * p.scale; qv[1] = q0.y * p.scale;
+        qv[2] = q0.z * p.scale; qv[3] = q0.w * p.scale;
+        qv[4] = q1.x * p.scale; qv[5] = q1.y * p.scale;
+        qv[6] = q1.z * p.scale; qv[7] = q1.w * p.scale;
+    } else {
+        for (uint i = 0; i < elems; ++i) {
+            qv[i] = float(q_ptr[d_off + i]) * p.scale;
+        }
+    }
+
+    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * usize(p.D);
+    const int* idx_row = tok_indices + usize(s) * usize(sel_k);
+    const uint n_iter = INDEXED ? sel_k : (p.offset + s + 1);
+    float m_max = neg_inf();
+    float l_sum = 0.0f;
+
+    for (uint j = sg_id; j < n_iter; j += NSG) {
+        uint t = j;
+        if (INDEXED) {
+            const int ti = idx_row[j];
+            if (ti < 0) {
+                continue;  // warp-uniform: every lane of the warp reads the same slot
+            }
+            t = static_cast<uint>(ti);
+        }
+        const bfloat* kp = k_cache + kv_head_base + usize(t) * usize(p.D);
+        const bfloat* vp = v_cache + kv_head_base + usize(t) * usize(p.D);
+
+        float dot = 0.0f;
+        if (p.D == 256) {
+            dot = dot8(qv, load_bf16x4(kp + d_off), load_bf16x4(kp + d_off + 4));
+        } else {
+            for (uint i = 0; i < elems; ++i) {
+                dot = fmaf(qv[i], float(kp[d_off + i]), dot);
+            }
+        }
+        const float score = simd_sum(dot);
+
+        const float new_m = fmaxf(m_max, score);
+        const float alpha = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
+        const float w = expf(score - new_m);
+        l_sum = fmaf(l_sum, alpha, w);
+        m_max = new_m;
+
+        if (p.D == 256) {
+            const F4 va = load_bf16x4(vp + d_off);
+            const F4 vb = load_bf16x4(vp + d_off + 4);
+            o_acc[0] = fmaf(o_acc[0], alpha, w * va.x);
+            o_acc[1] = fmaf(o_acc[1], alpha, w * va.y);
+            o_acc[2] = fmaf(o_acc[2], alpha, w * va.z);
+            o_acc[3] = fmaf(o_acc[3], alpha, w * va.w);
+            o_acc[4] = fmaf(o_acc[4], alpha, w * vb.x);
+            o_acc[5] = fmaf(o_acc[5], alpha, w * vb.y);
+            o_acc[6] = fmaf(o_acc[6], alpha, w * vb.z);
+            o_acc[7] = fmaf(o_acc[7], alpha, w * vb.w);
+        } else {
+            for (uint i = 0; i < elems; ++i) {
+                o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d_off + i]));
+            }
+        }
+    }
+
+    if (lane == 0) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    for (uint i = 0; i < elems; ++i) {
+        tg_o[sg_id][d_off + i] = o_acc[i];
+    }
+    threadgroup_barrier_all();
+
+    if (sg_id == 0) {
+        float g_max = neg_inf();
+#pragma unroll
+        for (uint k = 0; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = fmaxf(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+#pragma unroll
+        for (uint k = 0; k < NSG; ++k) {
+            const float sc = (tg_l[k] > 0.0f) ? expf(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fmaf(tg_l[k], sc, g_l);
+        }
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+        const bfloat* gate_ptr =
+            proj_all + usize(s) * usize(p.in_stride) + usize(hq) * usize(2 * p.D) + p.D;
+        bfloat* out_ptr = out + usize(s) * usize(p.HQ * p.D) + usize(hq) * usize(p.D);
+
+        for (uint i = 0; i < elems; ++i) {
+            const uint d = d_off + i;
+            float acc = 0.0f;
+#pragma unroll
+            for (uint k = 0; k < NSG; ++k) {
+                acc = fmaf(tg_o[k][d], scales[k], acc);
+            }
+            const float gv = gate_ptr[d];
+            const float sig = 1.0f / (1.0f + expf(-gv));
+            out_ptr[d] = bfloat((acc * inv_l) * sig);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Prefill GQA-8 shared-KV attention helpers (D == 256, warp sg_id owns hq = hk * 8 + sg_id).
+// ---------------------------------------------------------------------------------------------
+
+// Loads this lane's 8 query elements pre-scaled by scale * log2(e) (base-2 softmax).
+__device__ __forceinline__ void gqa8_load_q(const bfloat* __restrict__ q_in, const QsaParams& p,
+                                            uint s, uint hq, uint d_off, float* qv) {
+    const float q_scale2 = p.scale * LOG2E;
+    const bfloat* q_ptr = q_in + (usize(s) * usize(p.HQ) + usize(hq)) * 256u + d_off;
+    const F4 qa = load_bf16x4(q_ptr);
+    const F4 qb = load_bf16x4(q_ptr + 4);
+    qv[0] = qa.x * q_scale2; qv[1] = qa.y * q_scale2;
+    qv[2] = qa.z * q_scale2; qv[3] = qa.w * q_scale2;
+    qv[4] = qb.x * q_scale2; qv[5] = qb.y * q_scale2;
+    qv[6] = qb.z * q_scale2; qv[7] = qb.w * q_scale2;
+}
+
+// Stages this lane's 8 K and 8 V elements of KV position t into shared tile row "row".
+__device__ __forceinline__ void gqa8_stage_kv(const bfloat* __restrict__ k_cache,
+                                              const bfloat* __restrict__ v_cache,
+                                              usize kv_head_base, uint t, uint row, uint d_off,
+                                              bfloat* k_tile, bfloat* v_tile) {
+    const bfloat* ks = k_cache + kv_head_base + usize(t) * 256u + d_off;
+    const bfloat* vs = v_cache + kv_head_base + usize(t) * 256u + d_off;
+    bfloat* kd = k_tile + row * 256u + d_off;
+    bfloat* vd = v_tile + row * 256u + d_off;
+    copy_bf16x4(kd, ks);
+    copy_bf16x4(kd + 4, ks + 4);
+    copy_bf16x4(vd, vs);
+    copy_bf16x4(vd + 4, vs + 4);
+}
+
+// Score of tile row j (two interleaved FMA chains, exactly like the Metal kernel).
+__device__ __forceinline__ float gqa8_score(const float* qv, const bfloat* k_tile, uint j,
+                                            uint d_off) {
+    const F4 ka = load_bf16x4(k_tile + j * 256u + d_off);
+    const F4 kb = load_bf16x4(k_tile + j * 256u + d_off + 4);
+    const float d0 = fmaf(qv[0], ka.x, fmaf(qv[2], ka.z, fmaf(qv[4], kb.x, qv[6] * kb.z)));
+    const float d1 = fmaf(qv[1], ka.y, fmaf(qv[3], ka.w, fmaf(qv[5], kb.y, qv[7] * kb.w)));
+    return simd_sum(d0 + d1);
+}
+
+__device__ __forceinline__ void gqa8_accumulate_v(float* o, float w, const bfloat* v_tile, uint j,
+                                                  uint d_off) {
+    const F4 va = load_bf16x4(v_tile + j * 256u + d_off);
+    const F4 vb = load_bf16x4(v_tile + j * 256u + d_off + 4);
+    o[0] = fmaf(w, va.x, o[0]);
+    o[1] = fmaf(w, va.y, o[1]);
+    o[2] = fmaf(w, va.z, o[2]);
+    o[3] = fmaf(w, va.w, o[3]);
+    o[4] = fmaf(w, vb.x, o[4]);
+    o[5] = fmaf(w, vb.y, o[5]);
+    o[6] = fmaf(w, vb.z, o[6]);
+    o[7] = fmaf(w, vb.w, o[7]);
+}
+
+__device__ __forceinline__ void gqa8_rescale(float* o, float& l_sum, float& m_max, float new_m) {
+    const float alpha = (l_sum > 0.0f) ? exp2f(m_max - new_m) : 0.0f;
+    l_sum *= alpha;
+#pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        o[i] *= alpha;
+    }
+    m_max = new_m;
+}
+
+// out[s, hq, d_off..d_off+8] = (o / l) * sigmoid(gate).
+__device__ __forceinline__ void gqa8_store_gated(const bfloat* __restrict__ proj_all,
+                                                 bfloat* __restrict__ out, const QsaParams& p,
+                                                 uint s, uint hq, uint d_off, const float* o,
+                                                 float l_sum) {
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const bfloat* g_ptr = proj_all + usize(s) * usize(p.in_stride) + usize(hq) * 512u + 256u + d_off;
+    const F4 ga = load_bf16x4(g_ptr);
+    const F4 gb = load_bf16x4(g_ptr + 4);
+    bfloat* out_ptr = out + usize(s) * usize(p.HQ) * 256u + usize(hq) * 256u + d_off;
+    store_bf16x4(out_ptr, (o[0] * inv_l) / (1.0f + expf(-ga.x)),
+                 (o[1] * inv_l) / (1.0f + expf(-ga.y)), (o[2] * inv_l) / (1.0f + expf(-ga.z)),
+                 (o[3] * inv_l) / (1.0f + expf(-ga.w)));
+    store_bf16x4(out_ptr + 4, (o[4] * inv_l) / (1.0f + expf(-gb.x)),
+                 (o[5] * inv_l) / (1.0f + expf(-gb.y)), (o[6] * inv_l) / (1.0f + expf(-gb.z)),
+                 (o[7] * inv_l) / (1.0f + expf(-gb.w)));
+}
+
+}  // namespace qsa_ops_detail
+
+// Grid: (32, round_up(HQ + 2 * HK, 4), S) threads, block (32, 4, 1): one warp per head slot.
+Q4_KERNEL qsa_qk_norm_rope_kv_write_native(Q4_GRID_PARAM, const bfloat* __restrict__ proj_all,
+                                           const bfloat* __restrict__ q_w,
+                                           const bfloat* __restrict__ k_w,
+                                           bfloat* __restrict__ q_out,
+                                           bfloat* __restrict__ k_cache,
+                                           bfloat* __restrict__ v_cache,
+                                           const qsa_ops_detail::QsaParams p) {
+    // A warp spans exactly one (head_slot, s) row, so out-of-grid exits are warp-uniform.
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;
+    }
+    const uint3 gid = thread_position_in_grid();
+    const uint head_slot = gid.y;
+    const uint s = gid.z;
+    if (s >= p.S || head_slot >= p.HQ + 2 * p.HK) {
+        return;
+    }
+    qsa_ops_detail::qk_norm_rope_kv_write(proj_all, q_w, k_w, q_out, k_cache, v_cache, p,
+                                          thread_index_in_simdgroup(), head_slot, s);
+}
+
+// Grid (threadgroups): (1, HQ, S), block (256, 1, 1).
+Q4_KERNEL qsa_dense_sdpa_gated_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                      const bfloat* __restrict__ k_cache,
+                                      const bfloat* __restrict__ v_cache,
+                                      const bfloat* __restrict__ proj_all,
+                                      bfloat* __restrict__ out,
+                                      const qsa_ops_detail::QsaParams p) {
+    (void)q4_threads_per_grid;
+    qsa_ops_detail::sdpa_decode_gated<false>(q_in, k_cache, v_cache, proj_all, nullptr, out, p, 0u,
+                                             threadgroup_position_in_grid());
+}
+
+// Grid (threadgroups): (1, HQ, S), block (256, 1, 1).
+Q4_KERNEL qsa_indexed_sdpa_gated_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                        const bfloat* __restrict__ k_cache,
+                                        const bfloat* __restrict__ v_cache,
+                                        const bfloat* __restrict__ proj_all,
+                                        const int* __restrict__ tok_indices,
+                                        bfloat* __restrict__ out,
+                                        const qsa_ops_detail::QsaSparseParams sp) {
+    (void)q4_threads_per_grid;
+    qsa_ops_detail::sdpa_decode_gated<true>(q_in, k_cache, v_cache, proj_all, tok_indices, out,
+                                            sp.base, sp.sel_k, threadgroup_position_in_grid());
+}
+
+// Grid (threadgroups): (1, HK, S), block (256, 1, 1). Requires D == 256 and HQ == 8 * HK.
+Q4_KERNEL qsa_dense_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                             const bfloat* __restrict__ k_cache,
+                                             const bfloat* __restrict__ v_cache,
+                                             const bfloat* __restrict__ proj_all,
+                                             bfloat* __restrict__ out,
+                                             const qsa_ops_detail::QsaParams p) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    __shared__ __align__(16) bfloat k_tile[8 * 256];
+    __shared__ __align__(16) bfloat v_tile[8 * 256];
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hk = tgid.y;
+    const uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S) {
+        return;  // uniform across the block
+    }
+
+    const uint hq = hk * 8u + sg_id;
+    const uint d_off = lane * 8u;
+    float qv[8];
+    gqa8_load_q(q_in, p, s, hq, d_off, qv);
+
+    float o[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_max = neg_inf();
+    float l_sum = 0.0f;
+
+    const uint kv_len = p.offset + s + 1u;
+    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * 256u;
+
+    for (uint t0 = 0u; t0 < kv_len; t0 += 8u) {
+        const uint t_load = t0 + sg_id;
+        if (t_load < kv_len) {
+            gqa8_stage_kv(k_cache, v_cache, kv_head_base, t_load, sg_id, d_off, k_tile, v_tile);
+        }
+        threadgroup_barrier_all();
+
+        // Tile-level base-2 softmax: all scores first, then one rescale per 8 tokens.
+        const uint tile_cnt = min(8u, kv_len - t0);
+        float scores[8];
+        float tile_max = neg_inf();
+        for (uint j = 0u; j < tile_cnt; ++j) {
+            const float sc = gqa8_score(qv, k_tile, j, d_off);
+            scores[j] = sc;
+            tile_max = fmaxf(tile_max, sc);
+        }
+
+        const float new_m = fmaxf(m_max, tile_max);
+        gqa8_rescale(o, l_sum, m_max, new_m);
+
+        for (uint j = 0u; j < tile_cnt; ++j) {
+            const float w = exp2f(scores[j] - new_m);
+            l_sum += w;
+            gqa8_accumulate_v(o, w, v_tile, j, d_off);
+        }
+        threadgroup_barrier_all();
+    }
+
+    gqa8_store_gated(proj_all, out, p, s, hq, d_off, o, l_sum);
+}
+
+// Grid (threadgroups): (1, HK, S), block (256, 1, 1). Requires D == 256 and HQ == 8 * HK.
+Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                               const bfloat* __restrict__ k_cache,
+                                               const bfloat* __restrict__ v_cache,
+                                               const bfloat* __restrict__ proj_all,
+                                               const int* __restrict__ tok_indices,
+                                               bfloat* __restrict__ out,
+                                               const qsa_ops_detail::QsaSparseParams sp) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    __shared__ __align__(16) bfloat k_tile[8 * 256];
+    __shared__ __align__(16) bfloat v_tile[8 * 256];
+    __shared__ int t_tile[8];
+
+    const QsaParams& p = sp.base;
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hk = tgid.y;
+    const uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S) {
+        return;  // uniform across the block
+    }
+
+    const uint hq = hk * 8u + sg_id;
+    const uint d_off = lane * 8u;
+    float qv[8];
+    gqa8_load_q(q_in, p, s, hq, d_off, qv);
+
+    float o[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_max = neg_inf();
+    float l_sum = 0.0f;
+
+    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * 256u;
+    const int* idx_row = tok_indices + usize(s) * usize(sp.sel_k);
+
+    for (uint j0 = 0u; j0 < sp.sel_k; j0 += 8u) {
+        const int t = ((j0 + sg_id) < sp.sel_k) ? idx_row[j0 + sg_id] : -1;
+        if (lane == 0) {
+            t_tile[sg_id] = t;
+        }
+        if (t >= 0) {
+            gqa8_stage_kv(k_cache, v_cache, kv_head_base, static_cast<uint>(t), sg_id, d_off,
+                          k_tile, v_tile);
+        }
+        threadgroup_barrier_all();
+
+        float scores[8];
+        float tile_max = neg_inf();
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            if (t_tile[j] < 0) {
+                scores[j] = neg_inf();
+                continue;
+            }
+            const float sc = gqa8_score(qv, k_tile, j, d_off);
+            scores[j] = sc;
+            tile_max = fmaxf(tile_max, sc);
+        }
+
+        if (tile_max > neg_inf()) {
+            const float new_m = fmaxf(m_max, tile_max);
+            gqa8_rescale(o, l_sum, m_max, new_m);
+#pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                if (t_tile[j] < 0) {
+                    continue;
+                }
+                const float w = exp2f(scores[j] - new_m);
+                l_sum += w;
+                gqa8_accumulate_v(o, w, v_tile, j, d_off);
+            }
+        }
+        threadgroup_barrier_all();
+    }
+
+    gqa8_store_gated(proj_all, out, p, s, hq, d_off, o, l_sum);
+}

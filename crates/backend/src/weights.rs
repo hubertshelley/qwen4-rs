@@ -327,7 +327,7 @@ impl SafetensorsRepo {
     pub fn load_concat_ple_requantized_3bit<B: Backend>(
         &self,
         dev: &B,
-        kernels: &B::Kernels,
+        kernels: &Qwen4Kernels<B>,
         shard_prefixes: &[String],
         head_dim: u32,
         src_bits: u32,

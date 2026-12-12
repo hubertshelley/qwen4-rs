@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::{error::Result, kernels::Qwen4Kernels};
+use crate::error::Result;
 
 /// Intended use of a device allocation. Each backend maps it onto its own memory kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,24 @@ pub struct DeviceCaps {
     pub is_wide_gpu: bool,
 }
 
+/// Backend-specific launch heuristics consulted by the shared kernel launchers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchTuning {
+    /// `m == 1` projections with at most this many output rows use the one-row-per-SIMD-group
+    /// matrix-vector kernel, which launches 4x more threadgroups to keep wide GPUs busy.
+    pub narrow_qmv_max_n: u32,
+    /// Minimum input width for the narrow matrix-vector kernel (`0` disables the floor).
+    pub narrow_qmv_min_k: u32,
+}
+
+impl LaunchTuning {
+    /// Whether an `m == 1` projection of shape `[out_dim, in_dim]` should use the narrow kernel.
+    #[must_use]
+    pub const fn prefer_narrow_qmv(self, out_dim: u32, in_dim: u32) -> bool {
+        out_dim <= self.narrow_qmv_max_n && in_dim >= self.narrow_qmv_min_k
+    }
+}
+
 /// A GPU device context: allocation, command submission, residency, and kernel loading.
 pub trait Backend: fmt::Debug + Sized + 'static {
     /// Owned device allocation.
@@ -52,11 +70,14 @@ pub trait Backend: fmt::Debug + Sized + 'static {
     /// Borrowed, bounds-checked byte range of a [`Self::Buffer`] bound to kernels.
     type View<'a>: DeviceView;
     /// Recorder for one batch of kernel launches.
-    type Batch: CommandList;
+    type Batch: CommandList + KernelEncoder<Self>;
+    /// A loaded kernel entry point, bound with [`KernelEncoder::set_kernel`].
+    type Kernel: fmt::Debug;
     /// Handle keeping a set of buffers resident in device memory.
     type Residency: ResidencySet;
-    /// The backend's implementation of every Qwen4 kernel.
-    type Kernels: Qwen4Kernels<Self>;
+
+    /// Short backend name for diagnostics (e.g. `"Metal"`, `"CUDA"`).
+    const NAME: &'static str;
 
     /// Opens the host's default GPU device.
     ///
@@ -71,7 +92,10 @@ pub trait Backend: fmt::Debug + Sized + 'static {
     /// Hardware capabilities of the device.
     fn caps(&self) -> DeviceCaps;
 
-    /// Size in bytes of the embedded ahead-of-time kernel library.
+    /// Launch heuristics the shared kernel launchers consult on this device.
+    fn launch_tuning(&self) -> LaunchTuning;
+
+    /// Size in bytes of the embedded kernel library (compiled or source form).
     fn kernel_library_bytes(&self) -> usize;
 
     /// Bytes currently allocated on the device by this process.
@@ -146,12 +170,12 @@ pub trait Backend: fmt::Debug + Sized + 'static {
     /// optional caller view versus a scratch slot) goes through this identity coercion.
     fn reborrow<'short, 'long: 'short>(view: Self::View<'long>) -> Self::View<'short>;
 
-    /// Loads every kernel of the Qwen4 forward pass from the embedded kernel library.
+    /// Loads the kernel entry point `name` from the backend's embedded kernel library.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::BackendError::Pipeline`] when a kernel is missing or fails to build.
-    fn load_kernels(&self) -> Result<Self::Kernels>;
+    /// Returns [`crate::BackendError::Pipeline`] when the kernel is missing or fails to build.
+    fn kernel(&self, name: &str) -> Result<Self::Kernel>;
 }
 
 /// An owned device allocation.
@@ -266,6 +290,56 @@ pub trait CommandList: fmt::Debug + Sized {
     ///
     /// Returns [`crate::BackendError::Execution`] when the GPU reports a failure.
     fn commit_and_wait(self) -> Result<()>;
+}
+
+/// Records individual kernel launches for the shared [`crate::Qwen4Kernels`] launchers.
+///
+/// Arguments bound with [`Self::set_buffer`] and [`Self::set_bytes`] stay bound across
+/// dispatches until rebound, like a Metal compute encoder. Argument `index` is the kernel's
+/// parameter position.
+pub trait KernelEncoder<B: Backend> {
+    /// Selects the kernel subsequent dispatches launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn set_kernel(&mut self, kernel: &B::Kernel) -> Result<()>;
+
+    /// Binds a buffer view as argument `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open or `index` is out of range.
+    fn set_buffer(&mut self, index: usize, view: B::View<'_>) -> Result<()>;
+
+    /// Binds a small `Copy` uniform (at most 4 KiB) by value as argument `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] when the value is too large.
+    fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()>;
+
+    /// Launches the bound kernel over exactly `grid` threads in threadgroups of `threadgroup`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no kernel is bound or the grid exceeds device limits.
+    fn dispatch_threads(
+        &mut self,
+        grid: (usize, usize, usize),
+        threadgroup: (usize, usize, usize),
+    ) -> Result<()>;
+
+    /// Launches the bound kernel over `threadgroups` threadgroups of `threadgroup` threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no kernel is bound or the grid exceeds device limits.
+    fn dispatch_threadgroups(
+        &mut self,
+        threadgroups: (usize, usize, usize),
+        threadgroup: (usize, usize, usize),
+    ) -> Result<()>;
 }
 
 /// Submitted GPU work that can be awaited.

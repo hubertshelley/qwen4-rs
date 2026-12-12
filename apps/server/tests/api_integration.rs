@@ -1,4 +1,4 @@
-//! End-to-end HTTP integration tests for `qwen4-rs-server` using an in-memory mock Metal actor
+//! End-to-end HTTP integration tests for `qwen4-rs-server` using an in-memory mock GPU actor
 //! and a lightweight synthetic `Qwen4Tokenizer` (zero 35 GB model dependency, sub-second runtime).
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
