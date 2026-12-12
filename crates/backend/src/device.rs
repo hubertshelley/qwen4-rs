@@ -1,0 +1,288 @@
+//! Device, buffer, and command-list contracts every GPU backend implements (`clade:DES-439` §4).
+//!
+//! The engine is generic over [`Backend`] and dispatches statically, so a backend's buffer views,
+//! command lists, and kernels monomorphize into the decode hot path with zero indirection.
+
+use std::fmt;
+
+use crate::{error::Result, kernels::Qwen4Kernels};
+
+/// Intended use of a device allocation. Each backend maps it onto its own memory kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Host-visible memory the CPU reads and writes directly and kernels read (weights during
+    /// load, uniforms, readback buffers). Unified memory on Apple Silicon; pinned host memory on
+    /// discrete GPUs.
+    Host,
+    /// Device-only memory with the highest bandwidth (KV cache, recurrent state).
+    Device,
+    /// Device-only memory whose ordering the caller guarantees with explicit
+    /// [`CommandList::barrier`] calls, so independent kernels writing disjoint ranges may overlap
+    /// (scratch arenas). Backends without automatic hazard tracking treat it like [`Self::Device`].
+    DeviceUntracked,
+}
+
+/// How a [`CommandList`] records and retains its work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BatchOptions {
+    /// Kernels between two barriers may run concurrently; the caller places every
+    /// [`CommandList::barrier`] a data dependency needs.
+    pub concurrent: bool,
+    /// The caller keeps every bound buffer alive until the batch completes, so the backend may
+    /// skip per-batch reference retention.
+    pub caller_keeps_alive: bool,
+}
+
+/// Backend-neutral hardware capabilities reported for telemetry and health endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCaps {
+    /// Hardware matrix units are available to the quantized GEMM kernels (Apple M5 NAX, NVIDIA
+    /// tensor cores).
+    pub has_matrix_units: bool,
+    /// The ALUs execute `bfloat16` natively instead of emulating it.
+    pub has_native_bf16: bool,
+    /// Wide die (many compute units) where the kernels pick narrower tiles to saturate the GPU.
+    pub is_wide_gpu: bool,
+}
+
+/// A GPU device context: allocation, command submission, residency, and kernel loading.
+pub trait Backend: fmt::Debug + Sized + 'static {
+    /// Owned device allocation.
+    type Buffer: DeviceBuffer<Self>;
+    /// Borrowed, bounds-checked byte range of a [`Self::Buffer`] bound to kernels.
+    type View<'a>: DeviceView;
+    /// Recorder for one batch of kernel launches.
+    type Batch: CommandList;
+    /// Handle keeping a set of buffers resident in device memory.
+    type Residency: ResidencySet;
+    /// The backend's implementation of every Qwen4 kernel.
+    type Kernels: Qwen4Kernels<Self>;
+
+    /// Opens the host's default GPU device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::NoDevice`] when no device is usable, or a creation error.
+    fn open() -> Result<Self>;
+
+    /// Human-readable device name.
+    fn device_name(&self) -> &str;
+
+    /// Hardware capabilities of the device.
+    fn caps(&self) -> DeviceCaps;
+
+    /// Size in bytes of the embedded ahead-of-time kernel library.
+    fn kernel_library_bytes(&self) -> usize;
+
+    /// Bytes currently allocated on the device by this process.
+    fn current_allocated_bytes(&self) -> usize;
+
+    /// Recommended upper bound for the resident working set in bytes.
+    fn recommended_max_working_set_bytes(&self) -> u64;
+
+    /// Allocates `len_bytes` with the given placement. Contents are unspecified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
+    fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer>;
+
+    /// Allocates a [`Placement::Host`] buffer initialized from `data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
+    fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<Self::Buffer>;
+
+    /// Starts recording a batch of kernel launches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::CreationFailed`] when the driver cannot create a recorder.
+    fn begin(&self, opts: BatchOptions) -> Result<Self::Batch>;
+
+    /// Starts a serial batch that retains every bound buffer.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin`].
+    fn begin_batch(&self) -> Result<Self::Batch> {
+        self.begin(BatchOptions::default())
+    }
+
+    /// Starts a concurrent batch; `caller_keeps_alive` skips per-batch buffer retention.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin`].
+    fn begin_concurrent_batch(&self, caller_keeps_alive: bool) -> Result<Self::Batch> {
+        self.begin(BatchOptions {
+            concurrent: true,
+            caller_keeps_alive,
+        })
+    }
+
+    /// Starts a serial batch whose buffers the caller keeps alive until completion.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::begin`].
+    fn begin_unretained_batch(&self) -> Result<Self::Batch> {
+        self.begin(BatchOptions {
+            concurrent: false,
+            caller_keeps_alive: true,
+        })
+    }
+
+    /// Keeps `buffers` resident in device memory for as long as the returned handle lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns a creation error when the driver cannot build the residency set.
+    fn wire_buffers(&self, buffers: &[&Self::Buffer]) -> Result<Self::Residency>;
+
+    /// Shortens the borrow of a view. Views are covariant in their lifetime, but a generic
+    /// associated type cannot declare that, so code unifying views of different borrows (an
+    /// optional caller view versus a scratch slot) goes through this identity coercion.
+    fn reborrow<'short, 'long: 'short>(view: Self::View<'long>) -> Self::View<'short>;
+
+    /// Loads every kernel of the Qwen4 forward pass from the embedded kernel library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Pipeline`] when a kernel is missing or fails to build.
+    fn load_kernels(&self) -> Result<Self::Kernels>;
+}
+
+/// An owned device allocation.
+///
+/// Host accessors ([`Self::as_bytes`], [`Self::write_slice`], ...) require
+/// [`Placement::Host`] and expect the caller to have waited for every GPU write to the buffer.
+pub trait DeviceBuffer<B: Backend>: fmt::Debug + Sized {
+    /// Logical length in bytes.
+    fn len_bytes(&self) -> usize;
+
+    /// Placement the buffer was allocated with.
+    fn placement(&self) -> Placement;
+
+    /// View covering the whole buffer.
+    fn view(&self) -> B::View<'_>;
+
+    /// Bounds-checked view of `offset..offset + len_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] when the range exceeds the buffer.
+    fn slice(&self, offset: usize, len_bytes: usize) -> Result<B::View<'_>>;
+
+    /// Owned alias of `offset..offset + len_bytes` sharing the same allocation (no copy).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] when the range exceeds the buffer.
+    fn slice_owned(&self, offset: usize, len_bytes: usize) -> Result<Self>;
+
+    /// Host bytes of a [`Placement::Host`] buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers.
+    fn as_bytes(&self) -> Result<&[u8]>;
+
+    /// Mutable host bytes of a [`Placement::Host`] buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers.
+    fn as_mut_bytes(&mut self) -> Result<&mut [u8]>;
+
+    /// Copies the whole buffer into a typed host vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers or a length that is
+    /// not a multiple of `size_of::<T>()`.
+    fn to_vec<T: Copy + Default>(&self) -> Result<Vec<T>>;
+
+    /// Writes `data` into the prefix of the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers or oversized data.
+    fn write_slice<T: Copy>(&mut self, data: &[T]) -> Result<()>;
+
+    /// Reads element `index` of type `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers or an out-of-range
+    /// index.
+    fn read_scalar<T: Copy + Default>(&self, index: usize) -> Result<T>;
+
+    /// Copies the first `dst.len()` elements into `dst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers or a buffer smaller
+    /// than `dst`.
+    fn read_into<T: Copy>(&self, dst: &mut [T]) -> Result<()>;
+}
+
+/// A borrowed byte range of a device buffer, cheap to copy and bind. Two views are equal when
+/// they cover the same byte range of the same allocation.
+pub trait DeviceView: Copy + PartialEq + fmt::Debug {
+    /// Length in bytes.
+    fn len_bytes(&self) -> usize;
+
+    /// Bounds-checked sub-range `rel_offset..rel_offset + len_bytes` of this view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] when the range exceeds the view.
+    fn subslice(&self, rel_offset: usize, len_bytes: usize) -> Result<Self>;
+}
+
+/// Records kernel launches and submits them as one unit of GPU work.
+pub trait CommandList: fmt::Debug + Sized {
+    /// Handle to submitted, possibly still running work.
+    type Pending: PendingWork;
+
+    /// Orders every launch recorded after the barrier after every launch recorded before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn barrier(&mut self) -> Result<()>;
+
+    /// Number of kernel launches recorded so far.
+    fn dispatch_count(&self) -> usize;
+
+    /// Submits the recorded work without waiting.
+    fn commit_async(self) -> Self::Pending;
+
+    /// Submits the recorded work and blocks until it completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Execution`] when the GPU reports a failure.
+    fn commit_and_wait(self) -> Result<()>;
+}
+
+/// Submitted GPU work that can be awaited.
+pub trait PendingWork: fmt::Debug {
+    /// Blocks until the work completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Execution`] when the GPU reports a failure.
+    fn wait(self) -> Result<()>;
+}
+
+/// A live residency set keeping buffers in device memory.
+pub trait ResidencySet: fmt::Debug {
+    /// Total bytes kept resident.
+    fn allocated_bytes(&self) -> u64;
+
+    /// Number of buffers in the set.
+    fn buffer_count(&self) -> usize;
+}

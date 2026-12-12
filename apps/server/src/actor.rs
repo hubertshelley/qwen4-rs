@@ -1,5 +1,5 @@
 //! Dedicated single-thread Native Metal 4 inference Actor (`qwen4-metal`, Zero-MLX!) owning
-//! `MetalQwen4Model`, the `/v1/state/*` hybrid-state fork pool, and the automatic LRU prefix cache
+//! `EngineModel`, the `/v1/state/*` hybrid-state fork pool, and the automatic LRU prefix cache
 //! (`clade:DES-398` Phase M4).
 //!
 //! Tokio HTTP handlers communicate exclusively through bounded `flume` commands and `tokio::sync`
@@ -16,10 +16,11 @@ use std::{
 };
 
 use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
-use qwen4_rs_model_metal::{
-    MetalGrammarDriver, MetalMaskAction, MetalModelCache, MetalQwen4Model, MetalStreamSession,
-    StreamGenerationStats, StreamStepOutcome,
+use qwen4_rs_engine::{
+    GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, Qwen4Model, StreamGenerationStats,
+    StreamSession, StreamStepOutcome,
 };
+use qwen4_rs_metal_runtime::MetalContext;
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -35,6 +36,15 @@ const CONCURRENT_DECODE_QUANTUM: usize = 16;
 
 /// Decode quantum when only a single request is active (zero switching overhead).
 const SOLO_DECODE_QUANTUM: usize = 256;
+
+/// GPU backend this server runs the engine on (`clade:DES-439` §6).
+type EngineBackend = MetalContext;
+/// The engine model bound to [`EngineBackend`].
+type EngineModel = Qwen4Model<EngineBackend>;
+/// Per-sequence KV/recurrent cache of [`EngineModel`].
+type EngineCache = ModelCache<EngineBackend>;
+/// Streaming generation session of [`EngineModel`].
+type EngineSession = StreamSession<EngineBackend>;
 
 /// Computes the adaptive automatic `PrefixCache` total-token ceiling from the host Metal
 /// device's recommended maximum GPU working-set size (unless explicitly overridden in YAML).
@@ -187,7 +197,7 @@ pub struct GenerateCommand {
     pub checkpoint_offsets: Vec<usize>,
     /// Optional explicit `/v1/state/*` handle to fork and continue from with zero re-prefill.
     pub base_state_id: Option<StateId>,
-    /// When `true`, saves the post-generation `MetalModelCache` into the state pool.
+    /// When `true`, saves the post-generation `EngineCache` into the state pool.
     pub save_state: bool,
     /// Optional explicit [`StateId`] used when `save_state` is `true` (e.g. `resp_<uuid>` for
     /// OpenAI Responses API `previous_response_id` zero-copy continuation).
@@ -312,15 +322,15 @@ impl ActorHandle {
 
 /// Running Metal inference actor thread guard; joins cleanly on drop / shutdown.
 #[derive(Debug)]
-pub struct MetalActor {
+pub struct EngineActor {
     handle: ActorHandle,
     shutdown: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
-impl MetalActor {
+impl EngineActor {
     /// Spawns the dedicated OS Metal thread (`qwen4-metal`), loads and warms up the Zero-MLX
-    /// Native Metal 4 [`MetalQwen4Model`], and waits until the engine is ready to serve requests.
+    /// GPU [`Qwen4Model`], and waits until the engine is ready to serve requests.
     ///
     /// `message_end_tokens` holds the tokenized `<|im_end|>\n` delimiter used to finalize saved
     /// `/v1/state/*` states cleanly to a message boundary.
@@ -387,7 +397,7 @@ impl MetalActor {
 }
 
 struct StateEntry {
-    cache: MetalModelCache,
+    cache: EngineCache,
     tokens: usize,
     created_at: Instant,
 }
@@ -411,7 +421,7 @@ impl StatePool {
         }
     }
 
-    fn insert(&mut self, id: StateId, cache: MetalModelCache, tokens: usize) {
+    fn insert(&mut self, id: StateId, cache: EngineCache, tokens: usize) {
         self.lru.retain(|k| k != &id);
         if let Some(prev) = self.entries.remove(&id) {
             self.total_tokens = self.total_tokens.saturating_sub(prev.tokens);
@@ -442,9 +452,9 @@ impl StatePool {
 
     fn fork_one(
         &mut self,
-        model: &MetalQwen4Model,
+        model: &EngineModel,
         id: &StateId,
-    ) -> std::result::Result<Option<(MetalModelCache, usize)>, String> {
+    ) -> std::result::Result<Option<(EngineCache, usize)>, String> {
         let Some(entry) = self.entries.get(id) else {
             return Ok(None);
         };
@@ -501,7 +511,7 @@ struct PrefixEntry<V> {
     cache: V,
 }
 
-struct PrefixCache<V = MetalModelCache> {
+struct PrefixCache<V = EngineCache> {
     max_entries: usize,
     max_tokens: usize,
     entries: VecDeque<PrefixEntry<V>>,
@@ -652,12 +662,12 @@ impl<V> PrefixCache<V> {
     }
 }
 
-impl PrefixCache<MetalModelCache> {
+impl PrefixCache<EngineCache> {
     fn match_longest(
         &mut self,
-        model: &MetalQwen4Model,
+        model: &EngineModel,
         prompt_ids: &[u32],
-    ) -> std::result::Result<Option<(MetalModelCache, usize)>, String> {
+    ) -> std::result::Result<Option<(EngineCache, usize)>, String> {
         self.match_longest_with(prompt_ids, |c| {
             model.clone_cache(c).map_err(|e| e.to_string())
         })
@@ -673,7 +683,7 @@ impl Drop for LivenessGuard {
     }
 }
 
-/// Owned stateful `llguidance` driver implementing [`MetalGrammarDriver`] with optional delayed
+/// Owned stateful `llguidance` driver implementing [`GrammarDriver`] with optional delayed
 /// activation after `</think>`.
 struct OwnedGrammarDriver {
     matcher: GuidanceMatcher,
@@ -691,18 +701,18 @@ impl OwnedGrammarDriver {
     }
 }
 
-impl MetalGrammarDriver for OwnedGrammarDriver {
-    fn next_mask(&mut self) -> std::result::Result<MetalMaskAction, String> {
+impl GrammarDriver for OwnedGrammarDriver {
+    fn next_mask(&mut self) -> std::result::Result<MaskAction, String> {
         if !self.active {
-            return Ok(MetalMaskAction::Unconstrained);
+            return Ok(MaskAction::Unconstrained);
         }
         match self
             .matcher
             .compute_mask_words()
             .map_err(|e| e.to_string())?
         {
-            Some(words) => Ok(MetalMaskAction::Bitmask(words)),
-            None => Ok(MetalMaskAction::Stop),
+            Some(words) => Ok(MaskAction::Bitmask(words)),
+            None => Ok(MaskAction::Stop),
         }
     }
 
@@ -717,7 +727,7 @@ impl MetalGrammarDriver for OwnedGrammarDriver {
     }
 }
 
-fn update_gpu_metrics(model: &MetalQwen4Model, metrics: &ServerMetrics, peak_bytes: &mut usize) {
+fn update_gpu_metrics(model: &EngineModel, metrics: &ServerMetrics, peak_bytes: &mut usize) {
     let active = model.current_allocated_bytes();
     if active > *peak_bytes {
         *peak_bytes = active;
@@ -738,7 +748,7 @@ fn run_metal_thread(
     let _liveness = LivenessGuard(alive);
 
     let load_start = Instant::now();
-    let load_opts = qwen4_rs_model_metal::ModelLoadOptions {
+    let load_opts = ModelLoadOptions {
         dense_bits: cfg.dense_bits,
         vocab_filter: cfg.vocab_filter,
         lm_head_bits: cfg.lm_head_bits,
@@ -747,7 +757,7 @@ fn run_metal_thread(
         tokenizer_path: cfg.tokenizer_path.clone(),
         include_mtp: cfg.mtp_enabled,
     };
-    let model = match MetalQwen4Model::from_dir_with_load_options(&cfg.model_dir, &load_opts) {
+    let model = match EngineModel::from_dir_with_load_options(&cfg.model_dir, &load_opts) {
         Ok(m) => m,
         Err(e) => {
             let _ = ready_tx.send(Err(anyhow::Error::from(e)));
@@ -763,7 +773,7 @@ fn run_metal_thread(
     }
     let warmup_secs = warmup_start.elapsed().as_secs_f64();
 
-    let gpu_profile = model.gpu_profile();
+    let caps = model.device_caps();
     let working_set_bytes = model.recommended_max_working_set_bytes();
     let prefix_token_budget = cfg
         .max_prefix_cache_tokens
@@ -783,10 +793,10 @@ fn run_metal_thread(
         ple_bits = %cfg.ple_bits,
         ple_resident = cfg.ple_resident,
         wired_mib = model.wired_bytes() / (1024 * 1024),
-        metallib_kb = model.aot_metallib_bytes() / 1024,
-        has_nax = gpu_profile.has_nax,
-        has_native_bf16 = gpu_profile.has_native_bf16,
-        is_wide_gpu = gpu_profile.is_wide_gpu,
+        kernel_library_kb = model.kernel_library_bytes() / 1024,
+        has_matrix_units = caps.has_matrix_units,
+        has_native_bf16 = caps.has_native_bf16,
+        is_wide_gpu = caps.is_wide_gpu,
         has_mtp = model.has_mtp(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
@@ -802,7 +812,7 @@ fn run_metal_thread(
     let eos_ids = model.config().all_eos_token_ids();
     let info = EngineInfo {
         chip_brand: model.device_name().to_owned(),
-        nax_verified: gpu_profile.has_nax,
+        nax_verified: caps.has_matrix_units,
         mtp_available: model.has_mtp(),
         mtp_draft_depth: cfg.mtp_draft_depth,
         num_layers: model.config().text_config.num_hidden_layers,
@@ -939,7 +949,7 @@ fn run_metal_thread(
 
 fn dispatch_or_enqueue(
     cmd: ActorCommand,
-    model: &MetalQwen4Model,
+    model: &EngineModel,
     metrics: &ServerMetrics,
     peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
@@ -1072,13 +1082,13 @@ fn dispatch_or_enqueue(
 }
 
 fn resolve_initial_cache(
-    model: &MetalQwen4Model,
+    model: &EngineModel,
     cfg: &ServerConfig,
     metrics: &ServerMetrics,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
     req: &GenerateCommand,
-) -> Option<(MetalModelCache, usize, usize)> {
+) -> Option<(EngineCache, usize, usize)> {
     if let Some(ref base_id) = req.base_state_id {
         match state_pool.fork_one(model, base_id) {
             Ok(Some((forked, base_tokens))) => {
@@ -1142,14 +1152,14 @@ fn resolve_initial_cache(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_generation(
-    model: &MetalQwen4Model,
+    model: &EngineModel,
     message_end_tokens: &[u32],
     metrics: &ServerMetrics,
     peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
     req: GenerateCommand,
-    mut cache: MetalModelCache,
+    mut cache: EngineCache,
     pregen_checkpoint_len: Option<usize>,
     stats: StreamGenerationStats,
 ) {
@@ -1243,9 +1253,9 @@ fn finalize_generation(
 
 struct ActiveSession {
     req: GenerateCommand,
-    cache: MetalModelCache,
+    cache: EngineCache,
     grammar: Option<OwnedGrammarDriver>,
-    session: MetalStreamSession,
+    session: EngineSession,
     header_checkpoint_len: Option<usize>,
     pregen_checkpoint_len: Option<usize>,
 }
@@ -1270,7 +1280,7 @@ fn classify_checkpoints(
 
 #[allow(clippy::too_many_arguments)]
 fn start_active_session(
-    model: &MetalQwen4Model,
+    model: &EngineModel,
     cfg: &ServerConfig,
     eos_ids: &[u32],
     metrics: &ServerMetrics,

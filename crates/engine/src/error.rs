@@ -1,16 +1,17 @@
-//! Error types for the zero-MLX native Metal 4 Qwen4 model crate (`clade:DES-398`).
+//! Error types for the backend-generic Qwen4 inference engine (`clade:DES-398`, `clade:DES-439`).
 
+use qwen4_rs_backend::BackendError;
 use thiserror::Error;
 
-/// Result alias for `qwen4-rs-model-metal`.
-pub type Result<T> = std::result::Result<T, MetalModelError>;
+/// Result alias for `qwen4-rs-engine`.
+pub type Result<T> = std::result::Result<T, EngineError>;
 
-/// Errors returned while loading or executing [`crate::MetalQwen4Model`].
+/// Errors returned while loading or executing [`crate::Qwen4Model`].
 #[derive(Debug, Error)]
-pub enum MetalModelError {
-    /// Underlying native Metal 4 runtime error.
-    #[error("Metal 4 runtime error: {0}")]
-    Runtime(#[from] qwen4_rs_metal_runtime::MetalError),
+pub enum EngineError {
+    /// Underlying GPU backend error.
+    #[error("GPU backend error: {0}")]
+    Runtime(#[from] BackendError),
 
     /// Missing or invalid checkpoint configuration / weight tensor.
     #[error("model config/weight error: {0}")]

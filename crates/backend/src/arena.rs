@@ -1,55 +1,49 @@
-//! Static 256-byte-aligned GPU scratchpad arena (`clade:DES-398` Phase M0).
+//! Static 256-byte-aligned GPU scratchpad arena (`clade:DES-398` Phase M0, generic over the
+//! backend per `clade:DES-439`).
 //!
-//! Pre-allocates one contiguous [`MetalBuffer`] for all intermediate layer activations so decode
+//! Pre-allocates one contiguous device buffer for all intermediate layer activations so decode
 //! and speculative verify execute with **zero per-step GPU memory allocations**.
 
-use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLDevice;
-
 use crate::{
-    buffer::{BufferView, MetalBuffer, StorageMode},
-    error::{MetalError, Result},
+    device::{Backend, DeviceBuffer, Placement},
+    error::{BackendError, Result},
 };
 
-/// Hardware cache-line / Metal buffer alignment for sub-allocations (256 bytes).
+/// Hardware cache-line / buffer-binding alignment for sub-allocations (256 bytes).
 pub const ARENA_ALIGN: usize = 256;
 
 /// Handle describing a pre-carved slot inside a [`ScratchArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArenaSlot {
-    /// Byte offset from the base of the backing [`MetalBuffer`].
+    /// Byte offset from the base of the backing buffer.
     pub offset: usize,
     /// Logical byte size requested by the caller.
     pub len_bytes: usize,
 }
 
-/// Static GPU scratchpad arena backed by a single [`MetalBuffer`].
+/// Static GPU scratchpad arena backed by a single device buffer.
 #[derive(Debug)]
-pub struct ScratchArena {
-    buf: MetalBuffer,
+pub struct ScratchArena<B: Backend> {
+    buf: B::Buffer,
     cursor: usize,
     peak: usize,
 }
 
-impl ScratchArena {
+impl<B: Backend> ScratchArena<B> {
     /// Allocates a new scratchpad arena of `capacity_bytes` (rounded up to [`ARENA_ALIGN`]).
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Allocation`] if aligning `capacity_bytes` overflows or Metal
+    /// Returns [`BackendError::Allocation`] if aligning `capacity_bytes` overflows or the device
     /// allocation fails.
-    pub fn new(
-        device: &ProtocolObject<dyn MTLDevice>,
-        capacity_bytes: usize,
-        mode: StorageMode,
-    ) -> Result<Self> {
+    pub fn new(dev: &B, capacity_bytes: usize, placement: Placement) -> Result<Self> {
         let cap =
             checked_align_up(capacity_bytes.max(ARENA_ALIGN), ARENA_ALIGN).ok_or_else(|| {
-                MetalError::Allocation(format!(
+                BackendError::Allocation(format!(
                     "ScratchArena capacity overflow: requested {capacity_bytes}B"
                 ))
             })?;
-        let buf = MetalBuffer::alloc(device, cap, mode)?;
+        let buf = dev.alloc_buffer(cap, placement)?;
         Ok(Self {
             buf,
             cursor: 0,
@@ -61,21 +55,21 @@ impl ScratchArena {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Allocation`] if alignment/cursor arithmetic overflows or the arena
+    /// Returns [`BackendError::Allocation`] if alignment/cursor arithmetic overflows or the arena
     /// runs out of space.
     pub fn reserve(&mut self, len_bytes: usize) -> Result<ArenaSlot> {
         let start = checked_align_up(self.cursor, ARENA_ALIGN)
-            .ok_or_else(|| MetalError::Allocation("ScratchArena cursor overflow".to_owned()))?;
+            .ok_or_else(|| BackendError::Allocation("ScratchArena cursor overflow".to_owned()))?;
         let aligned_len = checked_align_up(len_bytes.max(16), ARENA_ALIGN).ok_or_else(|| {
-            MetalError::Allocation(format!(
+            BackendError::Allocation(format!(
                 "ScratchArena allocation size overflow: requested {len_bytes}B"
             ))
         })?;
         let end = start
             .checked_add(aligned_len)
-            .ok_or_else(|| MetalError::Allocation("ScratchArena cursor overflow".to_owned()))?;
+            .ok_or_else(|| BackendError::Allocation("ScratchArena cursor overflow".to_owned()))?;
         if end > self.buf.len_bytes() {
-            return Err(MetalError::Allocation(format!(
+            return Err(BackendError::Allocation(format!(
                 "ScratchArena exhausted: requested {len_bytes}B at {start}, capacity {}B",
                 self.buf.len_bytes()
             )));
@@ -116,23 +110,23 @@ impl ScratchArena {
 
     /// Total capacity in bytes.
     #[must_use]
-    pub const fn capacity_bytes(&self) -> usize {
+    pub fn capacity_bytes(&self) -> usize {
         self.buf.len_bytes()
     }
 
-    /// Resolves a previously reserved [`ArenaSlot`] into a zero-cost [`BufferView`].
+    /// Resolves a previously reserved [`ArenaSlot`] into a zero-cost view.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if `slot` does not fit within the arena buffer.
-    pub fn view(&self, slot: ArenaSlot) -> Result<BufferView<'_>> {
+    /// Returns [`BackendError::InvalidArgs`] if `slot` does not fit within the arena buffer.
+    pub fn view(&self, slot: ArenaSlot) -> Result<B::View<'_>> {
         self.buf.slice(slot.offset, slot.len_bytes)
     }
 
-    /// Access to the underlying [`MetalBuffer`] (for residency registration or debug host
+    /// Access to the underlying device buffer (for residency registration or debug host
     /// readback).
     #[must_use]
-    pub const fn buffer(&self) -> &MetalBuffer {
+    pub const fn buffer(&self) -> &B::Buffer {
         &self.buf
     }
 }
@@ -151,10 +145,7 @@ const fn checked_align_up(val: usize, align: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
-
-    use super::{ARENA_ALIGN, ScratchArena, checked_align_up};
-    use crate::{MetalContext, MetalError, StorageMode};
+    use super::{ARENA_ALIGN, checked_align_up};
 
     #[test]
     fn test_should_reject_invalid_align_and_overflow_in_checked_align_up() {
@@ -181,26 +172,5 @@ mod tests {
         );
         assert_eq!(checked_align_up(max_aligned + 1, ARENA_ALIGN), None);
         assert_eq!(checked_align_up(usize::MAX, ARENA_ALIGN), None);
-    }
-
-    #[test]
-    fn test_should_return_allocation_error_on_arena_new_and_reserve_overflow() -> Result<()> {
-        let ctx = MetalContext::new()?;
-
-        let new_overflow = ScratchArena::new(ctx.device(), usize::MAX, StorageMode::Shared);
-        assert!(matches!(new_overflow, Err(MetalError::Allocation(_))));
-
-        let mut arena = ScratchArena::new(ctx.device(), 1024, StorageMode::Shared)?;
-        assert!(matches!(
-            arena.reserve(usize::MAX),
-            Err(MetalError::Allocation(_))
-        ));
-
-        arena.rewind_to(usize::MAX);
-        assert!(matches!(arena.reserve(16), Err(MetalError::Allocation(_))));
-
-        arena.rewind_to(usize::MAX - (ARENA_ALIGN - 1));
-        assert!(matches!(arena.reserve(16), Err(MetalError::Allocation(_))));
-        Ok(())
     }
 }

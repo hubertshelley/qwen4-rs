@@ -242,8 +242,9 @@ qwen4-rs/
 │   ├── server/         # Zero-MLX Axum HTTP/SSE server runtime (OpenAI + Anthropic + /v1/state + SQLite + sandbox)
 │   └── web/            # Anthropic-style React 19 + Vite + Tailwind CSS v4 studio UI (Artifacts preview + 128K auto-continue)
 ├── crates/
-│   ├── metal-runtime/  # Native Apple Metal 4 AOT runtime (466 KB embedded metallib, direct-pread loader, MTLResidencySet, QMV/NAX/MoE/GDN/QSA/PLE/Sampler kernels)
-│   ├── model-metal/    # #![forbid(unsafe_code)] Zero-MLX 40-layer Qwen4-35B-A3B engine, single-CB Lightning MTP, QSA sparse indexer, GPU cache cloning
+│   ├── backend/        # GPU backend traits (Backend/DeviceBuffer/CommandList/Qwen4Kernels), kernel param ABI, scratch arena, quantized weights, direct-pread loader
+│   ├── metal-runtime/  # Apple Metal 4 backend (466 KB embedded AOT metallib, MTLResidencySet, QMV/NAX/MoE/GDN/QSA/PLE/Sampler kernels)
+│   ├── engine/         # #![forbid(unsafe_code)] backend-generic 40-layer Qwen4-35B-A3B engine, single-command-list Lightning MTP, QSA sparse indexer, GPU cache cloning
 │   ├── reference/      # Backend-agnostic pure Rust CPU oracle (MLX-compatible affine quantization, matmul, softmax, top-k, RMSNorm) for GPU kernel parity tests
 │   ├── core/           # Config, typed errors, sampling params, DenseBits, virtual model aliases, validation
 │   └── tokenizer/      # HF tokenizer, Qwen4 MiniJinja chat template, llguidance grammar factory

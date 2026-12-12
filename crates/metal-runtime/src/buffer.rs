@@ -1,35 +1,27 @@
-//! Managed Metal GPU buffers (`StorageModeShared` / `StorageModePrivate`)
-//! and lightweight zero-allocation [`BufferView`] slices (`clade:DES-398` Phase M0).
+//! Managed Metal GPU buffers implementing [`DeviceBuffer`] and lightweight zero-allocation
+//! [`BufferView`] slices implementing [`DeviceView`] (`clade:DES-398` Phase M0, `clade:DES-439`).
 
 use std::{fmt, marker::PhantomData};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use qwen4_rs_backend::{BackendError, DeviceBuffer, DeviceView, Placement, Result};
 
-use crate::error::{MetalError, Result};
+use crate::context::MetalContext;
 
-/// Storage placement for a [`MetalBuffer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageMode {
-    /// Unified CPU+GPU shared memory (zero-copy host read/write on Apple Silicon).
-    Shared,
-    /// GPU-private memory (highest hardware compression & bandwidth for scratchpad / KV cache).
-    Private,
-    /// GPU-private memory with `MTLResourceHazardTrackingModeUntracked` (`clade:RFC-69`):
-    /// disables Metal's coarse whole-buffer hazard tracking on [`crate::ScratchArena`] so
-    /// independent dispatches writing disjoint arena slots overlap cleanly inside a
-    /// `MTLDispatchType::Concurrent` encoder with explicit `memoryBarrierWithScope(Buffers)`.
-    PrivateUntracked,
-}
-
-impl StorageMode {
-    const fn to_mtl_options(self) -> MTLResourceOptions {
-        match self {
-            Self::Shared => MTLResourceOptions::StorageModeShared,
-            Self::Private => MTLResourceOptions::StorageModePrivate,
-            Self::PrivateUntracked => MTLResourceOptions::StorageModePrivate
-                .union(MTLResourceOptions::HazardTrackingModeUntracked),
-        }
+/// Maps a backend-neutral [`Placement`] onto Metal resource options:
+/// - [`Placement::Host`] -> `StorageModeShared` (unified CPU+GPU memory, zero-copy host access).
+/// - [`Placement::Device`] -> `StorageModePrivate` (highest hardware compression and bandwidth).
+/// - [`Placement::DeviceUntracked`] -> `StorageModePrivate | HazardTrackingModeUntracked`
+///   (`clade:RFC-69`): disables Metal's coarse whole-buffer hazard tracking so independent
+///   dispatches writing disjoint arena slots overlap inside a `MTLDispatchType::Concurrent` encoder
+///   ordered by explicit `memoryBarrierWithScope(Buffers)`.
+const fn mtl_options(placement: Placement) -> MTLResourceOptions {
+    match placement {
+        Placement::Host => MTLResourceOptions::StorageModeShared,
+        Placement::Device => MTLResourceOptions::StorageModePrivate,
+        Placement::DeviceUntracked => MTLResourceOptions::StorageModePrivate
+            .union(MTLResourceOptions::HazardTrackingModeUntracked),
     }
 }
 
@@ -38,7 +30,7 @@ pub struct MetalBuffer {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     base_offset: usize,
     len_bytes: usize,
-    mode: StorageMode,
+    placement: Placement,
 }
 
 impl fmt::Debug for MetalBuffer {
@@ -46,7 +38,7 @@ impl fmt::Debug for MetalBuffer {
         f.debug_struct("MetalBuffer")
             .field("base_offset", &self.base_offset)
             .field("len_bytes", &self.len_bytes)
-            .field("mode", &self.mode)
+            .field("placement", &self.placement)
             .finish()
     }
 }
@@ -63,34 +55,39 @@ impl MetalBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Allocation`] if Metal refuses the allocation.
-    pub fn alloc(
+    /// Returns [`BackendError::Allocation`] if Metal refuses the allocation.
+    pub(crate) fn alloc(
         device: &ProtocolObject<dyn MTLDevice>,
         len_bytes: usize,
-        mode: StorageMode,
+        placement: Placement,
     ) -> Result<Self> {
         let alloc_len = len_bytes.max(16);
         let raw = device
-            .newBufferWithLength_options(alloc_len, mode.to_mtl_options())
+            .newBufferWithLength_options(alloc_len, mtl_options(placement))
             .ok_or_else(|| {
-                MetalError::Allocation(format!("failed to allocate {alloc_len} bytes ({mode:?})"))
+                BackendError::Allocation(format!(
+                    "failed to allocate {alloc_len} bytes ({placement:?})"
+                ))
             })?;
         Ok(Self {
             raw,
             base_offset: 0,
             len_bytes,
-            mode,
+            placement,
         })
     }
 
-    /// Allocates a [`StorageMode::Shared`] GPU buffer initialized from a host typed slice.
+    /// Allocates a [`Placement::Host`] GPU buffer initialized from a host typed slice.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Allocation`] if Metal refuses the allocation.
-    pub fn from_slice<T: Copy>(device: &ProtocolObject<dyn MTLDevice>, data: &[T]) -> Result<Self> {
+    /// Returns [`BackendError::Allocation`] if Metal refuses the allocation.
+    pub(crate) fn from_slice<T: Copy>(
+        device: &ProtocolObject<dyn MTLDevice>,
+        data: &[T],
+    ) -> Result<Self> {
         let len_bytes = std::mem::size_of_val(data);
-        let mut buf = Self::alloc(device, len_bytes, StorageMode::Shared)?;
+        let mut buf = Self::alloc(device, len_bytes, Placement::Host)?;
         if len_bytes > 0 {
             let dst = buf.as_mut_bytes()?;
             // SAFETY: `T: Copy` has valid initialized bytes for `len_bytes`; `dst` is a distinct
@@ -107,18 +104,51 @@ impl MetalBuffer {
         Ok(buf)
     }
 
+    /// Base byte offset inside the underlying `MTLBuffer`.
+    #[must_use]
+    pub const fn base_offset(&self) -> usize {
+        self.base_offset
+    }
+
+    /// Raw Objective-C `MTLBuffer` protocol reference for encoder binding.
+    #[must_use]
+    pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.raw
+    }
+}
+
+impl DeviceBuffer<MetalContext> for MetalBuffer {
+    /// Total logical length in bytes.
+    fn len_bytes(&self) -> usize {
+        self.len_bytes
+    }
+
+    fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// Returns a zero-offset [`BufferView`] covering the entire buffer.
+    fn view(&self) -> BufferView<'_> {
+        BufferView {
+            raw: &self.raw,
+            offset: self.base_offset,
+            len_bytes: self.len_bytes,
+            _marker: PhantomData,
+        }
+    }
+
     /// Returns a zero-copy owned [`MetalBuffer`] sharing the same underlying `MTLBuffer` at
     /// `rel_offset..rel_offset + len_bytes` (only an ARC retain bump, zero memory copied).
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the range exceeds `self.len_bytes`.
-    pub fn slice_owned(&self, rel_offset: usize, len_bytes: usize) -> Result<Self> {
+    /// Returns [`BackendError::InvalidArgs`] if the range exceeds `self.len_bytes`.
+    fn slice_owned(&self, rel_offset: usize, len_bytes: usize) -> Result<Self> {
         if rel_offset
             .checked_add(len_bytes)
             .is_none_or(|end| end > self.len_bytes)
         {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::slice_owned",
                 reason: format!(
                     "slice [{rel_offset}..+{len_bytes}] out of bounds for buffer of {} bytes",
@@ -129,7 +159,7 @@ impl MetalBuffer {
         let base_offset =
             self.base_offset
                 .checked_add(rel_offset)
-                .ok_or_else(|| MetalError::InvalidArgs {
+                .ok_or_else(|| BackendError::InvalidArgs {
                     kernel: "MetalBuffer::slice_owned",
                     reason: format!("base_offset overflow: {} + {rel_offset}", self.base_offset),
                 })?;
@@ -137,56 +167,21 @@ impl MetalBuffer {
             raw: self.raw.clone(),
             base_offset,
             len_bytes,
-            mode: self.mode,
+            placement: self.placement,
         })
-    }
-
-    /// Base byte offset inside the underlying `MTLBuffer`.
-    #[must_use]
-    pub const fn base_offset(&self) -> usize {
-        self.base_offset
-    }
-
-    /// Total logical length in bytes.
-    #[must_use]
-    pub const fn len_bytes(&self) -> usize {
-        self.len_bytes
-    }
-
-    /// Storage mode (`Shared` or `Private`).
-    #[must_use]
-    pub const fn mode(&self) -> StorageMode {
-        self.mode
-    }
-
-    /// Raw Objective-C `MTLBuffer` protocol reference for encoder binding.
-    #[must_use]
-    pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.raw
-    }
-
-    /// Returns a zero-offset [`BufferView`] covering the entire buffer.
-    #[must_use]
-    pub fn view(&self) -> BufferView<'_> {
-        BufferView {
-            raw: &self.raw,
-            offset: self.base_offset,
-            len_bytes: self.len_bytes,
-            _marker: PhantomData,
-        }
     }
 
     /// Returns a validated sub-range [`BufferView`] at `offset..offset + len_bytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the slice exceeds buffer bounds.
-    pub fn slice(&self, offset: usize, len_bytes: usize) -> Result<BufferView<'_>> {
+    /// Returns [`BackendError::InvalidArgs`] if the slice exceeds buffer bounds.
+    fn slice(&self, offset: usize, len_bytes: usize) -> Result<BufferView<'_>> {
         if offset
             .checked_add(len_bytes)
             .is_none_or(|end| end > self.len_bytes)
         {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::slice",
                 reason: format!(
                     "slice [{offset}..+{len_bytes}] out of bounds for buffer of {} bytes",
@@ -197,7 +192,7 @@ impl MetalBuffer {
         let view_offset =
             self.base_offset
                 .checked_add(offset)
-                .ok_or_else(|| MetalError::InvalidArgs {
+                .ok_or_else(|| BackendError::InvalidArgs {
                     kernel: "MetalBuffer::slice",
                     reason: format!("base_offset overflow: {} + {offset}", self.base_offset),
                 })?;
@@ -209,24 +204,24 @@ impl MetalBuffer {
         })
     }
 
-    /// Immutable byte view into a [`StorageMode::Shared`] buffer (caller must ensure prior GPU
+    /// Immutable byte view into a [`Placement::Host`] buffer (caller must ensure prior GPU
     /// writes have completed).
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the buffer is [`StorageMode::Private`].
-    pub fn as_bytes(&self) -> Result<&[u8]> {
-        if self.mode != StorageMode::Shared {
-            return Err(MetalError::InvalidArgs {
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is [`Placement::Device`].
+    fn as_bytes(&self) -> Result<&[u8]> {
+        if self.placement != Placement::Host {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::as_bytes",
-                reason: "cannot read host bytes from StorageMode::Private buffer".to_owned(),
+                reason: "cannot read host bytes from Placement::Device buffer".to_owned(),
             });
         }
         if self.len_bytes == 0 {
             return Ok(&[]);
         }
-        // SAFETY: `self.mode == Shared`, `self.base_offset + self.len_bytes` is bounds-checked at
-        // construction time against the backing `MTLBuffer`.
+        // SAFETY: `self.placement == Host` (shared storage), `self.base_offset + self.len_bytes` is
+        // bounds-checked at construction time against the backing `MTLBuffer`.
         #[allow(unsafe_code)]
         let ptr = unsafe {
             self.raw
@@ -239,16 +234,16 @@ impl MetalBuffer {
         Ok(unsafe { std::slice::from_raw_parts(ptr, self.len_bytes) })
     }
 
-    /// Mutable byte view into a [`StorageMode::Shared`] buffer.
+    /// Mutable byte view into a [`Placement::Host`] buffer.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the buffer is private.
-    pub fn as_mut_bytes(&mut self) -> Result<&mut [u8]> {
-        if self.mode != StorageMode::Shared {
-            return Err(MetalError::InvalidArgs {
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is private.
+    fn as_mut_bytes(&mut self) -> Result<&mut [u8]> {
+        if self.placement != Placement::Host {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::as_mut_bytes",
-                reason: "mutable host access requires owned StorageMode::Shared buffer".to_owned(),
+                reason: "mutable host access requires owned Placement::Host buffer".to_owned(),
             });
         }
         if self.len_bytes == 0 {
@@ -268,17 +263,17 @@ impl MetalBuffer {
         Ok(unsafe { std::slice::from_raw_parts_mut(ptr, self.len_bytes) })
     }
 
-    /// Copies the contents of a [`StorageMode::Shared`] buffer into a host `Vec<T>`.
+    /// Copies the contents of a [`Placement::Host`] buffer into a host `Vec<T>`.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or not sized to a multiple of
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is private or not sized to a multiple of
     /// `size_of::<T>()`.
-    pub fn to_vec<T: Copy + Default>(&self) -> Result<Vec<T>> {
+    fn to_vec<T: Copy + Default>(&self) -> Result<Vec<T>> {
         let bytes = self.as_bytes()?;
         let elem_sz = std::mem::size_of::<T>();
         if elem_sz == 0 || !bytes.len().is_multiple_of(elem_sz) {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::to_vec",
                 reason: format!(
                     "buffer byte len {} is not a multiple of elem size {elem_sz}",
@@ -302,17 +297,17 @@ impl MetalBuffer {
         Ok(out)
     }
 
-    /// Writes `data` directly into the prefix of this [`StorageMode::Shared`] buffer with zero
+    /// Writes `data` directly into the prefix of this [`Placement::Host`] buffer with zero
     /// Metal allocations (caller must ensure no in-flight GPU work is reading this buffer).
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or smaller than `data`.
-    pub fn write_slice<T: Copy>(&mut self, data: &[T]) -> Result<()> {
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is private or smaller than `data`.
+    fn write_slice<T: Copy>(&mut self, data: &[T]) -> Result<()> {
         let len_bytes = std::mem::size_of_val(data);
         let dst = self.as_mut_bytes()?;
         if len_bytes > dst.len() {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::write_slice",
                 reason: format!(
                     "write of {len_bytes} bytes exceeds buffer capacity {} bytes",
@@ -334,29 +329,29 @@ impl MetalBuffer {
         Ok(())
     }
 
-    /// Reads a single `T` element at `index` from a [`StorageMode::Shared`] buffer with zero
+    /// Reads a single `T` element at `index` from a [`Placement::Host`] buffer with zero
     /// heap allocation.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or `index` is out of bounds.
-    pub fn read_scalar<T: Copy + Default>(&self, index: usize) -> Result<T> {
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is private or `index` is out of bounds.
+    fn read_scalar<T: Copy + Default>(&self, index: usize) -> Result<T> {
         let bytes = self.as_bytes()?;
         let elem_sz = std::mem::size_of::<T>();
         let byte_off = index
             .checked_mul(elem_sz)
-            .ok_or_else(|| MetalError::InvalidArgs {
+            .ok_or_else(|| BackendError::InvalidArgs {
                 kernel: "MetalBuffer::read_scalar",
                 reason: format!("index overflow: {index}"),
             })?;
         let end = byte_off
             .checked_add(elem_sz)
-            .ok_or_else(|| MetalError::InvalidArgs {
+            .ok_or_else(|| BackendError::InvalidArgs {
                 kernel: "MetalBuffer::read_scalar",
                 reason: format!("byte range overflow at {byte_off}"),
             })?;
         if end > bytes.len() {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::read_scalar",
                 reason: format!(
                     "element {index} ({byte_off}..{end}) out of bounds for {} bytes",
@@ -379,17 +374,17 @@ impl MetalBuffer {
         Ok(out)
     }
 
-    /// Copies the first `dst.len()` elements from a [`StorageMode::Shared`] buffer into `dst`
+    /// Copies the first `dst.len()` elements from a [`Placement::Host`] buffer into `dst`
     /// with zero heap allocation.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the buffer is private or smaller than `dst`.
-    pub fn read_into<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
+    /// Returns [`BackendError::InvalidArgs`] if the buffer is private or smaller than `dst`.
+    fn read_into<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
         let len_bytes = std::mem::size_of_val(dst);
         let src = self.as_bytes()?;
         if len_bytes > src.len() {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::read_into",
                 reason: format!(
                     "read of {len_bytes} bytes exceeds buffer capacity {} bytes",
@@ -413,7 +408,7 @@ impl MetalBuffer {
 }
 
 /// Borrowed GPU buffer slice (`MTLBuffer` + byte offset + byte length) used to bind static
-/// [`crate::ScratchArena`] slots and weight views with zero heap allocations.
+/// [`qwen4_rs_backend::ScratchArena`] slots and weight views with zero heap allocations.
 #[derive(Clone, Copy)]
 pub struct BufferView<'a> {
     raw: &'a ProtocolObject<dyn MTLBuffer>,
@@ -443,10 +438,21 @@ impl<'a> BufferView<'a> {
     pub const fn offset(&self) -> usize {
         self.offset
     }
+}
 
+impl PartialEq for BufferView<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.raw, other.raw)
+            && self.offset == other.offset
+            && self.len_bytes == other.len_bytes
+    }
+}
+
+impl Eq for BufferView<'_> {}
+
+impl DeviceView for BufferView<'_> {
     /// Byte length of this view.
-    #[must_use]
-    pub const fn len_bytes(&self) -> usize {
+    fn len_bytes(&self) -> usize {
         self.len_bytes
     }
 
@@ -454,13 +460,13 @@ impl<'a> BufferView<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if the sub-slice exceeds `self.len_bytes`.
-    pub fn subslice(&self, rel_offset: usize, len_bytes: usize) -> Result<Self> {
+    /// Returns [`BackendError::InvalidArgs`] if the sub-slice exceeds `self.len_bytes`.
+    fn subslice(&self, rel_offset: usize, len_bytes: usize) -> Result<Self> {
         if rel_offset
             .checked_add(len_bytes)
             .is_none_or(|end| end > self.len_bytes)
         {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "BufferView::subslice",
                 reason: format!(
                     "subslice [{rel_offset}..+{len_bytes}] exceeds view of {} bytes",
@@ -471,7 +477,7 @@ impl<'a> BufferView<'a> {
         let offset =
             self.offset
                 .checked_add(rel_offset)
-                .ok_or_else(|| MetalError::InvalidArgs {
+                .ok_or_else(|| BackendError::InvalidArgs {
                     kernel: "BufferView::subslice",
                     reason: format!("view offset overflow: {} + {rel_offset}", self.offset),
                 })?;
@@ -487,25 +493,26 @@ impl<'a> BufferView<'a> {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use qwen4_rs_backend::{BackendError, DeviceBuffer, DeviceView, Placement};
 
-    use super::{MetalBuffer, StorageMode};
-    use crate::{MetalContext, MetalError};
+    use super::MetalBuffer;
+    use crate::MetalContext;
 
     #[test]
     fn test_should_reject_base_offset_overflow_in_slice_and_slice_owned() -> Result<()> {
         let ctx = MetalContext::new()?;
-        let mut buf = MetalBuffer::alloc(ctx.device(), 64, StorageMode::Shared)?;
+        let mut buf = MetalBuffer::alloc(ctx.device(), 64, Placement::Host)?;
 
         assert!(matches!(
             buf.slice_owned(usize::MAX, 1),
-            Err(MetalError::InvalidArgs {
+            Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::slice_owned",
                 ..
             })
         ));
         assert!(matches!(
             buf.slice(usize::MAX, 1),
-            Err(MetalError::InvalidArgs {
+            Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::slice",
                 ..
             })
@@ -514,14 +521,14 @@ mod tests {
         buf.base_offset = usize::MAX - 4;
         assert!(matches!(
             buf.slice_owned(8, 4),
-            Err(MetalError::InvalidArgs {
+            Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::slice_owned",
                 ..
             })
         ));
         assert!(matches!(
             buf.slice(8, 4),
-            Err(MetalError::InvalidArgs {
+            Err(BackendError::InvalidArgs {
                 kernel: "MetalBuffer::slice",
                 ..
             })
@@ -530,7 +537,7 @@ mod tests {
         let view = buf.view();
         assert!(matches!(
             view.subslice(8, 4),
-            Err(MetalError::InvalidArgs {
+            Err(BackendError::InvalidArgs {
                 kernel: "BufferView::subslice",
                 ..
             })

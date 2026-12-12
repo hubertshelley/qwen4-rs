@@ -1,0 +1,28 @@
+//! Backend-generic, `#![forbid(unsafe_code)]` inference engine for `Qwen4-35B-A3B`
+//! (`clade:DES-398` Phases M2 & M3, `clade:DES-439`).
+//!
+//! - Generic over [`qwen4_rs_backend::Backend`] with static dispatch: Apple Metal 4 today
+//!   (`qwen4-rs-metal-runtime`), NVIDIA CUDA next, with zero runtime cost for the abstraction.
+//! - Encodes all 40 decoder layers (30 Gated DeltaNet + 10 QSA with automatic long-context sparse
+//!   indexer + Layer-1 PLE + 81 Hyper-Connections + 40 End-to-End Fused MoE + 6-bit `lm_head` + GPU
+//!   Top-P/Argmax) + single-command-list Lightning MTP (`K` draft + `K + 1` verify) onto the GPU.
+#![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod config;
+pub mod error;
+pub mod model;
+pub mod mtp;
+pub mod session;
+pub mod vocab;
+
+pub use cache::{LayerCache, ModelCache, Scratch, VerifyTrace};
+pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
+pub use error::{EngineError, Result};
+pub use model::{GenReport, Qwen4Model};
+pub use mtp::{
+    DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver, MaskAction, MtpHead, MtpReport,
+    PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
+};
+pub use session::{StreamSession, StreamStepOutcome};
+pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};

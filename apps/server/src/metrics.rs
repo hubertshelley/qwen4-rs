@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use qwen4_rs_model_metal::StreamGenerationStats;
+use qwen4_rs_engine::StreamGenerationStats;
 
 /// Atomic counters and gauges rendered on `GET /metrics` in Prometheus text format.
 #[derive(Debug, Default)]

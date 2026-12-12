@@ -11,13 +11,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use qwen4_rs_backend::Backend;
 use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
-use qwen4_rs_metal_runtime::{MetalBuffer, MetalContext};
 use serde_json::Value;
 
-use crate::error::{MetalModelError, Result};
+use crate::error::{EngineError, Result};
 
-/// Complete load-time optimization and pruning configuration for [`crate::MetalQwen4Model`]
+/// Complete load-time optimization and pruning configuration for [`crate::Qwen4Model`]
 /// (`clade:DES-399`).
 #[derive(Debug, Clone)]
 pub struct ModelLoadOptions {
@@ -29,7 +29,7 @@ pub struct ModelLoadOptions {
     pub lm_head_bits: LmHeadBits,
     /// Load-time GPU compression policy for the Layer-1 PLE n-gram table (`native` | `3`).
     pub ple_bits: PleBits,
-    /// Whether to pin the Layer-1 PLE table inside `MTLResidencySet` (default: `true`).
+    /// Whether to pin the Layer-1 PLE table inside the backend residency set (default: `true`).
     pub ple_resident: bool,
     /// Optional explicit path to `tokenizer.json` (used when `vocab_filter != VocabFilter::All`).
     pub tokenizer_path: Option<PathBuf>,
@@ -54,11 +54,11 @@ impl Default for ModelLoadOptions {
 /// Bidirectional GPU/CPU mapping between compacted output-head rows (`0..active_vocab`) and
 /// original model token IDs (`0..full_vocab`).
 #[derive(Debug)]
-pub struct VocabProjectionMap {
+pub struct VocabProjectionMap<B: Backend> {
     /// GPU table mapping compact row index -> original `token_id` (`[active_vocab]`, `u32`).
-    pub compact_to_orig: MetalBuffer,
+    pub compact_to_orig: B::Buffer,
     /// GPU table mapping original `token_id` -> compact row index or `-1` (`[full_vocab]`, `i32`).
-    pub orig_to_compact: MetalBuffer,
+    pub orig_to_compact: B::Buffer,
     /// Host copy of `orig_to_compact` for O(1) repetition/presence penalty remapping.
     pub orig_to_compact_host: Vec<i32>,
     /// Number of retained output rows (`<= full_vocab`).
@@ -67,19 +67,15 @@ pub struct VocabProjectionMap {
     pub full_vocab: u32,
 }
 
-impl VocabProjectionMap {
+impl<B: Backend> VocabProjectionMap<B> {
     /// Builds GPU & host bidirectional maps from a sorted list of kept original token IDs.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalModelError`] if `keep_orig_ids` is empty or GPU allocation fails.
-    pub fn from_keep_ids(
-        ctx: &MetalContext,
-        keep_orig_ids: &[u32],
-        full_vocab: u32,
-    ) -> Result<Self> {
+    /// Returns [`EngineError`] if `keep_orig_ids` is empty or GPU allocation fails.
+    pub fn from_keep_ids(ctx: &B, keep_orig_ids: &[u32], full_vocab: u32) -> Result<Self> {
         if keep_orig_ids.is_empty() {
-            return Err(MetalModelError::InvalidConfig(
+            return Err(EngineError::InvalidConfig(
                 "vocab filter retained 0 tokens".to_owned(),
             ));
         }
@@ -91,9 +87,8 @@ impl VocabProjectionMap {
         }
         let compact_to_orig = ctx.buffer_from_slice(keep_orig_ids)?;
         let orig_to_compact = ctx.buffer_from_slice(&orig_to_compact_host)?;
-        let active_vocab = u32::try_from(keep_orig_ids.len()).map_err(|_| {
-            MetalModelError::InvalidConfig("active_vocab exceeds u32::MAX".to_owned())
-        })?;
+        let active_vocab = u32::try_from(keep_orig_ids.len())
+            .map_err(|_| EngineError::InvalidConfig("active_vocab exceeds u32::MAX".to_owned()))?;
         Ok(Self {
             compact_to_orig,
             orig_to_compact,
@@ -182,7 +177,7 @@ fn is_allowed_zh_en_token(tok_str: &str, u2b: &HashMap<char, u8>) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`MetalModelError`] if `tokenizer_path` cannot be read or parsed as HuggingFace
+/// Returns [`EngineError`] if `tokenizer_path` cannot be read or parsed as HuggingFace
 /// `tokenizer.json`.
 #[allow(clippy::disallowed_methods)] // Runs synchronously during one-time model load off Tokio threads.
 pub fn build_zh_en_vocab_keep_ids(
@@ -191,13 +186,13 @@ pub fn build_zh_en_vocab_keep_ids(
     extra_required_ids: &[u32],
 ) -> Result<Vec<u32>> {
     let raw = std::fs::read_to_string(tokenizer_path).map_err(|e| {
-        MetalModelError::InvalidConfig(format!(
+        EngineError::InvalidConfig(format!(
             "failed to read tokenizer.json at `{}` for --vocab-filter zh-en: {e}",
             tokenizer_path.display()
         ))
     })?;
     let json: Value = serde_json::from_str(&raw).map_err(|e| {
-        MetalModelError::InvalidConfig(format!(
+        EngineError::InvalidConfig(format!(
             "failed to parse tokenizer.json at `{}`: {e}",
             tokenizer_path.display()
         ))
@@ -231,7 +226,7 @@ pub fn build_zh_en_vocab_keep_ids(
         .and_then(|m| m.get("vocab"))
         .and_then(Value::as_object)
         .ok_or_else(|| {
-            MetalModelError::InvalidConfig(format!(
+            EngineError::InvalidConfig(format!(
                 "tokenizer.json at `{}` missing `model.vocab` object",
                 tokenizer_path.display()
             ))

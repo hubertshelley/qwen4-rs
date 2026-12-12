@@ -1,4 +1,4 @@
-//! Stepwise cooperative streaming generation session (`MetalStreamSession`) enabling
+//! Stepwise cooperative streaming generation session (`StreamSession`) enabling
 //! multi-agent round-robin scheduling without head-of-line blocking, exact MTP prefix-cache
 //! alignment on exit, and zero-overhead degenerate repetition loop breaking.
 
@@ -8,23 +8,20 @@ use std::{
     time::Instant,
 };
 
+use qwen4_rs_backend::{Backend, BackendError, CommandList, DeviceBuffer, Placement, Qwen4Kernels};
 use qwen4_rs_core::{FinishReason, SamplingParams};
-use qwen4_rs_metal_runtime::{
-    MetalBuffer, StorageMode, encode_copy_bf16_slice, encode_mtp_pack_token,
-    encode_target_prob_of_token_mapped,
-};
 
 use crate::{
-    cache::{MetalLayerCache, MetalModelCache, MetalScratch, MetalVerifyTrace},
-    error::{MetalModelError, Result},
-    model::MetalQwen4Model,
+    cache::{LayerCache, ModelCache, Scratch, VerifyTrace},
+    error::{EngineError, Result},
+    model::Qwen4Model,
     mtp::{
-        DegenerateLoopDetector, MetalGrammarDriver, MetalMaskAction, MetalSamplingConfig,
-        PromptLookupDrafter, StreamGenerationStats,
+        DegenerateLoopDetector, GrammarDriver, MaskAction, PromptLookupDrafter, SamplingConfig,
+        StreamGenerationStats,
     },
 };
 
-/// Result of advancing a [`MetalStreamSession`] by one cooperative quantum (one prefill chunk or
+/// Result of advancing a [`StreamSession`] by one cooperative quantum (one prefill chunk or
 /// up to `max_decode_cycles` decode steps).
 #[derive(Debug)]
 pub enum StreamStepOutcome {
@@ -34,37 +31,37 @@ pub enum StreamStepOutcome {
     Finished(StreamGenerationStats),
 }
 
-struct PrefillState {
+struct PrefillState<B: Backend> {
     prompt_i32: Vec<i32>,
     chunk_bounds: Vec<(usize, usize, bool)>,
     next_chunk_idx: usize,
-    prefill_scratch: MetalScratch,
-    ids_buf: MetalBuffer,
-    prefill_h_buf: Option<MetalBuffer>,
-    prev_chunk_last_h: Option<MetalBuffer>,
+    prefill_scratch: Scratch<B>,
+    ids_buf: B::Buffer,
+    prefill_h_buf: Option<B::Buffer>,
+    prev_chunk_last_h: Option<B::Buffer>,
     had_prev_chunk_h: bool,
     grammar_stopped_at_zero: bool,
     prefill_start: Instant,
 }
 
-struct SingleDecodeState {
-    decode_scratch: MetalScratch,
-    in_buf: MetalBuffer,
+struct SingleDecodeState<B: Backend> {
+    decode_scratch: Scratch<B>,
+    in_buf: B::Buffer,
     last_tok: u32,
     decode_start: Instant,
 }
 
-struct MtpDecodeState {
-    verify_scratch: MetalScratch,
-    verify_trace: MetalVerifyTrace,
-    verify_ids_buf: MetalBuffer,
-    pending_toks_buf: MetalBuffer,
-    rollback_ids_buf: MetalBuffer,
-    draft_tok_bufs: Vec<MetalBuffer>,
-    draft_prob_bufs: Vec<MetalBuffer>,
-    target_draft_probs_buf: MetalBuffer,
-    mtp_chain_h: [MetalBuffer; 2],
-    saved_verify_h: MetalBuffer,
+struct MtpDecodeState<B: Backend> {
+    verify_scratch: Scratch<B>,
+    verify_trace: VerifyTrace<B>,
+    verify_ids_buf: B::Buffer,
+    pending_toks_buf: B::Buffer,
+    rollback_ids_buf: B::Buffer,
+    draft_tok_bufs: Vec<B::Buffer>,
+    draft_prob_bufs: Vec<B::Buffer>,
+    target_draft_probs_buf: B::Buffer,
+    mtp_chain_h: [B::Buffer; 2],
+    saved_verify_h: B::Buffer,
     pending_sync_toks: Vec<i32>,
     last_committed_tok: u32,
     lookup: Option<PromptLookupDrafter>,
@@ -85,41 +82,41 @@ struct MtpDecodeState {
     decode_start: Instant,
 }
 
-enum StreamPhase {
-    Prefill(Box<PrefillState>),
-    DecodeSingle(Box<SingleDecodeState>),
-    DecodeMtp(Box<MtpDecodeState>),
+enum StreamPhase<B: Backend> {
+    Prefill(Box<PrefillState<B>>),
+    DecodeSingle(Box<SingleDecodeState<B>>),
+    DecodeMtp(Box<MtpDecodeState<B>>),
     Finished,
 }
 
 /// Resumable, cooperatively preemptible streaming generation session over a caller-owned
-/// [`MetalModelCache`].
+/// [`ModelCache`].
 ///
-/// Advancing one quantum at a time (`step`) lets the single-thread Metal actor interleave
+/// Advancing one quantum at a time (`step`) lets the single-thread engine actor interleave
 /// prefill chunks and short decode quanta across multiple concurrent agents so a long or runaway
 /// request can never starve other agents.
-pub struct MetalStreamSession {
+pub struct StreamSession<B: Backend> {
     eos_ids: Vec<u32>,
     new_prompt_ids: Vec<u32>,
     cached_prefix_tokens: usize,
     total_prompt: usize,
     max_new_tokens: usize,
-    sampling: MetalSamplingConfig,
+    sampling: SamplingConfig,
     use_mtp: bool,
     k_depth: usize,
     m_verify: u32,
-    tok_out_buf: MetalBuffer,
-    prob_out_buf: MetalBuffer,
+    tok_out_buf: B::Buffer,
+    prob_out_buf: B::Buffer,
     freq_map: HashMap<u32, u32>,
     rng_counter: u64,
     generated_ids: Vec<u32>,
     cached_generated_ids: Vec<u32>,
     ttft_secs: f64,
     loop_detector: DegenerateLoopDetector,
-    phase: StreamPhase,
+    phase: StreamPhase<B>,
 }
 
-impl std::fmt::Debug for MetalStreamSession {
+impl<B: Backend> std::fmt::Debug for StreamSession<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let phase_name = match &self.phase {
             StreamPhase::Prefill(_) => "Prefill",
@@ -127,7 +124,7 @@ impl std::fmt::Debug for MetalStreamSession {
             StreamPhase::DecodeMtp(_) => "DecodeMtp",
             StreamPhase::Finished => "Finished",
         };
-        f.debug_struct("MetalStreamSession")
+        f.debug_struct("StreamSession")
             .field("phase", &phase_name)
             .field("total_prompt", &self.total_prompt)
             .field("generated", &self.generated_ids.len())
@@ -136,19 +133,19 @@ impl std::fmt::Debug for MetalStreamSession {
     }
 }
 
-impl MetalStreamSession {
+impl<B: Backend> StreamSession<B> {
     /// Initializes a new stepwise streaming session over `cache`, allocating only prefill scratch
     /// up front (released immediately upon transitioning to decode).
     ///
     /// # Errors
     ///
-    /// Propagates invalid-input or Metal allocation errors.
+    /// Propagates invalid-input or GPU allocation errors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
-        model: &MetalQwen4Model,
+        model: &Qwen4Model<B>,
         new_prompt_ids: &[u32],
         cached_prefix_tokens: usize,
-        cache: &mut MetalModelCache,
+        cache: &mut ModelCache<B>,
         params: &SamplingParams,
         eos_ids: &[u32],
         mtp_enabled: bool,
@@ -157,18 +154,18 @@ impl MetalStreamSession {
         checkpoints: &[usize],
     ) -> Result<Self> {
         if new_prompt_ids.is_empty() {
-            return Err(MetalModelError::InvalidInput(
+            return Err(EngineError::InvalidInput(
                 "new_prompt_ids must be non-empty".to_owned(),
             ));
         }
 
         let tc = &model.config.text_config;
         let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
-            MetalModelError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
         })?;
         let total_prompt = cached_prefix_tokens.saturating_add(new_prompt_ids.len());
         let max_new_tokens = params.max_tokens;
-        let sampling = MetalSamplingConfig::from_sampling_params(params);
+        let sampling = SamplingConfig::from_sampling_params(params);
 
         let needed_ctx = u32::try_from(
             total_prompt
@@ -179,7 +176,7 @@ impl MetalStreamSession {
         cache.ensure_capacity(&model.ctx, &model.pipes, tc, needed_ctx)?;
 
         let mtp_offset_aligned = match cache.mtp_layer.as_ref() {
-            Some(MetalLayerCache::Qsa { offset, .. }) => {
+            Some(LayerCache::Qsa { offset, .. }) => {
                 *offset == cache.processed_tokens.saturating_sub(1)
             }
             _ => false,
@@ -198,11 +195,7 @@ impl MetalStreamSession {
             model.mtp.is_some() && (use_mtp || (!checkpoints.is_empty() && mtp_cache_ready));
 
         if keep_mtp_synced && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(MetalModelCache::new_qsa_layer(
-                &model.ctx,
-                tc,
-                cache.max_ctx,
-            )?);
+            cache.mtp_layer = Some(ModelCache::new_qsa_layer(&model.ctx, tc, cache.max_ctx)?);
         } else if !keep_mtp_synced && !mtp_cache_ready {
             // Drop any stale unaligned MTP layer rather than propagating drift.
             cache.mtp_layer = None;
@@ -260,17 +253,16 @@ impl MetalStreamSession {
         )
         .unwrap_or(1);
         let prefill_scratch = model.new_scratch_for_ctx(prefill_max_s, cache.max_ctx)?;
-        let ids_buf = model.ctx.alloc_buffer(
-            (prefill_max_s as usize).saturating_mul(4),
-            StorageMode::Shared,
-        )?;
+        let ids_buf = model
+            .ctx
+            .alloc_buffer((prefill_max_s as usize).saturating_mul(4), Placement::Host)?;
         let tok_out_buf = model.ctx.alloc_buffer(
             4_usize.saturating_mul((m_verify as usize).max(2)),
-            StorageMode::Shared,
+            Placement::Host,
         )?;
         let prob_out_buf = model.ctx.alloc_buffer(
             4_usize.saturating_mul((m_verify as usize).max(2)),
-            StorageMode::Shared,
+            Placement::Host,
         )?;
 
         let prefill_h_buf = if keep_mtp_synced {
@@ -278,25 +270,25 @@ impl MetalStreamSession {
                 .checked_mul(hc_d as usize)
                 .and_then(|v| v.checked_mul(2))
                 .ok_or_else(|| {
-                    MetalModelError::InvalidConfig("prefill_h_buf size overflow".to_owned())
+                    EngineError::InvalidConfig("prefill_h_buf size overflow".to_owned())
                 })?;
             Some(
                 model
                     .ctx
-                    .alloc_buffer(h_bytes, StorageMode::PrivateUntracked)?,
+                    .alloc_buffer(h_bytes, Placement::DeviceUntracked)?,
             )
         } else {
             None
         };
         let prev_chunk_last_h = if keep_mtp_synced {
             let last_h_bytes = (hc_d as usize).checked_mul(2).ok_or_else(|| {
-                MetalModelError::InvalidConfig("prev_chunk_last_h size overflow".to_owned())
+                EngineError::InvalidConfig("prev_chunk_last_h size overflow".to_owned())
             })?;
             Some(
                 cache.last_h.take().unwrap_or(
                     model
                         .ctx
-                        .alloc_buffer(last_h_bytes, StorageMode::PrivateUntracked)?,
+                        .alloc_buffer(last_h_bytes, Placement::DeviceUntracked)?,
                 ),
             )
         } else {
@@ -380,12 +372,12 @@ impl MetalStreamSession {
     ///
     /// # Errors
     ///
-    /// Propagates Metal runtime, invalid-input, or grammar driver errors.
+    /// Propagates GPU backend, invalid-input, or grammar driver errors.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn step<G, F, C>(
         &mut self,
-        model: &MetalQwen4Model,
-        cache: &mut MetalModelCache,
+        model: &Qwen4Model<B>,
+        cache: &mut ModelCache<B>,
         cancel: &AtomicBool,
         max_decode_cycles: usize,
         mut grammar: Option<&mut G>,
@@ -393,9 +385,9 @@ impl MetalStreamSession {
         mut on_token: F,
     ) -> Result<StreamStepOutcome>
     where
-        G: MetalGrammarDriver,
+        G: GrammarDriver,
         F: FnMut(u32) -> bool,
-        C: FnMut(&MetalModelCache, usize),
+        C: FnMut(&ModelCache<B>, usize),
     {
         let budget = max_decode_cycles.max(1);
         let phase = std::mem::replace(&mut self.phase, StreamPhase::Finished);
@@ -426,13 +418,13 @@ impl MetalStreamSession {
 
                 let gmask_buf = if is_last_chunk {
                     if let Some(drv) = grammar.as_deref_mut() {
-                        match drv.next_mask().map_err(MetalModelError::InvalidInput)? {
-                            MetalMaskAction::Unconstrained => None,
-                            MetalMaskAction::Bitmask(words) => {
+                        match drv.next_mask().map_err(EngineError::InvalidInput)? {
+                            MaskAction::Unconstrained => None,
+                            MaskAction::Bitmask(words) => {
                                 let mw = u32::try_from(words.len()).unwrap_or(0);
                                 Some((model.ctx.buffer_from_slice(&words)?, mw))
                             }
-                            MetalMaskAction::Stop => {
+                            MaskAction::Stop => {
                                 st.grammar_stopped_at_zero = true;
                                 None
                             }
@@ -458,13 +450,13 @@ impl MetalStreamSession {
                     cache,
                     &st.prefill_scratch,
                     None,
-                    st.prefill_h_buf.as_ref().map(MetalBuffer::view),
+                    st.prefill_h_buf.as_ref().map(B::Buffer::view),
                     self.tok_out_buf.view(),
                     Some(self.prob_out_buf.view()),
                     if is_last_chunk {
                         self.sampling
                     } else {
-                        MetalSamplingConfig::default()
+                        SamplingConfig::default()
                     },
                     step_seed,
                     pen_bufs
@@ -514,9 +506,8 @@ impl MetalStreamSession {
                             None,
                         )?;
                     }
-                    encode_copy_bf16_slice(
+                    model.pipes.copy_bf16_slice(
                         &mut batch,
-                        &model.pipes,
                         ph.view(),
                         prev_h.view(),
                         (cs - 1) * hc_d,
@@ -574,7 +565,7 @@ impl MetalStreamSession {
 
                 if let Some(drv) = grammar.as_deref_mut() {
                     drv.commit_token(first_tok)
-                        .map_err(MetalModelError::InvalidInput)?;
+                        .map_err(EngineError::InvalidInput)?;
                 }
                 if self.sampling.has_penalties() {
                     *self.freq_map.entry(first_tok).or_insert(0) += 1;
@@ -607,7 +598,7 @@ impl MetalStreamSession {
 
                 if !self.use_mtp {
                     let decode_scratch = model.new_scratch_for_ctx(1, cache.max_ctx)?;
-                    let in_buf = model.ctx.alloc_buffer(4, StorageMode::Shared)?;
+                    let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
                     cache.mtp_layer = None;
                     cache.last_h = None;
                     self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
@@ -624,39 +615,37 @@ impl MetalStreamSession {
                 let verify_trace = model.new_verify_trace(self.m_verify)?;
                 let verify_ids_buf = model
                     .ctx
-                    .alloc_buffer((self.m_verify as usize) * 4, StorageMode::Shared)?;
+                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
                 let pending_toks_buf = model
                     .ctx
-                    .alloc_buffer((self.m_verify as usize) * 4, StorageMode::Shared)?;
+                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
                 let rollback_ids_buf = model
                     .ctx
-                    .alloc_buffer((self.m_verify as usize) * 4, StorageMode::Shared)?;
-                let draft_tok_bufs: Vec<MetalBuffer> = (0..self.k_depth)
-                    .map(|_| model.ctx.alloc_buffer(4, StorageMode::Shared))
-                    .collect::<qwen4_rs_metal_runtime::Result<Vec<_>>>()?;
-                let draft_prob_bufs: Vec<MetalBuffer> = (0..self.k_depth)
-                    .map(|_| model.ctx.alloc_buffer(4, StorageMode::Shared))
-                    .collect::<qwen4_rs_metal_runtime::Result<Vec<_>>>()?;
-                let target_draft_probs_buf = model
-                    .ctx
-                    .alloc_buffer(self.k_depth * 4, StorageMode::Shared)?;
+                    .alloc_buffer((self.m_verify as usize) * 4, Placement::Host)?;
+                let draft_tok_bufs: Vec<B::Buffer> = (0..self.k_depth)
+                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
+                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
+                let draft_prob_bufs: Vec<B::Buffer> = (0..self.k_depth)
+                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
+                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
+                let target_draft_probs_buf =
+                    model.ctx.alloc_buffer(self.k_depth * 4, Placement::Host)?;
                 let mtp_chain_h = [
                     model
                         .ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
+                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
                     model
                         .ctx
-                        .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?,
+                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
                 ];
                 let saved_verify_h = model.ctx.alloc_buffer(
                     (self.m_verify as usize) * (hc_d as usize) * 2,
-                    StorageMode::PrivateUntracked,
+                    Placement::DeviceUntracked,
                 )?;
                 if let Some(ref lh) = prev_chunk_last_h {
                     let mut b0 = model.ctx.begin_concurrent_batch(true)?;
-                    encode_copy_bf16_slice(
+                    model.pipes.copy_bf16_slice(
                         &mut b0,
-                        &model.pipes,
                         lh.view(),
                         saved_verify_h.view(),
                         0,
@@ -675,7 +664,7 @@ impl MetalStreamSession {
                     None
                 };
                 let mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
-                    Some(MetalLayerCache::Qsa { offset, .. }) => *offset,
+                    Some(LayerCache::Qsa { offset, .. }) => *offset,
                     _ => 0,
                 };
                 self.phase = StreamPhase::DecodeMtp(Box::new(MtpDecodeState {
@@ -731,13 +720,13 @@ impl MetalStreamSession {
                         }
                     }
                     let gmask_buf = if let Some(drv) = grammar.as_deref_mut() {
-                        match drv.next_mask().map_err(MetalModelError::InvalidInput)? {
-                            MetalMaskAction::Unconstrained => None,
-                            MetalMaskAction::Bitmask(words) => {
+                        match drv.next_mask().map_err(EngineError::InvalidInput)? {
+                            MaskAction::Unconstrained => None,
+                            MaskAction::Bitmask(words) => {
                                 let mw = u32::try_from(words.len()).unwrap_or(0);
                                 Some((model.ctx.buffer_from_slice(&words)?, mw))
                             }
-                            MetalMaskAction::Stop => {
+                            MaskAction::Stop => {
                                 finish_reason = Some(FinishReason::Stop);
                                 break;
                             }
@@ -782,8 +771,7 @@ impl MetalStreamSession {
                         break;
                     }
                     if let Some(drv) = grammar.as_deref_mut() {
-                        drv.commit_token(tok)
-                            .map_err(MetalModelError::InvalidInput)?;
+                        drv.commit_token(tok).map_err(EngineError::InvalidInput)?;
                     }
                     if self.sampling.has_penalties() {
                         *self.freq_map.entry(tok).or_insert(0) += 1;
@@ -834,9 +822,7 @@ impl MetalStreamSession {
                 let hc_d = tc.hc_count * tc.hidden_size;
                 let idx_r = tc.indexer_compress_ratio.max(1);
                 let mtp = model.mtp.as_ref().ok_or_else(|| {
-                    MetalModelError::InvalidInput(
-                        "MTP requested without loaded MTP head".to_owned(),
-                    )
+                    EngineError::InvalidInput("MTP requested without loaded MTP head".to_owned())
                 })?;
 
                 let mut finish_reason: Option<FinishReason> = None;
@@ -897,8 +883,7 @@ impl MetalStreamSession {
                             )?;
                             st.mtp_synced_offset += sync_len;
                         }
-                        if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut()
-                        {
+                        if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                             *offset = st.mtp_synced_offset;
                         }
                         b.barrier()?;
@@ -946,8 +931,8 @@ impl MetalStreamSession {
                     let cur_m_usize = cur_m as usize;
                     for (dst, l) in st.prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
                         *dst = match l {
-                            MetalLayerCache::Qsa { offset, .. } => *offset,
-                            MetalLayerCache::DeltaNet { .. } => 0,
+                            LayerCache::Qsa { offset, .. } => *offset,
+                            LayerCache::DeltaNet { .. } => 0,
                         };
                     }
                     let prev_processed = cache.processed_tokens;
@@ -1000,7 +985,7 @@ impl MetalStreamSession {
                         }
                     } else {
                         let mtp_c = cache.mtp_layer.as_mut().ok_or_else(|| {
-                            MetalModelError::InvalidInput("missing MTP layer cache".to_owned())
+                            EngineError::InvalidInput("missing MTP layer cache".to_owned())
                         })?;
                         let h_slice = st
                             .saved_verify_h
@@ -1025,9 +1010,8 @@ impl MetalStreamSession {
                             )),
                         )?;
                         st.mtp_synced_offset += sync_len;
-                        encode_mtp_pack_token(
+                        model.pipes.mtp_pack_token(
                             &mut batch,
-                            &model.pipes,
                             st.draft_tok_bufs[0].view(),
                             st.verify_ids_buf.view(),
                             0,
@@ -1055,9 +1039,8 @@ impl MetalStreamSession {
                                     dj_seed,
                                 )),
                             )?;
-                            encode_mtp_pack_token(
+                            model.pipes.mtp_pack_token(
                                 &mut batch,
-                                &model.pipes,
                                 st.draft_tok_bufs[j].view(),
                                 st.verify_ids_buf.view(),
                                 0,
@@ -1066,7 +1049,7 @@ impl MetalStreamSession {
                         }
                     }
 
-                    if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                    if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                         *offset = st.mtp_synced_offset;
                     }
                     batch.barrier()?;
@@ -1092,9 +1075,8 @@ impl MetalStreamSession {
                     if !self.sampling.is_greedy() {
                         let logits_v = st.verify_scratch.arena.view(st.verify_scratch.logits)?;
                         let draft_slice_v = st.verify_ids_buf.slice(4, cur_k * 4)?;
-                        encode_target_prob_of_token_mapped(
+                        model.pipes.target_prob_of_token_mapped(
                             &mut batch,
-                            &model.pipes,
                             logits_v,
                             draft_slice_v,
                             st.target_draft_probs_buf.view(),
@@ -1167,9 +1149,9 @@ impl MetalStreamSession {
                     st.last_saved_h_row = committed_len.saturating_sub(1);
                     st.last_cycle_unsynced_drafts = u32::try_from(effective_accepted).unwrap_or(0);
                     if effective_accepted == cur_k {
-                        MetalQwen4Model::swap_commit_verify_state(cache, &mut st.verify_trace);
+                        Qwen4Model::swap_commit_verify_state(cache, &mut st.verify_trace);
                     } else {
-                        MetalQwen4Model::apply_partial_qsa_rollback(
+                        Qwen4Model::apply_partial_qsa_rollback(
                             cache,
                             &st.prev_qsa_offsets,
                             prev_processed,
@@ -1275,15 +1257,15 @@ impl MetalStreamSession {
     /// final `last_h` row so subsequent prefix-cache hits reuse MTP with zero KV drift.
     fn finalize_mtp_state(
         &self,
-        model: &MetalQwen4Model,
-        cache: &mut MetalModelCache,
-        st: &mut MtpDecodeState,
+        model: &Qwen4Model<B>,
+        cache: &mut ModelCache<B>,
+        st: &mut MtpDecodeState<B>,
     ) -> Result<()> {
         let tc = &model.config.text_config;
         let hc_d = tc.hc_count * tc.hidden_size;
         let final_h = model
             .ctx
-            .alloc_buffer((hc_d as usize) * 2, StorageMode::PrivateUntracked)?;
+            .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?;
         let mut b_end = model.ctx.begin_unretained_batch()?;
         if let Some(rb_len) = st.pending_rollback.take() {
             model.encode_rollback_partial_verify(
@@ -1318,9 +1300,8 @@ impl MetalStreamSession {
             st.mtp_synced_offset += unsynced;
             st.last_cycle_unsynced_drafts = 0;
         }
-        encode_copy_bf16_slice(
+        model.pipes.copy_bf16_slice(
             &mut b_end,
-            &model.pipes,
             st.saved_verify_h.view(),
             final_h.view(),
             st.last_saved_h_row * hc_d,
@@ -1333,7 +1314,7 @@ impl MetalStreamSession {
         // Hard safety invariant: never leave a misaligned `mtp_layer` in a cache that may be
         // inserted into `PrefixCache` or `StatePool`.
         let expected_mtp_off = cache.processed_tokens.saturating_sub(1);
-        if let Some(MetalLayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_ref()
+        if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_ref()
             && *offset != expected_mtp_off
         {
             tracing::debug!(

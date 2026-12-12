@@ -13,12 +13,9 @@ use objc2_metal::{
     MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLSize,
 };
+use qwen4_rs_backend::{BackendError, CommandList, PendingWork, Result};
 
-use crate::{
-    buffer::BufferView,
-    context::ComputePipeline,
-    error::{MetalError, Result},
-};
+use crate::{buffer::BufferView, context::ComputePipeline};
 
 /// One in-flight `MTLCommandBuffer` paired with an open `MTLComputeCommandEncoder` (either serial
 /// or `MTLDispatchType::Concurrent` with explicit buffer barriers, `clade:RFC-69`).
@@ -44,15 +41,6 @@ impl fmt::Debug for CommandBatch {
 }
 
 impl CommandBatch {
-    /// Creates a new serial command buffer and opens its compute command encoder.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::CreationFailed`] if Metal fails to allocate the buffer or encoder.
-    pub(crate) fn new(queue: &ProtocolObject<dyn MTLCommandQueue>) -> Result<Self> {
-        Self::with_options(queue, false, false)
-    }
-
     /// Creates a command buffer with explicit concurrency and unretained-reference controls
     /// (`clade:RFC-69`):
     /// - `concurrent`: opens `MTLDispatchType::Concurrent` so independent dispatches overlap on all
@@ -62,7 +50,7 @@ impl CommandBatch {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::CreationFailed`] if Metal fails to allocate the buffer or encoder.
+    /// Returns [`BackendError::CreationFailed`] if Metal fails to allocate the buffer or encoder.
     pub(crate) fn with_options(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         concurrent: bool,
@@ -74,14 +62,14 @@ impl CommandBatch {
             } else {
                 queue.commandBuffer()
             }
-            .ok_or_else(|| MetalError::CreationFailed("commandBuffer returned nil".to_owned()))?;
+            .ok_or_else(|| BackendError::CreationFailed("commandBuffer returned nil".to_owned()))?;
             let encoder = if concurrent {
                 cmd_buf.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             } else {
                 cmd_buf.computeCommandEncoder()
             }
             .ok_or_else(|| {
-                MetalError::CreationFailed("computeCommandEncoder returned nil".to_owned())
+                BackendError::CreationFailed("computeCommandEncoder returned nil".to_owned())
             })?;
             Ok(Self {
                 cmd_buf,
@@ -98,7 +86,7 @@ impl CommandBatch {
     fn enc(&self) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>> {
         self.encoder
             .as_deref()
-            .ok_or_else(|| MetalError::Execution("compute encoder already ended".to_owned()))
+            .ok_or_else(|| BackendError::Execution("compute encoder already ended".to_owned()))
     }
 
     /// Returns `true` if this batch uses `MTLDispatchType::Concurrent`.
@@ -107,28 +95,12 @@ impl CommandBatch {
         self.concurrent
     }
 
-    /// Inserts an explicit GPU buffer memory barrier (`memoryBarrierWithScope(Buffers)`) when
-    /// recording in concurrent dispatch mode (no-op for serial encoders).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
-    pub fn barrier(&mut self) -> Result<()> {
-        if self.concurrent && self.dispatches_since_barrier > 0 {
-            let enc = self.enc()?;
-            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            self.barrier_count = self.barrier_count.saturating_add(1);
-            self.dispatches_since_barrier = 0;
-        }
-        Ok(())
-    }
-
     /// Sets the active compute pipeline state on the encoder, deduplicating consecutive bindings
     /// of the exact same pipeline.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
+    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) -> Result<()> {
         let ptr: *const ProtocolObject<dyn MTLComputePipelineState> = pipeline.raw();
         if self.last_pipeline == Some(ptr) {
@@ -143,7 +115,7 @@ impl CommandBatch {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
+    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     pub fn set_buffer(&mut self, index: usize, view: BufferView<'_>) -> Result<()> {
         let enc = self.enc()?;
         // SAFETY: `view.raw()` is a valid `MTLBuffer` and `view.offset()` is bounds-checked at
@@ -160,11 +132,11 @@ impl CommandBatch {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::InvalidArgs`] if `size_of::<T>() > 4096`.
+    /// Returns [`BackendError::InvalidArgs`] if `size_of::<T>() > 4096`.
     pub fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()> {
         let len = std::mem::size_of::<T>();
         if len > 4096 {
-            return Err(MetalError::InvalidArgs {
+            return Err(BackendError::InvalidArgs {
                 kernel: "CommandBatch::set_bytes",
                 reason: format!("inline constant struct {len}B exceeds 4096B Metal limit"),
             });
@@ -184,7 +156,7 @@ impl CommandBatch {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
+    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     pub fn dispatch_threads(
         &mut self,
         grid: (usize, usize, usize),
@@ -212,7 +184,7 @@ impl CommandBatch {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Execution`] if the encoder has already been finalized.
+    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     pub fn dispatch_threadgroups(
         &mut self,
         tgs: (usize, usize, usize),
@@ -235,33 +207,6 @@ impl CommandBatch {
         self.dispatches_since_barrier = self.dispatches_since_barrier.saturating_add(1);
         Ok(())
     }
-
-    /// Number of compute dispatches recorded in this batch so far.
-    #[must_use]
-    pub const fn dispatch_count(&self) -> usize {
-        self.dispatch_count
-    }
-
-    /// Finalizes the compute encoder, commits the command buffer asynchronously, and returns a
-    /// completion handle so callers can overlap the next step's CPU work.
-    pub fn commit_async(mut self) -> CommittedBatch {
-        if let Some(enc) = self.encoder.take() {
-            enc.endEncoding();
-        }
-        self.cmd_buf.commit();
-        CommittedBatch {
-            cmd_buf: self.cmd_buf,
-        }
-    }
-
-    /// Finalizes, commits, and synchronously waits for GPU completion, surfacing any Metal error.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::Execution`] if the command buffer finishes in `Error` status.
-    pub fn commit_and_wait(self) -> Result<()> {
-        self.commit_async().wait()
-    }
 }
 
 /// Handle to an already-committed asynchronous `MTLCommandBuffer`.
@@ -275,13 +220,70 @@ impl fmt::Debug for CommittedBatch {
     }
 }
 
-impl CommittedBatch {
+/// Ends a still-open encoder when a batch is dropped without being committed (an error path
+/// between `begin` and commit), which Metal otherwise treats as a fatal API misuse. The
+/// uncommitted command buffer is then released without executing.
+impl Drop for CommandBatch {
+    fn drop(&mut self) {
+        if let Some(enc) = self.encoder.take() {
+            enc.endEncoding();
+        }
+    }
+}
+
+impl CommandList for CommandBatch {
+    type Pending = CommittedBatch;
+
+    /// Inserts an explicit GPU buffer memory barrier (`memoryBarrierWithScope(Buffers)`) when
+    /// recording in concurrent dispatch mode (no-op for serial encoders).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
+    fn barrier(&mut self) -> Result<()> {
+        if self.concurrent && self.dispatches_since_barrier > 0 {
+            let enc = self.enc()?;
+            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.barrier_count = self.barrier_count.saturating_add(1);
+            self.dispatches_since_barrier = 0;
+        }
+        Ok(())
+    }
+
+    /// Number of compute dispatches recorded in this batch so far.
+    fn dispatch_count(&self) -> usize {
+        self.dispatch_count
+    }
+
+    /// Finalizes the compute encoder, commits the command buffer asynchronously, and returns a
+    /// completion handle so callers can overlap the next step's CPU work.
+    fn commit_async(mut self) -> CommittedBatch {
+        if let Some(enc) = self.encoder.take() {
+            enc.endEncoding();
+        }
+        self.cmd_buf.commit();
+        CommittedBatch {
+            cmd_buf: self.cmd_buf.clone(),
+        }
+    }
+
+    /// Finalizes, commits, and synchronously waits for GPU completion, surfacing any Metal error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] if the command buffer finishes in `Error` status.
+    fn commit_and_wait(self) -> Result<()> {
+        self.commit_async().wait()
+    }
+}
+
+impl PendingWork for CommittedBatch {
     /// Blocks until the GPU completes execution and checks for Metal runtime errors.
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::Execution`] if GPU execution failed.
-    pub fn wait(self) -> Result<()> {
+    /// Returns [`BackendError::Execution`] if GPU execution failed.
+    fn wait(self) -> Result<()> {
         autoreleasepool(|_| {
             self.cmd_buf.waitUntilCompleted();
             if self.cmd_buf.status() == MTLCommandBufferStatus::Error {
@@ -289,7 +291,7 @@ impl CommittedBatch {
                     || "unknown GPU error".to_owned(),
                     |e| e.localizedDescription().to_string(),
                 );
-                return Err(MetalError::Execution(reason));
+                return Err(BackendError::Execution(reason));
             }
             Ok(())
         })
@@ -299,15 +301,16 @@ impl CommittedBatch {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
 
-    use crate::{MetalContext, StorageMode};
+    use crate::MetalContext;
 
     #[test]
     fn test_should_saturate_command_batch_counters_at_usize_max() -> Result<()> {
         let ctx = MetalContext::new()?;
         let pipe = ctx.pipeline("mtp_copy_bf16_slice_native")?;
-        let src = ctx.alloc_buffer(64, StorageMode::Shared)?;
-        let dst = ctx.alloc_buffer(64, StorageMode::Shared)?;
+        let src = ctx.alloc_buffer(64, Placement::Host)?;
+        let dst = ctx.alloc_buffer(64, Placement::Host)?;
 
         let mut batch = ctx.begin_concurrent_batch(true)?;
         batch.set_pipeline(&pipe)?;

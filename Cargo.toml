@@ -55,7 +55,8 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 # workspace crates
 qwen4-rs-core = { version = "0.5.5", path = "crates/core" }
 qwen4-rs-metal-runtime = { version = "0.5.5", path = "crates/metal-runtime" }
-qwen4-rs-model-metal = { version = "0.5.5", path = "crates/model-metal" }
+qwen4-rs-engine = { version = "0.5.5", path = "crates/engine" }
+qwen4-rs-backend = { version = "0.5.5", path = "crates/backend" }
 qwen4-rs-reference = { version = "0.5.5", path = "crates/reference" }
 qwen4-rs-server = { version = "0.5.5", path = "apps/server" }
 qwen4-rs-tokenizer = { version = "0.5.5", path = "crates/tokenizer" }

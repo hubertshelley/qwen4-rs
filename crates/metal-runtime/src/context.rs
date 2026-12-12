@@ -10,12 +10,14 @@ use objc2_metal::{
     MTLAllocation, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
     MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
 };
+use qwen4_rs_backend::{
+    Backend, BackendError, BatchOptions, DeviceCaps, Placement, ResidencySet, Result,
+};
 
 use crate::{
-    arena::ScratchArena,
-    buffer::{MetalBuffer, StorageMode},
+    buffer::{BufferView, MetalBuffer},
     encoder::CommandBatch,
-    error::{MetalError, Result},
+    ops::NativePipelines,
 };
 
 /// Embedded AOT-compiled Metal 4 shader library (`build.rs` -> `xcrun metal -std=metal4.0`).
@@ -97,16 +99,14 @@ impl Drop for MetalResidencySet {
     }
 }
 
-impl MetalResidencySet {
+impl ResidencySet for MetalResidencySet {
     /// Total bytes wired by this residency set.
-    #[must_use]
-    pub const fn allocated_bytes(&self) -> u64 {
+    fn allocated_bytes(&self) -> u64 {
         self.allocated_bytes
     }
 
     /// Number of distinct GPU buffers registered in this residency set.
-    #[must_use]
-    pub const fn buffer_count(&self) -> usize {
+    fn buffer_count(&self) -> usize {
         self.buffer_count
     }
 }
@@ -213,21 +213,21 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if no Metal GPU is present or the embedded library fails to load.
+    /// Returns [`BackendError`] if no Metal GPU is present or the embedded library fails to load.
     pub fn new() -> Result<Self> {
-        let device = MTLCreateSystemDefaultDevice().ok_or(MetalError::NoDevice)?;
+        let device = MTLCreateSystemDefaultDevice().ok_or(BackendError::NoDevice)?;
         let device_name = device.name().to_string();
         let gpu_profile = GpuProfile::detect(&device, &device_name);
 
-        let queue = device
-            .newCommandQueue()
-            .ok_or_else(|| MetalError::CreationFailed("newCommandQueue returned nil".to_owned()))?;
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            BackendError::CreationFailed("newCommandQueue returned nil".to_owned())
+        })?;
 
         let data = DispatchData::from_bytes(AOT_METALLIB_BYTES);
         let library =
             device
                 .newLibraryWithData_error(&data)
-                .map_err(|err| MetalError::Pipeline {
+                .map_err(|err| BackendError::Pipeline {
                     name: "qwen4_metal4.metallib".to_owned(),
                     reason: err.localizedDescription().to_string(),
                 })?;
@@ -259,12 +259,6 @@ impl MetalContext {
         })
     }
 
-    /// Host GPU name (e.g. `"Apple M5 Pro"`).
-    #[must_use]
-    pub fn device_name(&self) -> &str {
-        &self.device_name
-    }
-
     /// Detected hardware capability and occupancy tuning profile for this GPU.
     #[must_use]
     pub const fn gpu_profile(&self) -> GpuProfile {
@@ -283,22 +277,90 @@ impl MetalContext {
         &self.queue
     }
 
+    /// Fetches (or lazily creates and caches) a compiled [`ComputePipeline`] for kernel `fn_name`
+    /// from the embedded AOT library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if `fn_name` is missing or fails pipeline state creation.
+    pub fn pipeline(&self, fn_name: &str) -> Result<ComputePipeline> {
+        if let Ok(guard) = self.pipelines.read()
+            && let Some(cached) = guard.get(fn_name)
+        {
+            return Ok(ComputePipeline {
+                max_threads_per_tg: cached.maxTotalThreadsPerThreadgroup(),
+                simd_width: cached.threadExecutionWidth(),
+                raw: cached.clone(),
+            });
+        }
+
+        let ns_name = NSString::from_str(fn_name);
+        let function =
+            self.library
+                .newFunctionWithName(&ns_name)
+                .ok_or_else(|| BackendError::Pipeline {
+                    name: fn_name.to_owned(),
+                    reason: "kernel function not found in AOT metallib".to_owned(),
+                })?;
+
+        let state = self
+            .device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|err| BackendError::Pipeline {
+                name: fn_name.to_owned(),
+                reason: err.localizedDescription().to_string(),
+            })?;
+
+        let p = ComputePipeline {
+            max_threads_per_tg: state.maxTotalThreadsPerThreadgroup(),
+            simd_width: state.threadExecutionWidth(),
+            raw: state.clone(),
+        };
+
+        if let Ok(mut guard) = self.pipelines.write() {
+            guard.insert(fn_name.to_owned(), state);
+        }
+        Ok(p)
+    }
+}
+
+impl Backend for MetalContext {
+    type Buffer = MetalBuffer;
+    type View<'a> = BufferView<'a>;
+    type Batch = CommandBatch;
+    type Residency = MetalResidencySet;
+    type Kernels = NativePipelines;
+
+    fn open() -> Result<Self> {
+        Self::new()
+    }
+
+    /// Host GPU name (e.g. `"Apple M5 Pro"`).
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn caps(&self) -> DeviceCaps {
+        DeviceCaps {
+            has_matrix_units: self.gpu_profile.has_nax,
+            has_native_bf16: self.gpu_profile.has_native_bf16,
+            is_wide_gpu: self.gpu_profile.is_wide_gpu,
+        }
+    }
+
     /// Size in bytes of the embedded AOT Metal 4 library.
-    #[must_use]
-    pub const fn aot_metallib_bytes(&self) -> usize {
+    fn kernel_library_bytes(&self) -> usize {
         AOT_METALLIB_BYTES.len()
     }
 
     /// Current GPU memory allocated by this Metal device in bytes
     /// (`MTLDevice::currentAllocatedSize`).
-    #[must_use]
-    pub fn current_allocated_bytes(&self) -> usize {
+    fn current_allocated_bytes(&self) -> usize {
         self.device.currentAllocatedSize()
     }
 
     /// Apple Silicon recommended maximum GPU working-set size in bytes.
-    #[must_use]
-    pub fn recommended_max_working_set_bytes(&self) -> u64 {
+    fn recommended_max_working_set_bytes(&self) -> u64 {
         self.device.recommendedMaxWorkingSetSize()
     }
 
@@ -307,58 +369,29 @@ impl MetalContext {
     /// # Errors
     ///
     /// Propagates Metal allocation errors.
-    pub fn alloc_buffer(&self, len_bytes: usize, mode: StorageMode) -> Result<MetalBuffer> {
-        MetalBuffer::alloc(&self.device, len_bytes, mode)
+    fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        MetalBuffer::alloc(&self.device, len_bytes, placement)
     }
 
-    /// Allocates a [`StorageMode::Shared`] buffer populated from `data`.
+    /// Allocates a [`Placement::Host`] buffer populated from `data`.
     ///
     /// # Errors
     ///
     /// Propagates Metal allocation errors.
-    pub fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
+    fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
         MetalBuffer::from_slice(&self.device, data)
     }
 
-    /// Allocates a static 256-byte-aligned [`ScratchArena`].
+    /// Opens a single-encoder [`CommandBatch`]: `MTLDispatchType::Concurrent` when
+    /// `opts.concurrent` (`clade:RFC-69`), and `commandBufferWithUnretainedReferences` when
+    /// `opts.caller_keeps_alive` to cut host ARC retain/release overhead.
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn alloc_arena(&self, capacity_bytes: usize, mode: StorageMode) -> Result<ScratchArena> {
-        ScratchArena::new(&self.device, capacity_bytes, mode)
-    }
-
-    /// Opens a single-encoder serial [`CommandBatch`] for recording tightly packed GPU dispatches.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::CreationFailed`] if Metal cannot create a command buffer or compute
+    /// Returns [`BackendError::CreationFailed`] if Metal cannot create a command buffer or compute
     /// encoder.
-    pub fn begin_batch(&self) -> Result<CommandBatch> {
-        CommandBatch::new(&self.queue)
-    }
-
-    /// Opens a single-encoder `MTLDispatchType::Concurrent` [`CommandBatch`] (`clade:RFC-69`)
-    /// with optional `commandBufferWithUnretainedReferences` to overlap independent GPU dispatches
-    /// and cut host ARC retain/release overhead.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::CreationFailed`] if Metal cannot create a command buffer or compute
-    /// encoder.
-    pub fn begin_concurrent_batch(&self, unretained: bool) -> Result<CommandBatch> {
-        CommandBatch::with_options(&self.queue, true, unretained)
-    }
-
-    /// Opens a serial [`CommandBatch`] using `commandBufferWithUnretainedReferences`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::CreationFailed`] if Metal cannot create a command buffer or compute
-    /// encoder.
-    pub fn begin_unretained_batch(&self) -> Result<CommandBatch> {
-        CommandBatch::with_options(&self.queue, false, true)
+    fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
+        CommandBatch::with_options(&self.queue, opts.concurrent, opts.caller_keeps_alive)
     }
 
     /// Creates a native Metal 4 [`MetalResidencySet`], registers all `buffers`, commits and
@@ -366,8 +399,8 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError::CreationFailed`] if Metal refuses residency-set creation.
-    pub fn wire_buffers(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
+    /// Returns [`BackendError::CreationFailed`] if Metal refuses residency-set creation.
+    fn wire_buffers(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
         let desc = MTLResidencySetDescriptor::new();
         let label = NSString::from_str("qwen4_metal4_weights");
         desc.setLabel(Some(&label));
@@ -380,7 +413,7 @@ impl MetalContext {
             .device
             .newResidencySetWithDescriptor_error(&desc)
             .map_err(|err| {
-                MetalError::CreationFailed(format!(
+                BackendError::CreationFailed(format!(
                     "newResidencySetWithDescriptor failed: {}",
                     err.localizedDescription()
                 ))
@@ -406,50 +439,12 @@ impl MetalContext {
         })
     }
 
-    /// Fetches (or lazily creates and caches) a compiled [`ComputePipeline`] for kernel `fn_name`
-    /// from the embedded AOT library.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetalError::Pipeline`] if `fn_name` is missing or fails pipeline state creation.
-    pub fn pipeline(&self, fn_name: &str) -> Result<ComputePipeline> {
-        if let Ok(guard) = self.pipelines.read()
-            && let Some(cached) = guard.get(fn_name)
-        {
-            return Ok(ComputePipeline {
-                max_threads_per_tg: cached.maxTotalThreadsPerThreadgroup(),
-                simd_width: cached.threadExecutionWidth(),
-                raw: cached.clone(),
-            });
-        }
+    fn reborrow<'short, 'long: 'short>(view: BufferView<'long>) -> BufferView<'short> {
+        view
+    }
 
-        let ns_name = NSString::from_str(fn_name);
-        let function =
-            self.library
-                .newFunctionWithName(&ns_name)
-                .ok_or_else(|| MetalError::Pipeline {
-                    name: fn_name.to_owned(),
-                    reason: "kernel function not found in AOT metallib".to_owned(),
-                })?;
-
-        let state = self
-            .device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|err| MetalError::Pipeline {
-                name: fn_name.to_owned(),
-                reason: err.localizedDescription().to_string(),
-            })?;
-
-        let p = ComputePipeline {
-            max_threads_per_tg: state.maxTotalThreadsPerThreadgroup(),
-            simd_width: state.threadExecutionWidth(),
-            raw: state.clone(),
-        };
-
-        if let Ok(mut guard) = self.pipelines.write() {
-            guard.insert(fn_name.to_owned(), state);
-        }
-        Ok(p)
+    fn load_kernels(&self) -> Result<NativePipelines> {
+        NativePipelines::load(self)
     }
 }
 
@@ -473,7 +468,7 @@ impl HostSystemInfo {
     ///
     /// # Errors
     ///
-    /// Returns [`MetalError`] if no Metal GPU is present or the embedded library fails to load.
+    /// Returns [`BackendError`] if no Metal GPU is present or the embedded library fails to load.
     #[allow(clippy::disallowed_types)]
     pub fn detect() -> Result<Self> {
         let ctx = MetalContext::new()?;
@@ -496,7 +491,7 @@ impl HostSystemInfo {
             chip_brand: ctx.device_name().to_owned(),
             unified_memory_bytes,
             recommended_working_set_bytes: ctx.recommended_max_working_set_bytes(),
-            aot_metallib_bytes: ctx.aot_metallib_bytes(),
+            aot_metallib_bytes: ctx.kernel_library_bytes(),
             macos_version,
         })
     }

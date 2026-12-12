@@ -1,25 +1,25 @@
 //! Pre-allocated GPU hybrid state cache, speculative verify rollback trace, and static
-//! [`ScratchArena`] layout (`clade:DES-398` Phases M2 + M3).
+//! [`ScratchArena<B>`] layout (`clade:DES-398` Phases M2 + M3).
 //!
 //! Zero per-token GPU allocations: every intermediate activation across all 40 decoder layers +
 //! Lightning MTP head maps to a compile-time-known 256-byte-aligned [`ArenaSlot`], and every
-//! recurrent/conv/KV/indexer state lives in pre-allocated `StorageMode::Private` GPU buffers.
+//! recurrent/conv/KV/indexer state lives in pre-allocated `Placement::Device` GPU buffers.
 
-use qwen4_rs_metal_runtime::{
-    ArenaSlot, MetalBuffer, MetalContext, NativePipelines, ScratchArena, StorageMode,
-    encode_copy_bf16_slice,
+use qwen4_rs_backend::{
+    ArenaSlot, Backend, CommandList, DeviceBuffer, Placement, Qwen4Kernels, ScratchArena,
 };
 
 use crate::{
     config::TextConfig,
-    error::{MetalModelError, Result},
+    error::{EngineError, Result},
 };
 
-/// Static activation slots carved inside ONE [`ScratchArena`] for sequence lengths up to `max_s`.
+/// Static activation slots carved inside ONE [`ScratchArena<B>`] for sequence lengths up to
+/// `max_s`.
 #[derive(Debug)]
-pub struct MetalScratch {
-    /// Backing contiguous GPU arena (`StorageMode::Private`).
-    pub arena: ScratchArena,
+pub struct Scratch<B: Backend> {
+    /// Backing contiguous GPU arena (`Placement::Device`).
+    pub arena: ScratchArena<B>,
     /// Maximum sequence length supported by this arena (`8` for decode/MTP, `256` for prefill).
     pub max_s: u32,
     /// Maximum QSA indexer block count supported in `idx_scores`.
@@ -112,32 +112,27 @@ pub struct MetalScratch {
     pub sample_probs_dummy: ArenaSlot,
 }
 
-impl MetalScratch {
-    /// Allocates ONE static [`ScratchArena`] covering all intermediate activations for `1..=max_s`
-    /// and contexts up to `max_ctx` (sizing QSA sparse indexer score scratch cleanly).
+impl<B: Backend> Scratch<B> {
+    /// Allocates ONE static [`ScratchArena<B>`] covering all intermediate activations for
+    /// `1..=max_s` and contexts up to `max_ctx` (sizing QSA sparse indexer score scratch cleanly).
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new(ctx: &MetalContext, cfg: &TextConfig, max_s: u32) -> Result<Self> {
+    /// Propagates GPU allocation errors.
+    pub fn new(ctx: &B, cfg: &TextConfig, max_s: u32) -> Result<Self> {
         Self::with_max_ctx_and_vocab(ctx, cfg, max_s, 16_384, cfg.vocab_size)
     }
 
-    /// Allocates ONE static [`ScratchArena`] sized explicitly for `(max_s, max_ctx)`.
+    /// Allocates ONE static [`ScratchArena<B>`] sized explicitly for `(max_s, max_ctx)`.
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn with_max_ctx(
-        ctx: &MetalContext,
-        cfg: &TextConfig,
-        max_s: u32,
-        max_ctx: u32,
-    ) -> Result<Self> {
+    /// Propagates GPU allocation errors.
+    pub fn with_max_ctx(ctx: &B, cfg: &TextConfig, max_s: u32, max_ctx: u32) -> Result<Self> {
         Self::with_max_ctx_and_vocab(ctx, cfg, max_s, max_ctx, cfg.vocab_size)
     }
 
-    /// Allocates ONE overlaid `PrivateUntracked` [`ScratchArena`] sized explicitly for
+    /// Allocates ONE overlaid `PrivateUntracked` [`ScratchArena<B>`] sized explicitly for
     /// `(max_s, max_ctx, active_vocab)` (`clade:RFC-69`):
     /// - Persistent slots (`h_stream`, `block_out`, `mixed_in`, `inject_a/b`, `sample_probs_dummy`)
     ///   never alias anything.
@@ -146,9 +141,9 @@ impl MetalScratch {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
+    /// Propagates GPU allocation errors.
     pub fn with_max_ctx_and_vocab(
-        ctx: &MetalContext,
+        ctx: &B,
         cfg: &TextConfig,
         max_s: u32,
         max_ctx: u32,
@@ -235,7 +230,7 @@ impl MetalScratch {
                 .max(sz_logits)
             + 4096;
 
-        let mut arena = ctx.alloc_arena(est_bytes, StorageMode::PrivateUntracked)?;
+        let mut arena = ScratchArena::new(ctx, est_bytes, Placement::DeviceUntracked)?;
 
         // Persistent slots (live across phase boundaries; never aliased).
         let h_stream = arena.reserve(s * hc * d * 2)?;
@@ -362,50 +357,49 @@ impl MetalScratch {
 /// Per-layer verify rollback trace for one DeltaNet layer during speculative verification
 /// (`M = K + 1 <= 8` tokens).
 #[derive(Debug)]
-pub struct GdnLayerVerifyTrace {
+pub struct GdnLayerVerifyTrace<B: Backend> {
     /// Saved fused `in_proj` `[max_m, in_stride]` (BF16) for exact Conv1d rollback.
-    pub in_proj: MetalBuffer,
+    pub in_proj: B::Buffer,
     /// Saved L2-normed `q` `[max_m, HK * D]` (BF16).
-    pub q: MetalBuffer,
+    pub q: B::Buffer,
     /// Saved L2-normed `k` `[max_m, HK * D]` (BF16).
-    pub k: MetalBuffer,
+    pub k: B::Buffer,
     /// Saved `v` `[max_m, HV * D]` (BF16).
-    pub v: MetalBuffer,
+    pub v: B::Buffer,
     /// Saved decay `g` `[max_m, HV]` (FP32).
-    pub g: MetalBuffer,
+    pub g: B::Buffer,
     /// Saved update gate `beta` `[max_m, HV]` (FP32).
-    pub beta: MetalBuffer,
+    pub beta: B::Buffer,
     /// Staging FP32 recurrent matrix `[Hv, Dv, Dk]` written during speculative verify:
-    /// swapped into [`MetalLayerCache::DeltaNet::recurrent_state`] in O(1) on full accept, or
+    /// swapped into [`LayerCache::DeltaNet::recurrent_state`] in O(1) on full accept, or
     /// discarded on partial accept while the cache retains its untouched pre-verify state!
-    pub rec_next: MetalBuffer,
+    pub rec_next: B::Buffer,
 }
 
 /// Reusable GPU verify-trace + DeltaNet staging buffers (~78 MiB total, allocated once per active
 /// speculative generation instead of duplicating 60 MiB per cached session) enabling **0.00 ms**
 /// full-accept handle swap and **0.00 ms** concurrent deferred partial rollback (`clade:RFC-69`)!
 #[derive(Debug)]
-pub struct MetalVerifyTrace {
+pub struct VerifyTrace<B: Backend> {
     /// Per-layer DeltaNet trace slots (indexed by `layer_idx`, `Some` for DeltaNet layers).
-    pub gdn: Vec<Option<GdnLayerVerifyTrace>>,
+    pub gdn: Vec<Option<GdnLayerVerifyTrace<B>>>,
     /// Saved PLE `conv_in` `[max_m, HC * D]` (BF16) for Layer-1 PLE rollback.
-    pub ple_conv_in: MetalBuffer,
+    pub ple_conv_in: B::Buffer,
     /// Dedicated `y` scratch `[max_m, HV * Dv]` (BF16) for deferred DeltaNet partial rollback so
-    /// rollback runs 100% disjoint from `MetalScratch` (concurrent with MTP drafting!).
-    pub y_scratch: MetalBuffer,
+    /// rollback runs 100% disjoint from `Scratch` (concurrent with MTP drafting!).
+    pub y_scratch: B::Buffer,
     /// Maximum verify width `M = K + 1`.
     pub max_m: u32,
 }
 
-impl MetalVerifyTrace {
+impl<B: Backend> VerifyTrace<B> {
     /// Allocates reusable GPU verify-trace buffers for speculative depth up to `max_m = K + 1`.
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new(ctx: &MetalContext, cfg: &TextConfig, max_m: u32) -> Result<Self> {
-        let overflow =
-            || MetalModelError::InvalidConfig("MetalVerifyTrace buffer size overflow".to_owned());
+    /// Propagates GPU allocation errors.
+    pub fn new(ctx: &B, cfg: &TextConfig, max_m: u32) -> Result<Self> {
+        let overflow = || EngineError::InvalidConfig("VerifyTrace buffer size overflow".to_owned());
         let checked_bytes = |dims: &[usize]| -> Result<usize> {
             dims.iter()
                 .try_fold(1_usize, |acc, &d| acc.checked_mul(d))
@@ -445,18 +439,18 @@ impl MetalVerifyTrace {
                 gdn.push(None);
             } else {
                 gdn.push(Some(GdnLayerVerifyTrace {
-                    in_proj: ctx.alloc_buffer(in_proj_bytes, StorageMode::PrivateUntracked)?,
-                    q: ctx.alloc_buffer(qk_bytes, StorageMode::PrivateUntracked)?,
-                    k: ctx.alloc_buffer(qk_bytes, StorageMode::PrivateUntracked)?,
-                    v: ctx.alloc_buffer(v_bytes, StorageMode::PrivateUntracked)?,
-                    g: ctx.alloc_buffer(g_beta_bytes, StorageMode::PrivateUntracked)?,
-                    beta: ctx.alloc_buffer(g_beta_bytes, StorageMode::PrivateUntracked)?,
-                    rec_next: ctx.alloc_buffer(rec_bytes, StorageMode::PrivateUntracked)?,
+                    in_proj: ctx.alloc_buffer(in_proj_bytes, Placement::DeviceUntracked)?,
+                    q: ctx.alloc_buffer(qk_bytes, Placement::DeviceUntracked)?,
+                    k: ctx.alloc_buffer(qk_bytes, Placement::DeviceUntracked)?,
+                    v: ctx.alloc_buffer(v_bytes, Placement::DeviceUntracked)?,
+                    g: ctx.alloc_buffer(g_beta_bytes, Placement::DeviceUntracked)?,
+                    beta: ctx.alloc_buffer(g_beta_bytes, Placement::DeviceUntracked)?,
+                    rec_next: ctx.alloc_buffer(rec_bytes, Placement::DeviceUntracked)?,
                 }));
             }
         }
-        let ple_conv_in = ctx.alloc_buffer(ple_conv_bytes, StorageMode::PrivateUntracked)?;
-        let y_scratch = ctx.alloc_buffer(v_bytes, StorageMode::PrivateUntracked)?;
+        let ple_conv_in = ctx.alloc_buffer(ple_conv_bytes, Placement::DeviceUntracked)?;
+        let y_scratch = ctx.alloc_buffer(v_bytes, Placement::DeviceUntracked)?;
         Ok(Self {
             gdn,
             ple_conv_in,
@@ -468,34 +462,34 @@ impl MetalVerifyTrace {
 
 /// Per-layer native GPU state slot.
 #[derive(Debug)]
-pub enum MetalLayerCache {
+pub enum LayerCache<B: Backend> {
     /// Gated DeltaNet single-copy FP32 recurrent state (halved from 120 -> 60 MiB/session via
-    /// [`MetalVerifyTrace::gdn`] staging!) + ping-pong conv1d state (+ optional Layer-1 PLE state).
+    /// [`VerifyTrace::gdn`] staging!) + ping-pong conv1d state (+ optional Layer-1 PLE state).
     DeltaNet {
         /// Ping-pong causal conv1d state `[2]` of `[conv_k - 1, conv_dim]` (BF16).
-        conv_state: [MetalBuffer; 2],
+        conv_state: [B::Buffer; 2],
         /// Active index (`0` or `1`) in `conv_state`.
         conv_active: usize,
         /// Single-copy FP32 recurrent matrix `[Hv, Dv, Dk]` (updated in-place during
-        /// decode/prefill and swapped O(1) with `MetalVerifyTrace::rec_next` on full MTP accept!).
-        recurrent_state: MetalBuffer,
+        /// decode/prefill and swapped O(1) with `VerifyTrace::rec_next` on full MTP accept!).
+        recurrent_state: B::Buffer,
         /// Optional PLE dilated conv state ping-pong `[2]` of `[(ple_k - 1) * ngram_size, HC*D]`.
-        ple_conv_state: Option<[MetalBuffer; 2]>,
+        ple_conv_state: Option<[B::Buffer; 2]>,
         /// Optional PLE rolling n-gram token tail ping-pong `[2]` of `[ngram_size - 1]` (I32).
-        ple_ngram_tail: Option<[MetalBuffer; 2]>,
+        ple_ngram_tail: Option<[B::Buffer; 2]>,
         /// Active ping-pong index (`0` or `1`) for PLE states.
         ple_active: usize,
     },
     /// QSA pre-allocated KV cache (`[HK, max_ctx, D]` BF16) + compact sparse `IndexerCache`.
     Qsa {
         /// Key cache `[HK, max_ctx, D]` (BF16).
-        k_cache: MetalBuffer,
+        k_cache: B::Buffer,
         /// Value cache `[HK, max_ctx, D]` (BF16).
-        v_cache: MetalBuffer,
+        v_cache: B::Buffer,
         /// Sparse indexer trailing partial keys `[r, idx_head_dim]` (BF16).
-        pending_k: MetalBuffer,
+        pending_k: B::Buffer,
         /// Sparse indexer compressed block keys `[max_blocks, idx_head_dim]` (BF16).
-        block_keys: MetalBuffer,
+        block_keys: B::Buffer,
         /// Maximum token capacity along time axis.
         max_ctx: u32,
         /// Number of valid KV tokens currently stored.
@@ -503,37 +497,33 @@ pub enum MetalLayerCache {
     },
 }
 
-/// Complete 40-layer native Metal 4 inference state (+ optional 1-layer MTP QSA cache) for one
+/// Complete 40-layer GPU inference state (+ optional 1-layer MTP QSA cache) for one
 /// generation session.
 #[derive(Debug)]
-pub struct MetalModelCache {
+pub struct ModelCache<B: Backend> {
     /// One GPU state slot per decoder layer (`len == 40`).
-    pub layers: Vec<MetalLayerCache>,
+    pub layers: Vec<LayerCache<B>>,
     /// Optional 1-layer QSA cache for the embedded Lightning MTP draft head.
-    pub mtp_layer: Option<MetalLayerCache>,
+    pub mtp_layer: Option<LayerCache<B>>,
     /// Saved 4-stream hidden state of the last committed token `[1, HC*D]` (BF16) for MTP
     /// continuation.
-    pub last_h: Option<MetalBuffer>,
+    pub last_h: Option<B::Buffer>,
     /// Total tokens processed so far.
     pub processed_tokens: u32,
     /// Maximum context capacity allocated.
     pub max_ctx: u32,
 }
 
-impl MetalModelCache {
+impl<B: Backend> ModelCache<B> {
     /// Allocates a single QSA layer cache slot (shared by main QSA layers and the 1-layer MTP
     /// head).
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
-    pub fn new_qsa_layer(
-        ctx: &MetalContext,
-        cfg: &TextConfig,
-        max_ctx: u32,
-    ) -> Result<MetalLayerCache> {
+    /// Propagates GPU allocation errors.
+    pub fn new_qsa_layer(ctx: &B, cfg: &TextConfig, max_ctx: u32) -> Result<LayerCache<B>> {
         let overflow =
-            || MetalModelError::InvalidConfig("QSA layer cache buffer size overflow".to_owned());
+            || EngineError::InvalidConfig("QSA layer cache buffer size overflow".to_owned());
         let kv_bytes = (cfg.num_key_value_heads as usize)
             .checked_mul(max_ctx as usize)
             .and_then(|v| v.checked_mul(cfg.head_dim as usize))
@@ -552,11 +542,11 @@ impl MetalModelCache {
             .checked_mul(idx_d)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(overflow)?;
-        Ok(MetalLayerCache::Qsa {
-            k_cache: ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?,
-            v_cache: ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?,
-            pending_k: ctx.alloc_buffer(pending_bytes, StorageMode::PrivateUntracked)?,
-            block_keys: ctx.alloc_buffer(block_keys_bytes, StorageMode::PrivateUntracked)?,
+        Ok(LayerCache::Qsa {
+            k_cache: ctx.alloc_buffer(kv_bytes, Placement::DeviceUntracked)?,
+            v_cache: ctx.alloc_buffer(kv_bytes, Placement::DeviceUntracked)?,
+            pending_k: ctx.alloc_buffer(pending_bytes, Placement::DeviceUntracked)?,
+            block_keys: ctx.alloc_buffer(block_keys_bytes, Placement::DeviceUntracked)?,
             max_ctx,
             offset: 0,
         })
@@ -566,15 +556,9 @@ impl MetalModelCache {
     ///
     /// # Errors
     ///
-    /// Propagates Metal buffer allocation errors.
-    pub fn new(
-        ctx: &MetalContext,
-        cfg: &TextConfig,
-        max_ctx: u32,
-        eos_token_id: i32,
-    ) -> Result<Self> {
-        let overflow =
-            || MetalModelError::InvalidConfig("MetalModelCache buffer size overflow".to_owned());
+    /// Propagates GPU buffer allocation errors.
+    pub fn new(ctx: &B, cfg: &TextConfig, max_ctx: u32, eos_token_id: i32) -> Result<Self> {
+        let overflow = || EngineError::InvalidConfig("ModelCache buffer size overflow".to_owned());
         let conv_dim = (cfg.linear_num_key_heads as usize)
             .checked_mul(2)
             .and_then(|v| v.checked_add(cfg.linear_num_value_heads as usize))
@@ -611,8 +595,8 @@ impl MetalModelCache {
                     let tail_init = vec![eos_token_id; ngram_keep];
                     (
                         Some([
-                            ctx.alloc_buffer(ple_conv_bytes, StorageMode::PrivateUntracked)?,
-                            ctx.alloc_buffer(ple_conv_bytes, StorageMode::PrivateUntracked)?,
+                            ctx.alloc_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
+                            ctx.alloc_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                         ]),
                         Some([
                             ctx.buffer_from_slice(&tail_init)?,
@@ -622,13 +606,13 @@ impl MetalModelCache {
                 } else {
                     (None, None)
                 };
-                layers.push(MetalLayerCache::DeltaNet {
+                layers.push(LayerCache::DeltaNet {
                     conv_state: [
-                        ctx.alloc_buffer(conv_bytes, StorageMode::PrivateUntracked)?,
-                        ctx.alloc_buffer(conv_bytes, StorageMode::PrivateUntracked)?,
+                        ctx.alloc_buffer(conv_bytes, Placement::DeviceUntracked)?,
+                        ctx.alloc_buffer(conv_bytes, Placement::DeviceUntracked)?,
                     ],
                     conv_active: 0,
-                    recurrent_state: ctx.alloc_buffer(rec_bytes, StorageMode::PrivateUntracked)?,
+                    recurrent_state: ctx.alloc_buffer(rec_bytes, Placement::DeviceUntracked)?,
                     ple_conv_state,
                     ple_ngram_tail,
                     ple_active: 0,
@@ -651,20 +635,19 @@ impl MetalModelCache {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation or copy errors.
+    /// Propagates GPU allocation or copy errors.
     pub fn ensure_capacity(
         &mut self,
-        ctx: &MetalContext,
-        pipes: &NativePipelines,
+        ctx: &B,
+        pipes: &B::Kernels,
         cfg: &TextConfig,
         required_ctx: u32,
     ) -> Result<()> {
         if required_ctx <= self.max_ctx {
             return Ok(());
         }
-        let overflow = || {
-            MetalModelError::InvalidConfig("MetalModelCache capacity growth overflow".to_owned())
-        };
+        let overflow =
+            || EngineError::InvalidConfig("ModelCache capacity growth overflow".to_owned());
         let new_max = if required_ctx <= 8192 {
             required_ctx
                 .next_power_of_two()
@@ -698,13 +681,11 @@ impl MetalModelCache {
             .ok_or_else(overflow)?;
 
         // Keep old buffers alive until `commit_and_wait()` completes!
-        let mut old_keepalive: Vec<MetalBuffer> =
+        let mut old_keepalive: Vec<B::Buffer> =
             Vec::with_capacity(self.layers.len().saturating_mul(3).saturating_add(3));
         let mut batch = ctx.begin_concurrent_batch(true)?;
-        let mut grow_qsa = |b: &mut qwen4_rs_metal_runtime::CommandBatch,
-                            layer: &mut MetalLayerCache|
-         -> Result<()> {
-            if let MetalLayerCache::Qsa {
+        let mut grow_qsa = |b: &mut B::Batch, layer: &mut LayerCache<B>| -> Result<()> {
+            if let LayerCache::Qsa {
                 k_cache,
                 v_cache,
                 block_keys,
@@ -715,9 +696,9 @@ impl MetalModelCache {
             {
                 let old_max = *max_ctx;
                 let cur_off = *offset;
-                let new_k = ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?;
-                let new_v = ctx.alloc_buffer(kv_bytes, StorageMode::PrivateUntracked)?;
-                let new_bk = ctx.alloc_buffer(block_keys_bytes, StorageMode::PrivateUntracked)?;
+                let new_k = ctx.alloc_buffer(kv_bytes, Placement::DeviceUntracked)?;
+                let new_v = ctx.alloc_buffer(kv_bytes, Placement::DeviceUntracked)?;
+                let new_bk = ctx.alloc_buffer(block_keys_bytes, Placement::DeviceUntracked)?;
                 if cur_off > 0 {
                     let copy_elems = cur_off.checked_mul(hd).ok_or_else(overflow)?;
                     for h in 0..hk {
@@ -729,18 +710,16 @@ impl MetalModelCache {
                             .checked_mul(new_max)
                             .and_then(|v| v.checked_mul(hd))
                             .ok_or_else(overflow)?;
-                        encode_copy_bf16_slice(
+                        pipes.copy_bf16_slice(
                             b,
-                            pipes,
                             k_cache.view(),
                             new_k.view(),
                             src_off,
                             dst_off,
                             copy_elems,
                         )?;
-                        encode_copy_bf16_slice(
+                        pipes.copy_bf16_slice(
                             b,
-                            pipes,
                             v_cache.view(),
                             new_v.view(),
                             src_off,
@@ -751,9 +730,8 @@ impl MetalModelCache {
                     let cur_blocks = cur_off / r;
                     if cur_blocks > 0 {
                         let copy_bk_elems = cur_blocks.checked_mul(idx_d).ok_or_else(overflow)?;
-                        encode_copy_bf16_slice(
+                        pipes.copy_bf16_slice(
                             b,
-                            pipes,
                             block_keys.view(),
                             new_bk.view(),
                             0,
@@ -782,17 +760,17 @@ impl MetalModelCache {
         Ok(())
     }
 
-    /// Deep-clones the active GPU state into a brand-new independent [`MetalModelCache`] entirely
+    /// Deep-clones the active GPU state into a brand-new independent [`ModelCache`] entirely
     /// on GPU (copying only active `[0..offset]` KV slices per QSA head so forks remain
     /// sub-millisecond!), used by `PrefixCache` and `/v1/state/*` snapshots in Phase M4.
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation or command-buffer errors.
+    /// Propagates GPU allocation or command-buffer errors.
     pub fn clone_on_gpu(
         &self,
-        ctx: &MetalContext,
-        pipes: &NativePipelines,
+        ctx: &B,
+        pipes: &B::Kernels,
         cfg: &TextConfig,
         eos_token_id: i32,
     ) -> Result<Self> {
@@ -809,28 +787,25 @@ impl MetalModelCache {
         let idx_d = cfg.indexer_head_dim;
         let mut batch = ctx.begin_concurrent_batch(true)?;
 
-        let copy_buf = |b: &mut qwen4_rs_metal_runtime::CommandBatch,
-                        src_b: &MetalBuffer,
-                        dst_b: &MetalBuffer|
-         -> Result<()> {
+        let copy_buf = |b: &mut B::Batch, src_b: &B::Buffer, dst_b: &B::Buffer| -> Result<()> {
             let n_bf16 = u32::try_from(src_b.len_bytes() / 2).unwrap_or(0);
             if n_bf16 >= 4 {
-                encode_copy_bf16_slice(b, pipes, src_b.view(), dst_b.view(), 0, 0, n_bf16)?;
+                pipes.copy_bf16_slice(b, src_b.view(), dst_b.view(), 0, 0, n_bf16)?;
             }
             Ok(())
         };
 
-        let copy_qsa_active = |b: &mut qwen4_rs_metal_runtime::CommandBatch,
-                               sk: &MetalBuffer,
-                               sv: &MetalBuffer,
-                               spk: &MetalBuffer,
-                               sbk: &MetalBuffer,
+        let copy_qsa_active = |b: &mut B::Batch,
+                               sk: &B::Buffer,
+                               sv: &B::Buffer,
+                               spk: &B::Buffer,
+                               sbk: &B::Buffer,
                                so: u32,
                                smax: u32,
-                               dk: &MetalBuffer,
-                               dv: &MetalBuffer,
-                               dpk: &MetalBuffer,
-                               dbk: &MetalBuffer,
+                               dk: &B::Buffer,
+                               dv: &B::Buffer,
+                               dpk: &B::Buffer,
+                               dbk: &B::Buffer,
                                dmax: u32|
          -> Result<()> {
             if so > 0 {
@@ -838,36 +813,12 @@ impl MetalModelCache {
                 for h in 0..hk {
                     let src_off = h * smax * hd;
                     let dst_off = h * dmax * hd;
-                    encode_copy_bf16_slice(
-                        b,
-                        pipes,
-                        sk.view(),
-                        dk.view(),
-                        src_off,
-                        dst_off,
-                        copy_elems,
-                    )?;
-                    encode_copy_bf16_slice(
-                        b,
-                        pipes,
-                        sv.view(),
-                        dv.view(),
-                        src_off,
-                        dst_off,
-                        copy_elems,
-                    )?;
+                    pipes.copy_bf16_slice(b, sk.view(), dk.view(), src_off, dst_off, copy_elems)?;
+                    pipes.copy_bf16_slice(b, sv.view(), dv.view(), src_off, dst_off, copy_elems)?;
                 }
                 let cur_blocks = so / r;
                 if cur_blocks > 0 {
-                    encode_copy_bf16_slice(
-                        b,
-                        pipes,
-                        sbk.view(),
-                        dbk.view(),
-                        0,
-                        0,
-                        cur_blocks * idx_d,
-                    )?;
+                    pipes.copy_bf16_slice(b, sbk.view(), dbk.view(), 0, 0, cur_blocks * idx_d)?;
                 }
             }
             copy_buf(b, spk, dpk)?;
@@ -877,7 +828,7 @@ impl MetalModelCache {
         for (s_layer, d_layer) in self.layers.iter().zip(dst.layers.iter_mut()) {
             match (s_layer, d_layer) {
                 (
-                    MetalLayerCache::DeltaNet {
+                    LayerCache::DeltaNet {
                         conv_state: sc,
                         conv_active: sca,
                         recurrent_state: sr,
@@ -885,7 +836,7 @@ impl MetalModelCache {
                         ple_ngram_tail: spt,
                         ple_active: spa,
                     },
-                    MetalLayerCache::DeltaNet {
+                    LayerCache::DeltaNet {
                         conv_state: dc,
                         conv_active: dca,
                         recurrent_state: dr,
@@ -907,7 +858,7 @@ impl MetalModelCache {
                     *dpa = 0;
                 }
                 (
-                    MetalLayerCache::Qsa {
+                    LayerCache::Qsa {
                         k_cache: sk,
                         v_cache: sv,
                         pending_k: spk,
@@ -915,7 +866,7 @@ impl MetalModelCache {
                         max_ctx: smax,
                         offset: so,
                     },
-                    MetalLayerCache::Qsa {
+                    LayerCache::Qsa {
                         k_cache: dk,
                         v_cache: dv,
                         pending_k: dpk,
@@ -933,7 +884,7 @@ impl MetalModelCache {
             }
         }
 
-        if let Some(MetalLayerCache::Qsa {
+        if let Some(LayerCache::Qsa {
             k_cache: sk,
             v_cache: sv,
             pending_k: spk,
@@ -948,7 +899,7 @@ impl MetalModelCache {
                 .clamp(512, (*smax).max(512))
                 .max(dst_max_ctx);
             let mut dm = Self::new_qsa_layer(ctx, cfg, mtp_dst_max)?;
-            if let MetalLayerCache::Qsa {
+            if let LayerCache::Qsa {
                 k_cache: dk,
                 v_cache: dv,
                 pending_k: dpk,
@@ -966,7 +917,7 @@ impl MetalModelCache {
         }
 
         if let Some(lh) = &self.last_h {
-            let dh = ctx.alloc_buffer(lh.len_bytes(), StorageMode::PrivateUntracked)?;
+            let dh = ctx.alloc_buffer(lh.len_bytes(), Placement::DeviceUntracked)?;
             copy_buf(&mut batch, lh, &dh)?;
             dst.last_h = Some(dh);
         }
@@ -981,7 +932,7 @@ impl MetalModelCache {
         let mut total = 0_usize;
         for l in &self.layers {
             match l {
-                MetalLayerCache::DeltaNet {
+                LayerCache::DeltaNet {
                     conv_state,
                     recurrent_state,
                     ple_conv_state,
@@ -992,7 +943,7 @@ impl MetalModelCache {
                         total += p[0].len_bytes() * 2;
                     }
                 }
-                MetalLayerCache::Qsa {
+                LayerCache::Qsa {
                     k_cache,
                     v_cache,
                     block_keys,

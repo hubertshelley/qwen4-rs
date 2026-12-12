@@ -19,7 +19,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use qwen4_rs_core::DenseBits;
-use qwen4_rs_model_metal::MetalQwen4Model;
+use qwen4_rs_engine::Qwen4Model;
+use qwen4_rs_metal_runtime::MetalContext;
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
@@ -52,7 +53,7 @@ fn model_dir() -> Result<PathBuf> {
 }
 
 fn decode(model_dir: &Path, prompt_ids: &[u32], max_new_tokens: usize) -> Result<Vec<u32>> {
-    let model = MetalQwen4Model::from_dir(model_dir, DenseBits::Native)
+    let model = Qwen4Model::<MetalContext>::from_dir(model_dir, DenseBits::Native)
         .with_context(|| format!("failed to load {}", model_dir.display()))?;
     let eos_ids = model.config().all_eos_token_ids();
     Ok(model

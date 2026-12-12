@@ -9,9 +9,8 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use qwen4_rs_metal_runtime::{
-    MetalContext, QuantPipelines, QuantWeightView, StorageMode, encode_qmv_or_qmm,
-};
+use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement, QuantView, Qwen4Kernels};
+use qwen4_rs_metal_runtime::MetalContext;
 use qwen4_rs_reference::{AffineQuant, Rng, bf16, ops};
 
 /// Output features checked against the CPU reference per geometry.
@@ -22,12 +21,12 @@ const ITERS: usize = 8;
 #[allow(clippy::print_stdout, clippy::cast_precision_loss)]
 fn main() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let pipes = QuantPipelines::load(&ctx)?;
+    let pipes = ctx.load_kernels()?;
     let mut rng = Rng::new(0x4d30_5142);
     println!(
         "Native Metal 4 AOT Runtime: device={} metallib={} KB\n",
         ctx.device_name(),
-        ctx.aot_metallib_bytes() / 1024
+        ctx.kernel_library_bytes() / 1024
     );
 
     println!(
@@ -59,8 +58,8 @@ fn main() -> Result<()> {
         let wq_buf = ctx.buffer_from_slice(q.packed())?;
         let sc_buf = ctx.buffer_from_slice(q.scales_bits())?;
         let bi_buf = ctx.buffer_from_slice(q.biases_bits())?;
-        let y_buf = ctx.alloc_buffer(mu * nu * 2, StorageMode::Shared)?;
-        let w_view = QuantWeightView {
+        let y_buf = ctx.alloc_buffer(mu * nu * 2, Placement::Host)?;
+        let w_view = QuantView {
             w_q: wq_buf.view(),
             scales: sc_buf.view(),
             biases: bi_buf.view(),
@@ -72,7 +71,7 @@ fn main() -> Result<()> {
 
         // Warmup + parity sanity check on the first PARITY_ROWS output features.
         let mut b0 = ctx.begin_batch()?;
-        encode_qmv_or_qmm(&mut b0, &pipes, x_buf.view(), w_view, y_buf.view(), m)?;
+        pipes.qmv_or_qmm(&mut b0, x_buf.view(), w_view, y_buf.view(), m)?;
         b0.commit_and_wait()?;
         let rows = PARITY_ROWS.min(nu);
         let y_ref = ops::matmul_nt(&x, mu, ku, &q.dequantize_rows(0, rows)?, rows)?;
@@ -86,7 +85,7 @@ fn main() -> Result<()> {
         for _ in 0..2 {
             let mut b = ctx.begin_batch()?;
             for _ in 0..batch_n {
-                encode_qmv_or_qmm(&mut b, &pipes, x_buf.view(), w_view, y_buf.view(), m)?;
+                pipes.qmv_or_qmm(&mut b, x_buf.view(), w_view, y_buf.view(), m)?;
             }
             b.commit_and_wait()?;
         }
@@ -94,7 +93,7 @@ fn main() -> Result<()> {
         for _ in 0..ITERS {
             let mut b = ctx.begin_batch()?;
             for _ in 0..batch_n {
-                encode_qmv_or_qmm(&mut b, &pipes, x_buf.view(), w_view, y_buf.view(), m)?;
+                pipes.qmv_or_qmm(&mut b, x_buf.view(), w_view, y_buf.view(), m)?;
             }
             b.commit_and_wait()?;
         }

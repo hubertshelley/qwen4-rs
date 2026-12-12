@@ -1,0 +1,249 @@
+//! `#[repr(C)]` uniform parameter blocks shared by every backend's Qwen4 kernels
+//! (`clade:DES-439` §4.3). Field order and widths are the kernel ABI on all backends.
+
+/// Uniform parameters for [`crate::Qwen4Kernels::embedding_tile`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmbedParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Hidden dimension `D` (`2048`).
+    pub d: u32,
+    /// Hyper-Connections stream count `HC` (`4`).
+    pub hc: u32,
+    /// Quantization bit width (`0` = BF16, `4`/`6`/`8` = affine quantized).
+    pub bits: u32,
+    /// Quantization group size (`64` or `128`).
+    pub g: u32,
+}
+
+/// Uniform parameters for Hyper-Connections grouped RMSNorm kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcNormParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Hyper-Connections stream count `HC` (`4`).
+    pub hc: u32,
+    /// Per-stream hidden dimension `D` (`2048`).
+    pub d: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+}
+
+/// Uniform parameters for Hyper-Connections scale/SiLU/post-mix/inject kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcMixParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Stream count `HC` (`4`).
+    pub hc: u32,
+    /// Per-stream hidden dimension `D` (`2048`).
+    pub d: u32,
+    /// Low-rank dimension (`256`).
+    pub lowrank: u32,
+    /// Down-projection total width (`260` when combining inject, `256` otherwise).
+    pub down_dim: u32,
+    /// Non-zero to emit `inject[S, HC] = 2 * sigmoid(down[lowrank..] / HC)`.
+    pub emit_inject: u32,
+}
+
+/// Uniform parameters for the Gated DeltaNet kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GdnParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Key head count (`16`).
+    pub hk: u32,
+    /// Value head count (`32`).
+    pub hv: u32,
+    /// Head dimension (`128`).
+    pub d: u32,
+    /// Causal conv kernel size (`4`).
+    pub conv_k: u32,
+    /// Stride of fused `in_proj` output (`12352`).
+    pub in_stride: u32,
+    /// Offset of gate `z` inside `in_proj` (`8192`).
+    pub z_off: u32,
+    /// Offset of `b` inside `in_proj` (`12288`).
+    pub b_off: u32,
+    /// Offset of `a` inside `in_proj` (`12320`).
+    pub a_off: u32,
+    /// `0` = SiLU output gate (Qwen4), `1` = sigmoid output gate.
+    pub use_sigmoid: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+}
+
+/// Uniform parameters for End-to-End Fused MoE kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Model hidden dimension `D` (`2048`).
+    pub d: u32,
+    /// Routed expert intermediate dimension `I` (`512`).
+    pub i: u32,
+    /// Total routed experts `E` (`256`).
+    pub e: u32,
+    /// Active experts per token (`8`).
+    pub top_k: u32,
+    /// Quantization group size (`64`).
+    pub g: u32,
+}
+
+/// Uniform parameters for the QSA attention kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Query heads (`16`).
+    pub hq: u32,
+    /// KV heads (`2`).
+    pub hk: u32,
+    /// Head dimension (`256`).
+    pub d: u32,
+    /// Stride of fused `in_proj` (`10880`).
+    pub in_stride: u32,
+    /// Offset of `k` inside `in_proj` (`8192`).
+    pub k_off: u32,
+    /// Offset of `v` inside `in_proj` (`8704`).
+    pub v_off: u32,
+    /// Partial rotary dimension (`64`).
+    pub rotary_dim: u32,
+    /// Current KV cache offset before appending `s` tokens.
+    pub offset: u32,
+    /// Pre-allocated KV cache time capacity.
+    pub max_ctx: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+    /// `-2.0 * log2(rope_theta) / rotary_dim`.
+    pub log_theta_inv: f32,
+    /// Attention scale `1.0 / sqrt(D)`.
+    pub scale: f32,
+}
+
+/// Uniform parameters for PLE n-gram hash + 16-head lookup.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PleHashParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// N-gram order (`3`).
+    pub ngram_size: u32,
+    /// Heads per n-gram order (`8`).
+    pub heads_per_ngram: u32,
+    /// Total n-gram heads (`16`).
+    pub num_heads: u32,
+    /// Per-head embedding dim (`128`).
+    pub head_dim: u32,
+    /// Quantization bits (`4`).
+    pub bits: u32,
+    /// Quantization group size (`32`).
+    pub group_size: u32,
+    /// Explicit padding matching MSL `long` 8-byte alignment.
+    pub _pad0: u32,
+    /// EOS token ID used for n-gram boundary clamping.
+    pub eos_token_id: i64,
+    /// Scalar weight scale multiplier.
+    pub weight_scale: f32,
+    /// Trailing struct alignment padding to 8 bytes.
+    pub _pad1: u32,
+}
+
+/// Uniform parameters for PLE gate + dilated short convolution.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PleGateParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Stream count `HC` (`4`).
+    pub hc: u32,
+    /// Per-stream hidden dimension `D` (`2048`).
+    pub d: u32,
+    /// Short conv kernel size (`4`).
+    pub conv_k: u32,
+    /// Short conv dilation (`3`).
+    pub dilation: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+}
+
+/// Uniform parameters for [`crate::Qwen4Kernels::sample_top_p`] and
+/// [`crate::Qwen4Kernels::target_prob_of_token`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SampleParams {
+    /// Batch/sequence rows `S`.
+    pub s: u32,
+    /// Active (possibly compacted) vocabulary size `V`.
+    pub v: u32,
+    /// `0` = BF16 logits, `1` = F32 preprocessed logits.
+    pub src_is_f32: u32,
+    /// Top-K limit (`0` = disabled).
+    pub top_k: u32,
+    /// `1.0 / temperature` (`<= 0.0` triggers greedy argmax).
+    pub inv_temp: f32,
+    /// Top-P nucleus probability threshold (`0 < top_p <= 1.0`).
+    pub top_p: f32,
+    /// Min-P relative threshold (`0.0` = disabled).
+    pub min_p: f32,
+    /// Per-step deterministic RNG seed.
+    pub rng_seed: u32,
+    /// Non-zero when a compact vocabulary map is bound at buffer(3).
+    pub use_vocab_map: u32,
+    /// Full original vocabulary size (bounds-check for `orig_to_compact`).
+    pub full_vocab: u32,
+}
+
+/// Uniform parameters for long-context QSA sparse indexer kernels (`kv_len > 2048`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Fused QSA `in_proj` output stride (`10880`).
+    pub in_stride: u32,
+    /// Offset of `index_qk` inside `in_proj` (`9216`).
+    pub idx_off: u32,
+    /// Indexer query heads (`4`).
+    pub n_heads: u32,
+    /// Indexer head dimension (`128`).
+    pub head_dim: u32,
+    /// Partial rotary dim (`64`).
+    pub rotary_dim: u32,
+    /// Block compression ratio (`4`).
+    pub r: u32,
+    /// KV offset BEFORE appending `s` tokens.
+    pub prev_offset: u32,
+    /// Total completed blocks AFTER appending `s` tokens.
+    pub n_blocks: u32,
+    /// Number of top blocks selected (`512` -> `2048` tokens).
+    pub block_topk: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+    /// `-2.0 * log2(rope_theta) / rotary_dim`.
+    pub log_theta_inv: f32,
+    /// `1.0 / sqrt(head_dim)`.
+    pub scale: f32,
+}
+
+/// Uniform parameters for [`crate::Qwen4Kernels::requantize_affine_g64`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RequantParams {
+    /// Rows to re-quantize.
+    pub n: u32,
+    /// Input features `K` (multiple of `64`).
+    pub k: u32,
+    /// Source bit width.
+    pub src_bits: u32,
+    /// Source group size.
+    pub src_g: u32,
+    /// Destination bit width (`3`, `4`, or `6`; destination group size is always `64`).
+    pub dst_bits: u32,
+}

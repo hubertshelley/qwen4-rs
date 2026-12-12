@@ -5,7 +5,8 @@ use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
-use qwen4_rs_model_metal::{MetalQwen4Model, MetalSamplingConfig, ModelLoadOptions};
+use qwen4_rs_engine::{ModelLoadOptions, Qwen4Model, SamplingConfig};
+use qwen4_rs_metal_runtime::MetalContext;
 use tokenizers::Tokenizer;
 
 const PROMPT_ZH: &str = "<|im_start|>user\n请用简明清晰的中文解释 Rust \
@@ -92,8 +93,8 @@ fn main() -> Result<()> {
         tokenizer_path: Some(tok_path.clone()),
         include_mtp: true,
     };
-    let model =
-        MetalQwen4Model::from_dir_with_load_options(&model_dir, &load_opts).with_context(|| {
+    let model = Qwen4Model::<MetalContext>::from_dir_with_load_options(&model_dir, &load_opts)
+        .with_context(|| {
             format!(
                 "failed to load Native Metal 4 model from {}",
                 model_dir.display()
@@ -114,11 +115,11 @@ fn main() -> Result<()> {
 
     // Warmup
     let lru_ids = encode(PROMPT_LRU)?;
-    let _ = model.generate_mtp(&lru_ids, 12, &eos_ids, k, MetalSamplingConfig::default())?;
+    let _ = model.generate_mtp(&lru_ids, 12, &eos_ids, k, SamplingConfig::default())?;
 
     // 1. Greedy Parity Check (MTP K vs Non-MTP K=0 on first 64 tokens!)
     let base64 = model.generate_greedy(&lru_ids, 64, &eos_ids)?;
-    let mtp64 = model.generate_mtp(&lru_ids, 64, &eos_ids, k, MetalSamplingConfig::default())?;
+    let mtp64 = model.generate_mtp(&lru_ids, 64, &eos_ids, k, SamplingConfig::default())?;
     let exact_match = base64.token_ids == mtp64.token_ids;
     let first_diff = base64
         .token_ids
@@ -135,7 +136,7 @@ fn main() -> Result<()> {
     );
 
     // 2. LRU Cache 256 tokens (Greedy, MTP K)
-    let r_lru = model.generate_mtp(&lru_ids, 256, &eos_ids, k, MetalSamplingConfig::default())?;
+    let r_lru = model.generate_mtp(&lru_ids, 256, &eos_ids, k, SamplingConfig::default())?;
     let txt_lru = tokenizer
         .decode(&r_lru.token_ids, false)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -152,7 +153,7 @@ fn main() -> Result<()> {
 
     // 3. Rust Struct Refactor 384 tokens (Greedy, MTP K + Prompt Lookup)
     let ref_ids = encode(PROMPT_REFACTOR)?;
-    let r_ref = model.generate_mtp(&ref_ids, 384, &eos_ids, k, MetalSamplingConfig::default())?;
+    let r_ref = model.generate_mtp(&ref_ids, 384, &eos_ids, k, SamplingConfig::default())?;
     println!(
         " [Refactor 384t Greedy K={k}] {:.1} tok/s | TTFT={:.1} ms | accept={:.2} tok/cyc \
          ({:.1}%) | lookup={} | enc={:.0} us",
@@ -165,11 +166,11 @@ fn main() -> Result<()> {
     );
 
     // 4. Stochastic Sampling (temp=0.6, top_p=0.95) 256 tokens
-    let stoch_cfg = MetalSamplingConfig {
+    let stoch_cfg = SamplingConfig {
         temperature: 0.6,
         top_p: 0.95,
         seed: 2026,
-        ..MetalSamplingConfig::default()
+        ..SamplingConfig::default()
     };
     let r_st = model.generate_mtp(&lru_ids, 256, &eos_ids, k, stoch_cfg)?;
     println!(
@@ -184,7 +185,7 @@ fn main() -> Result<()> {
 
     // 4b. Chinese Rust Explanation 256 tokens (Greedy, MTP K) — validates EN+ZH vocab filter & PLE!
     let zh_ids = encode(PROMPT_ZH)?;
-    let r_zh = model.generate_mtp(&zh_ids, 256, &eos_ids, k, MetalSamplingConfig::default())?;
+    let r_zh = model.generate_mtp(&zh_ids, 256, &eos_ids, k, SamplingConfig::default())?;
     let txt_zh = tokenizer
         .decode(&r_zh.token_ids, false)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -216,7 +217,7 @@ fn main() -> Result<()> {
          sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
     );
     let long_ids = encode(&long_text)?;
-    let r_long = model.generate_mtp(&long_ids, 64, &eos_ids, k, MetalSamplingConfig::default())?;
+    let r_long = model.generate_mtp(&long_ids, 64, &eos_ids, k, SamplingConfig::default())?;
     let txt_long = tokenizer
         .decode(&r_long.token_ids, false)
         .map_err(|e| anyhow::anyhow!("{e}"))?;

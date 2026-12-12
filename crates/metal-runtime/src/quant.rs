@@ -1,13 +1,14 @@
 //! Affine quantized linear projection dispatcher (`clade:DES-398` Phase M0):
-//! - `M == 1`: [`encode_qmv_or_qmm`] dispatches high-bandwidth `qmv_affine_{3,4,6,8}b`
+//! - `M == 1`: `encode_qmv_or_qmm` dispatches high-bandwidth `qmv_affine_{3,4,6,8}b`
 //! - `2 <= M <= 8`: dispatches weight-reusing `qmm_small_m_{3,4,6,8}b`
 //! - `M >= 16`: dispatches Apple M5 Metal 4 NAX `qmm_nax_{3,4,6,8}b` (`mpp::tensor_ops::matmul2d`)
+
+use qwen4_rs_backend::{BackendError, DeviceView, QuantView, Result};
 
 use crate::{
     buffer::BufferView,
     context::{ComputePipeline, GpuProfile, MetalContext},
     encoder::CommandBatch,
-    error::{MetalError, Result},
 };
 
 /// Uniform parameter block shared with `shaders/qmv_affine.metal` (`QuantParams`).
@@ -38,7 +39,7 @@ impl QuantPipelines {
     ///
     /// # Errors
     ///
-    /// Propagates [`MetalError::Pipeline`] if any kernel is absent.
+    /// Propagates [`BackendError::Pipeline`] if any kernel is absent.
     pub fn load(ctx: &MetalContext) -> Result<Self> {
         let load4 = |prefix: &str| -> Result<[ComputePipeline; 4]> {
             Ok([
@@ -66,31 +67,12 @@ impl QuantPipelines {
             6 => Ok(1),
             4 => Ok(2),
             3 => Ok(3),
-            _ => Err(MetalError::InvalidArgs {
+            _ => Err(BackendError::InvalidArgs {
                 kernel: "QuantPipelines",
                 reason: format!("unsupported quantization bit-width {bits}"),
             }),
         }
     }
-}
-
-/// Borrowed affine-quantized linear projection weight views matching MLX bit-packing.
-#[derive(Debug, Clone, Copy)]
-pub struct QuantWeightView<'a> {
-    /// Packed `u32` quantized weights `[out_dim, in_dim * bits / 32]`.
-    pub w_q: BufferView<'a>,
-    /// Per-group BF16 scales `[out_dim, in_dim / group_size]`.
-    pub scales: BufferView<'a>,
-    /// Per-group BF16 biases `[out_dim, in_dim / group_size]`.
-    pub biases: BufferView<'a>,
-    /// Output features `N`.
-    pub out_dim: u32,
-    /// Input features `K` (must be a multiple of `group_size` and 8).
-    pub in_dim: u32,
-    /// Bit width (`3`, `4`, `6`, or `8`).
-    pub bits: u32,
-    /// Group size (`64` or `128`).
-    pub group_size: u32,
 }
 
 /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` into `batch`, selecting the optimal Metal 4
@@ -102,13 +84,13 @@ pub struct QuantWeightView<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`MetalError::InvalidArgs`] on mismatched buffer sizes or unsupported
+/// Returns [`BackendError::InvalidArgs`] on mismatched buffer sizes or unsupported
 /// `bits`/`group_size`.
-pub fn encode_qmv_or_qmm(
+pub(crate) fn encode_qmv_or_qmm(
     batch: &mut CommandBatch,
     pipelines: &QuantPipelines,
     x: BufferView<'_>,
-    w: QuantWeightView<'_>,
+    w: QuantView<'_, MetalContext>,
     y: BufferView<'_>,
     m: u32,
 ) -> Result<()> {
@@ -121,7 +103,7 @@ pub fn encode_qmv_or_qmm(
         || !w.in_dim.is_multiple_of(w.group_size)
         || !matches!(w.bits, 3 | 4 | 6 | 8)
     {
-        return Err(MetalError::InvalidArgs {
+        return Err(BackendError::InvalidArgs {
             kernel: NAME,
             reason: format!(
                 "invalid dims/spec: M={m}, N={}, K={}, bits={}, G={}",
@@ -130,7 +112,7 @@ pub fn encode_qmv_or_qmm(
         });
     }
 
-    let overflow_err = || MetalError::InvalidArgs {
+    let overflow_err = || BackendError::InvalidArgs {
         kernel: NAME,
         reason: format!(
             "buffer size overflow: M={m}, N={}, K={}, bits={}, G={}",
@@ -164,7 +146,7 @@ pub fn encode_qmv_or_qmm(
         || w.scales.len_bytes() < sb_need
         || w.biases.len_bytes() < sb_need
     {
-        return Err(MetalError::InvalidArgs {
+        return Err(BackendError::InvalidArgs {
             kernel: NAME,
             reason: format!(
                 "buffer too small: x={} (need {x_need}), y={} (need {y_need}), w={} (need \
@@ -252,10 +234,11 @@ pub fn encode_qmv_or_qmm(
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
     use qwen4_rs_reference::{AffineQuant, Rng, bf16, ops};
 
     use super::{QuantPipelines, encode_qmv_or_qmm};
-    use crate::{MetalContext, StorageMode, test_support};
+    use crate::{MetalContext, test_support};
 
     #[test]
     fn test_should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes()
@@ -291,7 +274,7 @@ mod tests {
 
             let w = test_support::upload_quant(&ctx, &q)?;
             let x_buf = test_support::bf16_buffer(&ctx, &x)?;
-            let y_buf = ctx.alloc_buffer(mu * nu * 2, StorageMode::Shared)?;
+            let y_buf = ctx.alloc_buffer(mu * nu * 2, Placement::Host)?;
 
             let mut batch = ctx.begin_batch()?;
             encode_qmv_or_qmm(
