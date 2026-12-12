@@ -21,7 +21,7 @@ pub mod weights;
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
 pub use device::{
     Backend, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView, KernelEncoder,
-    LaunchTuning, PendingWork, Placement, ResidencySet,
+    LaunchTuning, PendingWork, Placement, ResidencySet, SimdgroupRows,
 };
 pub use error::{BackendError, Result};
 pub use kernels::Qwen4Kernels;

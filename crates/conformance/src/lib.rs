@@ -37,6 +37,7 @@ macro_rules! conformance_suite {
             test_should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe => kernels::should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe,
             test_should_reject_zero_compress_ratio_and_grid_overflow_in_ops => kernels::should_reject_zero_compress_ratio_and_grid_overflow_in_ops,
             test_should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes => quant::should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes,
+            test_should_replay_recurring_batch_with_new_inputs_and_bindings => quant::should_replay_recurring_batch_with_new_inputs_and_bindings,
             test_should_reject_zero_group_size_and_overflow_in_slice_rows_view => weights::should_reject_zero_group_size_and_overflow_in_slice_rows_view,
             test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately => weights::should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately,
             test_should_return_allocation_error_on_arena_new_and_reserve_overflow => weights::should_return_allocation_error_on_arena_new_and_reserve_overflow,

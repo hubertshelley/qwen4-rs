@@ -7,6 +7,9 @@ bench-quant:
 bench-ops:
 	@cargo run --release -p qwen4-rs-metal-runtime --example m1_ops_bench
 
+bench-kernels:
+	@cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench
+
 bench-decode:
 	@cargo run --release -p qwen4-rs-engine --example m2_greedy_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(MAX_TOKENS),256)
 
@@ -82,6 +85,9 @@ cuda-sync:
 cuda-test: cuda-sync
 	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-backend-cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
 
+cuda-bench-kernels: cuda-sync
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench 2>&1 | grep -v Compiling | tail -40"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
+
 cuda-golden-record: cuda-sync
 	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) QWEN4_TOKENIZER_JSON=$(CUDA_TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 2>&1 | grep -v Compiling | tail -30"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
 	@colt download -s $(CUDA_SESSION) $(CUDA_SRC_DIR)/crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json
@@ -145,4 +151,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build bench-quant bench-ops bench-decode bench-mtp golden-check golden-record web-install web-dev web-build build-cli install package-release serve cuda-kernels-check cuda-sync cuda-test cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build build-cli install package-release serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync release update-submodule

@@ -2,10 +2,15 @@
 //!
 //! A [`CommandBatch`] records launches like a Metal compute encoder and submits them to the
 //! context's stream on commit, so host writes made between recording and commit are visible to the
-//! kernels exactly as on Metal. Launches on one stream execute in order, which satisfies every
-//! barrier the caller places; concurrent batches simply run serially.
+//! kernels exactly as on Metal. A batch whose launch sequence recurs is replayed as a CUDA graph
+//! (see [`crate::graph`]); other batches issue their launches in order on the stream, which
+//! satisfies every barrier the caller places.
 
-use std::{ffi::c_void, fmt, ops::Range, sync::Arc};
+use std::{
+    ffi::c_void,
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use cudarc::driver::{CudaEvent, CudaFunction, CudaStream, result, sys};
 use qwen4_rs_backend::{
@@ -15,6 +20,7 @@ use qwen4_rs_backend::{
 use crate::{
     buffer::{Allocation, CudaView},
     context::{CudaContext, CudaKernel},
+    graph::{GraphCache, Launch, Recorded},
 };
 
 /// Largest uniform accepted by [`KernelEncoder::set_bytes`] (CUDA's kernel parameter space is
@@ -39,17 +45,10 @@ enum Slot {
     },
 }
 
-/// One recorded kernel launch; its parameters live in `CommandBatch::args`.
-struct Launch {
-    function: sys::CUfunction,
-    grid: (u32, u32, u32),
-    block: (u32, u32, u32),
-    params: Range<usize>,
-}
-
 /// Records kernel launches and submits them to the context's stream.
 pub struct CommandBatch {
     stream: Arc<CudaStream>,
+    graphs: Arc<Mutex<GraphCache>>,
     retain: bool,
     concurrent: bool,
     kernel: Option<CudaFunction>,
@@ -61,6 +60,8 @@ pub struct CommandBatch {
     /// Word offset of each kernel parameter, indexed by `Launch::params`.
     param_offsets: Vec<usize>,
     launches: Vec<Launch>,
+    /// Launch indices at which a barrier was placed (sorted, deduplicated).
+    barriers: Vec<usize>,
     /// Kernels referenced by recorded launches, kept loaded until submission.
     functions: Vec<CudaFunction>,
     /// Allocations bound while `retain` is set, kept alive until the batch completes.
@@ -80,9 +81,14 @@ impl fmt::Debug for CommandBatch {
 
 impl CommandBatch {
     /// Opens an empty batch on `stream`.
-    pub(crate) fn new(stream: Arc<CudaStream>, opts: BatchOptions) -> Self {
+    pub(crate) fn new(
+        stream: Arc<CudaStream>,
+        graphs: Arc<Mutex<GraphCache>>,
+        opts: BatchOptions,
+    ) -> Self {
         Self {
             stream,
+            graphs,
             retain: !opts.caller_keeps_alive,
             concurrent: opts.concurrent,
             kernel: None,
@@ -91,6 +97,7 @@ impl CommandBatch {
             args: Vec::with_capacity(4096),
             param_offsets: Vec::with_capacity(2048),
             launches: Vec::with_capacity(256),
+            barriers: Vec::with_capacity(256),
             functions: Vec::with_capacity(256),
             keep_alive: Vec::new(),
             dispatch_count: 0,
@@ -242,6 +249,21 @@ impl CommandBatch {
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let stream = self.stream.cu_stream();
+        let mut recorded = Recorded {
+            launches: &self.launches,
+            param_offsets: &self.param_offsets,
+            args: &mut self.args,
+            barriers: &self.barriers,
+            concurrent: self.concurrent,
+        };
+        if self
+            .graphs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .launch(&mut recorded, stream)?
+        {
+            return Ok(());
+        }
         let base = self.args.as_mut_ptr();
         let mut params: Vec<*mut c_void> = Vec::with_capacity(32);
         for launch in &self.launches {
@@ -371,7 +393,12 @@ impl CommandList for CommandBatch {
     type Pending = CommittedBatch;
 
     fn barrier(&mut self) -> Result<()> {
-        // Launches on one stream already run in recording order.
+        // Direct submission runs launches in recording order anyway; graph replay of a concurrent
+        // batch turns the barriers into dependencies.
+        let at = self.launches.len();
+        if at > 0 && self.barriers.last() != Some(&at) {
+            self.barriers.push(at);
+        }
         Ok(())
     }
 

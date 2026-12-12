@@ -1,0 +1,383 @@
+//! CUDA Graph replay of recurring command batches (`clade:DES-439` §8).
+//!
+//! Decode records the same few hundred launches every step, and issuing them one by one costs
+//! several microseconds of host time each. [`GraphCache`] recognises a batch whose launch sequence
+//! (kernels, grids, blocks, parameter layout and barriers) it has seen before, instantiates it as a
+//! CUDA graph on the second sighting, and afterwards replays the executable graph with a single
+//! `cuGraphLaunch`, first rewriting only the kernel nodes whose parameter words changed (buffer
+//! addresses, positions). Updates apply to future launches only, so graphs still in flight keep the
+//! parameters they were launched with.
+//!
+//! A batch opened with [`qwen4_rs_backend::BatchOptions::concurrent`] becomes a DAG following
+//! Metal's concurrent-encoder contract: launches between two barriers may run in parallel, and
+//! every launch after a barrier waits for all launches before it. Other batches become a chain.
+
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    fmt,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    ptr,
+    sync::Arc,
+};
+
+use cudarc::driver::{CudaContext as DriverContext, result, sys};
+use qwen4_rs_backend::{BackendError, Result};
+
+/// Batches with fewer launches are cheaper to issue directly.
+const MIN_GRAPH_LAUNCHES: usize = 8;
+/// Executable graphs kept (least recently used evicted first).
+const GRAPH_CAPACITY: usize = 32;
+/// Batch signatures remembered after one sighting.
+const SEEN_CAPACITY: usize = 128;
+
+/// One recorded kernel launch; its parameters are `param_offsets[params]` words of the batch's
+/// argument arena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Launch {
+    pub(crate) function: sys::CUfunction,
+    pub(crate) grid: (u32, u32, u32),
+    pub(crate) block: (u32, u32, u32),
+    pub(crate) params: Range<usize>,
+}
+
+/// A batch ready for submission, borrowed from [`crate::CommandBatch`].
+pub(crate) struct Recorded<'a> {
+    pub(crate) launches: &'a [Launch],
+    /// Word offset of each kernel parameter in `args`.
+    pub(crate) param_offsets: &'a [usize],
+    /// Kernel parameter words of every launch.
+    pub(crate) args: &'a mut [u64],
+    /// Launch indices at which a barrier was placed (sorted, deduplicated).
+    pub(crate) barriers: &'a [usize],
+    pub(crate) concurrent: bool,
+}
+
+impl Recorded<'_> {
+    /// Words of launch `launch`'s parameters.
+    fn words(&self, launch: &Launch) -> Range<usize> {
+        let start = self
+            .param_offsets
+            .get(launch.params.start)
+            .copied()
+            .unwrap_or(self.args.len());
+        let end = self
+            .param_offsets
+            .get(launch.params.end)
+            .copied()
+            .unwrap_or(self.args.len());
+        start..end
+    }
+
+    /// Signature of everything that shapes the graph (not the parameter values).
+    fn key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.concurrent.hash(&mut h);
+        self.barriers.hash(&mut h);
+        self.param_offsets.hash(&mut h);
+        self.args.len().hash(&mut h);
+        for l in self.launches {
+            (l.function as usize, l.grid, l.block, l.params.clone()).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Fills `out` with one pointer per parameter of `launch`, into the argument arena.
+    fn param_ptrs(&mut self, launch: &Launch, out: &mut Vec<*mut c_void>) {
+        out.clear();
+        let base = self.args.as_mut_ptr();
+        for &word in self
+            .param_offsets
+            .get(launch.params.clone())
+            .unwrap_or_default()
+        {
+            // SAFETY: every offset was recorded by `CommandBatch::push_param` and indexes `args`,
+            // which is neither moved nor resized while the pointers are in use.
+            #[allow(unsafe_code)]
+            out.push(unsafe { base.add(word) }.cast::<c_void>());
+        }
+    }
+}
+
+/// Kernel node parameters for `launch` reading its arguments through `params`.
+fn node_params(launch: &Launch, params: &mut [*mut c_void]) -> sys::CUDA_KERNEL_NODE_PARAMS {
+    sys::CUDA_KERNEL_NODE_PARAMS {
+        func: launch.function,
+        gridDimX: launch.grid.0,
+        gridDimY: launch.grid.1,
+        gridDimZ: launch.grid.2,
+        blockDimX: launch.block.0,
+        blockDimY: launch.block.1,
+        blockDimZ: launch.block.2,
+        sharedMemBytes: 0,
+        kernelParams: params.as_mut_ptr(),
+        extra: ptr::null_mut(),
+        kern: ptr::null_mut(),
+        ctx: ptr::null_mut(),
+    }
+}
+
+fn driver(op: &'static str) -> impl FnOnce(result::DriverError) -> BackendError {
+    move |err| BackendError::Execution(format!("{op} failed: {err}"))
+}
+
+/// One instantiated batch.
+struct CachedGraph {
+    key: u64,
+    concurrent: bool,
+    barriers: Vec<usize>,
+    param_offsets: Vec<usize>,
+    launches: Vec<Launch>,
+    /// Parameter words the executable graph currently holds.
+    words: Vec<u64>,
+    graph: sys::CUgraph,
+    exec: sys::CUgraphExec,
+    /// Kernel node of each launch.
+    nodes: Vec<sys::CUgraphNode>,
+}
+
+impl CachedGraph {
+    fn matches(&self, rec: &Recorded<'_>) -> bool {
+        self.concurrent == rec.concurrent
+            && self.words.len() == rec.args.len()
+            && self.barriers == rec.barriers
+            && self.param_offsets == rec.param_offsets
+            && self.launches == rec.launches
+    }
+
+    /// Builds and instantiates the graph of `rec`. On failure every created object is destroyed.
+    fn build(key: u64, rec: &mut Recorded<'_>) -> Result<Self> {
+        let mut graph: sys::CUgraph = ptr::null_mut();
+        // SAFETY: `graph` is a valid out-pointer; the caller bound the context to this thread.
+        #[allow(unsafe_code)]
+        unsafe { sys::cuGraphCreate(&raw mut graph, 0) }
+            .result()
+            .map_err(driver("cuGraphCreate"))?;
+        let mut cached = Self {
+            key,
+            concurrent: rec.concurrent,
+            barriers: rec.barriers.to_vec(),
+            param_offsets: rec.param_offsets.to_vec(),
+            launches: rec.launches.to_vec(),
+            words: rec.args.to_vec(),
+            graph,
+            exec: ptr::null_mut(),
+            nodes: Vec::with_capacity(rec.launches.len()),
+        };
+        cached.add_nodes(rec)?;
+        // SAFETY: `graph` is a complete, valid graph of kernel and empty nodes.
+        #[allow(unsafe_code)]
+        let exec = unsafe { result::graph::instantiate(graph, sys::CUgraphInstantiate_flags(0)) }
+            .map_err(driver("cuGraphInstantiate"))?;
+        cached.exec = exec;
+        Ok(cached)
+    }
+
+    /// Adds one kernel node per launch, wired as a chain or as barrier-separated segments.
+    fn add_nodes(&mut self, rec: &mut Recorded<'_>) -> Result<()> {
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(32);
+        // Nodes every launch of the current segment depends on, and the segment's own nodes.
+        let mut frontier: Vec<sys::CUgraphNode> = Vec::new();
+        let mut segment: Vec<sys::CUgraphNode> = Vec::new();
+        let mut barriers = rec.barriers.iter().copied().peekable();
+        let launches = rec.launches;
+        for (index, launch) in launches.iter().enumerate() {
+            if self.concurrent {
+                let mut crossed = false;
+                while barriers.next_if(|&b| b <= index).is_some() {
+                    crossed = true;
+                }
+                if crossed && !segment.is_empty() {
+                    frontier = std::mem::take(&mut segment);
+                    if frontier.len() > 1 {
+                        // Join the previous segment once instead of adding m * n edges.
+                        frontier = vec![self.add_empty(&frontier)?];
+                    }
+                }
+            }
+            params.clear();
+            rec.param_ptrs(launch, &mut params);
+            let node_params = node_params(launch, &mut params);
+            let mut node: sys::CUgraphNode = ptr::null_mut();
+            // SAFETY: `self.graph` is live; `frontier` holds nodes of this graph; `node_params`
+            // points at one parameter pointer per kernel argument, each valid for the call (the
+            // driver copies the values).
+            #[allow(unsafe_code)]
+            unsafe {
+                sys::cuGraphAddKernelNode_v2(
+                    &raw mut node,
+                    self.graph,
+                    frontier.as_ptr(),
+                    frontier.len(),
+                    &raw const node_params,
+                )
+            }
+            .result()
+            .map_err(driver("cuGraphAddKernelNode"))?;
+            self.nodes.push(node);
+            if self.concurrent {
+                segment.push(node);
+            } else {
+                frontier.clear();
+                frontier.push(node);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_empty(&self, deps: &[sys::CUgraphNode]) -> Result<sys::CUgraphNode> {
+        let mut node: sys::CUgraphNode = ptr::null_mut();
+        // SAFETY: `self.graph` is live and `deps` holds nodes of it.
+        #[allow(unsafe_code)]
+        unsafe { sys::cuGraphAddEmptyNode(&raw mut node, self.graph, deps.as_ptr(), deps.len()) }
+            .result()
+            .map_err(driver("cuGraphAddEmptyNode"))?;
+        Ok(node)
+    }
+
+    /// Rewrites the nodes whose parameter words differ from `rec`.
+    fn update(&mut self, rec: &mut Recorded<'_>) -> Result<usize> {
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(32);
+        let mut updated = 0;
+        let launches = rec.launches;
+        for (launch, &node) in launches.iter().zip(&self.nodes) {
+            let words = rec.words(launch);
+            let (Some(new), Some(old)) = (rec.args.get(words.clone()), self.words.get_mut(words))
+            else {
+                continue;
+            };
+            if new == old {
+                continue;
+            }
+            old.copy_from_slice(new);
+            rec.param_ptrs(launch, &mut params);
+            let node_params = node_params(launch, &mut params);
+            // SAFETY: `node` is the kernel node of `launch` in the graph `self.exec` was
+            // instantiated from; only the parameter values change, never the function or shape.
+            #[allow(unsafe_code)]
+            unsafe {
+                sys::cuGraphExecKernelNodeSetParams_v2(self.exec, node, &raw const node_params)
+            }
+            .result()
+            .map_err(driver("cuGraphExecKernelNodeSetParams"))?;
+            updated += 1;
+        }
+        Ok(updated)
+    }
+}
+
+impl Drop for CachedGraph {
+    /// Destroys the executable and template graphs (the owner binds the context first).
+    fn drop(&mut self) {
+        // SAFETY: both handles are owned by this entry and destroyed exactly once; null handles
+        // (a failed build) are skipped. A graph still executing is freed by the driver once it
+        // completes. Destruction errors leave nothing to recover.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.exec.is_null() {
+                let _ = result::graph::exec_destroy(self.exec);
+            }
+            if !self.graph.is_null() {
+                let _ = result::graph::destroy(self.graph);
+            }
+        }
+    }
+}
+
+/// Executable graphs of recently submitted batches, shared by a context and its batches.
+pub(crate) struct GraphCache {
+    ctx: Arc<DriverContext>,
+    enabled: bool,
+    seen: VecDeque<u64>,
+    /// Least recently used first.
+    entries: Vec<CachedGraph>,
+}
+
+// SAFETY: the raw driver handles are only used while the cache is borrowed exclusively (it lives
+// behind a `Mutex`), with the owning context bound to the calling thread; CUDA driver objects are
+// not tied to the thread that created them.
+#[allow(unsafe_code)]
+unsafe impl Send for GraphCache {}
+
+impl fmt::Debug for GraphCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphCache")
+            .field("enabled", &self.enabled)
+            .field("graphs", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GraphCache {
+    pub(crate) fn new(ctx: Arc<DriverContext>, enabled: bool) -> Self {
+        Self {
+            ctx,
+            enabled,
+            seen: VecDeque::with_capacity(SEEN_CAPACITY),
+            entries: Vec::with_capacity(GRAPH_CAPACITY),
+        }
+    }
+
+    /// Launches `rec` on `stream` as a graph when it recurs; returns `false` when the caller
+    /// must issue the launches itself. The context must be bound to this thread.
+    pub(crate) fn launch(&mut self, rec: &mut Recorded<'_>, stream: sys::CUstream) -> Result<bool> {
+        if !self.enabled || rec.launches.len() < MIN_GRAPH_LAUNCHES {
+            return Ok(false);
+        }
+        let key = rec.key();
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|e| e.key == key && e.matches(rec))
+        {
+            let mut entry = self.entries.remove(index);
+            let launched = entry.update(rec).and_then(|_| Self::replay(&entry, stream));
+            self.entries.push(entry);
+            return launched.map(|()| true);
+        }
+        if let Some(index) = self.seen.iter().position(|&k| k == key) {
+            self.seen.remove(index);
+            let entry = match CachedGraph::build(key, rec) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    tracing::warn!(%err, "CUDA graph capture failed; issuing launches directly from now on");
+                    self.enabled = false;
+                    return Ok(false);
+                }
+            };
+            if self.entries.len() >= GRAPH_CAPACITY {
+                drop(self.entries.remove(0));
+            }
+            tracing::debug!(
+                launches = rec.launches.len(),
+                graphs = self.entries.len() + 1,
+                "instantiated CUDA graph"
+            );
+            Self::replay(&entry, stream)?;
+            self.entries.push(entry);
+            return Ok(true);
+        }
+        if self.seen.len() >= SEEN_CAPACITY {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(key);
+        Ok(false)
+    }
+
+    fn replay(entry: &CachedGraph, stream: sys::CUstream) -> Result<()> {
+        // SAFETY: `entry.exec` is a live executable graph and `stream` belongs to its context.
+        #[allow(unsafe_code)]
+        unsafe { result::graph::launch(entry.exec, stream) }.map_err(driver("cuGraphLaunch"))
+    }
+}
+
+impl Drop for GraphCache {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            // The entries are destroyed right after this; a failed bind leaves nothing better to
+            // do.
+            let _ = self.ctx.bind_to_thread();
+        }
+    }
+}

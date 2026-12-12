@@ -53,6 +53,28 @@ pub struct LaunchTuning {
     pub narrow_qmv_max_n: u32,
     /// Minimum input width for the narrow matrix-vector kernel (`0` disables the floor).
     pub narrow_qmv_min_k: u32,
+    /// SIMD groups of one threadgroup that split the input dimension of an `m == 1` projection in
+    /// the narrow range (`qmv_splitk_*` kernels, one output row per threadgroup), multiplying the
+    /// parallelism of short, latency-bound matrix-vector products; `1` keeps `qmv_narrow`.
+    pub qmv_split_k_warps: u32,
+    /// Output rows per SIMD group of the warp-per-rows decode kernels.
+    pub rows: SimdgroupRows,
+}
+
+/// Output rows each SIMD group computes in the warp-per-rows decode kernels. The launchers size
+/// their grids from these counts and each backend compiles its kernels for exactly them: few rows
+/// per SIMD group multiply the parallelism of short, latency-bound products on wide GPUs, many rows
+/// share each activation load on narrow ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimdgroupRows {
+    /// `moe_router_matvec_bf16_native` router logits.
+    pub moe_router: u32,
+    /// `moe_down_combine_qmv_4b` output rows.
+    pub moe_down: u32,
+    /// `moe_shared_gate_up_swiglu_*` activation rows (one gate and one up row each).
+    pub moe_shared: u32,
+    /// `hc_up_post_mix_*` output columns, indexed by token count `S - 1` for `S = 1..=4`.
+    pub hc_up: [u32; 4],
 }
 
 impl LaunchTuning {

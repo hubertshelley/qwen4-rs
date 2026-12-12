@@ -1,9 +1,12 @@
 //! CUDA device allocations, owned buffers, and borrowed views (`clade:DES-439` §4.2).
 //!
 //! [`Placement::Host`] maps to CUDA managed memory: one virtual address the CPU reads and writes
-//! directly and kernels access after the driver migrates the pages (or after
-//! [`qwen4_rs_backend::Backend::wire_buffers`] prefetched them). [`Placement::Device`] and
-//! [`Placement::DeviceUntracked`] map to plain device memory, which CUDA never hazard-tracks.
+//! directly. Its pages prefer host memory and are mapped for the device, so kernels read and write
+//! them in place instead of migrating them: the small buffers the CPU touches every step (token
+//! ids, sampled outputs) would otherwise fault a page across the bus each step.
+//! [`qwen4_rs_backend::Backend::wire_buffers`] moves the large ones kernels stream (weights) into
+//! device memory. [`Placement::Device`] and [`Placement::DeviceUntracked`] map to plain device
+//! memory, which CUDA never hazard-tracks.
 
 use std::{
     fmt,
@@ -64,13 +67,54 @@ impl Allocation {
             }
         }
         .map_err(alloc_err)?;
-        allocated.fetch_add(alloc_len, Ordering::Relaxed);
-        Ok(Self {
+        let alloc = Self {
             ctx: Arc::clone(ctx),
             ptr,
             len_bytes: alloc_len,
             placement,
             allocated: Arc::clone(allocated),
+        };
+        allocated.fetch_add(alloc_len, Ordering::Relaxed);
+        if placement == Placement::Host {
+            alloc.keep_on_host()?;
+        }
+        Ok(alloc)
+    }
+
+    /// Makes a managed allocation prefer host memory and maps it for the device, so neither side's
+    /// access migrates its pages.
+    fn keep_on_host(&self) -> Result<()> {
+        let host = sys::CUmemLocation {
+            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST,
+            id: 0,
+        };
+        let device = sys::CUmemLocation {
+            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: i32::try_from(self.ctx.ordinal()).unwrap_or(0),
+        };
+        // SAFETY: `ptr`/`len_bytes` describe exactly this live managed allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            result::mem_advise(
+                self.ptr,
+                self.len_bytes,
+                sys::CUmem_advise::CU_MEM_ADVISE_SET_PREFERRED_LOCATION,
+                host,
+            )
+            .and_then(|()| {
+                result::mem_advise(
+                    self.ptr,
+                    self.len_bytes,
+                    sys::CUmem_advise::CU_MEM_ADVISE_SET_ACCESSED_BY,
+                    device,
+                )
+            })
+        }
+        .map_err(|err| {
+            BackendError::Allocation(format!(
+                "cuMemAdvise failed for {} managed bytes: {err}",
+                self.len_bytes
+            ))
         })
     }
 

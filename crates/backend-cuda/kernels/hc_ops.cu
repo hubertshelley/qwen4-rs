@@ -89,254 +89,171 @@ __device__ __forceinline__ float block256_inv_rms(float sq, float d, float eps) 
     return sg_sums[0];
 }
 
-// Loads 8 consecutive quantized weights starting at element k_idx of a packed row.
-template <int BITS> __device__ __forceinline__ void hc_load_8(const uchar* row_bytes, uint k_idx, float (&w)[8]);
-
-template <> __device__ __forceinline__ void hc_load_8<8>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
-    const uchar4* p = reinterpret_cast<const uchar4*>(row_bytes + k_idx);
-    const uchar4 a = p[0];
-    const uchar4 b = p[1];
-    w[0] = float(a.x); w[1] = float(a.y); w[2] = float(a.z); w[3] = float(a.w);
-    w[4] = float(b.x); w[5] = float(b.y); w[6] = float(b.z); w[7] = float(b.w);
-}
-
-template <> __device__ __forceinline__ void hc_load_8<4>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
-    const uint packed = *reinterpret_cast<const uint*>(row_bytes + (k_idx >> 1));
-    w[0] = float((packed) & 0xFu);       w[1] = float((packed >> 4) & 0xFu);
-    w[2] = float((packed >> 8) & 0xFu);  w[3] = float((packed >> 12) & 0xFu);
-    w[4] = float((packed >> 16) & 0xFu); w[5] = float((packed >> 20) & 0xFu);
-    w[6] = float((packed >> 24) & 0xFu); w[7] = float((packed >> 28) & 0xFu);
-}
-
-template <> __device__ __forceinline__ void hc_load_8<6>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
-    const ushort* p16 = reinterpret_cast<const ushort*>(row_bytes + (k_idx >> 2) * 3);
-    const uint w0 = uint(p16[0]);
-    const uint w1 = uint(p16[1]);
-    const uint w2 = uint(p16[2]);
-    w[0] = float(w0 & 0x3Fu);
-    w[1] = float((w0 >> 6) & 0x3Fu);
-    w[2] = float(((w0 >> 12) | (w1 << 4)) & 0x3Fu);
-    w[3] = float((w1 >> 2) & 0x3Fu);
-    w[4] = float((w1 >> 8) & 0x3Fu);
-    w[5] = float(((w1 >> 14) | (w2 << 2)) & 0x3Fu);
-    w[6] = float((w2 >> 4) & 0x3Fu);
-    w[7] = float((w2 >> 10) & 0x3Fu);
-}
-
-// Loads 8 bf16 down values at k, scales by inv_hc and applies SiLU; returns their sum.
-__device__ __forceinline__ float load_scaled_silu_8(const bfloat* down, float inv_hc, float (&x)[8]) {
-    const F4 a = load_bf4(down);
-    const F4 b = load_bf4(down + 4);
-    x[0] = a.x * inv_hc; x[1] = a.y * inv_hc; x[2] = a.z * inv_hc; x[3] = a.w * inv_hc;
-    x[4] = b.x * inv_hc; x[5] = b.y * inv_hc; x[6] = b.z * inv_hc; x[7] = b.w * inv_hc;
-    float xs = 0.0f;
+// Fused scale_silu + up_proj + post_mix + inject for M = 1..4 tokens.
+//
+// Launch geometry (shared launcher): one warp per NR output columns d0..d0+NR across all HC
+// streams, 4 warps per block, the grid padded to whole blocks. The block first stages
+// x = silu(down * inv_hc) for its M tokens in shared memory: every warp reads the same activations,
+// so the SFU work is done once per block (a lowrank above HC_STAGE_MAX computes them on the fly).
+// Each warp then splits into SG = 32 / LPR sub-groups so one q4q pass covers K = lowrank = 256
+// (LPR = 256 / chunk width); sub-group j owns CPS = ceil(NR / SG) of the warp's columns and
+// processes HC_BLOCK streams per step, keeping CPS * HC_BLOCK wide weight loads in flight.
+struct XScaledSilu {
+    const bfloat* p;
+    float inv_hc;
+    template <uint CW> __device__ __forceinline__ float load(uint k, float (&x)[CW]) const {
+        q4q::XBf16{p}.template load<CW>(k, x);
+        float sum = 0.0f;
 #pragma unroll
-    for (uint i = 0; i < 8; ++i) {
-        x[i] = x[i] / (1.0f + expf(-x[i]));
-        xs += x[i];
+        for (uint i = 0; i < CW; ++i) {
+            const float v = x[i] * inv_hc;
+            x[i] = v / (1.0f + expf(-v));
+            sum += x[i];
+        }
+        return sum;
     }
-    return xs;
-}
+};
 
-// S=1 fused scale_silu + up_proj + post_mix + inject. One warp computes NR=4 output columns
-// across all HC streams; sg_id is the warp's grid row (thread_position_in_grid.y).
-template <int BITS>
-__device__ __forceinline__ void hc_up_post_mix_qmv_impl(const bfloat* __restrict__ down,
-                                                        const bfloat* __restrict__ normed,
-                                                        const uchar* __restrict__ up_w,
-                                                        const bfloat* __restrict__ up_s,
-                                                        const bfloat* __restrict__ up_b,
-                                                        bfloat* __restrict__ mixed_out,
-                                                        bfloat* __restrict__ inject_out, const HcUpFusedParams& p,
-                                                        uint lane, uint sg_id) {
-    constexpr uint NR = 4;
-    const uint d0 = sg_id * NR;
-    // Warp-uniform: every lane of the warp shares sg_id, so the simd_sum below stays convergent.
-    if (d0 >= p.D) return;
+constexpr uint HC_BLOCK = 4;
+constexpr uint HC_STAGE_MAX = 1024;
 
-    const float inv_hc = 1.0f / float(p.HC);
-    if (sg_id == 0 && p.emit_inject != 0 && lane < p.HC) {
-        const float dv = float(down[p.lowrank + lane]) * inv_hc;
-        inject_out[lane] = bfloat(2.0f / (1.0f + expf(-dv)));
-    }
+template <int BITS, uint NR> struct HcGeom {
+    static constexpr uint CW = q4q::DefaultCw<BITS>::value;
+    static constexpr uint LPR = (256u / CW) < 32u ? (256u / CW) : 32u;
+    static constexpr uint SG = 32u / LPR;
+    static constexpr uint CPS = (NR + SG - 1u) / SG;
+    static constexpr uint ROWS = CPS * HC_BLOCK;
+};
 
+// Accumulates mix[i][m] += sigmoid(up row (c, cols[i]) . x[m]) * normed[m][c][cols[i]] over every
+// HC stream c for this sub-group's columns.
+template <int BITS, uint M, uint NR, class X>
+__device__ __forceinline__ void hc_mix_columns(const X (&xs)[M], const bfloat* __restrict__ normed,
+                                               const uchar* __restrict__ up_w, const bfloat* __restrict__ up_s,
+                                               const bfloat* __restrict__ up_b, const HcUpFusedParams& p,
+                                               const uint (&cols)[HcGeom<BITS, NR>::CPS], const uint sl,
+                                               float (&mix)[HcGeom<BITS, NR>::CPS][M]) {
+    using G = HcGeom<BITS, NR>;
     const uint K = p.lowrank;
     const uint g_shift = ctz(p.G);
-    const uint n_groups = K >> g_shift;
-    const size_t row_bytes = (size_t(K) * size_t(BITS)) >> 3;
-
-    // Fast path for K == 256: down is scaled + SiLU'd once into registers.
-    float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float x_sum = 0.0f;
-    const uint k0 = lane * 8;
-    if (K == 256) x_sum = load_scaled_silu_8(down + k0, inv_hc, xv);
-
-    float mix_acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint g_idx0 = k0 >> g_shift;
-
-    for (uint c = 0; c < p.HC; ++c) {
-        const size_t c_row_base = size_t(c) * size_t(p.D);
+    const size_t hc_d = size_t(p.HC) * size_t(p.D);
+    for (uint c0 = 0; c0 < p.HC; c0 += HC_BLOCK) {
+        q4q::Row rows[G::ROWS];
 #pragma unroll
-        for (uint r = 0; r < NR; ++r) {
-            const uint col = min(d0 + r, p.D - 1);
-            const size_t row = c_row_base + size_t(col);
-            const uchar* wr = up_w + row * row_bytes;
-            float acc = 0.0f;
-            if (K == 256) {
-                float wv[8];
-                hc_load_8<BITS>(wr, k0, wv);
-                const float dot = fmaf(wv[0], xv[0], fmaf(wv[1], xv[1], fmaf(wv[2], xv[2],
-                                  fmaf(wv[3], xv[3], fmaf(wv[4], xv[4], fmaf(wv[5], xv[5],
-                                  fmaf(wv[6], xv[6], wv[7] * xv[7])))))));
-                const float sc = float(up_s[row * size_t(n_groups) + g_idx0]);
-                const float bi = float(up_b[row * size_t(n_groups) + g_idx0]);
-                acc = fmaf(dot, sc, x_sum * bi);
-            } else {
-                for (uint kb = 0; kb < K; kb += 256) {
-                    const uint ki = kb + lane * 8;
-                    if (ki < K) {
-                        float rv[8];
-                        const float xs = load_scaled_silu_8(down + ki, inv_hc, rv);
-                        float wv[8];
-                        hc_load_8<BITS>(wr, ki, wv);
-                        const float dot = fmaf(wv[0], rv[0], fmaf(wv[1], rv[1], fmaf(wv[2], rv[2],
-                                          fmaf(wv[3], rv[3], fmaf(wv[4], rv[4], fmaf(wv[5], rv[5],
-                                          fmaf(wv[6], rv[6], wv[7] * rv[7])))))));
-                        const uint gi = ki >> g_shift;
-                        const float sc = float(up_s[row * size_t(n_groups) + gi]);
-                        const float bi = float(up_b[row * size_t(n_groups) + gi]);
-                        acc = fmaf(dot, sc, fmaf(xs, bi, acc));
+        for (uint i = 0; i < G::CPS; ++i) {
+#pragma unroll
+            for (uint c = 0; c < HC_BLOCK; ++c) {
+                const uint cc = min(c0 + c, p.HC - 1);
+                rows[i * HC_BLOCK + c] =
+                    q4q::row_of<BITS>(up_w, up_s, up_b, size_t(cc) * size_t(p.D) + cols[i], K, g_shift);
+            }
+        }
+        // Gate inputs, loaded before the dot products so their latency overlaps the weight loads.
+        float nv[G::ROWS][M];
+#pragma unroll
+        for (uint i = 0; i < G::CPS; ++i) {
+#pragma unroll
+            for (uint c = 0; c < HC_BLOCK; ++c) {
+                const size_t row = size_t(min(c0 + c, p.HC - 1)) * size_t(p.D) + cols[i];
+#pragma unroll
+                for (uint m = 0; m < M; ++m) nv[i * HC_BLOCK + c][m] = float(normed[size_t(m) * hc_d + row]);
+            }
+        }
+        float acc[G::ROWS][M];
+#pragma unroll
+        for (uint r = 0; r < G::ROWS; ++r) {
+#pragma unroll
+            for (uint m = 0; m < M; ++m) acc[r][m] = 0.0f;
+        }
+        q4q::rows_dot_multi<BITS, G::CW, G::ROWS, M, 1, G::LPR>(rows, xs, K, g_shift, sl, acc);
+#pragma unroll
+        for (uint i = 0; i < G::CPS; ++i) {
+#pragma unroll
+            for (uint c = 0; c < HC_BLOCK; ++c) {
+#pragma unroll
+                for (uint m = 0; m < M; ++m) {
+                    const float up_val = q4q::subgroup_sum<G::LPR>(acc[i * HC_BLOCK + c][m]);
+                    if (c0 + c < p.HC) {
+                        const float sig = 1.0f / (1.0f + expf(-up_val));
+                        mix[i][m] = fmaf(sig, nv[i * HC_BLOCK + c][m], mix[i][m]);
                     }
                 }
             }
-            const float up_val = simd_sum(acc);
-            if (lane == 0 && (d0 + r) < p.D) {
-                const float sig = 1.0f / (1.0f + expf(-up_val));
-                mix_acc[r] = fmaf(sig, float(normed[row]), mix_acc[r]);
-            }
-        }
-    }
-
-    if (lane == 0) {
-#pragma unroll
-        for (uint r = 0; r < NR; ++r) {
-            if ((d0 + r) < p.D) mixed_out[d0 + r] = bfloat(mix_acc[r] * inv_hc);
         }
     }
 }
 
-// Small-M (M = 2, 3, 4) variant: each up_w row is read once for all M_FIXED tokens.
-template <int BITS, uint M_FIXED, uint NR>
-__device__ __forceinline__ void hc_up_post_mix_qmm_impl(const bfloat* __restrict__ down,
-                                                        const bfloat* __restrict__ normed,
-                                                        const uchar* __restrict__ up_w,
-                                                        const bfloat* __restrict__ up_s,
-                                                        const bfloat* __restrict__ up_b,
-                                                        bfloat* __restrict__ mixed_out,
-                                                        bfloat* __restrict__ inject_out, const HcUpFusedParams& p,
-                                                        uint lane, uint sg_id) {
-    const uint d0 = sg_id * NR;
-    // Warp-uniform early exit (see hc_up_post_mix_qmv_impl).
-    if (d0 >= p.D) return;
+template <int BITS, uint M, uint NR>
+__device__ __forceinline__ void hc_up_post_mix_impl(const bfloat* __restrict__ down, const bfloat* __restrict__ normed,
+                                                    const uchar* __restrict__ up_w, const bfloat* __restrict__ up_s,
+                                                    const bfloat* __restrict__ up_b, bfloat* __restrict__ mixed_out,
+                                                    bfloat* __restrict__ inject_out, const HcUpFusedParams& p,
+                                                    uint lane, uint sg_id) {
+    using G = HcGeom<BITS, NR>;
+    __shared__ __align__(16) float x_stage[M * HC_STAGE_MAX];
 
     const float inv_hc = 1.0f / float(p.HC);
+    const uint K = p.lowrank;
+    // Uniform across the block, and every thread of the block reaches the barrier.
+    const bool staged = K <= HC_STAGE_MAX;
+    if (staged) {
+        const uint threads = blockDim.x * blockDim.y * blockDim.z;
+        for (uint i = thread_index_in_threadgroup(); i < M * K; i += threads) {
+            const uint m = i / K;
+            const float v = float(down[size_t(m) * size_t(p.down_dim) + (i - m * K)]) * inv_hc;
+            x_stage[i] = v / (1.0f + expf(-v));
+        }
+        threadgroup_barrier_all();
+    }
+
+    const uint d0 = sg_id * NR;
+    // Warp-uniform: every lane of the warp shares sg_id, so the reductions below stay convergent.
+    if (d0 >= p.D) return;
+
     if (sg_id == 0 && p.emit_inject != 0 && lane < p.HC) {
 #pragma unroll
-        for (uint m = 0; m < M_FIXED; ++m) {
+        for (uint m = 0; m < M; ++m) {
             const float dv = float(down[size_t(m) * size_t(p.down_dim) + p.lowrank + lane]) * inv_hc;
             inject_out[size_t(m) * size_t(p.HC) + lane] = bfloat(2.0f / (1.0f + expf(-dv)));
         }
     }
 
-    const uint K = p.lowrank;
-    const uint g_shift = ctz(p.G);
-    const uint n_groups = K >> g_shift;
-    const size_t row_bytes = (size_t(K) * size_t(BITS)) >> 3;
-    const uint k0 = lane * 8;
-    const uint g_idx0 = k0 >> g_shift;
-
-    float xv[M_FIXED][8];
-    float x_sum[M_FIXED];
+    const uint sub = lane / G::LPR;
+    const uint sl = lane % G::LPR;
+    // Column i of this sub-group (clamped for loads; col_ok masks the writes).
+    uint cols[G::CPS];
+    bool col_ok[G::CPS];
 #pragma unroll
-    for (uint m = 0; m < M_FIXED; ++m) {
-        x_sum[m] = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 8; ++i) xv[m][i] = 0.0f;
+    for (uint i = 0; i < G::CPS; ++i) {
+        const uint local = sub * G::CPS + i;
+        col_ok[i] = local < NR && d0 + local < p.D;
+        cols[i] = min(d0 + min(local, NR - 1u), p.D - 1);
     }
-    if (K == 256) {
+    float mix[G::CPS][M];
 #pragma unroll
-        for (uint m = 0; m < M_FIXED; ++m) {
-            x_sum[m] = load_scaled_silu_8(down + size_t(m) * size_t(p.down_dim) + k0, inv_hc, xv[m]);
-        }
+    for (uint i = 0; i < G::CPS; ++i) {
+#pragma unroll
+        for (uint m = 0; m < M; ++m) mix[i][m] = 0.0f;
     }
 
-    float mix_acc[NR][M_FIXED];
+    if (staged) {
+        q4q::XF32 xs[M];
 #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
+        for (uint m = 0; m < M; ++m) xs[m] = q4q::XF32{x_stage + m * K};
+        hc_mix_columns<BITS, M, NR>(xs, normed, up_w, up_s, up_b, p, cols, sl, mix);
+    } else {
+        XScaledSilu xs[M];
 #pragma unroll
-        for (uint m = 0; m < M_FIXED; ++m) mix_acc[r][m] = 0.0f;
+        for (uint m = 0; m < M; ++m) xs[m] = XScaledSilu{down + size_t(m) * size_t(p.down_dim), inv_hc};
+        hc_mix_columns<BITS, M, NR>(xs, normed, up_w, up_s, up_b, p, cols, sl, mix);
     }
 
-    const size_t hc_d = size_t(p.HC) * size_t(p.D);
-    for (uint c = 0; c < p.HC; ++c) {
-        const size_t c_row_base = size_t(c) * size_t(p.D);
+    if (sl == 0) {
 #pragma unroll
-        for (uint r = 0; r < NR; ++r) {
-            const uint col = min(d0 + r, p.D - 1);
-            const size_t row = c_row_base + size_t(col);
-            const uchar* wr = up_w + row * row_bytes;
-            float acc[M_FIXED];
+        for (uint i = 0; i < G::CPS; ++i) {
+            if (col_ok[i]) {
 #pragma unroll
-            for (uint m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
-            if (K == 256) {
-                float wv[8];
-                hc_load_8<BITS>(wr, k0, wv);
-                const float sc = float(up_s[row * size_t(n_groups) + g_idx0]);
-                const float bi = float(up_b[row * size_t(n_groups) + g_idx0]);
-#pragma unroll
-                for (uint m = 0; m < M_FIXED; ++m) {
-                    const float d0_p = fmaf(wv[0], xv[m][0], fmaf(wv[2], xv[m][2], fmaf(wv[4], xv[m][4], wv[6] * xv[m][6])));
-                    const float d1_p = fmaf(wv[1], xv[m][1], fmaf(wv[3], xv[m][3], fmaf(wv[5], xv[m][5], wv[7] * xv[m][7])));
-                    acc[m] = fmaf(d0_p + d1_p, sc, x_sum[m] * bi);
-                }
-            } else {
-                for (uint kb = 0; kb < K; kb += 256) {
-                    const uint ki = kb + lane * 8;
-                    if (ki < K) {
-                        float wv[8];
-                        hc_load_8<BITS>(wr, ki, wv);
-                        const uint gi = ki >> g_shift;
-                        const float sc = float(up_s[row * size_t(n_groups) + gi]);
-                        const float bi = float(up_b[row * size_t(n_groups) + gi]);
-#pragma unroll
-                        for (uint m = 0; m < M_FIXED; ++m) {
-                            float rv[8];
-                            const float xs = load_scaled_silu_8(down + size_t(m) * size_t(p.down_dim) + ki, inv_hc, rv);
-                            const float d0_p = fmaf(wv[0], rv[0], fmaf(wv[2], rv[2], fmaf(wv[4], rv[4], wv[6] * rv[6])));
-                            const float d1_p = fmaf(wv[1], rv[1], fmaf(wv[3], rv[3], fmaf(wv[5], rv[5], wv[7] * rv[7])));
-                            acc[m] = fmaf(d0_p + d1_p, sc, fmaf(xs, bi, acc[m]));
-                        }
-                    }
-                }
-            }
-#pragma unroll
-            for (uint m = 0; m < M_FIXED; ++m) {
-                const float up_val = simd_sum(acc[m]);
-                if (lane == 0 && (d0 + r) < p.D) {
-                    const float sig = 1.0f / (1.0f + expf(-up_val));
-                    mix_acc[r][m] = fmaf(sig, float(normed[size_t(m) * hc_d + row]), mix_acc[r][m]);
-                }
-            }
-        }
-    }
-
-    if (lane == 0) {
-#pragma unroll
-        for (uint m = 0; m < M_FIXED; ++m) {
-            bfloat* mo = mixed_out + size_t(m) * size_t(p.D);
-#pragma unroll
-            for (uint r = 0; r < NR; ++r) {
-                if ((d0 + r) < p.D) mo[d0 + r] = bfloat(mix_acc[r][m] * inv_hc);
+                for (uint m = 0; m < M; ++m) mixed_out[size_t(m) * size_t(p.D) + cols[i]] = bfloat(mix[i][m] * inv_hc);
             }
         }
     }
@@ -553,6 +470,9 @@ Q4_KERNEL swiglu_split_last_native(Q4_GRID_PARAM, const bfloat* __restrict__ gat
     out[size_t(s) * size_t(p.I) + col] = bfloat((g / (1.0f + expf(-g))) * u);
 }
 
+// Output columns per warp; must equal the CUDA LaunchTuning rows.hc_up (one per half-warp).
+#define HC_UP_COLS 2
+
 // 8./9. Fused HC scale_silu + up_proj + post_mix + inject for S = 1 (qmv) and S = 2..4 (mM).
 //    dispatch_threads grid (32, ceil(ceil(D / NR) / 4) * 4, 1), threadgroup (32, 4, 1): the grid
 //    is padded to whole threadgroups, so every launched thread is inside the Metal grid and each
@@ -564,21 +484,21 @@ Q4_KERNEL swiglu_split_last_native(Q4_GRID_PARAM, const bfloat* __restrict__ gat
 
 #define HC_OPS_DEFINE_UP_FUSED(BITS)                                                                       \
     Q4_KERNEL hc_up_post_mix_qmv_##BITS##b(HC_OPS_UP_FUSED_ARGS) {                                       \
-        hc_detail::hc_up_post_mix_qmv_impl<BITS>(down, normed, up_w, up_s, up_b, mixed_out, inject_out, p, \
+        hc_detail::hc_up_post_mix_impl<BITS, 1, HC_UP_COLS>(down, normed, up_w, up_s, up_b, mixed_out, inject_out, p, \
                                                  thread_index_in_simdgroup(), thread_position_in_grid().y); \
     }                                                                                                    \
     Q4_KERNEL hc_up_post_mix_m2_##BITS##b(HC_OPS_UP_FUSED_ARGS) {                                        \
-        hc_detail::hc_up_post_mix_qmm_impl<BITS, 2, 4>(down, normed, up_w, up_s, up_b, mixed_out,         \
+        hc_detail::hc_up_post_mix_impl<BITS, 2, HC_UP_COLS>(down, normed, up_w, up_s, up_b, mixed_out,         \
                                                        inject_out, p, thread_index_in_simdgroup(),       \
                                                        thread_position_in_grid().y);                     \
     }                                                                                                    \
     Q4_KERNEL hc_up_post_mix_m3_##BITS##b(HC_OPS_UP_FUSED_ARGS) {                                        \
-        hc_detail::hc_up_post_mix_qmm_impl<BITS, 3, 4>(down, normed, up_w, up_s, up_b, mixed_out,         \
+        hc_detail::hc_up_post_mix_impl<BITS, 3, HC_UP_COLS>(down, normed, up_w, up_s, up_b, mixed_out,         \
                                                        inject_out, p, thread_index_in_simdgroup(),       \
                                                        thread_position_in_grid().y);                     \
     }                                                                                                    \
     Q4_KERNEL hc_up_post_mix_m4_##BITS##b(HC_OPS_UP_FUSED_ARGS) {                                        \
-        hc_detail::hc_up_post_mix_qmm_impl<BITS, 4, 2>(down, normed, up_w, up_s, up_b, mixed_out,         \
+        hc_detail::hc_up_post_mix_impl<BITS, 4, HC_UP_COLS>(down, normed, up_w, up_s, up_b, mixed_out,         \
                                                        inject_out, p, thread_index_in_simdgroup(),       \
                                                        thread_position_in_grid().y);                     \
     }
@@ -589,3 +509,4 @@ HC_OPS_DEFINE_UP_FUSED(4)
 
 #undef HC_OPS_DEFINE_UP_FUSED
 #undef HC_OPS_UP_FUSED_ARGS
+#undef HC_UP_COLS

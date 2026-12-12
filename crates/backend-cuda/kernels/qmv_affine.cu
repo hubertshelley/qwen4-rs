@@ -114,119 +114,119 @@ template <int BITS> struct RowPtrs {
     }
 };
 
-// 1. M == 1 high-bandwidth QMV, NR rows per warp ------------------------------------------------
+// 1. M == 1 QMV and 2. compile-time small-M QMM (M = 2, 3, 4) ------------------------------------
+//
+// One warp owns NR consecutive output rows; every lane walks K in q4q chunks (16 bytes for 8/4-bit,
+// 12 bytes for 6/3-bit) with U chunks in flight per row, so a warp keeps NR * U wide loads
+// outstanding instead of one 8-byte load per K step. M activation rows share each weight load.
+
+template <int BITS, uint M, uint NR>
+__device__ __forceinline__ void qmv_rows_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
+                                              const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
+                                              bfloat* __restrict__ y, const QuantParams& p, uint lane, uint sg_id) {
+    const uint row0 = sg_id * NR;
+    // Warp-uniform exit: the whole warp shares sg_id, so the reductions below stay convergent.
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint K = p.K;
+    const uint g_shift = group_shift(p.G);
+
+    q4q::Row rows[NR];
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+        rows[r] = q4q::row_of<BITS>(w_q, scales, biases, min(row0 + r, p.N - 1), K, g_shift);
+    }
+    q4q::XBf16 xs[M];
+#pragma unroll
+    for (uint m = 0; m < M; ++m) {
+        xs[m] = q4q::XBf16{x + static_cast<size_t>(m) * static_cast<size_t>(K)};
+    }
+    float acc[NR][M];
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+#pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            acc[r][m] = 0.0f;
+        }
+    }
+    q4q::rows_dot_multi<BITS, q4q::DefaultCw<BITS>::value, NR, M, q4q::WarpUnroll<BITS, NR>::value, 32>(rows, xs, K, g_shift,
+                                                                                              lane, acc);
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+#pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            const float total = q4q::subgroup_sum<32>(acc[r][m]);
+            if (lane == 0 && (row0 + r) < p.N) {
+                y[static_cast<size_t>(m) * static_cast<size_t>(p.N) + row0 + r] = bfloat(total);
+            }
+        }
+    }
+}
 
 template <int BITS, uint NR>
 __device__ __forceinline__ void qmv_affine_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
                                                 const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
                                                 bfloat* __restrict__ y, const QuantParams& p, uint lane, uint sg_id) {
-    const uint row0 = sg_id * NR;
-    // Warp-uniform exit: the whole warp shares sg_id, so the simd_sum below stays convergent.
-    if (row0 >= p.N) {
-        return;
-    }
-    const uint K = p.K;
+    qmv_rows_impl<BITS, 1, NR>(x, w_q, scales, biases, y, p, lane, sg_id);
+}
+
+// 1b. Split-K QMV/QMM for M = 1..4 tokens (LaunchTuning::qmv_split_k_warps): one output row per
+// block, the block's W warps each covering K / W consecutive inputs (a whole number of quantization
+// groups, checked by the launcher), combined through shared memory. Every token's sum runs in the
+// same order for every M, so MTP verification (M > 1) reproduces single-token decode bit for bit.
+// Launched with dispatch_threadgroups((N, 1, 1), (32, W, 1)), so every thread is inside the grid
+// and reaches the barrier.
+template <int BITS, uint M>
+__device__ __forceinline__ void qmv_splitk_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
+                                                const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
+                                                bfloat* __restrict__ y, const QuantParams& p, uint row) {
+    constexpr uint CW = q4q::DefaultCw<BITS>::value;
+    __shared__ float partial[M][32];
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint warps = simdgroups_per_threadgroup();
     const uint g_shift = group_shift(p.G);
-    const uint n_groups = K >> g_shift;
+    const uint k_len = p.K / warps;
+    const uint k0 = warp * k_len;
 
-    float acc[NR];
-    RowPtrs<BITS> rows[NR];
+    q4q::Row rows[1] = {q4q::row_of<BITS>(w_q, scales, biases, row, p.K, g_shift)};
+    rows[0].w += (static_cast<size_t>(k0) * BITS) >> 3;
+    rows[0].s += k0 >> g_shift;
+    rows[0].b += k0 >> g_shift;
+    q4q::XBf16 xs[M];
+    float acc[1][M];
 #pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        acc[r] = 0.0f;
-        rows[r].init(w_q, scales, biases, p, row0 + r, n_groups);
+    for (uint m = 0; m < M; ++m) {
+        xs[m] = q4q::XBf16{x + static_cast<size_t>(m) * static_cast<size_t>(p.K) + k0};
+        acc[0][m] = 0.0f;
     }
-
-    for (uint k_base = 0; k_base < K; k_base += 256) {
-        const uint k_idx = k_base + lane * 8;
-        if (k_idx < K) {
-            float xv[8];
-            load_x8(x + k_idx, xv);
-            const float x_sum = sum8(xv);
-            const uint g_idx = k_idx >> g_shift;
+    // K / W is a few chunks per lane: one chunk per step, no masked unroll slots.
+    q4q::rows_dot_multi<BITS, CW, 1, M, 1, 32>(rows, xs, k_len, g_shift, lane, acc);
 #pragma unroll
-            for (uint r = 0; r < NR; ++r) {
-                float wv[8];
-                load_8_weights<BITS>(rows[r].w, k_idx, wv);
-                const float dot = dot8_ilp(wv, xv);
-                const float sc = rows[r].s[g_idx];
-                const float bi = rows[r].b[g_idx];
-                acc[r] = fmaf(dot, sc, fmaf(x_sum, bi, acc[r]));
+    for (uint m = 0; m < M; ++m) {
+        const float total = q4q::subgroup_sum<32>(acc[0][m]);
+        if (lane == 0) {
+            partial[m][warp] = total;
+        }
+    }
+    threadgroup_barrier_all();
+    if (warp == 0) {
+#pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            const float sum = simd_sum(lane < warps ? partial[m][lane] : 0.0f);
+            if (lane == 0) {
+                y[static_cast<size_t>(m) * static_cast<size_t>(p.N) + row] = bfloat(sum);
             }
         }
     }
-
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const float total = simd_sum(acc[r]);
-        if (lane == 0 && (row0 + r) < p.N) {
-            y[row0 + r] = bfloat(total);
-        }
-    }
 }
-
-// 2. Compile-time specialized small-M QMM (M = 2, 3, 4) ------------------------------------------
 
 template <int BITS, uint M_FIXED, uint NR>
 __device__ __forceinline__ void qmm_fixed_m_impl(const bfloat* __restrict__ x, const uchar* __restrict__ w_q,
                                                  const bfloat* __restrict__ scales, const bfloat* __restrict__ biases,
                                                  bfloat* __restrict__ y, const QuantParams& p, uint lane, uint sg_id) {
-    const uint row0 = sg_id * NR;
-    if (row0 >= p.N) {
-        return;
-    }
-    const uint K = p.K;
-    const uint g_shift = group_shift(p.G);
-    const uint n_groups = K >> g_shift;
-
-    float acc[NR][M_FIXED];
-    RowPtrs<BITS> rows[NR];
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-#pragma unroll
-        for (uint m = 0; m < M_FIXED; ++m) {
-            acc[r][m] = 0.0f;
-        }
-        rows[r].init(w_q, scales, biases, p, row0 + r, n_groups);
-    }
-
-    for (uint k_base = 0; k_base < K; k_base += 256) {
-        const uint k_idx = k_base + lane * 8;
-        if (k_idx < K) {
-            float xv[M_FIXED][8];
-            float x_sum[M_FIXED];
-#pragma unroll
-            for (uint m = 0; m < M_FIXED; ++m) {
-                load_x8(x + static_cast<size_t>(m) * static_cast<size_t>(K) + k_idx, xv[m]);
-                x_sum[m] = sum8(xv[m]);
-            }
-            const uint g_idx = k_idx >> g_shift;
-#pragma unroll
-            for (uint r = 0; r < NR; ++r) {
-                float wv[8];
-                load_8_weights<BITS>(rows[r].w, k_idx, wv);
-                const float sc = rows[r].s[g_idx];
-                const float bi = rows[r].b[g_idx];
-#pragma unroll
-                for (uint m = 0; m < M_FIXED; ++m) {
-                    const float dot = dot8_ilp(wv, xv[m]);
-                    acc[r][m] = fmaf(dot, sc, fmaf(x_sum[m], bi, acc[r][m]));
-                }
-            }
-        }
-    }
-
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const uint row = row0 + r;
-#pragma unroll
-        for (uint m = 0; m < M_FIXED; ++m) {
-            const float total = simd_sum(acc[r][m]);
-            if (lane == 0 && row < p.N) {
-                y[static_cast<size_t>(m) * static_cast<size_t>(p.N) + row] = bfloat(total);
-            }
-        }
-    }
+    qmv_rows_impl<BITS, M_FIXED, NR>(x, w_q, scales, biases, y, p, lane, sg_id);
 }
 
 // Generic 5 <= M <= 8 fallback (NR = 2).
@@ -463,6 +463,12 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
                     thread_position_in_grid().y);                                            \
     }
 
+#define QMV_AFFINE_SPLITK_KERNEL(NAME, BITS, M)                                                    \
+    Q4_KERNEL NAME(QMV_AFFINE_ARGS) {                                                              \
+        qmv_detail::qmv_splitk_impl<BITS, M>(x, w_q, scales, biases, y, p,                         \
+                                             threadgroup_position_in_grid().x);                    \
+    }
+
 #define QMV_AFFINE_DEFINE_KERNELS(BITS)                                                            \
     QMV_AFFINE_WARP_KERNEL(qmv_affine_##BITS##b, qmv_detail::qmv_affine_impl<BITS, 4>)             \
     QMV_AFFINE_WARP_KERNEL(qmv_narrow_##BITS##b, qmv_detail::qmv_affine_impl<BITS, 1>)             \
@@ -470,7 +476,11 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     QMV_AFFINE_WARP_KERNEL(qmm_m3_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 3, 4>)             \
     QMV_AFFINE_WARP_KERNEL(qmm_m4_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 4, 2>)             \
     QMV_AFFINE_WARP_KERNEL(qmm_small_m_##BITS##b, qmv_detail::qmm_small_m_impl<BITS>)              \
-    /* dispatch_threadgroups launch: every thread is inside the Metal grid. */                     \
+    /* dispatch_threadgroups launches: every thread is inside the Metal grid. */                   \
+    QMV_AFFINE_SPLITK_KERNEL(qmv_splitk_##BITS##b, BITS, 1)                                        \
+    QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m2_##BITS##b, BITS, 2)                                     \
+    QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m3_##BITS##b, BITS, 3)                                     \
+    QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m4_##BITS##b, BITS, 4)                                     \
     Q4_KERNEL qmm_tiled_##BITS##b(QMV_AFFINE_ARGS) {                                               \
         qmv_detail::qmm_tiled_impl<BITS>(x, w_q, scales, biases, y, p,                             \
                                          threadgroup_position_in_grid());                         \
@@ -482,5 +492,6 @@ QMV_AFFINE_DEFINE_KERNELS(4)
 QMV_AFFINE_DEFINE_KERNELS(3)
 
 #undef QMV_AFFINE_DEFINE_KERNELS
+#undef QMV_AFFINE_SPLITK_KERNEL
 #undef QMV_AFFINE_WARP_KERNEL
 #undef QMV_AFFINE_ARGS
