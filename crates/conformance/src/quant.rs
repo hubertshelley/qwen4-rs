@@ -60,3 +60,83 @@ pub fn should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regi
     }
     Ok(())
 }
+
+/// Conformance check `should_replay_recurring_batch_with_new_inputs_and_bindings`.
+///
+/// Submits the same concurrent batch shape (two independent chains of quantized matvecs with a
+/// barrier after every layer) several times, changing both the input values and the bound
+/// intermediate buffers between submissions, so backends that cache and replay recurring
+/// batches (CUDA graphs) must honour new parameters and barrier dependencies on every replay.
+///
+/// # Errors
+///
+/// Returns an error when any submission diverges from the CPU reference.
+pub fn should_replay_recurring_batch_with_new_inputs_and_bindings<B: Backend>(
+    ctx: &B,
+) -> Result<()> {
+    const LAYERS: usize = 6;
+    const CHAINS: usize = 2;
+    const DIM: usize = 512;
+    const SUBMISSIONS: usize = 4;
+    let pipes = Qwen4Kernels::load(ctx)?;
+    let mut rng = Rng::new(0x4752_4150);
+    // Weight scale ~ 1/sqrt(DIM) keeps the activations O(1) through the chain.
+    let quants = (0..LAYERS)
+        .map(|_| AffineQuant::quantize(&rng.normal(DIM * DIM, 0.045), DIM, DIM, 4, 64))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let weights = quants
+        .iter()
+        .map(|q| support::upload_quant(ctx, q))
+        .collect::<Result<Vec<_>>>()?;
+    // Two sets of per-layer activation buffers, alternated between submissions.
+    let alloc_set = || -> Result<Vec<Vec<B::Buffer>>> {
+        (0..CHAINS)
+            .map(|_| {
+                (0..=LAYERS)
+                    .map(|_| Ok(ctx.alloc_buffer(DIM * 2, Placement::Host)?))
+                    .collect()
+            })
+            .collect()
+    };
+    let mut sets = [alloc_set()?, alloc_set()?];
+
+    for submission in 0..SUBMISSIONS {
+        let set = &mut sets[submission % 2];
+        let mut expected = Vec::with_capacity(CHAINS);
+        for chain in set.iter_mut() {
+            let mut x = rng.normal(DIM, 0.5);
+            bf16::round_slice(&mut x);
+            chain[0].write_slice(&bf16::to_bits(&x))?;
+            for q in &quants {
+                x = ops::quantized_matmul_nt(&x, 1, q)?;
+                bf16::round_slice(&mut x);
+            }
+            expected.push(x);
+        }
+
+        let mut batch = ctx.begin_concurrent_batch(false)?;
+        for layer in 0..LAYERS {
+            for chain in set.iter() {
+                pipes.qmv_or_qmm(
+                    &mut batch,
+                    chain[layer].view(),
+                    weights[layer].as_view(),
+                    chain[layer + 1].view(),
+                    1,
+                )?;
+            }
+            batch.barrier()?;
+        }
+        batch.commit_and_wait()?;
+
+        for (chain, want) in set.iter().zip(&expected) {
+            let got = chain[LAYERS].to_vec::<u16>()?;
+            let max_diff = bf16::max_abs_diff(&got, want);
+            assert!(
+                max_diff < 5e-2,
+                "recurring batch submission {submission} diverged: max_abs_diff={max_diff}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -6,7 +6,9 @@
 //!   shared [`qwen4_rs_backend::Qwen4Kernels`] launchers drive both backends.
 //! - [`qwen4_rs_backend::Placement::Host`] buffers are CUDA managed memory, giving the engine the
 //!   same CPU-visible weight and readback buffers it relies on with Apple's unified memory.
-//! - Command lists record launches and submit them in order on one stream at commit.
+//! - Command lists record launches and submit them in order on one stream at commit; recurring
+//!   batches (every decode step) are replayed as CUDA graphs with only changed parameters
+//!   rewritten.
 //!
 //! The driver and NVRTC libraries are loaded at runtime, so this crate builds on any host;
 //! [`qwen4_rs_backend::Backend::open`] reports [`qwen4_rs_backend::BackendError::NoDevice`] where
@@ -16,6 +18,7 @@
 mod batch;
 mod buffer;
 mod context;
+mod graph;
 mod library;
 
 pub use batch::{CommandBatch, CommittedBatch};

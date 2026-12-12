@@ -12,6 +12,7 @@ use objc2_metal::{
 };
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, DeviceCaps, LaunchTuning, Placement, ResidencySet, Result,
+    SimdgroupRows,
 };
 
 use crate::{
@@ -175,6 +176,13 @@ impl GpuProfile {
         LaunchTuning {
             narrow_qmv_max_n: self.narrow_qmv_max_n,
             narrow_qmv_min_k: if self.is_wide_gpu { 0 } else { 4096 },
+            qmv_split_k_warps: 1,
+            rows: SimdgroupRows {
+                moe_router: 4,
+                moe_down: 4,
+                moe_shared: 2,
+                hc_up: [4, 4, 4, 2],
+            },
         }
     }
 }

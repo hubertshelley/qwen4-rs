@@ -556,8 +556,7 @@ impl<B: Backend> Qwen4Kernels<B> {
                 emit_inject: u32::from(emit_inject),
             },
         )?;
-        // M=1..3 use NR=4 cols/simdgroup; M=4 uses NR=2 to stay spill-free.
-        let nr = if s == 4 { 2 } else { 4 };
+        let nr = self.quant.tuning().rows.hc_up[(s - 1) as usize].max(1) as usize;
         let num_sgs = (d as usize).div_ceil(nr);
         let grid_y = num_sgs.div_ceil(4) * 4;
         batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
@@ -667,7 +666,9 @@ impl<B: Backend> Qwen4Kernels<B> {
                 g_sg: shared_gate.group_size,
             },
         )?;
-        let num_sgs = (inter_dim as usize).div_ceil(2) + 1;
+        // One SIMD group per `rows.moe_shared` activation rows, plus the shared-gate group.
+        let rows = self.quant.tuning().rows.moe_shared.max(1) as usize;
+        let num_sgs = (inter_dim as usize).div_ceil(rows) + 1;
         let grid_y = num_sgs.div_ceil(4) * 4;
         batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
     }
@@ -794,7 +795,8 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_buffer(1, gate_w_bf16)?;
             batch.set_buffer(2, logits_scratch)?;
             batch.set_bytes(3, &params)?;
-            let num_sgs = (params.e as usize).div_ceil(4);
+            let rows = self.quant.tuning().rows.moe_router.max(1) as usize;
+            let num_sgs = (params.e as usize).div_ceil(rows);
             let grid_y = num_sgs.div_ceil(4) * 4;
             batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
         }
@@ -924,7 +926,8 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(7, shared_gate_logit)?;
         batch.set_buffer(8, out)?;
         batch.set_bytes(9, &params)?;
-        let num_sgs = (params.d as usize).div_ceil(4);
+        let rows = self.quant.tuning().rows.moe_down.max(1) as usize;
+        let num_sgs = (params.d as usize).div_ceil(rows);
         let grid_y =
             num_sgs
                 .div_ceil(4)

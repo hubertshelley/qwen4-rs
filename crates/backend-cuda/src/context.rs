@@ -3,7 +3,7 @@
 
 use std::{
     fmt,
-    sync::{Arc, OnceLock, atomic::AtomicUsize},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize},
 };
 
 use cudarc::driver::{
@@ -11,12 +11,13 @@ use cudarc::driver::{
 };
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, DeviceBuffer, DeviceCaps, LaunchTuning, Placement,
-    ResidencySet, Result,
+    ResidencySet, Result, SimdgroupRows,
 };
 
 use crate::{
     batch::CommandBatch,
     buffer::{Allocation, CudaBuffer, CudaView},
+    graph::GraphCache,
     library,
 };
 
@@ -25,6 +26,10 @@ const WIDE_GPU_SM_COUNT: u32 = 64;
 /// `m == 1` projections use the narrow matrix-vector kernel while they would otherwise launch
 /// fewer than this many 16-row blocks per SM.
 const NARROW_QMV_BLOCKS_PER_SM: u32 = 4;
+/// Warps splitting the input dimension of a narrow `m == 1` projection (`qmv_splitk_*`).
+const QMV_SPLIT_K_WARPS: u32 = 4;
+/// Environment variable that disables CUDA graph replay when set to `0` (for A/B measurements).
+const GRAPHS_ENV: &str = "QWEN4_CUDA_GRAPHS";
 
 /// A loaded CUDA kernel entry point.
 #[derive(Clone)]
@@ -56,6 +61,8 @@ impl CudaKernel {
 /// NVIDIA CUDA execution context: one device, one in-order stream, and the NVRTC-compiled kernel
 /// module.
 pub struct CudaContext {
+    // Dropped first: the cached graphs reference the module's functions.
+    graphs: Arc<Mutex<GraphCache>>,
     ctx: Arc<DriverContext>,
     stream: Arc<CudaStream>,
     module: OnceLock<Arc<CudaModule>>,
@@ -72,6 +79,7 @@ impl fmt::Debug for CudaContext {
             .field("device_name", &self.device_name)
             .field("compute_capability", &self.compute_capability)
             .field("sm_count", &self.sm_count)
+            .field("graphs", &self.graphs)
             .finish_non_exhaustive()
     }
 }
@@ -135,7 +143,12 @@ impl CudaContext {
             total_mem_mib = total_mem / (1024 * 1024),
             "opened CUDA device"
         );
+        let graphs_enabled = std::env::var(GRAPHS_ENV).map_or(true, |v| v != "0");
         Ok(Self {
+            graphs: Arc::new(Mutex::new(GraphCache::new(
+                Arc::clone(&ctx),
+                graphs_enabled,
+            ))),
             ctx,
             stream,
             module: OnceLock::new(),
@@ -233,6 +246,18 @@ impl Backend for CudaContext {
         LaunchTuning {
             narrow_qmv_max_n: self.sm_count.saturating_mul(16 * NARROW_QMV_BLOCKS_PER_SM),
             narrow_qmv_min_k: 0,
+            // A narrow row is short (K = 2048 is 2 KiB at 8 bits): four warps per row give the
+            // A100 four times the memory-level parallelism of one warp per row.
+            qmv_split_k_warps: QMV_SPLIT_K_WARPS,
+            // Must match the CUDA kernels' compile-time row counts: one router logit, MoE down row
+            // and shared-expert row per warp (the A100 needs thousands of warps in flight), two
+            // HC columns per warp (one per half-warp at K = lowrank = 256).
+            rows: SimdgroupRows {
+                moe_router: 1,
+                moe_down: 1,
+                moe_shared: 1,
+                hc_up: [2; 4],
+            },
         }
     }
 
@@ -260,7 +285,11 @@ impl Backend for CudaContext {
     }
 
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
-        Ok(CommandBatch::new(Arc::clone(&self.stream), opts))
+        Ok(CommandBatch::new(
+            Arc::clone(&self.stream),
+            Arc::clone(&self.graphs),
+            opts,
+        ))
     }
 
     /// Prefers device memory for every managed buffer and prefetches it there on the stream, so

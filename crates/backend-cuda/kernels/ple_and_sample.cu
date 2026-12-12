@@ -45,6 +45,8 @@ struct ArgmaxParams {
 };
 
 constexpr uint ARGMAX_THREADS = 256;
+// 16-byte logit loads each argmax thread keeps in flight.
+constexpr uint ARGMAX_UNROLL = 8;
 
 __device__ __forceinline__ float neg_inf() { return __uint_as_float(0xff800000u); }
 
@@ -110,20 +112,52 @@ __device__ __forceinline__ void ngram_hash_lookup(
         bfloat(val);
 }
 
-// One warp per (stream c, token s).
-__device__ __forceinline__ void gate_norm(const bfloat* __restrict__ key_raw,
-                                          const bfloat* __restrict__ val_raw,
-                                          const bfloat* __restrict__ hidden,
-                                          const bfloat* __restrict__ w_key,
-                                          const bfloat* __restrict__ w_query,
-                                          const bfloat* __restrict__ w_conv,
-                                          bfloat* __restrict__ gated_out,
-                                          bfloat* __restrict__ conv_in_out,
-                                          const PleGateParams& p, uint lane, uint c, uint s) {
-    const usize base = (usize(s) * usize(p.HC) + usize(c)) * usize(p.D);
-    const usize v_base = usize(s) * usize(p.D);
-    const usize w_base = usize(c) * usize(p.D);
+// Eight bf16 values from one 16-byte load.
+struct Bf16x8 {
+    float v[8];
+};
 
+__device__ __forceinline__ Bf16x8 load_bf16x8(const bfloat* ptr) {
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(ptr));
+    const uint w[4] = {raw.x, raw.y, raw.z, raw.w};
+    Bf16x8 out;
+#pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        out.v[2 * i] = __uint_as_float(w[i] << 16);
+        out.v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+    }
+    return out;
+}
+
+__device__ __forceinline__ void store_bf16x8(bfloat* ptr, const float (&v)[8]) {
+    uint w[4];
+#pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uint lo = q4_f32_to_bf16(v[2 * i]);
+        const uint hi = q4_f32_to_bf16(v[2 * i + 1]);
+        w[i] = lo | (hi << 16);
+    }
+    *reinterpret_cast<uint4*>(ptr) = make_uint4(w[0], w[1], w[2], w[3]);
+}
+
+// Signed-sqrt sigmoid gate from the raw key/query dot product.
+__device__ __forceinline__ float signed_sqrt_sigmoid(float g_raw) {
+    const float g_sign = (g_raw > 0.0f) ? 1.0f : ((g_raw < 0.0f) ? -1.0f : 0.0f);
+    const float g_signed = sqrtf(fmaxf(fabsf(g_raw), 1e-6f)) * g_sign;
+    return 1.0f / (1.0f + expf(-g_signed));
+}
+
+// One warp per (stream c, token s), scalar loads: any D and alignment.
+__device__ __forceinline__ void gate_norm_scalar(const bfloat* __restrict__ key_raw,
+                                                 const bfloat* __restrict__ val_raw,
+                                                 const bfloat* __restrict__ hidden,
+                                                 const bfloat* __restrict__ w_key,
+                                                 const bfloat* __restrict__ w_query,
+                                                 const bfloat* __restrict__ w_conv,
+                                                 bfloat* __restrict__ gated_out,
+                                                 bfloat* __restrict__ conv_in_out,
+                                                 const PleGateParams& p, usize base, usize v_base,
+                                                 usize w_base, uint lane) {
     float k_sq = 0.0f;
     float q_sq = 0.0f;
     for (uint d = lane; d < p.D; d += 32) {
@@ -141,10 +175,7 @@ __device__ __forceinline__ void gate_norm(const bfloat* __restrict__ key_raw,
         const float qn = float(hidden[base + d]) * inv_q * float(w_query[w_base + d]);
         dot = fmaf(kn, qn, dot);
     }
-    const float g_raw = simd_sum(dot) * rsqrtf(float(p.D));
-    const float g_sign = (g_raw > 0.0f) ? 1.0f : ((g_raw < 0.0f) ? -1.0f : 0.0f);
-    const float g_signed = sqrtf(fmaxf(fabsf(g_raw), 1e-6f)) * g_sign;
-    const float g_sig = 1.0f / (1.0f + expf(-g_signed));
+    const float g_sig = signed_sqrt_sigmoid(simd_sum(dot) * rsqrtf(float(p.D)));
 
     float g_sq = 0.0f;
     for (uint d = lane; d < p.D; d += 32) {
@@ -157,6 +188,109 @@ __device__ __forceinline__ void gate_norm(const bfloat* __restrict__ key_raw,
     for (uint d = lane; d < p.D; d += 32) {
         const float cv = float(gated_out[base + d]) * inv_g * float(w_conv[w_base + d]);
         conv_in_out[base + d] = bfloat(cv);
+    }
+}
+
+// Same math with 16-byte loads (each lane owns 8 consecutive values per 256-wide step) and
+// unrolled passes, so a single warp keeps many loads in flight: the launch has only HC * S warps,
+// so the scalar version is bound by one memory round trip per element.
+__device__ __forceinline__ void gate_norm_vec8(const bfloat* __restrict__ key_raw,
+                                               const bfloat* __restrict__ val_raw,
+                                               const bfloat* __restrict__ hidden,
+                                               const bfloat* __restrict__ w_key,
+                                               const bfloat* __restrict__ w_query,
+                                               const bfloat* __restrict__ w_conv,
+                                               bfloat* __restrict__ gated_out,
+                                               bfloat* __restrict__ conv_in_out,
+                                               const PleGateParams& p, usize base, usize v_base,
+                                               usize w_base, uint lane) {
+    constexpr uint STEP = 256;
+    constexpr uint UNROLL = 4;
+    float k_sq = 0.0f;
+    float q_sq = 0.0f;
+#pragma unroll UNROLL
+    for (uint d = lane * 8; d < p.D; d += STEP) {
+        const Bf16x8 k = load_bf16x8(key_raw + base + d);
+        const Bf16x8 q = load_bf16x8(hidden + base + d);
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            k_sq = fmaf(k.v[i], k.v[i], k_sq);
+            q_sq = fmaf(q.v[i], q.v[i], q_sq);
+        }
+    }
+    const float inv_k = rsqrtf(simd_sum(k_sq) / float(p.D) + p.eps);
+    const float inv_q = rsqrtf(simd_sum(q_sq) / float(p.D) + p.eps);
+
+    // Normalized key/query products, element by element exactly as the scalar (and Metal) kernel.
+    float dot = 0.0f;
+#pragma unroll UNROLL
+    for (uint d = lane * 8; d < p.D; d += STEP) {
+        const Bf16x8 k = load_bf16x8(key_raw + base + d);
+        const Bf16x8 q = load_bf16x8(hidden + base + d);
+        const Bf16x8 wk = load_bf16x8(w_key + w_base + d);
+        const Bf16x8 wq = load_bf16x8(w_query + w_base + d);
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            const float kn = k.v[i] * inv_k * wk.v[i];
+            const float qn = q.v[i] * inv_q * wq.v[i];
+            dot = fmaf(kn, qn, dot);
+        }
+    }
+    const float g_sig = signed_sqrt_sigmoid(simd_sum(dot) * rsqrtf(float(p.D)));
+
+    float g_sq = 0.0f;
+#pragma unroll UNROLL
+    for (uint d = lane * 8; d < p.D; d += STEP) {
+        const Bf16x8 v = load_bf16x8(val_raw + v_base + d);
+        float g[8];
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            g[i] = float(bfloat(g_sig * v.v[i]));
+            g_sq = fmaf(g[i], g[i], g_sq);
+        }
+        store_bf16x8(gated_out + base + d, g);
+    }
+    const float inv_g = rsqrtf(simd_sum(g_sq) / float(p.D) + p.eps);
+#pragma unroll UNROLL
+    for (uint d = lane * 8; d < p.D; d += STEP) {
+        // Recompute the gated values (bit-identical to the stores above) instead of reading the
+        // just-written global memory back.
+        const Bf16x8 v = load_bf16x8(val_raw + v_base + d);
+        const Bf16x8 wc = load_bf16x8(w_conv + w_base + d);
+        float c[8];
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            c[i] = float(bfloat(g_sig * v.v[i])) * inv_g * wc.v[i];
+        }
+        store_bf16x8(conv_in_out + base + d, c);
+    }
+}
+
+// One warp per (stream c, token s).
+__device__ __forceinline__ void gate_norm(const bfloat* __restrict__ key_raw,
+                                          const bfloat* __restrict__ val_raw,
+                                          const bfloat* __restrict__ hidden,
+                                          const bfloat* __restrict__ w_key,
+                                          const bfloat* __restrict__ w_query,
+                                          const bfloat* __restrict__ w_conv,
+                                          bfloat* __restrict__ gated_out,
+                                          bfloat* __restrict__ conv_in_out,
+                                          const PleGateParams& p, uint lane, uint c, uint s) {
+    const usize base = (usize(s) * usize(p.HC) + usize(c)) * usize(p.D);
+    const usize v_base = usize(s) * usize(p.D);
+    const usize w_base = usize(c) * usize(p.D);
+    const bool aligned =
+        ((reinterpret_cast<usize>(key_raw) | reinterpret_cast<usize>(val_raw) |
+          reinterpret_cast<usize>(hidden) | reinterpret_cast<usize>(w_key) |
+          reinterpret_cast<usize>(w_query) | reinterpret_cast<usize>(w_conv) |
+          reinterpret_cast<usize>(gated_out) | reinterpret_cast<usize>(conv_in_out)) &
+         15u) == 0;
+    if (aligned && p.D % 256 == 0) {
+        gate_norm_vec8(key_raw, val_raw, hidden, w_key, w_query, w_conv, gated_out, conv_in_out,
+                       p, base, v_base, w_base, lane);
+    } else {
+        gate_norm_scalar(key_raw, val_raw, hidden, w_key, w_query, w_conv, gated_out,
+                         conv_in_out, p, base, v_base, w_base, lane);
     }
 }
 
@@ -193,23 +327,6 @@ __device__ __forceinline__ void short_conv_add(const bfloat* __restrict__ conv_i
     }
 }
 
-// Four consecutive bf16 logits; a vector load when the address allows it (Metal's bfloat4 load),
-// four scalar loads otherwise (buffer views may carry an offset). Same values either way.
-__device__ __forceinline__ void load4(const bfloat* ptr, float* f) {
-    if ((reinterpret_cast<usize>(ptr) & 7u) == 0u) {
-        const uint2 u = *reinterpret_cast<const uint2*>(ptr);
-        f[0] = __uint_as_float(u.x << 16);
-        f[1] = __uint_as_float(u.x & 0xffff0000u);
-        f[2] = __uint_as_float(u.y << 16);
-        f[3] = __uint_as_float(u.y & 0xffff0000u);
-    } else {
-        f[0] = ptr[0];
-        f[1] = ptr[1];
-        f[2] = ptr[2];
-        f[3] = ptr[3];
-    }
-}
-
 __device__ __forceinline__ void argmax_bf16(const bfloat* __restrict__ logits,
                                             uint* __restrict__ out_ids,
                                             const uint* __restrict__ vocab_map,
@@ -228,16 +345,46 @@ __device__ __forceinline__ void argmax_bf16(const bfloat* __restrict__ logits,
     float best_v = neg_inf();
     uint best_i = 0;
 
-    const uint v4 = p.V & ~3u;
-    for (uint i = tid * 4; i < v4; i += ARGMAX_THREADS * 4) {
-        float f[4];
-        load4(row + i, f);
-        if (f[0] > best_v) { best_v = f[0]; best_i = i; }
-        if (f[1] > best_v) { best_v = f[1]; best_i = i + 1; }
-        if (f[2] > best_v) { best_v = f[2]; best_i = i + 2; }
-        if (f[3] > best_v) { best_v = f[3]; best_i = i + 3; }
+    // Main body: 16-byte loads of 8 logits, ARGMAX_UNROLL of them in flight per thread, each
+    // tracked by its own (value, index) slot; slots merge with the lowest index winning ties.
+    const bool aligned = (reinterpret_cast<usize>(row) & 15u) == 0;
+    const uint v8 = aligned ? (p.V & ~7u) : 0u;
+    {
+        float slot_v[ARGMAX_UNROLL];
+        uint slot_i[ARGMAX_UNROLL];
+#pragma unroll
+        for (uint u = 0; u < ARGMAX_UNROLL; ++u) {
+            slot_v[u] = neg_inf();
+            slot_i[u] = 0;
+        }
+        constexpr uint STEP = ARGMAX_THREADS * 8;
+        for (uint base = tid * 8; base < v8; base += STEP * ARGMAX_UNROLL) {
+#pragma unroll
+            for (uint u = 0; u < ARGMAX_UNROLL; ++u) {
+                const uint i = base + u * STEP;
+                const bool ok = i < v8;
+                const uint4 q = __ldg(reinterpret_cast<const uint4*>(row + (ok ? i : 0u)));
+                const uint w[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    const ushort bits = static_cast<ushort>((j & 1u) ? (w[j >> 1] >> 16) : (w[j >> 1] & 0xFFFFu));
+                    const float f = q4_bf16_to_f32(bits);
+                    if (ok && f > slot_v[u]) {
+                        slot_v[u] = f;
+                        slot_i[u] = i + j;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint u = 0; u < ARGMAX_UNROLL; ++u) {
+            if (slot_v[u] > best_v || (slot_v[u] == best_v && slot_i[u] < best_i)) {
+                best_v = slot_v[u];
+                best_i = slot_i[u];
+            }
+        }
     }
-    for (uint i = v4 + tid; i < p.V; i += ARGMAX_THREADS) {
+    for (uint i = v8 + tid; i < p.V; i += ARGMAX_THREADS) {
         const float f = row[i];
         if (f > best_v) { best_v = f; best_i = i; }
     }
@@ -252,8 +399,9 @@ __device__ __forceinline__ void argmax_bf16(const bfloat* __restrict__ logits,
     threadgroup_barrier_all();
 
     if (sg_idx == 0) {
-        const float v = (lane < 8) ? tg_vals[lane] : neg_inf();
-        const uint id = (lane < 8) ? tg_idxs[lane] : p.V;
+        constexpr uint WARPS = ARGMAX_THREADS / 32;
+        const float v = (lane < WARPS) ? tg_vals[lane] : neg_inf();
+        const uint id = (lane < WARPS) ? tg_idxs[lane] : p.V;
         const float g_max = simd_max(v);
         const uint c2 = (v == g_max) ? id : p.V;
         const uint winner = simd_min(c2);
