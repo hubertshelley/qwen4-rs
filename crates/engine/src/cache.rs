@@ -639,7 +639,7 @@ impl<B: Backend> ModelCache<B> {
     pub fn ensure_capacity(
         &mut self,
         ctx: &B,
-        pipes: &B::Kernels,
+        pipes: &Qwen4Kernels<B>,
         cfg: &TextConfig,
         required_ctx: u32,
     ) -> Result<()> {
@@ -770,7 +770,7 @@ impl<B: Backend> ModelCache<B> {
     pub fn clone_on_gpu(
         &self,
         ctx: &B,
-        pipes: &B::Kernels,
+        pipes: &Qwen4Kernels<B>,
         cfg: &TextConfig,
         eos_token_id: i32,
     ) -> Result<Self> {

@@ -1,8 +1,9 @@
 //! Backend-generic, `#![forbid(unsafe_code)]` inference engine for `Qwen4-35B-A3B`
 //! (`clade:DES-398` Phases M2 & M3, `clade:DES-439`).
 //!
-//! - Generic over [`qwen4_rs_backend::Backend`] with static dispatch: Apple Metal 4 today
-//!   (`qwen4-rs-metal-runtime`), NVIDIA CUDA next, with zero runtime cost for the abstraction.
+//! - Generic over [`qwen4_rs_backend::Backend`] with static dispatch and zero runtime cost for the
+//!   abstraction: Apple Metal 4 (`qwen4-rs-metal-runtime`) and NVIDIA CUDA
+//!   (`qwen4-rs-backend-cuda`). [`DefaultBackend`] names the platform's backend.
 //! - Encodes all 40 decoder layers (30 Gated DeltaNet + 10 QSA with automatic long-context sparse
 //!   indexer + Layer-1 PLE + 81 Hyper-Connections + 40 End-to-End Fused MoE + 6-bit `lm_head` + GPU
 //!   Top-P/Argmax) + single-command-list Lightning MTP (`K` draft + `K + 1` verify) onto the GPU.
@@ -26,3 +27,10 @@ pub use mtp::{
 };
 pub use session::{StreamSession, StreamStepOutcome};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};
+
+/// The platform's GPU backend: Apple Metal 4 on macOS.
+#[cfg(target_os = "macos")]
+pub type DefaultBackend = qwen4_rs_metal_runtime::MetalContext;
+/// The platform's GPU backend: NVIDIA CUDA outside macOS.
+#[cfg(not(target_os = "macos"))]
+pub type DefaultBackend = qwen4_rs_backend_cuda::CudaContext;

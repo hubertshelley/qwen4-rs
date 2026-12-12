@@ -408,7 +408,7 @@ impl<B: Backend> MtpHead<B> {
     #[allow(clippy::too_many_arguments)]
     pub fn try_load(
         ctx: &B,
-        kernels: &B::Kernels,
+        kernels: &Qwen4Kernels<B>,
         repo: &SafetensorsRepo,
         tc: &TextConfig,
         lm_head: &QuantWeight<B>,
@@ -579,7 +579,7 @@ impl<B: Backend> MtpHead<B> {
     pub fn encode_step(
         &self,
         batch: &mut B::Batch,
-        pipes: &B::Kernels,
+        pipes: &Qwen4Kernels<B>,
         tc: &TextConfig,
         embed: &QuantWeight<B>,
         hidden_in: B::View<'_>,

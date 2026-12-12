@@ -1,6 +1,6 @@
 //! Local runtime endpoint registry (`clade:DES-417`).
 //!
-//! Atomically writes `<endpoints_dir>/qwen4-<pid>.json` once the Metal inference actor is ready
+//! Atomically writes `<endpoints_dir>/qwen4-<pid>.json` once the GPU inference actor is ready
 //! and the TCP listener has bound (including ephemeral fallback ports), removing the file on
 //! graceful shutdown so desktop apps (such as Sona) can attach without duplicating 20+ GiB model
 //! weights in unified memory.

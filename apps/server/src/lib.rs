@@ -4,7 +4,7 @@
 //! `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`)
 //! HTTP/SSE endpoints, private zero-copy hybrid state fork endpoints (`/v1/state/*`), Prometheus
 //! metrics (`/metrics`), and health readiness (`/health`) backed by a dedicated single-thread
-//! Metal inference actor (`qwen4-metal`).
+//! GPU inference actor (`qwen4-gpu`).
 
 pub mod actor;
 pub mod metrics;
@@ -44,7 +44,7 @@ use crate::{
 pub struct AppState {
     /// Lock-free hot-readable server configuration.
     pub config: Arc<ArcSwap<ServerConfig>>,
-    /// Async handle to the dedicated OS Metal inference actor thread.
+    /// Async handle to the dedicated OS GPU inference actor thread.
     pub actor: ActorHandle,
     /// Pure Rust Qwen4 BPE tokenizer + Jinja chat template renderer.
     pub tokenizer: Qwen4Tokenizer,
@@ -52,7 +52,7 @@ pub struct AppState {
     pub guidance: Option<GuidanceFactory>,
     /// Atomic Prometheus telemetry counters and latency sums.
     pub metrics: Arc<ServerMetrics>,
-    /// Bounded in-flight concurrency gate protecting the single Metal queue.
+    /// Bounded in-flight concurrency gate protecting the single GPU queue.
     pub concurrency: Arc<Semaphore>,
     /// Optional hot-reloadable GCRA request rate limiter (`rate_limit_rpm`).
     pub rate_limiter: Arc<ArcSwap<Option<Arc<ApiRateLimiter>>>>,

@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use qwen4_rs_backend::{Backend, BackendError, CommandList, DeviceBuffer, Placement, Qwen4Kernels};
+use qwen4_rs_backend::{Backend, BackendError, CommandList, DeviceBuffer, Placement};
 use qwen4_rs_core::{FinishReason, SamplingParams};
 
 use crate::{

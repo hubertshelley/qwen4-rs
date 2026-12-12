@@ -38,7 +38,7 @@ fn random_experts(
 #[allow(clippy::print_stdout)]
 fn main() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let pipes = ctx.load_kernels()?;
+    let pipes = Qwen4Kernels::load(&ctx)?;
     let (d, i_dim, e, top_k) = (2048_i32, 512_i32, 256_i32, 8_i32);
 
     let mut rng = Rng::new(0x4d31_4f50);

@@ -1,4 +1,4 @@
-//! Reusable HTTP/Metal server runtime shared by `qwen4-rs-server` and `qwen4 serve`.
+//! Reusable HTTP/GPU server runtime shared by `qwen4-rs-server` and `qwen4 serve`.
 
 use std::{fmt, io::ErrorKind, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
@@ -40,7 +40,7 @@ pub struct ServeOptions {
     /// When `true`, automatically binds an OS-assigned random free port on the same IP if the
     /// configured default port is already in use (`EADDRINUSE`).
     pub fallback_random_port: bool,
-    /// Optional callback invoked once the Metal actor is warm and the TCP listener is bound.
+    /// Optional callback invoked once the GPU actor is warm and the TCP listener is bound.
     pub on_ready: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
 }
 
@@ -89,13 +89,13 @@ impl Listener for NoDelayListener {
     }
 }
 
-/// Validates `cfg`, initializes the tokenizer + `llguidance` + dedicated Metal inference actor,
+/// Validates `cfg`, initializes the tokenizer + `llguidance` + dedicated GPU inference actor,
 /// binds the TCP listener, serves HTTP/SSE + optional Web UI until `SIGINT`/`SIGTERM`, and shuts
 /// down cleanly.
 ///
 /// # Errors
 ///
-/// Propagates configuration, tokenizer, Metal runtime, or TCP bind/serve errors.
+/// Propagates configuration, tokenizer, GPU backend, or TCP bind/serve errors.
 pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()> {
     cfg.validate().context("invalid server configuration")?;
 
@@ -140,7 +140,7 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
         EngineActor::spawn(actor_cfg, actor_metrics, message_end_tokens)
     })
     .await
-    .context("Metal actor startup task panicked")??;
+    .context("GPU actor startup task panicked")??;
 
     let info = actor.handle().info().clone();
     let max_concurrency = cfg.max_concurrency;
@@ -259,7 +259,7 @@ pub async fn run_server(mut cfg: ServerConfig, opts: ServeOptions) -> Result<()>
         handle.abort();
     }
 
-    tracing::info!("shutting down Metal inference actor...");
+    tracing::info!("shutting down GPU inference actor...");
     let _ = task::spawn_blocking(move || actor.shutdown()).await;
     tracing::info!("qwen4-rs-server stopped cleanly");
     Ok(())
@@ -322,7 +322,7 @@ async fn shutdown_signal() {
 
 /// Hot-reloads runtime-mutable YAML config fields (`aliases`, `api_key`, `request_timeout_secs`,
 /// `max_context_tokens`, `rate_limit_rpm`, `rate_limit_burst`) on `SIGHUP` without disturbing
-/// the resident Metal weights (`clade:RFC-62` §5.2).
+/// the resident GPU weights (`clade:RFC-62` §5.2).
 #[cfg(unix)]
 async fn run_sighup_reloader(
     config_path: PathBuf,

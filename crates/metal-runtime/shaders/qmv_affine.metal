@@ -5,7 +5,7 @@
 //   - `qmv_narrow_{3,4,6,8}b`:          S == 1 narrow-N QMV (NR=1 for N <= 512 & K >= 4096 -> 65 TGs)
 //   - `qmm_m{2,3,4}_{3,4,6,8}b`:        Compile-time specialized MTP Verify (M = 2, 3, 4; zero spill!)
 //   - `qmm_small_m_{3,4,6,8}b`:         Generic 5 <= M <= 8 batched decode
-//   - `qmm_nax_{3,4,6,8}b`:             M >= 9 Prefill (BM=64, BN=64, BK=64, execution_simdgroups<4> NAX!)
+//   - `qmm_tiled_{3,4,6,8}b`:             M >= 9 Prefill (BM=64, BN=64, BK=64, execution_simdgroups<4> NAX!)
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -734,7 +734,7 @@ inline void qmm_nax_impl(
 }
 
 #define DEFINE_QMM_NAX_KERNEL(BITS)                                                    \
-    kernel void qmm_nax_##BITS##b(                                                     \
+    kernel void qmm_tiled_##BITS##b(                                                     \
         device bfloat* x [[buffer(0)]],                                                \
         const device uchar* w_q [[buffer(1)]],                                         \
         const device bfloat* scales [[buffer(2)]],                                     \

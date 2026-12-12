@@ -1,4 +1,4 @@
-//! Dedicated single-thread Native Metal 4 inference Actor (`qwen4-metal`, Zero-MLX!) owning
+//! Dedicated single-thread GPU inference actor (`qwen4-gpu`) owning
 //! `EngineModel`, the `/v1/state/*` hybrid-state fork pool, and the automatic LRU prefix cache
 //! (`clade:DES-398` Phase M4).
 //!
@@ -17,10 +17,9 @@ use std::{
 
 use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_engine::{
-    GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, Qwen4Model, StreamGenerationStats,
-    StreamSession, StreamStepOutcome,
+    DefaultBackend, GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, Qwen4Model,
+    StreamGenerationStats, StreamSession, StreamStepOutcome,
 };
-use qwen4_rs_metal_runtime::MetalContext;
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -38,7 +37,7 @@ const CONCURRENT_DECODE_QUANTUM: usize = 16;
 const SOLO_DECODE_QUANTUM: usize = 256;
 
 /// GPU backend this server runs the engine on (`clade:DES-439` §6).
-type EngineBackend = MetalContext;
+type EngineBackend = DefaultBackend;
 /// The engine model bound to [`EngineBackend`].
 type EngineModel = Qwen4Model<EngineBackend>;
 /// Per-sequence KV/recurrent cache of [`EngineModel`].
@@ -46,7 +45,7 @@ type EngineCache = ModelCache<EngineBackend>;
 /// Streaming generation session of [`EngineModel`].
 type EngineSession = StreamSession<EngineBackend>;
 
-/// Computes the adaptive automatic `PrefixCache` total-token ceiling from the host Metal
+/// Computes the adaptive automatic `PrefixCache` total-token ceiling from the host GPU
 /// device's recommended maximum GPU working-set size (unless explicitly overridden in YAML).
 ///
 /// Each cached token consumes ~20.5 KiB across Qwen4's 10 QSA layers:
@@ -69,7 +68,7 @@ pub fn default_prefix_cache_tokens(working_set_bytes: u64) -> usize {
 }
 
 /// Computes the maximum number of concurrently resident active generation sessions interleaved
-/// by the Metal actor based on available GPU working-set memory.
+/// by the GPU actor based on available GPU working-set memory.
 #[must_use]
 pub fn default_max_active_sessions(working_set_bytes: u64) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -82,7 +81,7 @@ pub fn default_max_active_sessions(working_set_bytes: u64) -> usize {
     }
 }
 
-/// Categorized error returned by the Metal inference actor so HTTP routes map client errors
+/// Categorized error returned by the GPU inference actor so HTTP routes map client errors
 /// (`400`/`404`) accurately instead of turning them into `500 Internal Server Error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorErrorKind {
@@ -90,7 +89,7 @@ pub enum ActorErrorKind {
     BadRequest,
     /// Referenced `state_id` / `previous_response_id` was not found or evicted (`404`).
     NotFound,
-    /// Unexpected engine / Metal failure (`500`).
+    /// Unexpected engine / GPU failure (`500`).
     Internal,
 }
 
@@ -132,7 +131,7 @@ impl ActorError {
     }
 }
 
-/// Streaming event pushed from the Metal actor back to a Tokio HTTP/SSE handler.
+/// Streaming event pushed from the GPU actor back to a Tokio HTTP/SSE handler.
 #[derive(Debug)]
 pub enum TokenEvent {
     /// One generated token ID.
@@ -186,7 +185,7 @@ pub struct ForkResult {
     pub fork_ms: f64,
 }
 
-/// Request payload sent to the Metal actor for streaming generation.
+/// Request payload sent to the GPU actor for streaming generation.
 #[derive(Debug)]
 pub struct GenerateCommand {
     /// Complete prompt token IDs (or incremental suffix tokens when `base_state_id` is `Some`).
@@ -215,7 +214,7 @@ pub struct GenerateCommand {
     pub tx: mpsc::UnboundedSender<TokenEvent>,
 }
 
-/// Commands accepted by the dedicated Metal actor thread.
+/// Commands accepted by the dedicated GPU actor thread.
 #[derive(Debug)]
 pub enum ActorCommand {
     /// Run streaming prefill + decode.
@@ -256,7 +255,7 @@ pub enum ActorCommand {
     },
 }
 
-/// Metadata reported once the Metal actor finishes startup initialization.
+/// Metadata reported once the GPU actor finishes startup initialization.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
@@ -274,7 +273,7 @@ pub struct EngineInfo {
     pub vocab_size: i32,
 }
 
-/// Cloneable async client handle to the dedicated Metal inference actor.
+/// Cloneable async client handle to the dedicated GPU inference actor.
 #[derive(Debug, Clone)]
 pub struct ActorHandle {
     tx: flume::Sender<ActorCommand>,
@@ -300,14 +299,14 @@ impl ActorHandle {
         &self.info
     }
 
-    /// Returns `true` while the dedicated `qwen4-metal` OS thread is alive and its command channel
+    /// Returns `true` while the dedicated `qwen4-gpu` OS thread is alive and its command channel
     /// is open.
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && !self.tx.is_disconnected()
     }
 
-    /// Submits a command to the Metal actor queue asynchronously.
+    /// Submits a command to the GPU actor queue asynchronously.
     ///
     /// # Errors
     ///
@@ -320,7 +319,7 @@ impl ActorHandle {
     }
 }
 
-/// Running Metal inference actor thread guard; joins cleanly on drop / shutdown.
+/// Running GPU inference actor thread guard; joins cleanly on drop / shutdown.
 #[derive(Debug)]
 pub struct EngineActor {
     handle: ActorHandle,
@@ -329,7 +328,7 @@ pub struct EngineActor {
 }
 
 impl EngineActor {
-    /// Spawns the dedicated OS Metal thread (`qwen4-metal`), loads and warms up the Zero-MLX
+    /// Spawns the dedicated OS GPU thread (`qwen4-gpu`), loads and warms up the
     /// GPU [`Qwen4Model`], and waits until the engine is ready to serve requests.
     ///
     /// `message_end_tokens` holds the tokenized `<|im_end|>\n` delimiter used to finalize saved
@@ -337,7 +336,7 @@ impl EngineActor {
     ///
     /// # Errors
     ///
-    /// Returns an error if Metal initialization, model loading, or warmup fails.
+    /// Returns an error if GPU initialization, model loading, or warmup fails.
     pub fn spawn(
         cfg: ServerConfig,
         metrics: Arc<ServerMetrics>,
@@ -352,9 +351,9 @@ impl EngineActor {
         let alive_thread = Arc::clone(&alive);
 
         let join = thread::Builder::new()
-            .name("qwen4-metal".to_owned())
+            .name("qwen4-gpu".to_owned())
             .spawn(move || {
-                run_metal_thread(
+                run_gpu_thread(
                     cfg,
                     metrics,
                     message_end_tokens,
@@ -365,9 +364,9 @@ impl EngineActor {
                 );
             })?;
 
-        let info = ready_rx.blocking_recv().map_err(|_| {
-            anyhow::anyhow!("qwen4-metal thread exited before signaling readiness")
-        })??;
+        let info = ready_rx
+            .blocking_recv()
+            .map_err(|_| anyhow::anyhow!("qwen4-gpu thread exited before signaling readiness"))??;
 
         Ok(Self {
             handle: ActorHandle {
@@ -386,7 +385,7 @@ impl EngineActor {
         self.handle.clone()
     }
 
-    /// Signals graceful shutdown and joins the OS Metal thread.
+    /// Signals graceful shutdown and joins the OS GPU thread.
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         drop(self.handle);
@@ -674,7 +673,7 @@ impl PrefixCache<EngineCache> {
     }
 }
 
-/// RAII guard marking the `qwen4-metal` actor thread dead on exit or panic.
+/// RAII guard marking the `qwen4-gpu` actor thread dead on exit or panic.
 struct LivenessGuard(Arc<AtomicBool>);
 
 impl Drop for LivenessGuard {
@@ -736,7 +735,7 @@ fn update_gpu_metrics(model: &EngineModel, metrics: &ServerMetrics, peak_bytes: 
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_metal_thread(
+fn run_gpu_thread(
     cfg: ServerConfig,
     metrics: Arc<ServerMetrics>,
     message_end_tokens: Vec<u32>,
@@ -803,7 +802,7 @@ fn run_metal_thread(
         prefix_cache_entries = cfg.max_prefix_cache,
         prefix_cache_tokens = prefix_token_budget,
         max_active_sessions,
-        "qwen4-metal actor loaded and warmed up Zero-MLX Native Metal 4 model"
+        "qwen4-gpu actor loaded and warmed up the model"
     );
 
     let mut peak_gpu_bytes = model.current_allocated_bytes();
@@ -944,7 +943,7 @@ fn run_metal_thread(
     drop(state_pool);
     drop(prefix_cache);
     drop(model);
-    tracing::info!("qwen4-metal actor shut down cleanly");
+    tracing::info!("qwen4-gpu actor shut down cleanly");
 }
 
 fn dispatch_or_enqueue(

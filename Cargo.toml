@@ -18,6 +18,7 @@ anyhow = "1.0.105"
 arc-swap = "1.9.5"
 axum = { version = "0.8.9", features = ["macros"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12060"] }
 config = { version = "0.15.27", default-features = false, features = ["yaml"] }
 dispatch2 = "0.3.1"
 flume = "0.12.0"
@@ -57,7 +58,9 @@ qwen4-rs-core = { version = "0.5.5", path = "crates/core" }
 qwen4-rs-metal-runtime = { version = "0.5.5", path = "crates/metal-runtime" }
 qwen4-rs-engine = { version = "0.5.5", path = "crates/engine" }
 qwen4-rs-backend = { version = "0.5.5", path = "crates/backend" }
+qwen4-rs-backend-cuda = { version = "0.5.5", path = "crates/backend-cuda" }
 qwen4-rs-reference = { version = "0.5.5", path = "crates/reference" }
+qwen4-rs-conformance = { version = "0.5.5", path = "crates/conformance" }
 qwen4-rs-server = { version = "0.5.5", path = "apps/server" }
 qwen4-rs-tokenizer = { version = "0.5.5", path = "crates/tokenizer" }
 

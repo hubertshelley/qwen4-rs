@@ -21,7 +21,7 @@ const ITERS: usize = 8;
 #[allow(clippy::print_stdout, clippy::cast_precision_loss)]
 fn main() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let pipes = ctx.load_kernels()?;
+    let pipes = Qwen4Kernels::load(&ctx)?;
     let mut rng = Rng::new(0x4d30_5142);
     println!(
         "Native Metal 4 AOT Runtime: device={} metallib={} KB\n",

@@ -211,7 +211,7 @@ impl<B: Backend> QuantWeight<B> {
     /// # Errors
     ///
     /// Propagates kernel validation, allocation, or execution errors.
-    pub fn requantize(&self, dev: &B, kernels: &B::Kernels, target_bits: u32) -> Result<Self> {
+    pub fn requantize(&self, dev: &B, kernels: &Qwen4Kernels<B>, target_bits: u32) -> Result<Self> {
         self.requantize_rows(dev, kernels, target_bits, self.out_dim)
     }
 
@@ -226,7 +226,7 @@ impl<B: Backend> QuantWeight<B> {
     pub fn requantize_rows(
         &self,
         dev: &B,
-        kernels: &B::Kernels,
+        kernels: &Qwen4Kernels<B>,
         target_bits: u32,
         max_rows: u32,
     ) -> Result<Self> {
@@ -268,7 +268,7 @@ impl<B: Backend> QuantWeight<B> {
     /// allocation/execution errors.
     pub fn compress_batch_in_place(
         dev: &B,
-        kernels: &B::Kernels,
+        kernels: &Qwen4Kernels<B>,
         weights: &mut [&mut Self],
         target_bits: u32,
     ) -> Result<usize> {
@@ -307,7 +307,7 @@ impl<B: Backend> QuantWeight<B> {
     fn encode_requantize(
         &self,
         dev: &B,
-        kernels: &B::Kernels,
+        kernels: &Qwen4Kernels<B>,
         batch: &mut B::Batch,
         target_bits: u32,
         rows: u32,

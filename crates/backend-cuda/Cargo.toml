@@ -1,0 +1,38 @@
+[package]
+name = "qwen4-rs-backend-cuda"
+description = "NVIDIA CUDA backend for qwen4-rs: NVRTC-compiled kernels, unified-memory buffers, and stream-ordered command lists implementing the qwen4-rs-backend traits"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+cudarc.workspace = true
+qwen4-rs-backend.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+qwen4-rs-conformance.workspace = true
+
+# Isolated unsafe FFI boundary crate over the CUDA driver API (`clade:DES-439` §8). All
+# higher-level crates (`crates/backend`, `crates/engine`, `apps/*`) keep
+# `[workspace.lints.rust] unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

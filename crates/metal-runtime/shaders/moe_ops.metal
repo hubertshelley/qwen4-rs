@@ -1107,7 +1107,7 @@ kernel void moe_combine_shared_native(
 //    Grid (threadgroups): (ceil(E / 64), ceil(S / 64), 1), Threadgroup: (32, 4, 1).
 // ---------------------------------------------------------------------------
 
-kernel void moe_router_gemm_bf16_nax(
+kernel void moe_router_gemm_bf16_tiled(
     device bfloat* x [[buffer(0)]],
     device bfloat* gate_w [[buffer(1)]],
     device float* logits_out [[buffer(2)]],

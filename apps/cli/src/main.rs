@@ -3,7 +3,7 @@
 //! - `qwen4 pull`   — explicitly downloads / verifies a model & companion tokenizer from HF Hub
 //! - `qwen4 models` — lists built-in presets, local cache status, and virtual model aliases
 //! - `qwen4 chat`   — one-shot or interactive terminal chat streaming from `qwen4 serve`
-//! - `qwen4 doctor` — inspects Apple Silicon hardware, Metal 4 NAX kernels, and cache health
+//! - `qwen4 doctor` — inspects the GPU backend (Metal or CUDA), Hugging Face cache, and embedded UI
 
 mod chat;
 mod hub;
@@ -17,8 +17,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use qwen4_rs_backend::Backend;
 use qwen4_rs_core::{ServerConfig, VERSION, default_aliases};
-use qwen4_rs_metal_runtime::HostSystemInfo;
+use qwen4_rs_engine::DefaultBackend;
 use qwen4_rs_server::{
     runtime::{ServeOptions, run_server},
     store::{default_db_path, inspect_saved_conversation_count},
@@ -67,7 +68,7 @@ enum Commands {
     /// Chat with a running `qwen4 serve` instance (one-shot prompt or interactive terminal REPL).
     Chat(ChatArgs),
 
-    /// Inspect Apple Silicon hardware, Metal 4 NAX kernels, Hugging Face cache, and embedded UI.
+    /// Inspect the GPU backend, Hugging Face cache, and embedded UI.
     Doctor(DoctorArgs),
 }
 
@@ -550,6 +551,11 @@ async fn cmd_chat(args: ChatArgs) -> Result<()> {
     .await
 }
 
+/// Renders a capability flag for `qwen4 doctor`.
+const fn yes_no(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
 fn cmd_doctor(args: DoctorArgs) -> Result<()> {
     let mut hub_opts = HubOptions::from_env(None, true);
     hub_opts.cache_dir = args.cache_dir;
@@ -559,26 +565,27 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
     writeln!(out, "qwen4 doctor (v{VERSION})\n")?;
 
     writeln!(out, "Hardware:")?;
-    match HostSystemInfo::detect() {
-        Ok(hw) => {
-            writeln!(out, "  Chip          : {}", hw.chip_brand)?;
+    match DefaultBackend::open() {
+        Ok(dev) => {
+            let caps = dev.caps();
+            writeln!(out, "  GPU           : {}", dev.device_name())?;
             writeln!(
                 out,
-                "  Unified RAM   : {:.1} GiB (GPU working set {:.1} GiB)",
-                hw.unified_memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                hw.recommended_working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                "  GPU memory    : {:.1} GiB working set",
+                dev.recommended_max_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
             )?;
-            if let Some(ref macos) = hw.macos_version {
-                writeln!(out, "  macOS         : {macos}")?;
-            }
             writeln!(
                 out,
-                "  Engine        : Native Metal 4 AOT (Zero-MLX, {} KB embedded metallib)",
-                hw.aot_metallib_bytes / 1024
+                "  Engine        : {} ({} KB embedded kernel library, native bf16 {}, matrix \
+                 units {})",
+                DefaultBackend::NAME,
+                dev.kernel_library_bytes() / 1024,
+                yes_no(caps.has_native_bf16),
+                yes_no(caps.has_matrix_units),
             )?;
         }
         Err(err) => {
-            writeln!(out, "  Metal 4       : unavailable ({err})")?;
+            writeln!(out, "  {:<14}: unavailable ({err})", DefaultBackend::NAME)?;
         }
     }
 

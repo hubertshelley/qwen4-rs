@@ -242,13 +242,30 @@ qwen4-rs/
 │   ├── server/         # Zero-MLX Axum HTTP/SSE server runtime (OpenAI + Anthropic + /v1/state + SQLite + sandbox)
 │   └── web/            # Anthropic-style React 19 + Vite + Tailwind CSS v4 studio UI (Artifacts preview + 128K auto-continue)
 ├── crates/
-│   ├── backend/        # GPU backend traits (Backend/DeviceBuffer/CommandList/Qwen4Kernels), kernel param ABI, scratch arena, quantized weights, direct-pread loader
-│   ├── metal-runtime/  # Apple Metal 4 backend (466 KB embedded AOT metallib, MTLResidencySet, QMV/NAX/MoE/GDN/QSA/PLE/Sampler kernels)
+│   ├── backend/        # GPU backend traits (Backend/DeviceBuffer/CommandList/KernelEncoder), shared Qwen4Kernels launchers, kernel param ABI, scratch arena, quantized weights, direct-pread loader
+│   ├── metal-runtime/  # Apple Metal 4 backend (embedded AOT metallib, MTLResidencySet, QMV/NAX/MoE/GDN/QSA/PLE/Sampler kernels)
+│   ├── backend-cuda/   # NVIDIA CUDA backend (cudarc driver API, NVRTC-compiled CUDA C++ ports of every kernel, managed-memory buffers)
+│   ├── conformance/    # Backend-generic GPU conformance suite (every kernel vs the CPU oracle), run by each backend's integration tests
 │   ├── engine/         # #![forbid(unsafe_code)] backend-generic 40-layer Qwen4-35B-A3B engine, single-command-list Lightning MTP, QSA sparse indexer, GPU cache cloning
 │   ├── reference/      # Backend-agnostic pure Rust CPU oracle (MLX-compatible affine quantization, matmul, softmax, top-k, RMSNorm) for GPU kernel parity tests
 │   ├── core/           # Config, typed errors, sampling params, DenseBits, virtual model aliases, validation
 │   └── tokenizer/      # HF tokenizer, Qwen4 MiniJinja chat template, llguidance grammar factory
 ```
+
+### NVIDIA CUDA backend
+
+The engine is generic over `qwen4_rs_backend::Backend`; `qwen4_rs_engine::DefaultBackend` is Metal on macOS and CUDA everywhere else, so `qwen4`, `qwen4-rs-server`, and the examples build unchanged on Linux. The CUDA backend loads the driver and NVRTC libraries at runtime (no toolkit needed to build), compiles the embedded kernels for the device's compute capability on first use (~0.3 s), and keeps weights in managed memory prefetched to the GPU. It needs a Pascal-or-newer GPU on Linux with enough device memory for the checkpoint (≈33 GB native; A100 40 GB or larger).
+
+Measured on an NVIDIA A100-SXM4-40GB (`native` dense bits, same checkpoint):
+
+| Metric | CUDA (A100 40 GB) | Metal (M5 Pro) |
+| --- | --- | --- |
+| Greedy decode (256 tok) | 95.3 tok/s | 75.1 tok/s |
+| MTP `K=2` greedy (LRU 256t / Refactor 384t) | 110.5 / 118.9 tok/s | 105.5 / 114.6 tok/s |
+| TTFT (41-token prompt) | 282 ms | 86 ms |
+| Teacher-forced top-1 agreement with the Metal golden decode | 94 / 96 (0.979) | 96 / 96 |
+
+`make cuda-test` runs the 12-check conformance suite and `make cuda-golden-check` the real-checkpoint regression on a colt-managed GPU (`CUDA_SESSION`).
 
 ---
 

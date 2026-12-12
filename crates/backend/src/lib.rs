@@ -2,9 +2,10 @@
 //!
 //! The inference engine is generic over [`Backend`]: a device context with its buffers
 //! ([`DeviceBuffer`], [`DeviceView`]), command lists ([`CommandList`]), residency
-//! ([`ResidencySet`]), and the full Qwen4 kernel contract ([`Qwen4Kernels`]). Backends (Apple
-//! Metal today, NVIDIA CUDA next) implement these traits in their own crates, which are the only
-//! places allowed to contain `unsafe` FFI code. Everything here is backend-neutral and safe:
+//! ([`ResidencySet`]), and kernel launches ([`KernelEncoder`]). Backends (Apple Metal and NVIDIA
+//! CUDA) implement these traits in their own crates, which are the only places allowed to contain
+//! `unsafe` FFI code, and compile the same set of kernels; the launchers for those kernels
+//! ([`Qwen4Kernels`]) are shared. Everything here is backend-neutral and safe:
 //! the uniform parameter ABI ([`params`]), the scratch arena, MLX-packed quantized weights with
 //! their load-time transforms, and the safetensors loader.
 #![forbid(unsafe_code)]
@@ -19,8 +20,8 @@ pub mod weights;
 
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
 pub use device::{
-    Backend, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView, PendingWork,
-    Placement, ResidencySet,
+    Backend, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView, KernelEncoder,
+    LaunchTuning, PendingWork, Placement, ResidencySet,
 };
 pub use error::{BackendError, Result};
 pub use kernels::Qwen4Kernels;

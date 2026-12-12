@@ -11,13 +11,12 @@ use objc2_metal::{
     MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
 };
 use qwen4_rs_backend::{
-    Backend, BackendError, BatchOptions, DeviceCaps, Placement, ResidencySet, Result,
+    Backend, BackendError, BatchOptions, DeviceCaps, LaunchTuning, Placement, ResidencySet, Result,
 };
 
 use crate::{
     buffer::{BufferView, MetalBuffer},
     encoder::CommandBatch,
-    ops::NativePipelines,
 };
 
 /// Embedded AOT-compiled Metal 4 shader library (`build.rs` -> `xcrun metal -std=metal4.0`).
@@ -168,14 +167,14 @@ impl GpuProfile {
         Self::from_device_caps(device_name, supports_apple8, supports_apple10)
     }
 
-    /// Returns `true` if `M == 1` QMV should use `qmv_narrow` (`NR = 1`) instead of `qmv_affine`
-    /// (`NR = 4`) for a `[N, K]` weight matrix.
+    /// Narrow matrix-vector launch heuristics: wide dies widen the `NR=1` `qmv_narrow` range so
+    /// 4x more threadgroups keep every core busy; base/Pro dies only use it on deep `K >= 4096`
+    /// projections.
     #[must_use]
-    pub const fn should_use_narrow_qmv(self, out_dim: u32, in_dim: u32) -> bool {
-        if self.is_wide_gpu {
-            out_dim <= self.narrow_qmv_max_n
-        } else {
-            out_dim <= self.narrow_qmv_max_n && in_dim >= 4096
+    pub const fn launch_tuning(self) -> LaunchTuning {
+        LaunchTuning {
+            narrow_qmv_max_n: self.narrow_qmv_max_n,
+            narrow_qmv_min_k: if self.is_wide_gpu { 0 } else { 4096 },
         }
     }
 }
@@ -329,7 +328,9 @@ impl Backend for MetalContext {
     type View<'a> = BufferView<'a>;
     type Batch = CommandBatch;
     type Residency = MetalResidencySet;
-    type Kernels = NativePipelines;
+    type Kernel = ComputePipeline;
+
+    const NAME: &'static str = "Metal";
 
     fn open() -> Result<Self> {
         Self::new()
@@ -338,6 +339,10 @@ impl Backend for MetalContext {
     /// Host GPU name (e.g. `"Apple M5 Pro"`).
     fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    fn launch_tuning(&self) -> LaunchTuning {
+        self.gpu_profile.launch_tuning()
     }
 
     fn caps(&self) -> DeviceCaps {
@@ -443,57 +448,8 @@ impl Backend for MetalContext {
         view
     }
 
-    fn load_kernels(&self) -> Result<NativePipelines> {
-        NativePipelines::load(self)
-    }
-}
-
-/// Host Apple Silicon hardware & OS summary for `qwen4 doctor` and `/v1/health` (Zero-MLX).
-#[derive(Debug, Clone)]
-pub struct HostSystemInfo {
-    /// Apple Silicon GPU / chip brand reported by Metal (e.g. `"Apple M5 Pro"`).
-    pub chip_brand: String,
-    /// Total unified memory in bytes (`sysctl -n hw.memsize`).
-    pub unified_memory_bytes: u64,
-    /// Metal recommended max GPU working set in bytes.
-    pub recommended_working_set_bytes: u64,
-    /// Embedded AOT Metal 4 shader library size in bytes.
-    pub aot_metallib_bytes: usize,
-    /// macOS version string (e.g. `"26.3"`), if available.
-    pub macos_version: Option<String>,
-}
-
-impl HostSystemInfo {
-    /// Detects host Apple Silicon hardware and embedded Metal 4 runtime capabilities.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] if no Metal GPU is present or the embedded library fails to load.
-    #[allow(clippy::disallowed_types)]
-    pub fn detect() -> Result<Self> {
-        let ctx = MetalContext::new()?;
-        let unified_memory_bytes = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| ctx.recommended_max_working_set_bytes());
-        let macos_version = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        Ok(Self {
-            chip_brand: ctx.device_name().to_owned(),
-            unified_memory_bytes,
-            recommended_working_set_bytes: ctx.recommended_max_working_set_bytes(),
-            aot_metallib_bytes: ctx.kernel_library_bytes(),
-            macos_version,
-        })
+    fn kernel(&self, name: &str) -> Result<ComputePipeline> {
+        self.pipeline(name)
     }
 }
 
@@ -508,25 +464,25 @@ mod tests {
         assert!(!m1_ultra.has_native_bf16);
         assert!(m1_ultra.is_wide_gpu);
         assert_eq!(m1_ultra.narrow_qmv_max_n, 2048);
-        assert!(m1_ultra.should_use_narrow_qmv(2048, 2048));
-        assert!(m1_ultra.should_use_narrow_qmv(512, 2048));
-        assert!(!m1_ultra.should_use_narrow_qmv(4096, 2048));
+        assert!(m1_ultra.launch_tuning().prefer_narrow_qmv(2048, 2048));
+        assert!(m1_ultra.launch_tuning().prefer_narrow_qmv(512, 2048));
+        assert!(!m1_ultra.launch_tuning().prefer_narrow_qmv(4096, 2048));
 
         let m2_max = GpuProfile::from_device_caps("Apple M2 Max", true, false);
         assert!(!m2_max.has_nax);
         assert!(m2_max.has_native_bf16);
         assert!(m2_max.is_wide_gpu);
         assert_eq!(m2_max.narrow_qmv_max_n, 1024);
-        assert!(m2_max.should_use_narrow_qmv(1024, 2048));
-        assert!(!m2_max.should_use_narrow_qmv(2048, 2048));
+        assert!(m2_max.launch_tuning().prefer_narrow_qmv(1024, 2048));
+        assert!(!m2_max.launch_tuning().prefer_narrow_qmv(2048, 2048));
 
         let m5_pro = GpuProfile::from_device_caps("Apple M5 Pro", true, true);
         assert!(m5_pro.has_nax);
         assert!(m5_pro.has_native_bf16);
         assert!(!m5_pro.is_wide_gpu);
         assert_eq!(m5_pro.narrow_qmv_max_n, 512);
-        assert!(m5_pro.should_use_narrow_qmv(260, 8192));
-        assert!(!m5_pro.should_use_narrow_qmv(512, 2048));
-        assert!(!m5_pro.should_use_narrow_qmv(2048, 4096));
+        assert!(m5_pro.launch_tuning().prefer_narrow_qmv(260, 8192));
+        assert!(!m5_pro.launch_tuning().prefer_narrow_qmv(512, 2048));
+        assert!(!m5_pro.launch_tuning().prefer_narrow_qmv(2048, 4096));
     }
 }
