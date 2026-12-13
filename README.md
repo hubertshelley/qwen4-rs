@@ -65,19 +65,30 @@ Every `tensa` number below was measured live on real hardware running identical 
 | **`Unlimited-SVG`** (`Q8`) | DeepEncoder SAM+CLIP + 64-expert MoE SVG | **`225.1 tok/s` decode (`7.25 s` total, `5.03 GiB`)** | **`303.8 tok/s` decode (`3.02–3.22 s` total)** | `2.4×` faster A100 wall time via SM80 Tensor Core visual prefill |
 | **On-Demand Memory Unload** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`** (`0/5` loaded) | **`10.91 GiB -> 0.00 GiB`** (`0/4` loaded) | Zero-leak GPU reclamation on both Metal and CUDA |
 
-### 2. Comparison Against Popular Local Inference Tools
+### 2. Direct Same-Host Comparison (`tensa` Native Metal 4 NAX vs Prior MLX 0.32.5)
 
-| Platform & Engine | Qwen4-35B-A3B / 35B-A3B Q4 Decode | Modalities in 1 Runtime | Zero Python / Single Binary | Idle GPU Memory |
-| :--- | ---: | :--- | :---: | ---: |
-| **`tensa` (Apple M5 Pro Metal 4 NAX)** | **132.2 tok/s** *(measured, MTP K=2)* | **7** (LLM, ASR, 2×TTS, Music, Video, SVG) | Yes | **0.00 GiB** |
-| **Prior MLX Engine (same M5 Pro)** | 99.4 tok/s greedy / 77.0 `<think>` *(measured)* | 1 (LLM only) | No (MLX C++/Python) | Static resident |
-| **`mlx-lm` / `oMLX` (Apple Silicon)** | ~70–95 tok/s *(published ref. range)* | LLM only (`mlx-audio` separate) | No (Python + MLX) | Manual / process |
-| **`Ollama` / `llama.cpp` / `LM Studio` (Metal)** | ~45–77 tok/s *(published ref. range)* | LLM / VLM only | Yes (C++/Go) | TTL / manual |
-| **`tensa` (NVIDIA A100-40GB CUDA)** | **251.8 tok/s MTP / 200.1 tok/s greedy** *(measured)* | **7** (LLM, ASR, 2×TTS, Music, Video, SVG) | Yes (NVRTC) | **0.00 GiB** |
-| **`vLLM` / `SGLang` (NVIDIA A100 CUDA)** | ~145–190 tok/s single-stream *(published ref. range; excels at high-batch)* | LLM / VLM (separate audio/video stacks) | No (Python + PyTorch) | Pre-allocated KV pool |
-| **`llama.cpp` / `Ollama` (NVIDIA A100 CUDA)** | ~110–155 tok/s *(published ref. range)* | LLM / VLM only | Yes (C++/Go) | TTL / manual |
+Measured side-by-side on the exact same **Apple M5 Pro 64 GB** machine with identical `Qwen4-35B-A3B` weights and HTTP/SSE requests:
 
-*Methodology note: `tensa` (M5 Pro & A100) and the prior MLX baseline were measured directly on identical checkpoints and prompts. Competitor throughput bands represent published community reference ranges for 30B–35B A3B 4-bit MoE models on comparable Apple Silicon / A100 hardware.*
+| Workload (`Qwen4-35B-A3B`, Apple M5 Pro 64 GB) | `tensa` Native Metal 4 NAX | Prior MLX 0.32.5 | Delta |
+| :--- | ---: | ---: | ---: |
+| **Greedy coding SSE (256t, MTP `K=2`)** | **132.2 tok/s** | 99.4 tok/s | **+33.0%** |
+| **Anthropic `<think>` SSE (`/v1/messages`)** | **122.2 tok/s** | 77.0 tok/s | **+58.7%** |
+| **Stochastic coding SSE (`top_p=0.95`)** | **117.8 tok/s** | 91.5 tok/s | **+28.7%** |
+| **JSON Schema (`llguidance` GPU bitmask)** | **81.6 tok/s** | 65.8 tok/s | **+24.0%** |
+| **6.4K / 67.4K context prefill** | **1,135 / 1,058 tok/s** | 444 / 380 tok/s | **2.55–2.79×** |
+| **Cold load time (35B checkpoint)** | **5.1–5.7 s** | ~14–16 s | **~2.8× faster** |
+| **2-way GPU state fork (`/v1/state/fork`)** | **6.51 ms** | 14.9 ms | **2.29× faster** |
+
+### 3. Architecture & Feature Matrix vs Popular Local Engines
+
+| Engine | Runtime / Binary | GPU Backends | Modalities in 1 Runtime | Idle GPU Memory |
+| :--- | :--- | :--- | :--- | ---: |
+| **`tensa`** | Pure Rust, zero Python, single binary | Apple Metal 2/3/4 NAX + NVIDIA CUDA (NVRTC) | **7** (LLM, ASR, 2×TTS, Music, Video, SVG) | **0.00 GiB** (auto-unload) |
+| **`Ollama`** | Go + llama.cpp / MLX runner | Metal + CUDA | LLM / VLM | TTL unload |
+| **`llama.cpp`** | C++ (`llama-server`) | Metal + CUDA + Vulkan | LLM / VLM | Manual / slots |
+| **`vLLM` / `SGLang`** | Python + PyTorch | CUDA (multi-GPU high-batch focus) | LLM / VLM | Pre-allocated KV pool |
+| **`mlx-lm` / `mlx-audio`** | Python + MLX | Apple Silicon only | Split repos per modality | Process-resident |
+| **`LM Studio`** | Electron desktop app | Metal + CUDA | LLM / VLM | Manual |
 
 ### 3. Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB)
 

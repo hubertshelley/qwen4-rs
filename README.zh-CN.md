@@ -65,17 +65,30 @@
 | **`Unlimited-SVG`**（`Q8`） | DeepEncoder SAM+CLIP + 64 专家 MoE 矢量化 | **`225.1 tok/s` 解码（总耗时 `7.25 s`，`5.03 GiB`）** | **`303.8 tok/s` 解码（总耗时 `3.02–3.22 s`）** | A100 凭借 SM80 Tensor Core 视觉编码使端到端总耗时快 2.4× |
 | **按需显存回收** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`**（`0/5` 驻留） | **`10.91 GiB -> 0.00 GiB`**（`0/4` 驻留） | Metal 与 CUDA 双端均实现零泄漏彻底回收 |
 
-### 2. 与双平台主流工具横向对比
+### 2. 同机同权重直测对比（`tensa` 原生 Metal 4 NAX vs 原 MLX 0.32.5）
 
-| 平台与工具 | Qwen4-35B-A3B / 35B-A3B Q4 解码速度 | 单运行时覆盖模态 | 零 Python / 单二进制 | 空闲显存占用 |
-| :--- | ---: | :--- | :---: | ---: |
-| **`tensa`（Apple M5 Pro Metal 4 NAX）** | **132.2 tok/s** *（实测，MTP K=2）* | **7 大模态**（LLM/ASR/2×TTS/音乐/视频/SVG） | 是 | **0.00 GiB** |
-| **原 MLX 引擎（同台 M5 Pro）** | 99.4 tok/s 贪心 / 77.0 `<think>` *（同机实测）* | 1（仅 LLM） | 否（MLX C++/Python） | 静态常驻 |
-| **`mlx-lm` / `oMLX`（Apple Silicon）** | ~70–95 tok/s *（公开社区参考区间）* | 仅 LLM（`mlx-audio` 需另起） | 否（Python + MLX） | 手动 / 进程级 |
-| **`Ollama` / `llama.cpp` / `LM Studio`（Metal）** | ~45–77 tok/s *（公开社区参考区间）* | 仅 LLM / VLM | 是（C++/Go） | TTL / 手动 |
-| **`tensa`（NVIDIA A100-40GB CUDA）** | **251.8 tok/s MTP / 200.1 贪心** *（实测）* | **7 大模态**（LLM/ASR/2×TTS/音乐/视频/SVG） | 是（NVRTC） | **0.00 GiB** |
-| **`vLLM` / `SGLang`（NVIDIA A100 CUDA）** | ~145–190 tok/s 单路 *（参考区间；擅长高并发批处理）* | 仅 LLM/VLM（语音/视频需独立服务） | 否（Python + PyTorch） | 预占 KV 显存池 |
-| **`llama.cpp` / `Ollama`（NVIDIA A100 CUDA）** | ~110–155 tok/s *（公开社区参考区间）* | 仅 LLM / VLM | 是（C++/Go） | TTL / 手动 |
+以下数据均在同一台 **Apple M5 Pro 64 GB**、同一份 `Qwen4-35B-A3B` 权重与相同 HTTP/SSE 请求下直接测得：
+
+| 负载场景（`Qwen4-35B-A3B`，Apple M5 Pro 64 GB） | `tensa` 原生 Metal 4 NAX | 原 MLX 0.32.5 | 提升 |
+| :--- | ---: | ---: | ---: |
+| **贪心编程 SSE（256t，MTP `K=2`）** | **132.2 tok/s** | 99.4 tok/s | **+33.0%** |
+| **Anthropic `<think>` 推理流（`/v1/messages`）** | **122.2 tok/s** | 77.0 tok/s | **+58.7%** |
+| **随机采样编程 SSE（`top_p=0.95`）** | **117.8 tok/s** | 91.5 tok/s | **+28.7%** |
+| **JSON Schema（`llguidance` GPU 掩码）** | **81.6 tok/s** | 65.8 tok/s | **+24.0%** |
+| **6.4K / 67.4K 长上下文 Prefill** | **1,135 / 1,058 tok/s** | 444 / 380 tok/s | **2.55–2.79×** |
+| **35B 权重冷加载耗时** | **5.1–5.7 s** | ~14–16 s | **快 ~2.8×** |
+| **2 路 GPU 状态分叉（`/v1/state/fork`）** | **6.51 ms** | 14.9 ms | **快 2.29×** |
+
+### 3. 主流本地推理引擎架构与能力对比
+
+| 引擎 | 运行时 / 二进制 | GPU 后端 | 单运行时覆盖模态 | 空闲显存占用 |
+| :--- | :--- | :--- | :--- | ---: |
+| **`tensa`** | 纯 Rust、零 Python、单一二进制 | Apple Metal 2/3/4 NAX + NVIDIA CUDA（NVRTC） | **7 大模态**（LLM/ASR/2×TTS/音乐/视频/SVG） | **0.00 GiB**（自动卸载） |
+| **`Ollama`** | Go + llama.cpp / MLX | Metal + CUDA | LLM / VLM | TTL 卸载 |
+| **`llama.cpp`** | C++（`llama-server`） | Metal + CUDA + Vulkan | LLM / VLM | 手动 / 槽位 |
+| **`vLLM` / `SGLang`** | Python + PyTorch | CUDA（专注多卡高并发） | LLM / VLM | 预占 KV 显存池 |
+| **`mlx-lm` / `mlx-audio`** | Python + MLX | 仅 Apple Silicon | 按模态分仓库 | 进程常驻 |
+| **`LM Studio`** | Electron 桌面应用 | Metal + CUDA | LLM / VLM | 手动 |
 
 ### 3. 共享 `tensa-ops` CUDA 算子微基准（`cuda_bench`，A100-SXM4-40GB）
 
