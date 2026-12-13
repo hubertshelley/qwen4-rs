@@ -28,7 +28,7 @@ mod embedded {
 
     #[cfg(all(not(qwen4_embedded_web_local), qwen4_embedded_web))]
     #[derive(Embed)]
-    #[folder = "../web/dist"]
+    #[folder = "../studio/dist"]
     struct WebAssets;
 
     /// Returns an Axum fallback [`Router`] serving the embedded React chat UI.

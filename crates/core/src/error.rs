@@ -1,24 +1,49 @@
-//! Domain error types for `qwen4-rs-core`.
+//! Backend-neutral error type shared by every GPU runtime (`clade:DES-439`, `clade:RFC-109`).
 
 use thiserror::Error;
 
-/// Errors returned by domain validation and configuration loading.
+/// Result alias for GPU backend operations.
+pub type Result<T> = std::result::Result<T, BackendError>;
+
+/// Errors returned by device initialization, kernel library loading, memory allocation,
+/// checkpoint loading, or kernel dispatch on any GPU backend.
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum CoreError {
-    /// Invalid external input at a trust boundary.
-    #[error("invalid input for `{field}`: {reason}")]
-    Validation {
-        /// Name of the rejected field.
-        field: &'static str,
-        /// Human-readable validation reason.
+pub enum BackendError {
+    /// No usable GPU device was detected on the host.
+    #[error("no GPU device available on this host")]
+    NoDevice,
+
+    /// Failed to create a device object (queue, stream, command buffer, encoder, graph).
+    #[error("GPU object creation failed: {0}")]
+    CreationFailed(String),
+
+    /// Failed to load a kernel library or create a kernel pipeline.
+    #[error("GPU kernel/pipeline error for '{name}': {reason}")]
+    Pipeline {
+        /// Kernel or library name.
+        name: String,
+        /// Underlying driver diagnostic.
         reason: String,
     },
 
-    /// Configuration file or environment error.
-    #[error("configuration error: {0}")]
-    Config(#[from] config::ConfigError),
-}
+    /// Buffer allocation or arena reservation failed or overflowed.
+    #[error("GPU buffer allocation failed: {0}")]
+    Allocation(String),
 
-/// Convenience result alias for `qwen4-rs-core`.
-pub type Result<T> = std::result::Result<T, CoreError>;
+    /// Invalid tensor shape, alignment, quantization spec, or dispatch parameter.
+    #[error("invalid GPU kernel argument ({kernel}): {reason}")]
+    InvalidArgs {
+        /// Kernel or operation name.
+        kernel: &'static str,
+        /// Human-readable validation failure.
+        reason: String,
+    },
+
+    /// Submitted GPU work failed during execution.
+    #[error("GPU command execution failed: {0}")]
+    Execution(String),
+
+    /// Filesystem I/O failure.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}

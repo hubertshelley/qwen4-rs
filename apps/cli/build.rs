@@ -17,9 +17,9 @@ fn main() {
         return;
     }
 
-    let dist_dir = Path::new("../web/dist");
-    println!("cargo::rerun-if-changed=../web/dist");
-    println!("cargo::rerun-if-changed=../web/dist/index.html");
+    let dist_dir = Path::new("../studio/dist");
+    println!("cargo::rerun-if-changed=../studio/dist");
+    println!("cargo::rerun-if-changed=../studio/dist/index.html");
     if dist_dir.is_dir() {
         watch_tree(dist_dir);
     }

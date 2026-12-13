@@ -1,0 +1,27 @@
+//! Qwen4-35B-A3B GPU kernel contract, launch heuristics, and shader libraries built on
+//! [`tensa_core`] (`clade:RFC-109`, `clade:DES-439`).
+//!
+//! Core backend traits (`Backend`, `DeviceBuffer`, `CommandList`, `ScratchArena`, `QuantWeight`,
+//! `SafetensorsRepo`, etc.) live in [`tensa_core`] and are re-exported here for compatibility.
+#![forbid(unsafe_code)]
+
+pub mod kernels;
+pub mod params;
+pub mod quant_ext;
+pub mod qwen4_backend;
+pub mod weights_ext;
+
+pub use kernels::Qwen4Kernels;
+pub use params::{
+    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PleGateParams,
+    PleHashParams, QsaParams, RequantParams, SampleParams,
+};
+pub use quant_ext::Qwen4QuantExt;
+pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};
+pub use tensa_core::{
+    ARENA_ALIGN, ArenaSlot, Backend, BackendError, BatchOptions, CommandList, CudaSourceBundle,
+    DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, MetalTier,
+    PendingWork, Placement, PodElement, QuantView, QuantWeight, ResidencySet, Result,
+    SafetensorsRepo, ScratchArena, ShardTensorMeta, TieredMetallib,
+};
+pub use weights_ext::Qwen4WeightsExt;

@@ -1,57 +1,166 @@
-//! Backend conformance suite for `qwen4-rs` (`clade:DES-439` §7).
+//! Backend-neutral conformance suite for any [`tensa_core::Backend`] implementation
+//! (`clade:RFC-109`).
 //!
-//! Every check is generic over [`Backend`] and compares the backend's kernels, weight
-//! transforms, and scratch arena against the pure-Rust `qwen4-rs-reference` oracle. A backend
-//! crate runs the whole suite on its device with one line in an integration test:
-//!
-//! ```ignore
-//! qwen4_rs_conformance::conformance_suite!(qwen4_rs_metal_runtime::MetalContext);
-//! ```
-//!
-//! Each check returns an error instead of panicking, so a failure names the kernel and the
-//! worst mismatch.
+//! Verifies host/device buffer roundtrips, bounds checking, `ScratchArena` alignment and
+//! exhaustion guards, residency set wiring, and GPU memory reclamation after drop.
 #![forbid(unsafe_code)]
 
-pub mod kernels;
-pub mod quant;
-pub mod support;
-pub mod weights;
+use anyhow::{Result, bail, ensure};
+use tensa_core::{
+    Backend, BackendError, DeviceBuffer, DeviceView, Placement, ResidencySet, ScratchArena,
+};
 
-pub use qwen4_rs_backend::Backend;
+pub use tensa_core::Backend as ConformanceBackend;
 
-/// Expands to one `#[test]` per conformance check, each opening `$backend` on the default device.
+/// Verifies host buffer creation, typed slice roundtrips, scalar reads, and zeroed allocations.
 ///
-/// Attributes before the backend type apply to every generated test, e.g.
-/// `conformance_suite!(#[ignore = "requires an NVIDIA GPU"] qwen4_rs_backend_cuda::CudaContext);`
-/// for a backend whose device the default test host may lack.
+/// # Errors
+///
+/// Returns an error if any buffer roundtrip or zero-initialization check fails.
+pub fn should_roundtrip_host_buffers_and_zero_init<B: Backend>(dev: &B) -> Result<()> {
+    let input: Vec<u32> = (0_u32..1024)
+        .map(|i| i.wrapping_mul(31).wrapping_add(7))
+        .collect();
+    let mut buf = dev.buffer_from_slice(&input)?;
+    ensure!(buf.len_bytes() == input.len() * size_of::<u32>());
+    ensure!(buf.placement() == Placement::Host);
+
+    let got: Vec<u32> = buf.to_vec()?;
+    ensure!(got == input, "to_vec mismatch");
+
+    let scalar: u32 = buf.read_scalar(513)?;
+    ensure!(scalar == input[513], "read_scalar mismatch");
+
+    let mut dst = vec![0_u32; 16];
+    buf.read_into(&mut dst)?;
+    ensure!(dst == input[..16], "read_into mismatch");
+
+    let patch = [0xDEAD_BEEF_u32, 0xCAFE_BABE_u32];
+    buf.write_slice(&patch)?;
+    ensure!(buf.read_scalar::<u32>(0)? == 0xDEAD_BEEF);
+    ensure!(buf.read_scalar::<u32>(1)? == 0xCAFE_BABE);
+    ensure!(buf.read_scalar::<u32>(2)? == input[2]);
+
+    let zeroed = dev.alloc_zeroed_buffer(4096, Placement::Host)?;
+    let zeros: Vec<u8> = zeroed.to_vec()?;
+    ensure!(zeros.len() == 4096 && zeros.iter().all(|&b| b == 0));
+    Ok(())
+}
+
+/// Verifies that out-of-bounds slices, subslices, owned slices, and device-only host reads fail
+/// cleanly with [`BackendError::InvalidArgs`].
+///
+/// # Errors
+///
+/// Returns an error if an invalid range or illegal host read unexpectedly succeeds.
+pub fn should_reject_out_of_bounds_slices_and_device_host_reads<B: Backend>(dev: &B) -> Result<()> {
+    let host = dev.alloc_buffer(64, Placement::Host)?;
+    if !matches!(host.slice(32, 48), Err(BackendError::InvalidArgs { .. })) {
+        bail!("expected InvalidArgs for out-of-bounds slice");
+    }
+    if !matches!(
+        host.slice_owned(usize::MAX, 1),
+        Err(BackendError::InvalidArgs { .. })
+    ) {
+        bail!("expected InvalidArgs for overflowing slice_owned");
+    }
+    let view = host.slice(16, 32)?;
+    ensure!(view.len_bytes() == 32);
+    if !matches!(view.subslice(16, 20), Err(BackendError::InvalidArgs { .. })) {
+        bail!("expected InvalidArgs for out-of-bounds subslice");
+    }
+    let owned = host.slice_owned(16, 32)?;
+    ensure!(owned.len_bytes() == 32);
+
+    let private = dev.alloc_buffer(64, Placement::Device)?;
+    if !matches!(private.as_bytes(), Err(BackendError::InvalidArgs { .. })) {
+        bail!("expected InvalidArgs reading host bytes of Placement::Device buffer");
+    }
+    Ok(())
+}
+
+/// Verifies `ScratchArena` 256-byte alignment, checkpoint/rewind aliasing, and exhaustion errors.
+///
+/// # Errors
+///
+/// Returns an error if arena alignment, peak tracking, or overflow guards misbehave.
+pub fn should_manage_scratch_arena_alignment_and_exhaustion<B: Backend>(dev: &B) -> Result<()> {
+    let mut arena = ScratchArena::new(dev, 1024, Placement::DeviceUntracked)?;
+    let s1 = arena.reserve(100)?;
+    ensure!(s1.offset == 0 && s1.len_bytes == 100);
+    let cp = arena.checkpoint();
+    let s2 = arena.reserve(300)?;
+    ensure!(s2.offset % tensa_core::ARENA_ALIGN == 0);
+    let _v2 = arena.view(s2)?;
+
+    arena.rewind_to(cp);
+    let s3 = arena.reserve(256)?;
+    ensure!(s3.offset == s2.offset);
+
+    if !matches!(arena.reserve(4096), Err(BackendError::Allocation(_))) {
+        bail!("expected Allocation error when ScratchArena is exhausted");
+    }
+    if !matches!(
+        ScratchArena::new(dev, usize::MAX, Placement::Device),
+        Err(BackendError::Allocation(_))
+    ) {
+        bail!("expected Allocation error on ScratchArena capacity overflow");
+    }
+    Ok(())
+}
+
+/// Verifies that wiring buffers into a residency set succeeds and dropping both the residency set
+/// and large allocations inside `with_autoreleasepool` reclaims GPU memory.
+///
+/// # Errors
+///
+/// Returns an error if residency wiring fails or allocated bytes fail to drop after unload.
+pub fn should_wire_residency_and_reclaim_memory_on_drop<B: Backend>(dev: &B) -> Result<()> {
+    const ALLOC_BYTES: usize = 32 * 1024 * 1024;
+    let baseline = dev.current_allocated_bytes();
+    let peak = dev.with_autoreleasepool(|| -> Result<usize> {
+        let buf_a = dev.alloc_buffer(ALLOC_BYTES, Placement::Host)?;
+        let buf_b = dev.alloc_buffer(ALLOC_BYTES, Placement::Device)?;
+        let residency = dev.wire_buffers(&[&buf_a, &buf_b])?;
+        ensure!(residency.buffer_count() == 2);
+        let peak_now = dev.current_allocated_bytes();
+        drop(residency);
+        drop(buf_a);
+        drop(buf_b);
+        Ok(peak_now)
+    })?;
+
+    let after = dev.current_allocated_bytes();
+    ensure!(
+        peak >= baseline + ALLOC_BYTES,
+        "expected peak ({peak}) >= baseline ({baseline}) + {ALLOC_BYTES}"
+    );
+    ensure!(
+        after < peak,
+        "expected memory to be reclaimed after drop (peak={peak}, after={after}, baseline={baseline})"
+    );
+    Ok(())
+}
+
+/// Expands to one `#[test]` per backend-neutral conformance check for `$backend`.
 #[macro_export]
-macro_rules! conformance_suite {
+macro_rules! backend_conformance_suite {
     ($(#[$meta:meta])* $backend:ty) => {
-        $crate::conformance_suite!(@checks [$(#[$meta])*] $backend;
-            test_should_match_reference_for_fused_256_expert_moe_s1_and_s3 => kernels::should_match_reference_for_fused_256_expert_moe_s1_and_s3,
-            test_should_match_reference_for_hc_gdn_qsa_and_argmax => kernels::should_match_reference_for_hc_gdn_qsa_and_argmax,
-            test_should_match_qmv_for_sorted_grouped_moe_prefill_s64 => kernels::should_match_qmv_for_sorted_grouped_moe_prefill_s64,
-            test_should_match_flash_decoding_for_gqa8_prefill_qsa => kernels::should_match_flash_decoding_for_gqa8_prefill_qsa,
-            test_should_compact_quant_rows_and_remap_sampler_and_grammar_mask => kernels::should_compact_quant_rows_and_remap_sampler_and_grammar_mask,
-            test_should_match_4bit_ple_lookup_with_3bit_requantized_ple => kernels::should_match_4bit_ple_lookup_with_3bit_requantized_ple,
-            test_should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe => kernels::should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe,
-            test_should_match_unfused_for_decode_fused_hc_moe_and_multiblock_argmax => kernels::should_match_unfused_for_decode_fused_hc_moe_and_multiblock_argmax,
-            test_should_reject_zero_compress_ratio_and_grid_overflow_in_ops => kernels::should_reject_zero_compress_ratio_and_grid_overflow_in_ops,
-            test_should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes => quant::should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes,
-            test_should_replay_recurring_batch_with_new_inputs_and_bindings => quant::should_replay_recurring_batch_with_new_inputs_and_bindings,
-            test_should_reject_zero_group_size_and_overflow_in_slice_rows_view => weights::should_reject_zero_group_size_and_overflow_in_slice_rows_view,
-            test_should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately => weights::should_requantize_8bit_to_6bit_4bit_3bit_on_gpu_accurately,
-            test_should_return_allocation_error_on_arena_new_and_reserve_overflow => weights::should_return_allocation_error_on_arena_new_and_reserve_overflow,
+        $crate::backend_conformance_suite!(@checks [$(#[$meta])*] $backend;
+            test_should_roundtrip_host_buffers_and_zero_init => should_roundtrip_host_buffers_and_zero_init,
+            test_should_reject_out_of_bounds_slices_and_device_host_reads => should_reject_out_of_bounds_slices_and_device_host_reads,
+            test_should_manage_scratch_arena_alignment_and_exhaustion => should_manage_scratch_arena_alignment_and_exhaustion,
+            test_should_wire_residency_and_reclaim_memory_on_drop => should_wire_residency_and_reclaim_memory_on_drop,
         );
     };
-    (@checks $attrs:tt $backend:ty; $($test:ident => $module:ident::$check:ident,)+) => {
-        $($crate::conformance_suite!(@check $attrs $backend; $test => $module::$check);)+
+    (@checks $attrs:tt $backend:ty; $($test:ident => $check:ident,)+) => {
+        $($crate::backend_conformance_suite!(@check $attrs $backend; $test => $check);)+
     };
-    (@check [$($attr:tt)*] $backend:ty; $test:ident => $module:ident::$check:ident) => {
+    (@check [$($attr:tt)*] $backend:ty; $test:ident => $check:ident) => {
         #[test]
         $($attr)*
         fn $test() -> ::anyhow::Result<()> {
-            $crate::$module::$check(&<$backend as $crate::Backend>::open()?)
+            $crate::$check(&<$backend as $crate::ConformanceBackend>::open()?)
         }
     };
 }

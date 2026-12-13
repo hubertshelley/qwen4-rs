@@ -1,0 +1,30 @@
+[package]
+name = "tensa-runtime"
+description = "Unified on-demand model lifecycle manager, GPU memory budget scheduler, async job runner, and artifact store for tensa"
+categories = ["science", "asynchronous"]
+keywords = ["tensa", "runtime", "gpu", "scheduler", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

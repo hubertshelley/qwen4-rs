@@ -2,10 +2,10 @@ build:
 	@cargo build --workspace
 
 bench-quant:
-	@cargo run --release -p qwen4-rs-metal-runtime --example m0_quant_bench
+	@cargo run --release -p qwen4-rs-backend --example m0_quant_bench
 
 bench-ops:
-	@cargo run --release -p qwen4-rs-metal-runtime --example m1_ops_bench
+	@cargo run --release -p qwen4-rs-backend --example m1_ops_bench
 
 bench-kernels:
 	@cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench
@@ -24,16 +24,22 @@ golden-record:
 		cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1
 
 web-install:
-	@cd apps/web && pnpm install
+	@cd apps/studio && pnpm install
 
 web-dev:
-	@cd apps/web && pnpm dev
+	@cd apps/studio && pnpm dev
 
 web-build:
-	@cd apps/web && pnpm build
+	@cd apps/studio && pnpm build
+
+tensa-hardware:
+	@cargo run -p tensa-cli -- hardware
+
+tensa-serve: web-build
+	@cargo run --release -p tensa-cli -- serve
 
 build-cli: web-build
-	@cargo build --release -p qwen4-rs-cli --bin qwen4
+	@cargo build --release -p tensa-cli --bin tensa
 
 install: web-build
 	@cargo install --path apps/cli --locked
@@ -41,30 +47,30 @@ install: web-build
 package-release: build-cli
 	@VERSION=$$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
 	TARGET_DIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
-	BIN="$$TARGET_DIR/release/qwen4"; \
-	if [ ! -f "$$BIN" ]; then echo "qwen4 binary not found at $$BIN" >&2; exit 1; fi; \
-	PKG="qwen4-v$$VERSION-aarch64-apple-darwin"; \
+	BIN="$$TARGET_DIR/release/tensa"; \
+	if [ ! -f "$$BIN" ]; then echo "tensa binary not found at $$BIN" >&2; exit 1; fi; \
+	PKG="tensa-v$$VERSION-aarch64-apple-darwin"; \
 	STAGE="$$TARGET_DIR/release-dist/$$PKG"; \
 	rm -rf "$$STAGE" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"; \
 	mkdir -p "$$STAGE"; \
-	cp "$$BIN" "$$STAGE/qwen4"; \
+	cp "$$BIN" "$$STAGE/tensa"; \
 	cp README.md README.zh-CN.md LICENSE.md "$$STAGE/"; \
-	chmod +x "$$STAGE/qwen4"; \
+	chmod +x "$$STAGE/tensa"; \
 	tar -C "$$TARGET_DIR/release-dist" -czf "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$PKG"; \
 	(cd "$$TARGET_DIR/release-dist" && shasum -a 256 "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
 	ls -lh "$$BIN" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"
 
-serve:
-	@cargo run --release -p qwen4-rs-server -- \
+serve: web-build
+	@cargo run --release -p tensa-cli -- serve \
 		$(if $(CONFIG),--config $(CONFIG),) \
-		$(if $(MODEL_DIR),--model-dir $(MODEL_DIR),) \
+		$(if $(MODEL_DIR),--qwen4-model-dir $(MODEL_DIR),) \
 		$(if $(TOKENIZER),--tokenizer $(TOKENIZER),) \
-		$(if $(LISTEN),--listen $(LISTEN),) \
-		$(if $(WEB_DIR),--web-dir $(WEB_DIR),)
+		$(if $(LISTEN),--bind $(LISTEN),) \
+		$(if $(WEB_DIR),--studio-dir $(WEB_DIR),)
 
 CUDA_SESSION ?= q4cuda
 CUDA_ARCH ?= sm_89
-CUDA_FILES ?= $(notdir $(wildcard crates/backend-cuda/kernels/*.cu))
+CUDA_FILES ?= $(notdir $(wildcard models/qwen4/crates/backend/kernels/*.cu))
 CUDA_REMOTE_DIR ?= /content/q4k
 CUDA_SRC_DIR ?= /content/q4src
 CUDA_TEST_ARGS ?=
@@ -73,8 +79,8 @@ CUDA_TOKENIZER_JSON ?= /content/tokenizer.json
 CUDA_TARBALL ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/qwen4-rs-cuda-src.tgz
 
 cuda-kernels-check:
-	@colt upload -s $(CUDA_SESSION) crates/backend-cuda/kernels/common.cuh $(CUDA_REMOTE_DIR)/common.cuh >/dev/null
-	@for f in $(CUDA_FILES); do colt upload -s $(CUDA_SESSION) crates/backend-cuda/kernels/$$f $(CUDA_REMOTE_DIR)/$$f >/dev/null || exit 1; done
+	@colt upload -s $(CUDA_SESSION) models/qwen4/crates/backend/kernels/common.cuh $(CUDA_REMOTE_DIR)/common.cuh >/dev/null
+	@for f in $(CUDA_FILES); do colt upload -s $(CUDA_SESSION) models/qwen4/crates/backend/kernels/$$f $(CUDA_REMOTE_DIR)/$$f >/dev/null || exit 1; done
 	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_REMOTE_DIR) && for f in $(CUDA_FILES); do nvcc -arch=$(CUDA_ARCH) -std=c++17 --ptx --Werror all-warnings -o /dev/null $$f || exit 1; done && echo CUDA_KERNELS_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 600
 
 cuda-sync:
@@ -83,7 +89,7 @@ cuda-sync:
 	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "mkdir -p $(CUDA_SRC_DIR) && cd $(CUDA_SRC_DIR) && find . -path ./target -prune -o -type f -print0 | xargs -0 rm -f && tar -xzf $(CUDA_SRC_DIR).tgz && echo CUDA_SYNC_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 600
 
 cuda-test: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-backend-cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-backend --features cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
 
 cuda-bench-kernels: cuda-sync
 	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench 2>&1 | grep -v Compiling | tail -40"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600

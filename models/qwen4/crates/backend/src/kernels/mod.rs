@@ -1,0 +1,2402 @@
+//! The Qwen4 kernel set (`clade:DES-439` §4.3): every kernel of the forward pass, MTP
+//! speculative decoding, sampling, and load-time weight re-quantization.
+//!
+//! The launchers here are shared by every backend. Each backend compiles kernels with the same
+//! names, argument order, and launch geometry, and records them through its [`KernelEncoder`];
+//! the engine therefore drives Metal and CUDA through one code path.
+//!
+//! Each method validates its arguments, binds the views, and records one or more kernel launches;
+//! launches inside one method are ordered by the backend, launches across methods are ordered by
+//! the caller's [`crate::CommandList::barrier`] calls.
+
+mod quant;
+
+use quant::QuantKernels;
+
+use tensa_core::{
+    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    QuantView, Result,
+};
+
+use crate::{
+    params::{
+        EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PleGateParams,
+        PleHashParams, QsaParams, RequantParams, SampleParams,
+    },
+    qwen4_backend::{LaunchTuning, Qwen4Backend},
+};
+
+/// Maximum sequence length supported by the atomic-counter fused kernels (`moe_router_topk_fused`
+/// and `argmax_bf16_multiblock`), covering decode (`S=1`) and MTP verification (`S=2..=4`).
+const FUSED_ATOMIC_MAX_S: u32 = 16;
+/// Number of blocks per token launched by `argmax_bf16_multiblock`.
+const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
+
+/// Every kernel of the Qwen4 forward pass, MTP speculative decoding, sampling, and load-time
+/// re-quantization, loaded from backend `B` and launched through its [`KernelEncoder`].
+#[derive(Debug)]
+pub struct Qwen4Kernels<B: Backend> {
+    /// Owned Qwen4 shader/kernel library backing these handles.
+    library: B::Library,
+    /// Affine quantized linear projections (`3/4/6/8-bit`, `S=1`, `S=2..8`, tiled GEMM `S>=9`).
+    pub(crate) quant: QuantKernels<B>,
+    /// Quantized embedding lookup + HC 4-stream tiling.
+    pub embed_tile: B::Kernel,
+    /// Hyper-Connections grouped RMSNorm.
+    pub hc_norm: B::Kernel,
+    /// Fused deferred residual inject + next grouped RMSNorm.
+    pub hc_inject_norm: B::Kernel,
+    /// Hyper-Connections `(1/HC)` scale + SiLU.
+    pub hc_scale_silu: B::Kernel,
+    /// Hyper-Connections sigmoid post-mix + optional `inject` emission.
+    pub hc_post_mix: B::Kernel,
+    /// Mega-fused `S=1..4` HC `scale_silu + up_proj + post_mix + inject` (`[s-1][8b/6b/4b]`).
+    pub hc_up_post_mix_fused: [[B::Kernel; 3]; 4],
+    /// Standalone in-place Hyper-Connections inject add.
+    pub hc_inject_add: B::Kernel,
+    /// Fused `silu(gate) * up` splitting a concatenated `gate_up` projection.
+    pub swiglu_split: B::Kernel,
+    /// Mega-fused `S=1..4` MoE shared expert `gate_up + SwiGLU + shared_expert_gate`
+    /// (`[s-1][8b/6b/4b]`).
+    pub moe_shared_fused: [[B::Kernel; 3]; 4],
+    /// Gated DeltaNet mega-fused `conv1d + SiLU + Q/K L2-norm + conv_state + (g, beta)`.
+    pub gdn_pre_gbeta: B::Kernel,
+    /// Gated DeltaNet packed FP32 recurrent step (supports in-place state update).
+    pub gdn_step: B::Kernel,
+    /// Gated DeltaNet strided gated RMSNorm.
+    pub gdn_norm_gated: B::Kernel,
+    /// Full-GPU parallel BF16 router matvec `[S, E]`.
+    pub moe_router_mv: B::Kernel,
+    /// Tiled BF16 router GEMM `[S, E]` (`S >= 16`; matrix units where the backend has them).
+    pub moe_router_gemm: B::Kernel,
+    /// Exact Top-K + Softmax over `[S, E]` logits.
+    pub moe_topk8: B::Kernel,
+    /// Fused 4-bit g64 MoE `gate_proj + up_proj + SwiGLU`.
+    pub moe_gate_up_swiglu_4b: B::Kernel,
+    /// Fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + shared_gate * shared_out`.
+    pub moe_down_combine_4b: B::Kernel,
+    /// Expert-grouped MoE prefill 256-bucket counting sort (`S >= 8`).
+    pub moe_bucket_sort: B::Kernel,
+    /// Expert-grouped MoE prefill fused `gate + up + SwiGLU` (`TM=16` SRAM tiling).
+    pub moe_grouped_gate_up_4b: B::Kernel,
+    /// Expert-grouped MoE prefill `down_proj` (`TM=16` SRAM tiling, `NR=2`).
+    pub moe_grouped_down_4b: B::Kernel,
+    /// Expert-grouped MoE prefill vectorized `top_k` + `shared_out` reduction.
+    pub moe_combine_shared: B::Kernel,
+    /// Zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache write.
+    pub qsa_qk_rope_kv: B::Kernel,
+    /// Causal GQA dense SDPA + fused output `mul_sigmoid` gate.
+    pub qsa_dense_sdpa_gated: B::Kernel,
+    /// Prefill GQA-8 shared-KV dense SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
+    pub qsa_dense_sdpa_prefill_gqa8: B::Kernel,
+    /// Zero-copy sparse indexed GQA SDPA + fused output `mul_sigmoid` gate.
+    pub qsa_indexed_sdpa_gated: B::Kernel,
+    /// Prefill GQA-8 shared-KV sparse indexed SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
+    pub qsa_indexed_sdpa_prefill_gqa8: B::Kernel,
+    /// Fused PLE 64-bit n-gram hash + 16-head 4-bit lookup + rolling tail update.
+    pub ple_hash_lookup: B::Kernel,
+    /// Fused PLE key/query RMSNorm + signed-sqrt gate + conv RMSNorm.
+    pub ple_gate_norm: B::Kernel,
+    /// Fused PLE dilated short-conv1d + SiLU + residual add into hidden state.
+    pub ple_short_conv_add: B::Kernel,
+    /// Single-pass vectorized BF16 argmax over `[S, V]`.
+    pub argmax_bf16: B::Kernel,
+    /// Full-vector vectorized BF16 RMSNorm (MTP `pre_fc_norm_embedding` / `pre_fc_norm_hidden`).
+    pub rms_norm_full: B::Kernel,
+    /// MTP broadcast residual fusion `proj_emb + proj_hid`.
+    pub mtp_add_broadcast: B::Kernel,
+    /// GPU-side token ID pack `dst[dst_idx] = src[src_idx]`.
+    pub mtp_pack_token: B::Kernel,
+    /// Fast vectorized BF16 slice copy.
+    pub mtp_copy_bf16_slice: B::Kernel,
+    /// Gated DeltaNet Conv1d state rollback after partial speculative accept.
+    pub gdn_conv_rollback: B::Kernel,
+    /// Layer-2 PLE Conv1d + n-gram tail rollback after partial speculative accept.
+    pub ple_rollback: B::Kernel,
+    /// BF16 -> F32 logits conversion + `llguidance` grammar bitmask.
+    pub logits_bf16_to_f32_mask: B::Kernel,
+    /// Repetition / presence / frequency penalty application on F32 logits.
+    pub logits_apply_penalties: B::Kernel,
+    /// GPU Top-P / Top-K / Min-P / Temperature categorical sampler.
+    pub sample_top_p: B::Kernel,
+    /// GPU exact target probability extractor for Leviathan speculative verification.
+    pub target_prob_of_token: B::Kernel,
+    /// QSA sparse indexer block-key update (`r=4` mean-pool + RMSNorm + RoPE).
+    pub qsa_indexer_update: B::Kernel,
+    /// QSA sparse indexer query preparation (`q_norm` + NeoX RoPE + scale).
+    pub qsa_indexer_prep_q: B::Kernel,
+    /// QSA sparse indexer block scoring (`sum_h relu(dot(q, block_keys))`).
+    pub qsa_indexer_score: B::Kernel,
+    /// QSA sparse indexer 256-bin Top-512 block selection + token index expansion.
+    pub qsa_indexer_topk: B::Kernel,
+    /// Affine re-quantization `(bits, g) -> (3|4|6, 64)` for load-time dense compression.
+    pub requantize: B::Kernel,
+    /// Optional fused HC `inject + norm + down_proj + pre-SiLU` (`[8b/6b/4b]`), loaded when
+    /// `LaunchTuning::fuse_hc_inject_norm_down` is set.
+    pub hc_inject_norm_down: Option<[B::Kernel; 3]>,
+    /// Optional pre-SiLU HC `up_proj + post_mix` (`[s-1][8b/6b/4b]`), paired with
+    /// [`Self::hc_inject_norm_down`].
+    pub hc_up_post_mix_presilu: Option<[[B::Kernel; 3]; 4]>,
+    /// Optional fused MoE `router + top-k softmax` (`S <= 16`), loaded when
+    /// `LaunchTuning::fuse_moe_router_topk` is set.
+    pub moe_router_topk_fused: Option<B::Kernel>,
+    /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
+    /// `LaunchTuning::fuse_moe_shared_down` is set.
+    pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
+    /// Optional multi-block BF16 argmax (`S <= 16`), loaded when
+    /// `LaunchTuning::multiblock_argmax` is set.
+    pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for `moe_router_topk_fused`.
+    moe_router_done: Option<B::Buffer>,
+    /// Scratch partial max values `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (f32).
+    argmax_partial_vals: Option<B::Buffer>,
+    /// Scratch partial argmax indices `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (u32).
+    argmax_partial_idxs: Option<B::Buffer>,
+    /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for
+    /// `argmax_bf16_multiblock`.
+    argmax_done: Option<B::Buffer>,
+    /// 4-byte dummy buffer bound when `vocab_map` is unused (`use_vocab_map == 0`).
+    pub dummy_vocab_map: B::Buffer,
+}
+
+impl<B: Qwen4Backend> Qwen4Kernels<B> {
+    /// Loads every kernel from `dev`'s Qwen4 kernel library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if any kernel fails to load.
+    pub fn load(dev: &B) -> Result<Self> {
+        let lib = dev.load_qwen4_library()?;
+        let tuning = dev.launch_tuning();
+        let quant = QuantKernels::load(&lib, tuning)?;
+        let (hc_inject_norm_down, hc_up_post_mix_presilu) = if tuning.fuse_hc_inject_norm_down {
+            (
+                Some([
+                    lib.kernel("hc_inject_norm_down_8b")?,
+                    lib.kernel("hc_inject_norm_down_6b")?,
+                    lib.kernel("hc_inject_norm_down_4b")?,
+                ]),
+                Some([
+                    [
+                        lib.kernel("hc_up_post_mix_presilu_m1_8b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m1_6b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m1_4b")?,
+                    ],
+                    [
+                        lib.kernel("hc_up_post_mix_presilu_m2_8b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m2_6b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m2_4b")?,
+                    ],
+                    [
+                        lib.kernel("hc_up_post_mix_presilu_m3_8b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m3_6b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m3_4b")?,
+                    ],
+                    [
+                        lib.kernel("hc_up_post_mix_presilu_m4_8b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m4_6b")?,
+                        lib.kernel("hc_up_post_mix_presilu_m4_4b")?,
+                    ],
+                ]),
+            )
+        } else {
+            (None, None)
+        };
+        let (moe_router_topk_fused, moe_router_done) = if tuning.fuse_moe_router_topk {
+            (
+                Some(lib.kernel("moe_router_topk_fused_native")?),
+                Some(
+                    dev.alloc_zeroed_buffer((FUSED_ATOMIC_MAX_S as usize) * 4, Placement::Device)?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let moe_down_shared_combine = if tuning.fuse_moe_shared_down {
+            Some([
+                lib.kernel("moe_down_shared_combine_8b")?,
+                lib.kernel("moe_down_shared_combine_6b")?,
+                lib.kernel("moe_down_shared_combine_4b")?,
+            ])
+        } else {
+            None
+        };
+        let (argmax_bf16_multiblock, argmax_partial_vals, argmax_partial_idxs, argmax_done) =
+            if tuning.multiblock_argmax {
+                let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+                (
+                    Some(lib.kernel("gpu_argmax_bf16_multiblock_native")?),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    Some(dev.alloc_zeroed_buffer(
+                        (FUSED_ATOMIC_MAX_S as usize) * 4,
+                        Placement::Device,
+                    )?),
+                )
+            } else {
+                (None, None, None, None)
+            };
+        Ok(Self {
+            quant,
+            embed_tile: lib.kernel("embedding_affine_tile")?,
+            hc_norm: lib.kernel("hc_grouped_rms_norm_native")?,
+            hc_inject_norm: lib.kernel("hc_inject_and_norm_native")?,
+            hc_scale_silu: lib.kernel("hc_scale_silu_native")?,
+            hc_post_mix: lib.kernel("hc_post_mix_native")?,
+            hc_up_post_mix_fused: [
+                [
+                    lib.kernel("hc_up_post_mix_qmv_8b")?,
+                    lib.kernel("hc_up_post_mix_qmv_6b")?,
+                    lib.kernel("hc_up_post_mix_qmv_4b")?,
+                ],
+                [
+                    lib.kernel("hc_up_post_mix_m2_8b")?,
+                    lib.kernel("hc_up_post_mix_m2_6b")?,
+                    lib.kernel("hc_up_post_mix_m2_4b")?,
+                ],
+                [
+                    lib.kernel("hc_up_post_mix_m3_8b")?,
+                    lib.kernel("hc_up_post_mix_m3_6b")?,
+                    lib.kernel("hc_up_post_mix_m3_4b")?,
+                ],
+                [
+                    lib.kernel("hc_up_post_mix_m4_8b")?,
+                    lib.kernel("hc_up_post_mix_m4_6b")?,
+                    lib.kernel("hc_up_post_mix_m4_4b")?,
+                ],
+            ],
+            hc_inject_add: lib.kernel("hc_inject_add_native")?,
+            swiglu_split: lib.kernel("swiglu_split_last_native")?,
+            moe_shared_fused: [
+                [
+                    lib.kernel("moe_shared_gate_up_swiglu_qmv_8b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_qmv_6b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_qmv_4b")?,
+                ],
+                [
+                    lib.kernel("moe_shared_gate_up_swiglu_m2_8b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_m2_6b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_m2_4b")?,
+                ],
+                [
+                    lib.kernel("moe_shared_gate_up_swiglu_m3_8b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_m3_6b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_m3_4b")?,
+                ],
+                [
+                    lib.kernel("moe_shared_gate_up_swiglu_m4_8b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_m4_6b")?,
+                    lib.kernel("moe_shared_gate_up_swiglu_m4_4b")?,
+                ],
+            ],
+            gdn_pre_gbeta: lib.kernel("gdn_conv_silu_qknorm_gbeta_native")?,
+            gdn_step: lib.kernel("gdn_gated_delta_step_native")?,
+            gdn_norm_gated: lib.kernel("gdn_rms_norm_gated_native")?,
+            moe_router_mv: lib.kernel("moe_router_matvec_bf16_native")?,
+            moe_router_gemm: lib.kernel("moe_router_gemm_bf16_tiled")?,
+            moe_topk8: lib.kernel("moe_topk8_softmax_native")?,
+            moe_gate_up_swiglu_4b: lib.kernel("moe_gate_up_swiglu_qmv_4b")?,
+            moe_down_combine_4b: lib.kernel("moe_down_combine_qmv_4b")?,
+            moe_bucket_sort: lib.kernel("moe_bucket_sort_native")?,
+            moe_grouped_gate_up_4b: lib.kernel("moe_grouped_gate_up_swiglu_4b")?,
+            moe_grouped_down_4b: lib.kernel("moe_grouped_down_4b")?,
+            moe_combine_shared: lib.kernel("moe_combine_shared_native")?,
+            qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_native")?,
+            qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_native")?,
+            qsa_dense_sdpa_prefill_gqa8: lib.kernel("qsa_dense_sdpa_prefill_gqa8_native")?,
+            qsa_indexed_sdpa_gated: lib.kernel("qsa_indexed_sdpa_gated_native")?,
+            qsa_indexed_sdpa_prefill_gqa8: lib.kernel("qsa_indexed_sdpa_prefill_gqa8_native")?,
+            ple_hash_lookup: lib.kernel("ple_ngram_hash_lookup_native")?,
+            ple_gate_norm: lib.kernel("ple_gate_norm_native")?,
+            ple_short_conv_add: lib.kernel("ple_short_conv_add_native")?,
+            argmax_bf16: lib.kernel("gpu_argmax_bf16_native")?,
+            rms_norm_full: lib.kernel("rms_norm_full_native")?,
+            mtp_add_broadcast: lib.kernel("mtp_add_broadcast_native")?,
+            mtp_pack_token: lib.kernel("mtp_pack_token_native")?,
+            mtp_copy_bf16_slice: lib.kernel("mtp_copy_bf16_slice_native")?,
+            gdn_conv_rollback: lib.kernel("gdn_conv_state_rollback_native")?,
+            ple_rollback: lib.kernel("ple_state_rollback_native")?,
+            logits_bf16_to_f32_mask: lib.kernel("logits_bf16_to_f32_mask_native")?,
+            logits_apply_penalties: lib.kernel("logits_apply_penalties_native")?,
+            sample_top_p: lib.kernel("gpu_sample_top_p_native")?,
+            target_prob_of_token: lib.kernel("gpu_target_prob_of_token_native")?,
+            qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_native")?,
+            qsa_indexer_prep_q: lib.kernel("qsa_indexer_prep_q_native")?,
+            qsa_indexer_score: lib.kernel("qsa_indexer_score_blocks_native")?,
+            qsa_indexer_topk: lib.kernel("qsa_indexer_select_topk_native")?,
+            requantize: lib.kernel("requantize_affine_g64")?,
+            hc_inject_norm_down,
+            hc_up_post_mix_presilu,
+            moe_router_topk_fused,
+            moe_down_shared_combine,
+            argmax_bf16_multiblock,
+            moe_router_done,
+            argmax_partial_vals,
+            argmax_partial_idxs,
+            argmax_done,
+            dummy_vocab_map: dev.buffer_from_slice(&[0_u32])?,
+            library: lib,
+        })
+    }
+}
+
+// Kernel launchers mirror their kernels' argument lists one-to-one, so long parameter lists are
+// inherent to the contract.
+#[allow(clippy::too_many_arguments)]
+impl<B: Backend> Qwen4Kernels<B> {
+    /// Size in bytes of the loaded Qwen4 kernel library.
+    #[must_use]
+    pub fn library_bytes(&self) -> usize {
+        self.library.library_bytes()
+    }
+
+    /// Launch heuristics of the device these kernels were loaded for.
+    #[must_use]
+    pub const fn tuning(&self) -> LaunchTuning {
+        self.quant.tuning()
+    }
+    /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` for an MLX-packed affine weight, picking the
+    /// fastest kernel for `m` (matrix-vector at `m == 1`, small-M tiles, matrix-unit GEMM).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] on mismatched buffer sizes or an unsupported
+    /// `bits`/`group_size`.
+    pub fn qmv_or_qmm(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        y: B::View<'_>,
+        m: u32,
+    ) -> Result<()> {
+        self.quant.qmv_or_qmm(batch, x, w, y, m)
+    }
+
+    /// Encodes affine re-quantization of `params.n` rows from `(src_bits, src_g)` into
+    /// `(dst_bits, 64)`, reading `src_*` and writing `dst_*`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn requantize_affine_g64(
+        &self,
+        batch: &mut B::Batch,
+        src_w: B::View<'_>,
+        src_s: B::View<'_>,
+        src_b: B::View<'_>,
+        dst_w: B::View<'_>,
+        dst_s: B::View<'_>,
+        dst_b: B::View<'_>,
+        params: RequantParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.requantize)?;
+        batch.set_buffer(0, src_w)?;
+        batch.set_buffer(1, src_s)?;
+        batch.set_buffer(2, src_b)?;
+        batch.set_buffer(3, dst_w)?;
+        batch.set_buffer(4, dst_s)?;
+        batch.set_buffer(5, dst_b)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads(
+            (32, (params.k / 64) as usize, params.n as usize),
+            (32, 1, 1),
+        )
+    }
+
+    /// Encodes quantized embedding lookup + 4-stream HC tiling `[S] -> [S, HC * D]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn embedding_tile(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        w_q: B::View<'_>,
+        scales: B::View<'_>,
+        biases: B::View<'_>,
+        h_out: B::View<'_>,
+        params: EmbedParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.embed_tile)?;
+        batch.set_buffer(0, token_ids)?;
+        batch.set_buffer(1, w_q)?;
+        batch.set_buffer(2, scales)?;
+        batch.set_buffer(3, biases)?;
+        batch.set_buffer(4, h_out)?;
+        batch.set_bytes(5, &params)?;
+        let tg_x = (params.d as usize).min(256);
+        batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
+    }
+
+    /// Encodes grouped RMSNorm `[S, HC*D] -> [S, HC*D]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn hc_norm(
+        &self,
+        batch: &mut B::Batch,
+        h: B::View<'_>,
+        w: B::View<'_>,
+        out: B::View<'_>,
+        params: HcNormParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.hc_norm)?;
+        batch.set_buffer(0, h)?;
+        batch.set_buffer(1, w)?;
+        batch.set_buffer(2, out)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Encodes fused in-place residual inject + next grouped RMSNorm.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn hc_inject_and_norm(
+        &self,
+        batch: &mut B::Batch,
+        h_inout: B::View<'_>,
+        prev_x: B::View<'_>,
+        inject: B::View<'_>,
+        w: B::View<'_>,
+        normed_out: B::View<'_>,
+        params: HcNormParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.hc_inject_norm)?;
+        batch.set_buffer(0, h_inout)?;
+        batch.set_buffer(1, prev_x)?;
+        batch.set_buffer(2, inject)?;
+        batch.set_buffer(3, w)?;
+        batch.set_buffer(4, normed_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Whether the fused HC `inject + norm + down_proj + pre-SiLU` kernel supports this shape and
+    /// bit-width.
+    #[must_use]
+    pub const fn can_fuse_hc_inject_norm_down(
+        &self,
+        s: u32,
+        hc: u32,
+        d: u32,
+        bits: u32,
+        group_size: u32,
+    ) -> bool {
+        self.hc_inject_norm_down.is_some()
+            && self.hc_up_post_mix_presilu.is_some()
+            && matches!(s, 1..=4)
+            && hc == 4
+            && d > 0
+            && d <= 2048
+            && d.is_multiple_of(256)
+            && matches!(bits, 8 | 6 | 4)
+            && group_size > 0
+            && (hc * d).is_multiple_of(8 * group_size)
+    }
+
+    /// Encodes fused HC `[optional inject into h_out] + grouped RMSNorm -> normed_out + down_proj`,
+    /// pre-SiLU `w_silu_out` (f32 `[S, lowrank]`), and optional `inject_out` (`[S, HC]`) in ONE
+    /// dispatch (`S = 1..=4`, 8 warps/block, NR=3 rows/block, ping-pong `h_in -> h_out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// the shape/bit-width is unsupported.
+    pub fn hc_inject_norm_down<'h, 'i>(
+        &self,
+        batch: &mut B::Batch,
+        h_in: B::View<'h>,
+        h_out: B::View<'h>,
+        prev_x: B::View<'_>,
+        inject: B::View<'i>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
+        down: QuantView<'_, B>,
+        w_silu_out: B::View<'_>,
+        inject_out: B::View<'i>,
+        params: HcNormParams,
+        lowrank: u32,
+        has_inject: bool,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcInjectNormDownParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let Some(kernels) = &self.hc_inject_norm_down else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: "fused HC inject+norm+down kernel not loaded on this backend".to_owned(),
+            });
+        };
+        if !self.can_fuse_hc_inject_norm_down(
+            params.s,
+            params.hc,
+            params.d,
+            down.bits,
+            down.group_size,
+        ) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: format!(
+                    "unsupported shape s={} hc={} d={} bits={} g={}",
+                    params.s, params.hc, params.d, down.bits, down.group_size
+                ),
+            });
+        }
+        if has_inject && h_in == h_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: "h_in and h_out must not alias when has_inject is true".to_owned(),
+            });
+        }
+        if has_inject && emit_inject && inject == inject_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: "inject and inject_out must not alias when both are active".to_owned(),
+            });
+        }
+        let slot = match down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_inject_norm_down",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, h_in)?;
+        batch.set_buffer(1, h_out)?;
+        batch.set_buffer(2, prev_x)?;
+        batch.set_buffer(3, inject)?;
+        batch.set_buffer(4, w_norm)?;
+        batch.set_buffer(5, normed_out)?;
+        batch.set_buffer(6, down.w_q)?;
+        batch.set_buffer(7, down.scales)?;
+        batch.set_buffer(8, down.biases)?;
+        batch.set_buffer(9, w_silu_out)?;
+        batch.set_buffer(10, inject_out)?;
+        batch.set_bytes(
+            11,
+            &HcInjectNormDownParams {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down.out_dim,
+                lowrank,
+                g: down.group_size,
+                has_inject: u32::from(has_inject),
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            ((down.out_dim as usize).div_ceil(3), params.s as usize, 1),
+            (32, 8, 1),
+        )
+    }
+
+    /// Encodes `w_out[S, lowrank] = silu(down[..lowrank] / HC)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn hc_scale_silu(
+        &self,
+        batch: &mut B::Batch,
+        down: B::View<'_>,
+        w_out: B::View<'_>,
+        params: HcMixParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.hc_scale_silu)?;
+        batch.set_buffer(0, down)?;
+        batch.set_buffer(1, w_out)?;
+        batch.set_bytes(2, &params)?;
+        let tg_x = (params.lowrank as usize).min(256);
+        batch.dispatch_threads(
+            (params.lowrank as usize, params.s as usize, 1),
+            (tg_x, 1, 1),
+        )
+    }
+
+    /// Encodes Hyper-Connections post-mix (`mixed[S, D]` + optional `inject[S, HC]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn hc_post_mix(
+        &self,
+        batch: &mut B::Batch,
+        up: B::View<'_>,
+        normed: B::View<'_>,
+        down: B::View<'_>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        params: HcMixParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.hc_post_mix)?;
+        batch.set_buffer(0, up)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, down)?;
+        batch.set_buffer(3, mixed_out)?;
+        batch.set_buffer(4, inject_out)?;
+        batch.set_bytes(5, &params)?;
+        let tg_x = (params.d as usize).min(256);
+        batch.dispatch_threads((params.d as usize, params.s as usize, 1), (tg_x, 1, 1))
+    }
+
+    /// Encodes standalone in-place `h += inject * x`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn hc_inject_add(
+        &self,
+        batch: &mut B::Batch,
+        h_inout: B::View<'_>,
+        x: B::View<'_>,
+        inject: B::View<'_>,
+        params: HcMixParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.hc_inject_add)?;
+        batch.set_buffer(0, h_inout)?;
+        batch.set_buffer(1, x)?;
+        batch.set_buffer(2, inject)?;
+        batch.set_bytes(3, &params)?;
+        let tg_x = (params.d as usize).min(256);
+        batch.dispatch_threads(
+            (params.d as usize, params.hc as usize, params.s as usize),
+            (tg_x, 1, 1),
+        )
+    }
+
+    /// Encodes fused SwiGLU over concatenated `gate_up[S, 2*I] -> out[S, I]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn swiglu_split_last(
+        &self,
+        batch: &mut B::Batch,
+        gate_up: B::View<'_>,
+        out: B::View<'_>,
+        s: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SwigluParams {
+            s: u32,
+            i: u32,
+        }
+        batch.set_kernel(&self.swiglu_split)?;
+        batch.set_buffer(0, gate_up)?;
+        batch.set_buffer(1, out)?;
+        batch.set_bytes(2, &SwigluParams { s, i: inter_dim })?;
+        let tg_x = (inter_dim as usize).min(256);
+        batch.dispatch_threads((inter_dim as usize, s as usize, 1), (tg_x, 1, 1))
+    }
+
+    /// Encodes mega-fused `S = 1` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
+    /// in ONE single dispatch (eliminating 162 dispatches/token + `[S, 8192]` DRAM traffic!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if `up.bits` is not in `{8, 6, 4}`.
+    pub fn hc_up_post_mix_fused(
+        &self,
+        batch: &mut B::Batch,
+        down: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        self.hc_up_post_mix_fused_m(
+            batch,
+            down,
+            normed,
+            up,
+            mixed_out,
+            inject_out,
+            1,
+            hc,
+            d,
+            lowrank,
+            down_dim,
+            emit_inject,
+        )
+    }
+
+    /// Encodes mega-fused `S = 1..4` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
+    /// in ONE single dispatch (`clade:RFC-69`), eliminating 162 dispatches/cycle and `[S, 8192]`
+    /// DRAM writes during both `S=1` decode and `S=2..4` MTP verify.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if `s` is not in `1..=4` or `up.bits` is not in
+    /// `{8, 6, 4}`.
+    pub fn hc_up_post_mix_fused_m(
+        &self,
+        batch: &mut B::Batch,
+        down: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcUpFusedParams {
+            hc: u32,
+            d: u32,
+            lowrank: u32,
+            down_dim: u32,
+            g: u32,
+            emit_inject: u32,
+        }
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_fused",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_post_mix_fused",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&self.hc_up_post_mix_fused[(s - 1) as usize][slot])?;
+        batch.set_buffer(0, down)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_buffer(6, inject_out)?;
+        batch.set_bytes(
+            7,
+            &HcUpFusedParams {
+                hc,
+                d,
+                lowrank,
+                down_dim,
+                g: up.group_size,
+                emit_inject: u32::from(emit_inject),
+            },
+        )?;
+        let nr = self.quant.tuning().rows.hc_up[(s - 1) as usize].max(1) as usize;
+        let num_sgs = (d as usize).div_ceil(nr);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
+    }
+
+    /// Encodes pre-SiLU `S = 1..4` HC `up_proj + post_mix`, reading `w_silu` (`f32 [S, lowrank]`)
+    /// emitted by [`Self::hc_inject_norm_down`] with zero shared memory and zero prologue barriers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// `s`/`up.bits` is unsupported.
+    pub fn hc_up_post_mix_presilu_m(
+        &self,
+        batch: &mut B::Batch,
+        w_silu: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_dim: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcUpFusedParams {
+            hc: u32,
+            d: u32,
+            lowrank: u32,
+            down_dim: u32,
+            g: u32,
+            emit_inject: u32,
+        }
+        let Some(kernels) = &self.hc_up_post_mix_presilu else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_presilu",
+                reason: "pre-SiLU HC up+post_mix kernel not loaded on this backend".to_owned(),
+            });
+        };
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_presilu",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_post_mix_presilu",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[(s - 1) as usize][slot])?;
+        batch.set_buffer(0, w_silu)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_bytes(
+            6,
+            &HcUpFusedParams {
+                hc,
+                d,
+                lowrank,
+                down_dim,
+                g: up.group_size,
+                emit_inject: 0,
+            },
+        )?;
+        let nr = self.quant.tuning().rows.hc_up[(s - 1) as usize].max(1) as usize;
+        let num_sgs = (d as usize).div_ceil(nr);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
+    }
+
+    /// Encodes mega-fused `S = 1` MoE shared expert `gate_proj + up_proj + SwiGLU +
+    /// shared_expert_gate` in ONE single dispatch (eliminating 80 dispatches/token!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if `gate_up.bits != shared_gate.bits` or
+    /// unsupported bits.
+    pub fn moe_shared_fused(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        gate_up: QuantView<'_, B>,
+        shared_gate: QuantView<'_, B>,
+        act_out: B::View<'_>,
+        gate_out: B::View<'_>,
+        d: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        self.moe_shared_fused_m(
+            batch,
+            x,
+            gate_up,
+            shared_gate,
+            act_out,
+            gate_out,
+            1,
+            d,
+            inter_dim,
+        )
+    }
+
+    /// Encodes mega-fused `S = 1..4` MoE shared expert `gate_proj + up_proj + SwiGLU +
+    /// shared_expert_gate` in ONE single dispatch (`clade:RFC-69`), eliminating 80 dispatches AND
+    /// 40 catastrophic `N=1` single-simdgroup stalls per MTP verify cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if `s` is not in `1..=4`, bits mismatch, or
+    /// unsupported.
+    pub fn moe_shared_fused_m(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        gate_up: QuantView<'_, B>,
+        shared_gate: QuantView<'_, B>,
+        act_out: B::View<'_>,
+        gate_out: B::View<'_>,
+        s: u32,
+        d: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SharedFusedParams {
+            d: u32,
+            i: u32,
+            g_gu: u32,
+            g_sg: u32,
+        }
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_shared_fused",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
+        if gate_up.bits != shared_gate.bits {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_shared_fused",
+                reason: format!(
+                    "mismatched bits: gate_up={} vs shared_gate={}",
+                    gate_up.bits, shared_gate.bits
+                ),
+            });
+        }
+        let slot = match gate_up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "moe_shared_fused",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&self.moe_shared_fused[(s - 1) as usize][slot])?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, gate_up.w_q)?;
+        batch.set_buffer(2, gate_up.scales)?;
+        batch.set_buffer(3, gate_up.biases)?;
+        batch.set_buffer(4, shared_gate.w_q)?;
+        batch.set_buffer(5, shared_gate.scales)?;
+        batch.set_buffer(6, shared_gate.biases)?;
+        batch.set_buffer(7, act_out)?;
+        batch.set_buffer(8, gate_out)?;
+        batch.set_bytes(
+            9,
+            &SharedFusedParams {
+                d,
+                i: inter_dim,
+                g_gu: gate_up.group_size,
+                g_sg: shared_gate.group_size,
+            },
+        )?;
+        // One SIMD group per `rows.moe_shared` activation rows, plus the shared-gate group.
+        let rows = self.quant.tuning().rows.moe_shared.max(1) as usize;
+        let num_sgs = (inter_dim as usize).div_ceil(rows) + 1;
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
+    }
+
+    /// Encodes all 3 fused Gated DeltaNet kernels (post `in_proj`, pre `out_proj`), fusing
+    /// `gdn_compute_g_beta` into `gdn_conv_silu_qknorm_gbeta` and inserting explicit buffer
+    /// barriers for concurrent command encoders (`clade:RFC-69`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn gdn_core(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        prev_conv_state: B::View<'_>,
+        new_conv_state: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        norm_w: B::View<'_>,
+        state_in: B::View<'_>,
+        state_out: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        y_buf: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let total_heads = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hv as usize))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_gdn_core",
+                reason: format!("head count overflow: hk={}, hv={}", params.hk, params.hv),
+            })?;
+        // Extra simdgroup `head == total_heads` computes `(g_out, beta_out)` in parallel!
+        let grid_y_pre = total_heads
+            .checked_add(1)
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_gdn_core",
+                reason: format!("grid_y overflow for total_heads={total_heads}"),
+            })?;
+        batch.set_kernel(&self.gdn_pre_gbeta)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, prev_conv_state)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, q_buf)?;
+        batch.set_buffer(6, k_buf)?;
+        batch.set_buffer(7, v_buf)?;
+        batch.set_buffer(8, new_conv_state)?;
+        batch.set_buffer(9, g_buf)?;
+        batch.set_buffer(10, beta_buf)?;
+        batch.set_bytes(11, &params)?;
+        batch.dispatch_threads((32, grid_y_pre, params.s as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.gdn_step)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.gdn_norm_gated)?;
+        batch.set_buffer(0, y_buf)?;
+        batch.set_buffer(1, proj_all)?;
+        batch.set_buffer(2, norm_w)?;
+        batch.set_buffer(3, gated_out)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threads((32, params.hv as usize, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes ONLY the parallel BF16 MoE router matvec (`logits[S, E] = x @ gate_w^T`), so callers
+    /// inside a concurrent encoder can overlap it with `moe_shared_fused`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_router_mv(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        gate_w_bf16: B::View<'_>,
+        logits_scratch: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        if params.e == 0 || !params.e.is_multiple_of(32) || params.e > 512 || params.top_k > 16 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_router_matvec_bf16_native",
+                reason: format!("unsupported E={} top_k={}", params.e, params.top_k),
+            });
+        }
+        if params.s >= 16 && params.d.is_multiple_of(64) {
+            batch.set_kernel(&self.moe_router_gemm)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups(
+                (
+                    (params.e as usize).div_ceil(64),
+                    (params.s as usize).div_ceil(64),
+                    1,
+                ),
+                (32, 4, 1),
+            )
+        } else {
+            batch.set_kernel(&self.moe_router_mv)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_bytes(3, &params)?;
+            let rows = self.quant.tuning().rows.moe_router.max(1) as usize;
+            let num_sgs = (params.e as usize).div_ceil(rows);
+            let grid_y = num_sgs.div_ceil(4) * 4;
+            batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+        }
+    }
+
+    /// Encodes ONLY Top-K + Softmax over `logits[S, E]` so callers inside a concurrent encoder can
+    /// overlap it with `shared_down`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_topk8(
+        &self,
+        batch: &mut B::Batch,
+        logits_scratch: B::View<'_>,
+        top_idx_out: B::View<'_>,
+        top_weights_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.moe_topk8)?;
+        batch.set_buffer(0, logits_scratch)?;
+        batch.set_buffer(1, top_idx_out)?;
+        batch.set_buffer(2, top_weights_out)?;
+        batch.set_bytes(3, &params)?;
+        let tg_y = (params.s as usize).min(8);
+        batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
+    }
+
+    /// Whether the fused MoE `router + top-k softmax` kernel supports this shape.
+    #[must_use]
+    pub const fn can_fuse_moe_router_topk(&self, params: MoeParams) -> bool {
+        self.moe_router_topk_fused.is_some()
+            && params.s > 0
+            && params.s <= FUSED_ATOMIC_MAX_S
+            && params.e > 0
+            && params.e.is_multiple_of(32)
+            && params.e <= 512
+            && params.top_k > 0
+            && params.top_k <= 16
+    }
+
+    /// Encodes full-GPU parallel BF16 MoE router matvec + Top-K selection + Softmax. Uses the
+    /// single-launch atomic-completion kernel when enabled by the backend (`S <= 16`), otherwise
+    /// falls back to `moe_router_mv` + barrier + `moe_topk8`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_router_topk(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        gate_w_bf16: B::View<'_>,
+        logits_scratch: B::View<'_>,
+        top_idx_out: B::View<'_>,
+        top_weights_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        if let (Some(kernel), Some(done)) = (&self.moe_router_topk_fused, &self.moe_router_done)
+            && self.can_fuse_moe_router_topk(params)
+        {
+            let rows = self.quant.tuning().rows.moe_router.max(1) as usize;
+            let blocks_x = (params.e as usize).div_ceil(rows * 4);
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_buffer(3, top_idx_out)?;
+            batch.set_buffer(4, top_weights_out)?;
+            batch.set_buffer(5, done.view())?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((blocks_x, params.s as usize, 1), (32, 4, 1));
+        }
+        self.moe_router_mv(batch, x, gate_w_bf16, logits_scratch, params)?;
+        batch.barrier()?;
+        self.moe_topk8(batch, logits_scratch, top_idx_out, top_weights_out, params)
+    }
+
+    /// Encodes fused 4-bit g64 MoE `gate_proj + up_proj + SwiGLU` reading `x` once.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_gate_up_swiglu_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let rows = self.quant.tuning().rows.moe_gate_up.max(1) as usize;
+        let num_sgs = (params.i as usize).div_ceil(rows);
+        let grid_y =
+            num_sgs
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_moe_gate_up_swiglu_4b",
+                    reason: format!("grid_y overflow for i={}", params.i),
+                })?;
+        let grid_z = params
+            .s
+            .checked_mul(params.top_k)
+            .map(|v| v as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_moe_gate_up_swiglu_4b",
+                reason: format!("grid_z overflow: s={}, top_k={}", params.s, params.top_k),
+            })?;
+        batch.set_kernel(&self.moe_gate_up_swiglu_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, gate_w)?;
+        batch.set_buffer(3, gate_s)?;
+        batch.set_buffer(4, gate_b)?;
+        batch.set_buffer(5, up_w)?;
+        batch.set_buffer(6, up_s)?;
+        batch.set_buffer(7, up_b)?;
+        batch.set_buffer(8, inter_out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
+    }
+
+    /// Encodes fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + sigmoid(shared_gate) *
+    /// shared_out` in one dispatch (zero `[S, 8, D]` intermediate DRAM buffer!).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_down_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.moe_down_combine_4b)?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, down_b)?;
+        batch.set_buffer(6, shared_out)?;
+        batch.set_buffer(7, shared_gate_logit)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        let rows = self.quant.tuning().rows.moe_down.max(1) as usize;
+        let num_sgs = (params.d as usize).div_ceil(rows);
+        let grid_y =
+            num_sgs
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_moe_down_combine_4b",
+                    reason: format!("grid_y overflow for d={}", params.d),
+                })?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Whether the fused MoE `down_combine + shared_down` kernel supports this shape and weight.
+    #[must_use]
+    pub const fn can_fuse_moe_shared_down(
+        &self,
+        params: MoeParams,
+        shared_inter: u32,
+        shared_bits: u32,
+        shared_g: u32,
+    ) -> bool {
+        self.moe_down_shared_combine.is_some()
+            && params.s > 0
+            && params.s <= 4
+            && shared_inter > 0
+            && shared_inter.is_multiple_of(shared_g)
+            && matches!(shared_bits, 8 | 6 | 4)
+            && matches!(shared_g, 64 | 128)
+    }
+
+    /// Encodes fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + sigmoid(shared_gate) *
+    /// (shared_act @ shared_down^T)` in ONE dispatch, eliminating the standalone `shared_down`
+    /// launch and `[S, D]` `shared_out` DRAM round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// the shape/bit-width is unsupported.
+    pub fn moe_down_shared_combine(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_act: B::View<'_>,
+        shared_down: QuantView<'_, B>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeDownSharedParams {
+            base: MoeParams,
+            shared_i: u32,
+            shared_g: u32,
+        }
+        let Some(kernels) = &self.moe_down_shared_combine else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_shared_combine",
+                reason: "fused MoE down+shared_down kernel not loaded on this backend".to_owned(),
+            });
+        };
+        if !self.can_fuse_moe_shared_down(
+            params,
+            shared_down.in_dim,
+            shared_down.bits,
+            shared_down.group_size,
+        ) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_shared_combine",
+                reason: format!(
+                    "unsupported shape s={} shared_i={} bits={} g={}",
+                    params.s, shared_down.in_dim, shared_down.bits, shared_down.group_size
+                ),
+            });
+        }
+        let slot = match shared_down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "moe_down_shared_combine",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, down_b)?;
+        batch.set_buffer(6, shared_act)?;
+        batch.set_buffer(7, shared_down.w_q)?;
+        batch.set_buffer(8, shared_down.scales)?;
+        batch.set_buffer(9, shared_down.biases)?;
+        batch.set_buffer(10, shared_gate_logit)?;
+        batch.set_buffer(11, out)?;
+        batch.set_bytes(
+            12,
+            &MoeDownSharedParams {
+                base: params,
+                shared_i: shared_down.in_dim,
+                shared_g: shared_down.group_size,
+            },
+        )?;
+        let rows = self.quant.tuning().rows.moe_down.max(1) as usize;
+        let num_sgs = (params.d as usize).div_ceil(rows);
+        let grid_y =
+            num_sgs
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "moe_down_shared_combine",
+                    reason: format!("grid_y overflow for d={}", params.d),
+                })?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes Expert-Grouped Sorted 4-bit MoE Prefill (`S >= 8`, up to `S = 512`):
+    /// 1. `moe_bucket_sort_native` -> groups all `S * top_k` token-expert pairs by expert (`< 5
+    ///    us`)
+    /// 2. `moe_grouped_gate_up_swiglu_4b` -> reads each expert's 4-bit `gate/up` ONCE per 16 tokens
+    /// 3. `moe_grouped_down_4b` -> reads each expert's 4-bit `down` ONCE per 16 tokens
+    /// 4. `moe_combine_shared_native` -> reduces `top_k` weighted outputs + `sigmoid(shared_gate) *
+    ///    shared_out`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_grouped_prefill_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        // 1. Counting sort `S * top_k` slots into 256 expert buckets on GPU.
+        batch.set_kernel(&self.moe_bucket_sort)?;
+        batch.set_buffer(0, top_idx)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        // 2. Expert-grouped tiled fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
+        batch.set_kernel(&self.moe_grouped_gate_up_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_buffer(3, gate_w)?;
+        batch.set_buffer(4, gate_s)?;
+        batch.set_buffer(5, gate_b)?;
+        batch.set_buffer(6, up_w)?;
+        batch.set_buffer(7, up_s)?;
+        batch.set_buffer(8, up_b)?;
+        batch.set_buffer(9, inter_buf)?;
+        batch.set_bytes(10, &params)?;
+        batch.dispatch_threadgroups(
+            ((params.i as usize).div_ceil(64), 1, params.e as usize),
+            (32, 4, 1),
+        )?;
+        batch.barrier()?;
+
+        // 3. Expert-grouped tiled `down_proj` (`TM=32, BN=64, BK=64`).
+        batch.set_kernel(&self.moe_grouped_down_4b)?;
+        batch.set_buffer(0, inter_buf)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_buffer(3, top_weights)?;
+        batch.set_buffer(4, down_w)?;
+        batch.set_buffer(5, down_s)?;
+        batch.set_buffer(6, down_b)?;
+        batch.set_buffer(7, expert_out_buf)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threadgroups(
+            ((params.d as usize).div_ceil(64), 1, params.e as usize),
+            (32, 4, 1),
+        )?;
+        batch.barrier()?;
+
+        // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *
+        //    shared_out`.
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
+    /// Encodes zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append, followed by
+    /// causal GQA dense SDPA + fused output `mul_sigmoid` gate (only 2 launches total!).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_dense_gated(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let qk_grid_y = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_dense_gated",
+                reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
+            })?;
+        batch.set_kernel(&self.qsa_qk_rope_kv)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        let use_gqa8 =
+            params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
+        if use_gqa8 {
+            batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
+        } else {
+            batch.set_kernel(&self.qsa_dense_sdpa_gated)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        let grid_y = if use_gqa8 {
+            params.hk as usize
+        } else {
+            params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
+    }
+
+    /// Encodes fused PLE n-gram hash + 16-head quantized embedding lookup + rolling tail update.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn ple_hash_lookup(
+        &self,
+        batch: &mut B::Batch,
+        prev_tail: B::View<'_>,
+        token_ids: B::View<'_>,
+        mults: B::View<'_>,
+        head_sizes: B::View<'_>,
+        head_row_offs: B::View<'_>,
+        table_w: B::View<'_>,
+        table_s: B::View<'_>,
+        table_b: B::View<'_>,
+        emb_out: B::View<'_>,
+        new_tail: B::View<'_>,
+        params: PleHashParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.ple_hash_lookup)?;
+        batch.set_buffer(0, prev_tail)?;
+        batch.set_buffer(1, token_ids)?;
+        batch.set_buffer(2, mults)?;
+        batch.set_buffer(3, head_sizes)?;
+        batch.set_buffer(4, head_row_offs)?;
+        batch.set_buffer(5, table_w)?;
+        batch.set_buffer(6, table_s)?;
+        batch.set_buffer(7, table_b)?;
+        batch.set_buffer(8, emb_out)?;
+        batch.set_buffer(9, new_tail)?;
+        batch.set_bytes(10, &params)?;
+        let tg_x = (params.head_dim as usize).min(128);
+        batch.dispatch_threads(
+            (
+                params.head_dim as usize,
+                params.num_heads as usize,
+                params.s as usize,
+            ),
+            (tg_x, 1, 1),
+        )
+    }
+
+    /// Encodes PLE gate/norm + dilated short-conv1d + residual add straight into `hidden_inout`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn ple_gate_and_conv(
+        &self,
+        batch: &mut B::Batch,
+        key_raw: B::View<'_>,
+        val_raw: B::View<'_>,
+        hidden_inout: B::View<'_>,
+        w_key: B::View<'_>,
+        w_query: B::View<'_>,
+        w_conv: B::View<'_>,
+        conv_w: B::View<'_>,
+        prev_conv_state: B::View<'_>,
+        new_conv_state: B::View<'_>,
+        gated_buf: B::View<'_>,
+        conv_in_buf: B::View<'_>,
+        params: PleGateParams,
+    ) -> Result<()> {
+        let dim = params
+            .hc
+            .checked_mul(params.d)
+            .map(|v| v as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_ple_gate_and_conv",
+                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+            })?;
+        batch.set_kernel(&self.ple_gate_norm)?;
+        batch.set_buffer(0, key_raw)?;
+        batch.set_buffer(1, val_raw)?;
+        batch.set_buffer(2, hidden_inout)?;
+        batch.set_buffer(3, w_key)?;
+        batch.set_buffer(4, w_query)?;
+        batch.set_buffer(5, w_conv)?;
+        batch.set_buffer(6, gated_buf)?;
+        batch.set_buffer(7, conv_in_buf)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threads(
+            (32, params.hc as usize, params.s as usize),
+            (32, params.hc as usize, 1),
+        )?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.ple_short_conv_add)?;
+        batch.set_buffer(0, conv_in_buf)?;
+        batch.set_buffer(1, gated_buf)?;
+        batch.set_buffer(2, prev_conv_state)?;
+        batch.set_buffer(3, conv_w)?;
+        batch.set_buffer(4, new_conv_state)?;
+        batch.set_buffer(5, hidden_inout)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
+    }
+
+    /// Encodes vectorized single-pass GPU argmax over BF16 `logits[S, V] -> out_ids[S]` (`u32`),
+    /// optionally remapping compact vocabulary indices to original token IDs via `vocab_map`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn argmax_bf16(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        out_ids: B::View<'_>,
+        s: u32,
+        vocab: u32,
+    ) -> Result<()> {
+        self.argmax_bf16_mapped(batch, logits, out_ids, None, s, vocab)
+    }
+
+    /// Encodes GPU argmax with optional compact-to-original vocabulary index remapping
+    /// (`clade:DES-399`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn argmax_bf16_mapped(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        out_ids: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        s: u32,
+        vocab: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgmaxParams {
+            s: u32,
+            v: u32,
+            use_vocab_map: u32,
+        }
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        if let (Some(kernel), Some(pvals), Some(pidxs), Some(done)) = (
+            &self.argmax_bf16_multiblock,
+            &self.argmax_partial_vals,
+            &self.argmax_partial_idxs,
+            &self.argmax_done,
+        ) && s > 0
+            && s <= FUSED_ATOMIC_MAX_S
+            && vocab >= 4096
+        {
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, logits)?;
+            batch.set_buffer(1, out_ids)?;
+            batch.set_buffer(2, map_view)?;
+            batch.set_buffer(3, pvals.view())?;
+            batch.set_buffer(4, pidxs.view())?;
+            batch.set_buffer(5, done.view())?;
+            batch.set_bytes(
+                6,
+                &ArgmaxParams {
+                    s,
+                    v: vocab,
+                    use_vocab_map,
+                },
+            )?;
+            return batch.dispatch_threadgroups(
+                (ARGMAX_MULTIBLOCK_BLOCKS as usize, s as usize, 1),
+                (256, 1, 1),
+            );
+        }
+        batch.set_kernel(&self.argmax_bf16)?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, out_ids)?;
+        batch.set_buffer(2, map_view)?;
+        batch.set_bytes(
+            3,
+            &ArgmaxParams {
+                s,
+                v: vocab,
+                use_vocab_map,
+            },
+        )?;
+        batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes full-vector BF16 RMSNorm `[S, D]` (used by MTP `pre_fc_norm_embedding` &
+    /// `pre_fc_norm_hidden`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn rms_norm_full(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        out: B::View<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FullRmsParams {
+            s: u32,
+            d: u32,
+            eps: f32,
+        }
+        batch.set_kernel(&self.rms_norm_full)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w)?;
+        batch.set_buffer(2, out)?;
+        batch.set_bytes(3, &FullRmsParams { s, d, eps })?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes MTP broadcast fusion `out[s, c, d] = proj_emb[s, d] + proj_hid[s, c, d]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn mtp_add_broadcast(
+        &self,
+        batch: &mut B::Batch,
+        proj_emb: B::View<'_>,
+        proj_hid: B::View<'_>,
+        out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MtpAddParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+        }
+        batch.set_kernel(&self.mtp_add_broadcast)?;
+        batch.set_buffer(0, proj_emb)?;
+        batch.set_buffer(1, proj_hid)?;
+        batch.set_buffer(2, out)?;
+        batch.set_bytes(3, &MtpAddParams { s, hc, d })?;
+        let d4 = (d / 4) as usize;
+        batch.dispatch_threads((d4, hc as usize, s as usize), (d4.min(256), 1, 1))
+    }
+
+    /// Encodes GPU-side token ID slot copy `dst[dst_idx] = src[src_idx]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn mtp_pack_token(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        src_idx: u32,
+        dst_idx: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PackTokParams {
+            src_idx: u32,
+            dst_idx: u32,
+        }
+        batch.set_kernel(&self.mtp_pack_token)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &PackTokParams { src_idx, dst_idx })?;
+        batch.dispatch_threads((1, 1, 1), (1, 1, 1))
+    }
+
+    /// Encodes fast vectorized BF16 slice copy (`count_elems` must be a multiple of 4).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn copy_bf16_slice(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        src_elem_off: u32,
+        dst_elem_off: u32,
+        count_elems: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CopySliceParams {
+            src_b4_off: u32,
+            dst_b4_off: u32,
+            count_b4: u32,
+        }
+        let count_b4 = count_elems / 4;
+        batch.set_kernel(&self.mtp_copy_bf16_slice)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(
+            2,
+            &CopySliceParams {
+                src_b4_off: src_elem_off / 4,
+                dst_b4_off: dst_elem_off / 4,
+                count_b4,
+            },
+        )?;
+        let n = count_b4 as usize;
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+    }
+
+    /// Encodes standalone Gated DeltaNet recurrence replay (`state_in -> state_out`) over
+    /// `params.s` accepted tokens during partial speculative rollback.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn gdn_step_only(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.gdn_step)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Encodes Gated DeltaNet Conv1d state rollback after partial speculative accept.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn gdn_conv_rollback(
+        &self,
+        batch: &mut B::Batch,
+        prev_conv: B::View<'_>,
+        saved_proj: B::View<'_>,
+        out_conv: B::View<'_>,
+        conv_dim: u32,
+        in_stride: u32,
+        keep: u32,
+        accepted: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ConvRollbackParams {
+            conv_dim: u32,
+            in_stride: u32,
+            keep: u32,
+            accepted: u32,
+        }
+        batch.set_kernel(&self.gdn_conv_rollback)?;
+        batch.set_buffer(0, prev_conv)?;
+        batch.set_buffer(1, saved_proj)?;
+        batch.set_buffer(2, out_conv)?;
+        batch.set_bytes(
+            3,
+            &ConvRollbackParams {
+                conv_dim,
+                in_stride,
+                keep,
+                accepted,
+            },
+        )?;
+        batch.dispatch_threads(
+            (conv_dim as usize, 1, 1),
+            ((conv_dim as usize).min(256), 1, 1),
+        )
+    }
+
+    /// Encodes Layer-2 PLE Conv1d + n-gram tail rollback after partial speculative accept.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn ple_rollback(
+        &self,
+        batch: &mut B::Batch,
+        prev_conv: B::View<'_>,
+        saved_conv_in: B::View<'_>,
+        out_conv: B::View<'_>,
+        prev_tail: B::View<'_>,
+        verify_ids: B::View<'_>,
+        out_tail: B::View<'_>,
+        dim: u32,
+        conv_keep: u32,
+        tail_len: u32,
+        accepted: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PleRollbackParams {
+            dim: u32,
+            conv_keep: u32,
+            tail_len: u32,
+            accepted: u32,
+        }
+        batch.set_kernel(&self.ple_rollback)?;
+        batch.set_buffer(0, prev_conv)?;
+        batch.set_buffer(1, saved_conv_in)?;
+        batch.set_buffer(2, out_conv)?;
+        batch.set_buffer(3, prev_tail)?;
+        batch.set_buffer(4, verify_ids)?;
+        batch.set_buffer(5, out_tail)?;
+        batch.set_bytes(
+            6,
+            &PleRollbackParams {
+                dim,
+                conv_keep,
+                tail_len,
+                accepted,
+            },
+        )?;
+        batch.dispatch_threads((dim as usize, 1, 1), ((dim as usize).min(256), 1, 1))
+    }
+
+    /// Encodes BF16 -> F32 logits conversion with optional `llguidance` u32 grammar bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn logits_bf16_to_f32_mask(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        grammar_mask: B::View<'_>,
+        logits_f32: B::View<'_>,
+        s: u32,
+        vocab: u32,
+        has_mask: bool,
+        mask_words: u32,
+    ) -> Result<()> {
+        self.logits_bf16_to_f32_mask_mapped(
+            batch,
+            logits_bf16,
+            grammar_mask,
+            logits_f32,
+            None,
+            s,
+            vocab,
+            has_mask,
+            mask_words,
+        )
+    }
+
+    /// Encodes BF16 -> F32 logits conversion + `llguidance` u32 bitmask with optional
+    /// compact-to-orig vocabulary remapping (`clade:DES-399`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn logits_bf16_to_f32_mask_mapped(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        grammar_mask: B::View<'_>,
+        logits_f32: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        s: u32,
+        vocab: u32,
+        has_mask: bool,
+        mask_words: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PenaltyMaskParams {
+            s: u32,
+            v: u32,
+            has_mask: u32,
+            mask_words: u32,
+            use_vocab_map: u32,
+        }
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(&self.logits_bf16_to_f32_mask)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, grammar_mask)?;
+        batch.set_buffer(2, logits_f32)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(
+            4,
+            &PenaltyMaskParams {
+                s,
+                v: vocab,
+                has_mask: u32::from(has_mask),
+                mask_words,
+                use_vocab_map,
+            },
+        )?;
+        batch.dispatch_threads((vocab as usize, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes in-place repetition, presence, and frequency penalties on F32 logits.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn logits_apply_penalties(
+        &self,
+        batch: &mut B::Batch,
+        logits_f32: B::View<'_>,
+        tok_ids: B::View<'_>,
+        tok_counts: B::View<'_>,
+        s: u32,
+        vocab: u32,
+        unique_count: u32,
+        rep_penalty: f32,
+        presence_penalty: f32,
+        frequency_penalty: f32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PenaltyApplyParams {
+            s: u32,
+            v: u32,
+            unique_count: u32,
+            rep_penalty: f32,
+            presence_penalty: f32,
+            frequency_penalty: f32,
+        }
+        if unique_count == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(&self.logits_apply_penalties)?;
+        batch.set_buffer(0, logits_f32)?;
+        batch.set_buffer(1, tok_ids)?;
+        batch.set_buffer(2, tok_counts)?;
+        batch.set_bytes(
+            3,
+            &PenaltyApplyParams {
+                s,
+                v: vocab,
+                unique_count,
+                rep_penalty,
+                presence_penalty,
+                frequency_penalty,
+            },
+        )?;
+        let n = unique_count as usize;
+        batch.dispatch_threads((n, s as usize, 1), (n.min(256), 1, 1))
+    }
+
+    /// Encodes single-kernel GPU Top-P / Top-K / Min-P / Temperature categorical sampling.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn sample_top_p(
+        &self,
+        batch: &mut B::Batch,
+        logits_raw: B::View<'_>,
+        out_ids: B::View<'_>,
+        out_probs: B::View<'_>,
+        params: SampleParams,
+    ) -> Result<()> {
+        self.sample_top_p_mapped(batch, logits_raw, out_ids, out_probs, None, params)
+    }
+
+    /// Encodes GPU Top-P sampling with optional compact-to-original vocabulary remapping
+    /// (`clade:DES-399`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn sample_top_p_mapped(
+        &self,
+        batch: &mut B::Batch,
+        logits_raw: B::View<'_>,
+        out_ids: B::View<'_>,
+        out_probs: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        mut params: SampleParams,
+    ) -> Result<()> {
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(&self.sample_top_p)?;
+        batch.set_buffer(0, logits_raw)?;
+        batch.set_buffer(1, out_ids)?;
+        batch.set_buffer(2, out_probs)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes exact target-distribution probability lookup for drafted tokens (Leviathan
+    /// verification).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn target_prob_of_token(
+        &self,
+        batch: &mut B::Batch,
+        logits_raw: B::View<'_>,
+        draft_ids: B::View<'_>,
+        out_target_probs: B::View<'_>,
+        params: SampleParams,
+    ) -> Result<()> {
+        self.target_prob_of_token_mapped(
+            batch,
+            logits_raw,
+            draft_ids,
+            out_target_probs,
+            None,
+            params,
+        )
+    }
+
+    /// Encodes exact target-distribution probability lookup with optional `orig_to_compact` mapping
+    /// (`clade:DES-399`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn target_prob_of_token_mapped(
+        &self,
+        batch: &mut B::Batch,
+        logits_raw: B::View<'_>,
+        draft_ids: B::View<'_>,
+        out_target_probs: B::View<'_>,
+        orig_to_compact: Option<B::View<'_>>,
+        mut params: SampleParams,
+    ) -> Result<()> {
+        params.use_vocab_map = u32::from(orig_to_compact.is_some());
+        let map_view = match orig_to_compact {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(&self.target_prob_of_token)?;
+        batch.set_buffer(0, logits_raw)?;
+        batch.set_buffer(1, draft_ids)?;
+        batch.set_buffer(2, out_target_probs)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes QSA sparse indexer block-key update (`r=4` mean-pool + RMSNorm + RoPE).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_indexer_update(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pending_k: B::View<'_>,
+        block_keys: B::View<'_>,
+        params: IndexerParams,
+    ) -> Result<()> {
+        if params.r == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexer_update",
+                reason: "compress ratio r must be positive".to_owned(),
+            });
+        }
+        let prev_blocks = params.prev_offset / params.r;
+        let new_blocks = params.n_blocks.saturating_sub(prev_blocks).max(1) as usize;
+        batch.set_kernel(&self.qsa_indexer_update)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, k_norm_w)?;
+        batch.set_buffer(2, pending_k)?;
+        batch.set_buffer(3, block_keys)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threads((32, new_blocks, 1), (32, 1, 1))
+    }
+
+    /// Encodes QSA sparse indexer block scoring + Top-512 selection + zero-copy Flash-Decoding
+    /// sparse attention + fused `mul_sigmoid` gate (for long contexts `kv_len > 2048`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_indexed_gated(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        idx_q_norm_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        q_idx_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        block_keys: B::View<'_>,
+        block_scores: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        let qk_grid_y = (qsa_params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(qsa_params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_gated",
+                reason: format!(
+                    "qk grid_y overflow: hq={}, hk={}",
+                    qsa_params.hq, qsa_params.hk
+                ),
+            })?;
+        let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
+        let score_grid_y =
+            block_groups
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_qsa_indexed_gated",
+                    reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
+                })?;
+        let sel_k = idx_params
+            .block_topk
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(idx_params.r))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_gated",
+                reason: format!(
+                    "sel_k overflow: block_topk={}, r={}",
+                    idx_params.block_topk, idx_params.r
+                ),
+            })?;
+
+        // 1. Q/K RMSNorm + RoPE + direct KV append (runs concurrently with `indexer_update` &
+        //    `prep_q`!)
+        batch.set_kernel(&self.qsa_qk_rope_kv)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, k_norm_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_bytes(6, &qsa_params)?;
+        batch.dispatch_threads((32, qk_grid_y, qsa_params.s as usize), (32, 4, 1))?;
+
+        // 2a. Precompute normalized + NeoX-RoPE'd + scaled indexer queries `q_idx[S, 4, 128]` ONCE.
+        batch.set_kernel(&self.qsa_indexer_prep_q)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, idx_q_norm_w)?;
+        batch.set_buffer(2, q_idx_buf)?;
+        batch.set_bytes(3, &idx_params)?;
+        batch.dispatch_threads(
+            (32, idx_params.n_heads as usize, idx_params.s as usize),
+            (32, idx_params.n_heads as usize, 1),
+        )?;
+        // Single barrier synchronizes `indexer_update` (if encoded right before), `qk_rope_kv`, and
+        // `prep_q`!
+        batch.barrier()?;
+
+        // 2b. Score all visible blocks via register-resident `q_idx` sweeping 16 blocks/simdgroup.
+        batch.set_kernel(&self.qsa_indexer_score)?;
+        batch.set_buffer(0, q_idx_buf)?;
+        batch.set_buffer(1, block_keys)?;
+        batch.set_buffer(2, block_scores)?;
+        batch.set_bytes(3, &idx_params)?;
+        batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))?;
+        batch.barrier()?;
+
+        // 3. Top-512 block selection + token index expansion
+        batch.set_kernel(&self.qsa_indexer_topk)?;
+        batch.set_buffer(0, block_scores)?;
+        batch.set_buffer(1, tok_indices)?;
+        batch.set_bytes(2, &idx_params)?;
+        batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
+        let use_gqa8 = qsa_params.s >= 8
+            && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
+            && qsa_params.d == 256;
+        if use_gqa8 {
+            batch.set_kernel(&self.qsa_indexed_sdpa_prefill_gqa8)?;
+        } else {
+            batch.set_kernel(&self.qsa_indexed_sdpa_gated)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, tok_indices)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaSparseParams {
+                base: qsa_params,
+                sel_k,
+            },
+        )?;
+        let grid_y = if use_gqa8 {
+            qsa_params.hk as usize
+        } else {
+            qsa_params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+}

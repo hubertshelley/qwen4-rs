@@ -1,0 +1,62 @@
+[package]
+name = "tensa-server"
+description = "Unified HTTP/SSE/UDS API server and runtime control plane for tensa (OpenAI/Anthropic compatible + multimodal jobs, artifacts, and on-demand model lifecycle)"
+categories = ["web-programming::http-server", "science"]
+keywords = ["tensa", "server", "api", "sse", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = ["qwen4"]
+qwen4 = [
+    "dep:anyhow",
+    "dep:arc-swap",
+    "dep:flume",
+    "dep:governor",
+    "dep:qwen4-rs-core",
+    "dep:qwen4-rs-engine",
+    "dep:qwen4-rs-tokenizer",
+    "dep:rusqlite",
+    "dep:secrecy",
+    "dep:tracing-subscriber",
+    "dep:uuid",
+]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+axum.workspace = true
+flume = { workspace = true, optional = true }
+futures-util.workspace = true
+governor = { workspace = true, optional = true }
+mime_guess.workspace = true
+qwen4-rs-core = { workspace = true, optional = true }
+qwen4-rs-engine = { workspace = true, optional = true }
+qwen4-rs-tokenizer = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-runtime.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile = "3.27.0"
+tokenizers.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

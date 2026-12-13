@@ -1,0 +1,27 @@
+[package]
+name = "tensa"
+description = "Unified native Rust GPU inference runtime facade re-exporting tensa-core, tensa-metal, and tensa-cuda"
+categories = ["science"]
+keywords = ["tensa", "gpu", "metal", "cuda", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda"]
+
+[dependencies]
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

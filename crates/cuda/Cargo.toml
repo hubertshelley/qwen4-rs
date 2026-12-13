@@ -1,0 +1,39 @@
+[package]
+name = "tensa-cuda"
+description = "Shared NVIDIA CUDA runtime for tensa: NVRTC multi-module compilation, managed/device buffers, stream-ordered command batches, and CUDA graph replay"
+categories = ["science"]
+keywords = ["tensa", "cuda", "gpu", "nvidia", "inference"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+cudarc.workspace = true
+tensa-core.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tensa-conformance.workspace = true
+
+# Isolated unsafe FFI boundary crate over the CUDA driver API (`clade:DES-439`, `clade:RFC-109`).
+# All higher-level crates keep `[workspace.lints.rust] unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

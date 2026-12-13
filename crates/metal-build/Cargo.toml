@@ -1,0 +1,18 @@
+[package]
+name = "tensa-metal-build"
+description = "Zero-dependency build-script helper for AOT-compiling multi-tier Apple Metal (.metal -> .metallib) compute shaders"
+categories = ["development-tools::build-utils", "science"]
+keywords = ["tensa", "metal", "metallib", "build", "shaders"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

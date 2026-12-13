@@ -1,8 +1,8 @@
 [package]
-name = "qwen4-rs-core"
-description = "Core types, YAML server configuration, sampling parameters, and virtual model aliases for qwen4-rs"
-categories = ["science", "command-line-utilities"]
-keywords = ["qwen4", "llm", "apple-silicon", "metal", "inference"]
+name = "tensa-core"
+description = "Backend-neutral GPU device, buffer, command list, scratch arena, quantization, and direct-pread safetensors contracts for tensa"
+categories = ["science"]
+keywords = ["tensa", "gpu", "metal", "cuda", "inference"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -13,13 +13,12 @@ rust-version.workspace = true
 readme.workspace = true
 
 [dependencies]
-config.workspace = true
-secrecy.workspace = true
+half.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-subtle.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

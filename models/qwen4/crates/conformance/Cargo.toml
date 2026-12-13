@@ -1,0 +1,21 @@
+[package]
+name = "qwen4-rs-conformance"
+description = "Backend conformance suite for qwen4-rs: every GPU kernel checked against the pure Rust CPU oracle"
+version = "0.5.5"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+qwen4-rs-backend.workspace = true
+qwen4-rs-reference.workspace = true
+
+[lints]
+workspace = true

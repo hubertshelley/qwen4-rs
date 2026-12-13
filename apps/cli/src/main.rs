@@ -1,669 +1,714 @@
-//! Unified `qwen4` CLI for running Qwen4-35B-A3B locally on Apple Silicon:
-//! - `qwen4 serve`  — auto-downloads missing Hugging Face weights + starts HTTP/SSE API & Web UI
-//! - `qwen4 pull`   — explicitly downloads / verifies a model & companion tokenizer from HF Hub
-//! - `qwen4 models` — lists built-in presets, local cache status, and virtual model aliases
-//! - `qwen4 chat`   — one-shot or interactive terminal chat streaming from `qwen4 serve`
-//! - `qwen4 doctor` — inspects the GPU backend (Metal or CUDA), Hugging Face cache, and embedded UI
+//! Unified `tensa` CLI and multi-model local inference daemon (`clade:RFC-109`).
+//!
+//! Single binary hosting:
+//! - Unified GPU runtime (`tensa serve`) with on-demand model loading, RAII lease protection,
+//!   memory-budget LRU eviction, idle TTL auto-unloading, and embedded Tensa Studio UI.
+//! - Platform control commands (`hardware`, `ps`, `models`, `load`, `unload`, `jobs`, `pull`).
+//! - Capability commands (`chat`, plus `tts`, `asr`, `music`, `video`, `svg` wired for P2–P4).
+#![forbid(unsafe_code)]
 
 mod chat;
+mod client;
 mod hub;
 mod web;
 
 use std::{
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     path::PathBuf,
+    sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
-use qwen4_rs_backend::Backend;
-use qwen4_rs_core::{ServerConfig, VERSION, default_aliases};
-use qwen4_rs_engine::DefaultBackend;
-use qwen4_rs_server::{
-    runtime::{ServeOptions, run_server},
-    store::{default_db_path, inspect_saved_conversation_count},
-    telemetry,
-};
-use secrecy::{ExposeSecret, SecretString};
+use clap::{Parser, Subcommand};
+use secrecy::SecretString;
+use tensa_core::Backend;
+use tensa_runtime::{ArtifactStore, BackendMemoryDriver, JobManager, ModelManager, RuntimeConfig};
+use tensa_server::{TensaServerState, build_unified_router};
+use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     chat::{ChatCliOptions, run_chat},
-    hub::{
-        DEFAULT_MODEL_PRESET, DEFAULT_TOKENIZER_REPO, HubOptions, MODEL_PRESETS,
-        find_cached_snapshot, find_cached_tokenizer, format_bytes, resolve_or_download_model,
-    },
+    client::TensaClient,
+    hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
 };
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_URL: &str = "http://127.0.0.1:8420";
+const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "qwen4",
+    name = "tensa",
     version = VERSION,
-    about = "Apple Silicon local Qwen4-35B-A3B inference CLI (server, Web UI, auto HF download, terminal chat)",
-    propagate_version = true
+    about = "Unified native Rust multi-model AI runtime (LLM, TTS, ASR, Music, Video, SVG)"
 )]
 struct Cli {
-    /// Emit structured JSON logs instead of human-readable console logs.
-    #[arg(long, global = true, env = "QWEN4_LOG_JSON")]
-    log_json: bool,
+    /// Base URL of a running `tensa serve` daemon.
+    #[arg(long, env = "TENSA_URL", default_value = DEFAULT_URL, global = true)]
+    url: String,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
 }
 
 #[derive(Debug, Subcommand)]
-enum Commands {
-    /// Start the local OpenAI + Anthropic HTTP/SSE server and Anthropic-style Web Chat UI.
-    ///
-    /// Automatically downloads missing model weights and companion tokenizer from Hugging Face Hub
-    /// into `~/.cache/huggingface/hub` unless `--offline` is set.
-    Serve(ServeArgs),
-
-    /// Download or verify a Qwen4 model preset (or Hugging Face repo ID) into the local cache.
-    Pull(PullArgs),
-
-    /// List built-in Qwen4 presets, local Hugging Face cache status, and virtual model aliases.
-    Models(ModelsArgs),
-
-    /// Chat with a running `qwen4 serve` instance (one-shot prompt or interactive terminal REPL).
-    Chat(ChatArgs),
-
-    /// Inspect the GPU backend, Hugging Face cache, and embedded UI.
-    Doctor(DoctorArgs),
-}
-
-#[derive(Debug, Args)]
-struct ServeArgs {
-    /// Model preset (`oq4e-mtp`, `4bit`, `oq6e-mtp`), HF repo ID (`org/repo`), or local path.
-    /// Defaults to YAML `modelDir` when `--config` specifies one, otherwise `oq4e-mtp`.
-    #[arg(short, long, env = "QWEN4_MODEL")]
-    model: Option<String>,
-
-    /// Optional YAML configuration file path (e.g. `config/server.yaml`).
-    #[arg(short, long, env = "QWEN4_CONFIG")]
-    config: Option<PathBuf>,
-
-    /// Explicit path to `tokenizer.json` (auto-resolved / auto-downloaded when omitted).
-    #[arg(long, env = "QWEN4_TOKENIZER")]
-    tokenizer: Option<PathBuf>,
-
-    /// Explicit path to `chat_template.jinja` (defaults to sibling of `tokenizer.json`).
-    #[arg(long, env = "QWEN4_CHAT_TEMPLATE")]
-    chat_template: Option<PathBuf>,
-
-    /// Socket address to bind (e.g. `127.0.0.1:8080`).
-    #[arg(short, long, env = "QWEN4_LISTEN")]
-    listen: Option<SocketAddr>,
-
-    /// Automatically open the Web Chat UI in the default browser once the server is ready.
-    #[arg(long)]
-    open: bool,
-
-    /// Disable serving the Web Chat UI (API-only mode).
-    #[arg(long)]
-    no_web: bool,
-
-    /// Override the embedded Web Chat UI with a custom built directory (e.g. `apps/web/dist`).
-    #[arg(long, env = "QWEN4_WEB_DIR")]
-    web_dir: Option<PathBuf>,
-
-    /// Wired Metal memory ceiling in GiB (recommended: `48` on 64 GB M5 Pro).
-    #[arg(long, env = "QWEN4_WIRED_LIMIT_GIB")]
-    wired_limit_gib: Option<usize>,
-
-    /// Disable embedded Lightning MTP speculative decoding even when checkpoint supports it.
-    #[arg(long)]
-    no_mtp: bool,
-
-    /// Lightning MTP draft depth `K` per verification pass (`1..=8`, M5 Pro optimum: `2`).
-    #[arg(long, env = "QWEN4_DRAFT_DEPTH")]
-    draft_depth: Option<usize>,
-
-    /// High-level tuning profile preset (`native`, `balanced`, `fast`, `compact`).
-    /// - `balanced`: 6-bit dense + zh-en vocab + non-resident PLE (recommended daily driver, ~20
-    ///   GiB wired)
-    /// - `fast`: 4-bit dense + zh-en vocab + 4-bit lm_head + non-resident PLE (max speed, ~19.6
-    ///   GiB wired)
-    /// - `compact`: `fast` + 3-bit PLE (-3.6 GiB RAM, 36 GB Macs, ~7s load)
-    /// - `native`: lossless checkpoint defaults
-    ///
-    /// Explicit individual flags (`--dense-bits`, `--vocab-filter`, etc.) override the profile.
-    #[arg(long, short = 'p', env = "QWEN4_PROFILE")]
-    profile: Option<qwen4_rs_core::RuntimeProfile>,
-
-    /// Optional load-time bit-width compression for 8-bit dense projections (`native`, `6`, `4`).
-    /// `6` saves ~470 MB/step with near-lossless quality; `4` saves ~950 MB/step for max speed.
-    #[arg(long, env = "QWEN4_DENSE_BITS")]
-    dense_bits: Option<qwen4_rs_core::DenseBits>,
-
-    /// Optional output-head language filter (`all`, `zh-en`). `zh-en` prunes ~65K non-EN/ZH
-    /// output rows from `lm_head` & `draft_lm_head` (26.2% less `lm_head` bandwidth, lossless
-    /// for EN/ZH/Code, preserves original token IDs for PLE integrity).
-    #[arg(long, env = "QWEN4_VOCAB_FILTER")]
-    vocab_filter: Option<qwen4_rs_core::VocabFilter>,
-
-    /// Optional load-time GPU compression for `lm_head` (`native`, `4`). Combined with
-    /// `--vocab-filter zh-en`, cuts `lm_head` bandwidth in half (`394 MiB -> ~194 MiB/step`).
-    #[arg(long, env = "QWEN4_LM_HEAD_BITS")]
-    lm_head_bits: Option<qwen4_rs_core::LmHeadBits>,
-
-    /// Optional load-time GPU compression for the 12.23 GiB Layer-1 PLE n-gram table
-    /// (`native`, `3`). `3` streams 4-bit g32 -> 3-bit g64 (~4.58 GiB RAM saved).
-    #[arg(long, env = "QWEN4_PLE_BITS")]
-    ple_bits: Option<qwen4_rs_core::PleBits>,
-
-    /// Whether to wire the 12.23 GiB PLE n-gram table into `MTLResidencySet` (`true` | `false`).
-    /// Setting `false` releases ~12.2 GiB of wired GPU lock with near-zero decode speed impact.
-    #[arg(long, env = "QWEN4_PLE_RESIDENT")]
-    ple_resident: Option<bool>,
-
-    /// Optional API key required via `Authorization: Bearer <key>` or `x-api-key`.
-    #[arg(long, env = "QWEN4_API_KEY")]
-    api_key: Option<SecretString>,
-
-    /// Optional API request rate limit (requests per minute; omitted = unlimited).
-    #[arg(long, env = "QWEN4_RATE_LIMIT_RPM")]
-    rate_limit_rpm: Option<u32>,
-
-    /// Hugging Face Hub endpoint / mirror (e.g. `https://hf-mirror.com`).
-    #[arg(long, env = "HF_ENDPOINT")]
-    hf_endpoint: Option<String>,
-
-    /// Git revision / branch / commit SHA when resolving Hugging Face repos.
-    #[arg(long, default_value = "main")]
-    revision: String,
-
-    /// Do not download missing models from Hugging Face; fail if not already cached.
-    #[arg(long)]
-    offline: bool,
-
-    /// Allow binding a non-loopback address without an API key (unsafe on untrusted networks).
-    #[arg(long)]
-    allow_unauthenticated_remote: bool,
-
-    /// Allow startup when Metal 4 NAX GEMM kernels are unavailable (testing only).
-    #[arg(long)]
-    allow_missing_nax: bool,
-}
-
-#[derive(Debug, Args)]
-struct PullArgs {
-    /// Model preset (`oq4e-mtp`, `4bit`, `oq6e-mtp`) or Hugging Face repo ID (`org/repo`).
-    #[arg(default_value = DEFAULT_MODEL_PRESET)]
-    model: String,
-
-    /// Git revision / branch / commit SHA.
-    #[arg(long, default_value = "main")]
-    revision: String,
-
-    /// Check Hugging Face Hub for a newer commit on this revision and incrementally download only
-    /// changed weight shards (reusing unchanged local blobs).
-    #[arg(short = 'u', long)]
-    update: bool,
-
-    /// Hugging Face Hub endpoint / mirror (e.g. `https://hf-mirror.com`).
-    #[arg(long, env = "HF_ENDPOINT")]
-    hf_endpoint: Option<String>,
-}
-
-#[derive(Debug, Args)]
-struct ModelsArgs {
-    /// Override Hugging Face Hub cache directory.
-    #[arg(long, env = "HF_HUB_CACHE")]
-    cache_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-struct ChatArgs {
-    /// Optional one-shot prompt (omit to start an interactive multi-turn terminal chat).
-    prompt: Option<String>,
-
-    /// Base URL of the running `qwen4 serve` server.
-    #[arg(long, env = "QWEN4_URL", default_value = "http://127.0.0.1:8080")]
-    url: String,
-
-    /// Virtual model alias (`qwen4-instant`, `qwen4-reasoner`, `qwen4-35b-a3b`).
-    #[arg(short, long, default_value = "qwen4-instant")]
-    model: String,
-
-    /// Optional system prompt.
-    #[arg(short, long)]
-    system: Option<String>,
-
-    /// Sampling temperature (`0.0..=2.0`).
-    #[arg(short, long)]
-    temperature: Option<f32>,
-
-    /// Maximum new tokens per reply.
-    #[arg(long, default_value_t = 2048)]
-    max_tokens: usize,
-
-    /// Override reasoning effort (`off`, `low`, `high`, `xhigh`).
-    #[arg(long)]
-    reasoning_effort: Option<String>,
-
-    /// Optional Bearer API key.
-    #[arg(long, env = "QWEN4_API_KEY")]
-    api_key: Option<SecretString>,
-}
-
-#[derive(Debug, Args)]
-struct DoctorArgs {
-    /// Override Hugging Face Hub cache directory.
-    #[arg(long, env = "HF_HUB_CACHE")]
-    cache_dir: Option<PathBuf>,
+enum Command {
+    /// Inspect local GPU hardware, backend tier, embedded Studio UI, and default memory budget.
+    Hardware,
+    /// Start the unified HTTP/SSE/UDS inference server and Tensa Studio UI.
+    Serve {
+        /// Bind address (`host:port`).
+        #[arg(long, default_value = "127.0.0.1:8420")]
+        bind: SocketAddr,
+        /// Explicit GPU memory budget in GiB (defaults to 78% of recommended working set).
+        #[arg(long)]
+        memory_budget_gib: Option<u64>,
+        /// Default idle TTL in seconds before unpinned models are automatically unloaded.
+        #[arg(long, default_value_t = 300)]
+        keep_alive_s: u64,
+        /// Pre-load registered models immediately at startup instead of waiting for first request.
+        #[arg(long)]
+        preload: bool,
+        /// Local data directory for SQLite history, conversations, and generated artifacts.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Optional Unix Domain Socket path for zero-port local CLI access.
+        #[arg(long)]
+        uds: Option<PathBuf>,
+        /// Optional YAML configuration file for Qwen4 chat server parameters.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional local Qwen4 checkpoint directory (auto-detects local HF cache when omitted).
+        #[arg(long)]
+        qwen4_model_dir: Option<PathBuf>,
+        /// Optional explicit `tokenizer.json` path for Qwen4.
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Model ID exposed in `/v1/runtime/models` for Qwen4.
+        #[arg(long, default_value = "qwen4-35b-a3b")]
+        qwen4_model_id: String,
+        /// Optional Studio static frontend directory (falls back to embedded Studio UI).
+        #[arg(long)]
+        studio_dir: Option<PathBuf>,
+    },
+    /// Show live GPU memory usage and resident models on the running daemon.
+    Ps,
+    /// List all registered models and their capabilities/load states.
+    Models,
+    /// Pre-load a model into GPU memory on the running daemon.
+    Load {
+        /// Model identifier.
+        model_id: String,
+        /// Pin the model against LRU eviction and idle TTL expiry.
+        #[arg(long)]
+        pin: bool,
+        /// Override idle TTL in seconds (`0` unloads immediately after each request).
+        #[arg(long)]
+        keep_alive_s: Option<u64>,
+    },
+    /// Unload one model (or `--all` idle models) to reclaim GPU memory immediately.
+    Unload {
+        /// Model identifier to unload.
+        model_id: Option<String>,
+        /// Unload every idle model.
+        #[arg(long)]
+        all: bool,
+    },
+    /// List or cancel asynchronous multimodal jobs.
+    Jobs {
+        /// Cancel the specified job ID.
+        #[arg(long)]
+        cancel: Option<String>,
+    },
+    /// Download a model preset or Hugging Face repository into the local cache.
+    Pull {
+        /// Preset name (`oq4e-mtp`, `4bit`) or Hugging Face `owner/repo`.
+        #[arg(default_value = DEFAULT_MODEL_PRESET)]
+        model: String,
+        /// List built-in downloadable presets and exit.
+        #[arg(long)]
+        list: bool,
+        /// Optional Hugging Face endpoint override.
+        #[arg(long)]
+        hf_endpoint: Option<String>,
+        /// Query Hub for updates even when a local snapshot is cached.
+        #[arg(long)]
+        update: bool,
+    },
+    /// Interactive or one-shot terminal chat backed by `tensa serve` (`/v1/chat/completions`).
+    Chat {
+        /// Model alias or ID (`qwen4-35b-a3b`, `qwen4-instant`, `qwen4-reasoner`).
+        #[arg(long, short, default_value = "qwen4-35b-a3b")]
+        model: String,
+        /// Optional system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Sampling temperature.
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Maximum output tokens per reply.
+        #[arg(long, default_value_t = 4096)]
+        max_tokens: usize,
+        /// Reasoning effort (`off`, `low`, `high`, `xhigh`).
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        /// Optional Bearer API key.
+        #[arg(long, env = "TENSA_API_KEY")]
+        api_key: Option<String>,
+        /// Optional one-shot prompt (enters interactive REPL when omitted).
+        prompt: Option<String>,
+    },
+    /// Text-to-speech synthesis capability (Phase P2/P3: voxcpm & index-tts).
+    Tts {
+        /// Text to synthesize.
+        text: String,
+    },
+    /// Automatic speech recognition capability (Phase P2: cohere-transcribe).
+    Asr {
+        /// Audio file path.
+        audio: PathBuf,
+    },
+    /// Music generation capability (Phase P4: ace-music).
+    Music {
+        /// Music prompt.
+        prompt: String,
+    },
+    /// Video generation capability (Phase P4: ltfx).
+    Video {
+        /// Video prompt.
+        prompt: String,
+    },
+    /// Image-to-SVG vectorization capability (Phase P4: unlimited-svg).
+    Svg {
+        /// Input raster image path.
+        image: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let cli = Cli::parse();
     match cli.command {
-        Commands::Serve(args) => {
-            telemetry::init(cli.log_json)?;
-            cmd_serve(args).await
+        Command::Hardware => cmd_hardware(),
+        Command::Serve {
+            bind,
+            memory_budget_gib,
+            keep_alive_s,
+            preload,
+            data_dir,
+            uds,
+            config,
+            qwen4_model_dir,
+            tokenizer,
+            qwen4_model_id,
+            studio_dir,
+        } => {
+            cmd_serve(
+                bind,
+                memory_budget_gib,
+                keep_alive_s,
+                preload,
+                data_dir,
+                uds,
+                config,
+                qwen4_model_dir,
+                tokenizer,
+                qwen4_model_id,
+                studio_dir,
+            )
+            .await
         }
-        Commands::Pull(args) => {
-            telemetry::init(cli.log_json)?;
-            cmd_pull(args).await
+        Command::Ps => cmd_ps(&cli.url).await,
+        Command::Models => cmd_models(&cli.url).await,
+        Command::Load {
+            model_id,
+            pin,
+            keep_alive_s,
+        } => cmd_load(&cli.url, &model_id, pin, keep_alive_s).await,
+        Command::Unload { model_id, all } => cmd_unload(&cli.url, model_id.as_deref(), all).await,
+        Command::Jobs { cancel } => cmd_jobs(&cli.url, cancel.as_deref()).await,
+        Command::Pull {
+            model,
+            list,
+            hf_endpoint,
+            update,
+        } => cmd_pull(&model, list, hf_endpoint, update).await,
+        Command::Chat {
+            model,
+            system,
+            temperature,
+            max_tokens,
+            reasoning_effort,
+            api_key,
+            prompt,
+        } => {
+            run_chat(ChatCliOptions {
+                url: cli.url,
+                model,
+                system,
+                temperature,
+                max_tokens,
+                reasoning_effort,
+                api_key: api_key.map(SecretString::from),
+                prompt,
+            })
+            .await
         }
-        Commands::Models(args) => cmd_models(args),
-        Commands::Chat(args) => cmd_chat(args).await,
-        Commands::Doctor(args) => cmd_doctor(args),
+        Command::Tts { .. } => {
+            bail!("TTS models (voxcpm / index-tts) will be migrated in Phase P2/P3 (clade:RFC-109)")
+        }
+        Command::Asr { .. } => {
+            bail!("ASR models (cohere-transcribe) will be migrated in Phase P2 (clade:RFC-109)")
+        }
+        Command::Music { .. } => {
+            bail!("Music models (ace-music) will be migrated in Phase P4 (clade:RFC-109)")
+        }
+        Command::Video { .. } => {
+            bail!("Video models (ltfx) will be migrated in Phase P4 (clade:RFC-109)")
+        }
+        Command::Svg { .. } => {
+            bail!("SVG models (unlimited-svg) will be migrated in Phase P4 (clade:RFC-109)")
+        }
     }
 }
 
-async fn cmd_serve(args: ServeArgs) -> Result<()> {
-    let mut cfg = ServerConfig::load(args.config.as_deref())
-        .context("failed to load server configuration")?;
-
-    // Resolve model & companion tokenizer (auto-downloading from Hugging Face if missing).
-    // Precedence: explicit `--model` / `QWEN4_MODEL` > YAML `modelDir` > `DEFAULT_MODEL_PRESET`.
-    let model_spec = if let Some(explicit) = args
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        explicit.to_owned()
-    } else if !cfg.model_dir.as_os_str().is_empty() {
-        cfg.model_dir.display().to_string()
-    } else {
-        DEFAULT_MODEL_PRESET.to_owned()
-    };
-
-    let mut hub_opts = HubOptions::from_env(args.hf_endpoint.clone(), args.offline);
-    hub_opts.revision = args.revision.clone();
-
-    let resolved = resolve_or_download_model(
-        &model_spec,
-        args.tokenizer.as_deref().or(cfg.tokenizer_path.as_deref()),
-        args.chat_template
-            .as_deref()
-            .or(cfg.chat_template_path.as_deref()),
-        &hub_opts,
-    )
-    .await?;
-
-    cfg.model_dir = resolved.model_dir;
-    cfg.tokenizer_path = Some(resolved.tokenizer_path);
-    cfg.chat_template_path = resolved.chat_template_path;
-
-    if let Some(listen) = args.listen {
-        cfg.listen_addr = listen;
-    }
-    if let Some(wired) = args.wired_limit_gib {
-        cfg.wired_limit_gib = wired;
-    }
-    if args.no_mtp {
-        cfg.mtp_enabled = false;
-    }
-    if let Some(depth) = args.draft_depth {
-        cfg.mtp_draft_depth = depth;
-    }
-    if let Some(profile) = args.profile {
-        cfg.apply_profile(profile);
-    }
-    if let Some(dense_bits) = args.dense_bits {
-        cfg.dense_bits = dense_bits;
-    }
-    if let Some(vocab_filter) = args.vocab_filter {
-        cfg.vocab_filter = vocab_filter;
-    }
-    if let Some(lm_head_bits) = args.lm_head_bits {
-        cfg.lm_head_bits = lm_head_bits;
-    }
-    if let Some(ple_bits) = args.ple_bits {
-        cfg.ple_bits = ple_bits;
-    }
-    if let Some(ple_resident) = args.ple_resident {
-        cfg.ple_resident = ple_resident;
-    }
-    let cli_api_key = args
-        .api_key
-        .filter(|k| !k.expose_secret().trim().is_empty());
-    if let Some(ref key) = cli_api_key {
-        cfg.api_key = Some(key.clone());
-    }
-    if let Some(rpm) = args.rate_limit_rpm {
-        cfg.rate_limit_rpm = Some(rpm);
-    }
-    if args.allow_unauthenticated_remote {
-        cfg.allow_unauthenticated_remote = true;
-    }
-    if args.allow_missing_nax {
-        cfg.allow_missing_nax = true;
-    }
-
-    // Configure Web Chat UI: explicit `--web-dir` / YAML `webDir` > embedded bundle > local
-    // `apps/web/dist`.
-    let (embedded_web_fallback, web_ui_label) = if args.no_web {
-        cfg.web_dir = None;
-        (None, None)
-    } else if let Some(ref dir) = args.web_dir {
-        if !dir.join("index.html").is_file() {
-            bail!(
-                "`--web-dir` {} does not contain index.html (run `make web-build` first)",
-                dir.display()
-            );
-        }
-        cfg.web_dir = Some(dir.clone());
-        (None, Some(dir.display().to_string()))
-    } else if let Some(ref dir) = cfg.web_dir {
-        if dir.join("index.html").is_file() {
-            (None, Some(dir.display().to_string()))
-        } else {
-            bail!(
-                "configured `webDir` {} does not contain index.html",
-                dir.display()
-            );
-        }
-    } else if let Some(embedded) = web::embedded_web_router() {
-        (Some(embedded), Some("embedded-react-ui".to_owned()))
-    } else {
-        let fallback_dist = PathBuf::from("apps/web/dist");
-        if fallback_dist.join("index.html").is_file() {
-            cfg.web_dir = Some(fallback_dist.clone());
-            (None, Some(fallback_dist.display().to_string()))
-        } else {
-            tracing::info!(
-                "web UI bundle not embedded and apps/web/dist not found; run `make web-build` to \
-                 enable Web UI"
-            );
-            (None, None)
-        }
-    };
-
-    let has_ui = web_ui_label.is_some();
-    let open_browser = args.open;
-    let source_label = resolved.source_label;
-    let from_cache = resolved.from_cache;
-
-    let on_ready: Option<Box<dyn FnOnce(SocketAddr) + Send>> = Some(Box::new(move |addr| {
-        let url = browsable_http_url(addr);
-        let mut out = io::stderr().lock();
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "qwen4 ready ({source_label}, {})",
-            if from_cache { "cached" } else { "downloaded" }
-        );
-        if has_ui {
-            let _ = writeln!(out, "  Web Chat UI : {url}");
-        }
-        let _ = writeln!(
-            out,
-            "  OpenAI API  : {url}/v1/chat/completions  |  {url}/v1/responses"
-        );
-        let _ = writeln!(out, "  Anthropic   : {url}/v1/messages");
-        let _ = writeln!(out, "  Health/Prom : {url}/health  |  {url}/metrics");
-        let _ = writeln!(out);
-        drop(out);
-
-        if open_browser && has_ui {
-            open_url_in_browser(&url);
-        }
-    }));
-
-    run_server(
-        cfg,
-        ServeOptions {
-            config_path: args.config,
-            cli_api_key,
-            cli_rate_limit_rpm: args.rate_limit_rpm,
-            embedded_web_fallback,
-            web_ui_label,
-            fallback_random_port: args.listen.is_none(),
-            on_ready,
-        },
-    )
-    .await
-}
-
-async fn cmd_pull(args: PullArgs) -> Result<()> {
-    let mut hub_opts = HubOptions::from_env(args.hf_endpoint, false);
-    hub_opts.revision = args.revision;
-    hub_opts.check_updates = args.update;
-
-    let resolved = resolve_or_download_model(&args.model, None, None, &hub_opts).await?;
+fn cmd_hardware() -> Result<()> {
     let mut out = io::stdout().lock();
-    let status = if resolved.from_cache {
-        if args.update {
-            "already up to date"
-        } else {
-            "already cached; pass --update to check Hugging Face for newer weights"
+    writeln!(out, "tensa hardware (v{VERSION})\n")?;
+    let dev = tensa::DefaultBackend::open().context("failed to open default GPU backend")?;
+    let caps = dev.caps();
+    let max_ws = dev.recommended_max_working_set_bytes();
+    let budget = max_ws.saturating_mul(78).saturating_div(100);
+    writeln!(out, "  Backend       : {}", tensa::DefaultBackend::NAME)?;
+    writeln!(out, "  Device        : {}", dev.device_name())?;
+    if let Some(tier) = caps.metal_tier {
+        writeln!(out, "  Metal tier    : {}", tier.as_str())?;
+    }
+    if let Some((maj, min)) = caps.compute_capability {
+        writeln!(
+            out,
+            "  CUDA SM       : {maj}.{min} ({} SMs)",
+            caps.compute_units
+        )?;
+    }
+    writeln!(
+        out,
+        "  Features      : native_bf16={} matrix_units={} wide_gpu={}",
+        caps.has_native_bf16, caps.has_matrix_units, caps.is_wide_gpu
+    )?;
+    writeln!(
+        out,
+        "  Working set   : {:.1} GiB (default 78% budget: {:.1} GiB)",
+        max_ws as f64 / GIB as f64,
+        budget as f64 / GIB as f64
+    )?;
+    writeln!(
+        out,
+        "  Allocated now : {:.2} MiB",
+        dev.current_allocated_bytes() as f64 / (1024.0 * 1024.0)
+    )?;
+    writeln!(
+        out,
+        "  Studio UI     : embedded={}",
+        web::embedded_web_router().is_some()
+    )?;
+    Ok(())
+}
+
+async fn cmd_pull(
+    model: &str,
+    list: bool,
+    hf_endpoint: Option<String>,
+    update: bool,
+) -> Result<()> {
+    if list {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "{:<14} {:<10} {:<42} DESCRIPTION",
+            "PRESET", "SIZE", "REPO"
+        )?;
+        for preset in hub::MODEL_PRESETS {
+            writeln!(
+                out,
+                "{:<14} {:<10} {:<42} {}",
+                preset.name, preset.approx_size, preset.repo_id, preset.description
+            )?;
         }
-    } else if args.update {
-        "updated"
+        return Ok(());
+    }
+    let mut hub_opts = HubOptions::from_env(hf_endpoint, false);
+    hub_opts.check_updates = update;
+    let resolved = resolve_or_download_model(model, None, None, &hub_opts).await?;
+    let mut out = io::stdout().lock();
+    let source_kind = if resolved.from_cache {
+        "cached"
     } else {
         "downloaded"
     };
-    writeln!(out, "Ready ({status}): {}", resolved.source_label)?;
-    writeln!(out, "  model_dir     : {}", resolved.model_dir.display())?;
     writeln!(
         out,
-        "  tokenizer     : {}",
-        resolved.tokenizer_path.display()
+        "Model ready ({}, {source_kind}):",
+        resolved.source_label
     )?;
+    writeln!(out, "  model_dir : {}", resolved.model_dir.display())?;
+    writeln!(out, "  tokenizer : {}", resolved.tokenizer_path.display())?;
     if let Some(ref tmpl) = resolved.chat_template_path {
-        writeln!(out, "  chat_template : {}", tmpl.display())?;
+        writeln!(out, "  template  : {}", tmpl.display())?;
     }
     Ok(())
 }
 
-fn cmd_models(args: ModelsArgs) -> Result<()> {
-    let mut hub_opts = HubOptions::from_env(None, true);
-    hub_opts.cache_dir = args.cache_dir;
-    let cache_dir = hub_opts.resolved_cache_dir();
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn cmd_serve(
+    bind: SocketAddr,
+    memory_budget_gib: Option<u64>,
+    keep_alive_s: u64,
+    preload: bool,
+    data_dir: Option<PathBuf>,
+    uds: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    qwen4_model_dir: Option<PathBuf>,
+    tokenizer_override: Option<PathBuf>,
+    qwen4_model_id: String,
+    studio_dir: Option<PathBuf>,
+) -> Result<()> {
+    let backend =
+        Arc::new(tensa::DefaultBackend::open().context("failed to initialize shared GPU backend")?);
+    let driver = Arc::new(BackendMemoryDriver::new(Arc::clone(&backend)));
+    let models = ModelManager::new(
+        driver,
+        RuntimeConfig {
+            memory_budget_bytes: memory_budget_gib.map(|g| g.saturating_mul(GIB)),
+            default_keep_alive: Duration::from_secs(keep_alive_s),
+            ..RuntimeConfig::default()
+        },
+    );
 
+    let resolved_data_dir = data_dir.unwrap_or_else(default_data_dir);
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(&resolved_data_dir).with_context(|| {
+        format!(
+            "failed to open artifact store at {}",
+            resolved_data_dir.display()
+        )
+    })?;
+
+    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    let mut advertised_caps = Vec::new();
+    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    let mut server_state = TensaServerState::new(models.clone(), jobs, artifacts, VERSION);
+
+    #[cfg(feature = "qwen4")]
+    {
+        let resolved_qwen4 = resolve_qwen4_paths(qwen4_model_dir, tokenizer_override).await;
+        if let Some((model_dir, tok_path, chat_tmpl)) = resolved_qwen4 {
+            let mut server_cfg = if let Some(ref cfg_file) = config_path {
+                qwen4_rs_core::ServerConfig::load(Some(cfg_file))
+                    .with_context(|| format!("failed to load config {}", cfg_file.display()))?
+            } else {
+                qwen4_rs_core::ServerConfig::default()
+            };
+            server_cfg.model_dir = model_dir.clone();
+            server_cfg.tokenizer_path = Some(tok_path.clone());
+            server_cfg.chat_template_path = chat_tmpl.or(server_cfg.chat_template_path);
+            server_cfg.listen_addr = bind;
+
+            let tokenizer = qwen4_rs_tokenizer::Qwen4Tokenizer::from_files(
+                &tok_path,
+                server_cfg.chat_template_path.as_deref(),
+            )
+            .with_context(|| format!("failed to load tokenizer {}", tok_path.display()))?;
+            let guidance = qwen4_rs_tokenizer::GuidanceFactory::from_tokenizer_file(
+                &tok_path, None,
+            )
+            .map_err(|err| {
+                tracing::warn!(error = %err, "structured output guidance factory unavailable");
+                err
+            })
+            .ok();
+            let message_end_tokens = tokenizer
+                .encode("<|im_end|>\n")
+                .unwrap_or_else(|_| vec![248_046]);
+
+            let metrics = Arc::new(tensa_server::qwen4::metrics::ServerMetrics::new());
+            let loader = Arc::new(tensa_server::qwen4::actor::Qwen4EngineLoader::new(
+                Arc::clone(&backend),
+                server_cfg.clone(),
+                Arc::clone(&metrics),
+                message_end_tokens,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: qwen4_model_id.clone(),
+                    family: "qwen4".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Chat],
+                    estimated_bytes: 20 * GIB,
+                    source_path: Some(model_dir),
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+
+            let conv_db = resolved_data_dir.join("conversations.sqlite3");
+            let conv_store = tensa_server::qwen4::store::ConversationStore::open(&conv_db)
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "failed to open conversations store");
+                    err
+                })
+                .ok();
+            let rate_limiter = tensa_server::qwen4::middleware::build_rate_limiter(&server_cfg);
+            let max_concurrency = server_cfg.max_concurrency.max(1);
+
+            let chat_state = tensa_server::qwen4::AppState {
+                config: Arc::new(arc_swap::ArcSwap::from_pointee(server_cfg)),
+                backend: tensa_server::qwen4::ChatBackend::OnDemand {
+                    manager: models.clone(),
+                    model_id: qwen4_model_id.clone(),
+                },
+                tokenizer,
+                guidance,
+                metrics,
+                concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
+                rate_limiter: Arc::new(arc_swap::ArcSwap::from_pointee(rate_limiter)),
+                store: conv_store,
+            };
+            server_state = server_state.with_chat(chat_state);
+            advertised_caps.push("chat".to_owned());
+
+            if preload {
+                tracing::info!(model = %qwen4_model_id, "pre-loading Qwen4 model on startup");
+                models
+                    .preload(
+                        &qwen4_model_id,
+                        tensa_runtime::AcquireOptions {
+                            keep_alive: Some(Duration::from_secs(keep_alive_s)),
+                            pin: false,
+                        },
+                    )
+                    .await
+                    .context("failed to pre-load Qwen4 model")?;
+            }
+        }
+    }
+    #[cfg(not(feature = "qwen4"))]
+    let _ = (
+        config_path,
+        qwen4_model_dir,
+        tokenizer_override,
+        qwen4_model_id,
+        preload,
+    );
+
+    let watchdog = models.spawn_watchdog();
+
+    let studio_fallback = if let Some(dir) = studio_dir {
+        if tokio::fs::try_exists(dir.join("index.html"))
+            .await
+            .unwrap_or(false)
+        {
+            tracing::info!(dir = %dir.display(), "serving Tensa Studio UI from disk");
+            let index = dir.join("index.html");
+            Some(
+                axum::Router::new()
+                    .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index))),
+            )
+        } else {
+            web::embedded_web_router()
+        }
+    } else if tokio::fs::try_exists(PathBuf::from("apps/studio/dist/index.html"))
+        .await
+        .unwrap_or(false)
+    {
+        tracing::info!("serving Tensa Studio UI from apps/studio/dist");
+        Some(
+            axum::Router::new().fallback_service(
+                ServeDir::new("apps/studio/dist")
+                    .fallback(ServeFile::new("apps/studio/dist/index.html")),
+            ),
+        )
+    } else {
+        web::embedded_web_router()
+    };
+
+    let router = build_unified_router(server_state, studio_fallback);
+
+    let model_summary = models
+        .list_models()
+        .into_iter()
+        .map(|m| m.descriptor.id)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let result = tensa_server::serve(router, bind, uds, advertised_caps, model_summary).await;
+    watchdog.stop().await;
+    let _ = models.unload_all_idle().await;
+    result.context("tensa server exited with error")
+}
+
+#[cfg(feature = "qwen4")]
+async fn resolve_qwen4_paths(
+    explicit_dir: Option<PathBuf>,
+    explicit_tok: Option<PathBuf>,
+) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
+    if let Some(dir) = explicit_dir {
+        let tok = explicit_tok.unwrap_or_else(|| dir.join("tokenizer.json"));
+        let tmpl = dir.join("chat_template.jinja");
+        let tmpl_opt = tokio::fs::try_exists(&tmpl)
+            .await
+            .unwrap_or(false)
+            .then_some(tmpl);
+        return Some((dir, tok, tmpl_opt));
+    }
+    // Check offline HF cache for the default Qwen4 preset so `tensa serve` picks it up
+    // automatically without triggering any network download or loading weights at startup.
+    let hub_opts = HubOptions::from_env(None, true);
+    match resolve_or_download_model(
+        DEFAULT_MODEL_PRESET,
+        explicit_tok.as_deref(),
+        None,
+        &hub_opts,
+    )
+    .await
+    {
+        Ok(resolved) => Some((
+            resolved.model_dir,
+            resolved.tokenizer_path,
+            resolved.chat_template_path,
+        )),
+        Err(_) => None,
+    }
+}
+
+async fn cmd_ps(url: &str) -> Result<()> {
+    let client = TensaClient::new(url)?;
+    let status = client.status().await?;
+    let models = client.models().await?;
     let mut out = io::stdout().lock();
-    writeln!(out, "Hugging Face cache: {}\n", cache_dir.display())?;
     writeln!(
         out,
-        "{:<10} | {:<42} | {:<16} | DESCRIPTION",
-        "PRESET", "HUGGING FACE REPO", "LOCAL STATUS"
+        "GPU: {} ({})  Allocated: {:.2} GiB / Budget: {:.1} GiB  Loaded: {}/{}",
+        status.device_name,
+        status.backend,
+        status.device_allocated_bytes as f64 / GIB as f64,
+        status.memory_budget_bytes as f64 / GIB as f64,
+        status.loaded_models,
+        status.registered_models
     )?;
-    writeln!(out, "{}", "-".repeat(114))?;
-    for preset in MODEL_PRESETS {
-        let status = match find_cached_snapshot(&cache_dir, preset.repo_id, "main") {
-            Some((_, bytes)) => format!("cached {}", format_bytes(bytes)),
-            None => format!("remote {}", preset.approx_size),
-        };
+    writeln!(
+        out,
+        "\n{:<28} {:<10} {:>10} {:>7} {:>6} {:>10}",
+        "MODEL", "STATE", "MEMORY", "LEASES", "PIN", "IDLE"
+    )?;
+    for m in models {
+        let mem = format!("{:.2} GiB", m.allocated_bytes as f64 / GIB as f64);
+        let idle = m
+            .idle_seconds
+            .map_or_else(|| "-".to_owned(), |s| format!("{s}s"));
         writeln!(
             out,
-            "{:<10} | {:<42} | {:<16} | {}",
-            preset.name, preset.repo_id, status, preset.description
+            "{:<28} {:<10} {:>10} {:>7} {:>6} {:>10}",
+            m.descriptor.id,
+            format!("{:?}", m.state),
+            mem,
+            m.active_leases,
+            if m.pinned { "yes" } else { "no" },
+            idle
         )?;
     }
-
-    let tok_cached = find_cached_tokenizer(&cache_dir, DEFAULT_TOKENIZER_REPO, "main").is_some();
-    writeln!(
-        out,
-        "\nCompanion tokenizer ({DEFAULT_TOKENIZER_REPO}): {}",
-        if tok_cached {
-            "cached"
-        } else {
-            "will auto-download (~15 MiB)"
-        }
-    )?;
-
-    writeln!(out, "\nRuntime Profiles (`qwen4 serve --profile <name>`):")?;
-    for profile in qwen4_rs_core::RuntimeProfile::ALL {
-        let name = profile.to_string();
-        writeln!(out, "  - {name:<10} {}", profile.description())?;
-    }
-
-    writeln!(
-        out,
-        "\nVirtual model aliases served on single resident weights:"
-    )?;
-    let aliases = default_aliases();
-    let mut names: Vec<&String> = aliases.keys().collect();
-    names.sort();
-    for name in names {
-        if let Some(a) = aliases.get(name) {
-            writeln!(
-                out,
-                "  - {:<16} effort={:<5} temp={:.1}  {}",
-                name,
-                a.reasoning_effort.as_template_str(),
-                a.default_temperature,
-                a.description
-            )?;
-        }
-    }
     Ok(())
 }
 
-async fn cmd_chat(args: ChatArgs) -> Result<()> {
-    let api_key = args
-        .api_key
-        .filter(|k| !k.expose_secret().trim().is_empty());
-    run_chat(ChatCliOptions {
-        url: args.url,
-        model: args.model,
-        system: args.system,
-        temperature: args.temperature,
-        max_tokens: args.max_tokens,
-        reasoning_effort: args.reasoning_effort,
-        api_key,
-        prompt: args.prompt,
-    })
-    .await
-}
-
-/// Renders a capability flag for `qwen4 doctor`.
-const fn yes_no(flag: bool) -> &'static str {
-    if flag { "yes" } else { "no" }
-}
-
-fn cmd_doctor(args: DoctorArgs) -> Result<()> {
-    let mut hub_opts = HubOptions::from_env(None, true);
-    hub_opts.cache_dir = args.cache_dir;
-    let cache_dir = hub_opts.resolved_cache_dir();
-
+async fn cmd_models(url: &str) -> Result<()> {
+    let client = TensaClient::new(url)?;
+    let models = client.models().await?;
     let mut out = io::stdout().lock();
-    writeln!(out, "qwen4 doctor (v{VERSION})\n")?;
-
-    writeln!(out, "Hardware:")?;
-    match DefaultBackend::open() {
-        Ok(dev) => {
-            let caps = dev.caps();
-            writeln!(out, "  GPU           : {}", dev.device_name())?;
-            writeln!(
-                out,
-                "  GPU memory    : {:.1} GiB working set",
-                dev.recommended_max_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
-            )?;
-            writeln!(
-                out,
-                "  Engine        : {} ({} KB embedded kernel library, native bf16 {}, matrix \
-                 units {})",
-                DefaultBackend::NAME,
-                dev.kernel_library_bytes() / 1024,
-                yes_no(caps.has_native_bf16),
-                yes_no(caps.has_matrix_units),
-            )?;
-        }
-        Err(err) => {
-            writeln!(out, "  {:<14}: unavailable ({err})", DefaultBackend::NAME)?;
-        }
+    writeln!(
+        out,
+        "{:<28} {:<16} {:<18} {:<10}",
+        "MODEL", "FAMILY", "CAPABILITIES", "STATE"
+    )?;
+    for m in models {
+        let caps = m
+            .descriptor
+            .capabilities
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            out,
+            "{:<28} {:<16} {:<18} {:?}",
+            m.descriptor.id, m.descriptor.family, caps, m.state
+        )?;
     }
-
-    let embedded_ui = web::embedded_web_router().is_some();
-    let disk_ui = PathBuf::from("apps/web/dist/index.html").is_file();
-    writeln!(out, "\nWeb Chat UI:")?;
-    writeln!(
-        out,
-        "  Embedded      : {}",
-        if embedded_ui {
-            "yes (bundled in binary)"
-        } else {
-            "no"
-        }
-    )?;
-    writeln!(
-        out,
-        "  Disk fallback : {}",
-        if disk_ui {
-            "apps/web/dist"
-        } else {
-            "not found"
-        }
-    )?;
-    let db_path = default_db_path();
-    let saved_chats = inspect_saved_conversation_count(&db_path);
-    writeln!(
-        out,
-        "  SQLite DB     : {} ({})",
-        db_path.display(),
-        match saved_chats {
-            Some(n) => format!("{n} saved chats"),
-            None => "will be created on first `qwen4 serve`".to_owned(),
-        }
-    )?;
-
-    writeln!(out, "\nHugging Face Hub:")?;
-    writeln!(out, "  Endpoint      : {}", hub_opts.endpoint)?;
-    writeln!(
-        out,
-        "  HF_TOKEN      : {}",
-        if hub_opts.token.is_some() {
-            "set"
-        } else {
-            "not set (public mlx-community repos do not require a token)"
-        }
-    )?;
-    writeln!(out, "  Cache dir     : {}", cache_dir.display())?;
-    for preset in MODEL_PRESETS {
-        let status = match find_cached_snapshot(&cache_dir, preset.repo_id, "main") {
-            Some((dir, bytes)) => format!("cached ({}, {})", format_bytes(bytes), dir.display()),
-            None => "not cached (auto-downloads on `qwen4 serve` or `qwen4 pull`)".to_owned(),
-        };
-        writeln!(out, "  {:<10}    : {status}", preset.name)?;
-    }
-
     Ok(())
 }
 
-/// Maps unspecified bind addresses (`0.0.0.0`, `::`) to loopback so printed & `--open` URLs
-/// are directly clickable in browsers.
-fn browsable_http_url(addr: SocketAddr) -> String {
-    let display_addr = match addr.ip() {
-        IpAddr::V4(v4) if v4.is_unspecified() => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-        }
-        IpAddr::V6(v6) if v6.is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-        }
-        _ => addr,
-    };
-    format!("http://{display_addr}")
+async fn cmd_load(url: &str, model_id: &str, pin: bool, keep_alive_s: Option<u64>) -> Result<()> {
+    let client = TensaClient::new(url)?;
+    let snap = client.load_model(model_id, pin, keep_alive_s).await?;
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Loaded `{}` ({:?}, {:.2} GiB, pinned={})",
+        snap.descriptor.id,
+        snap.state,
+        snap.allocated_bytes as f64 / GIB as f64,
+        snap.pinned
+    )?;
+    Ok(())
 }
 
-/// Opens `url` in the default desktop browser using argv execution (never `sh -c`).
-fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = tokio::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = tokio::process::Command::new("xdg-open").arg(url).spawn();
+async fn cmd_unload(url: &str, model_id: Option<&str>, all: bool) -> Result<()> {
+    let client = TensaClient::new(url)?;
+    let val = client.unload_model(model_id, all).await?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}", serde_json::to_string_pretty(&val)?)?;
+    Ok(())
+}
+
+async fn cmd_jobs(url: &str, cancel: Option<&str>) -> Result<()> {
+    let client = TensaClient::new(url)?;
+    let mut out = io::stdout().lock();
+    if let Some(id) = cancel {
+        let rec = client.cancel_job(id).await?;
+        writeln!(out, "Cancelled job {} ({:?})", rec.id, rec.state)?;
+        return Ok(());
+    }
+    let jobs = client.jobs().await?;
+    writeln!(
+        out,
+        "{:<38} {:<10} {:<16} {:>7} STAGE",
+        "JOB ID", "CAP", "STATE", "PROG"
+    )?;
+    for j in jobs {
+        writeln!(
+            out,
+            "{:<38} {:<10} {:<16} {:>6.0}% {}",
+            j.id,
+            j.capability.as_str(),
+            format!("{:?}", j.state),
+            j.progress * 100.0,
+            j.stage
+        )?;
+    }
+    Ok(())
+}
+
+fn default_data_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("tensa")
 }
