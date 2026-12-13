@@ -6,7 +6,7 @@
 //! - [`MetalFsq`] (Finite Scalar Quantization bottleneck)
 //! - [`MetalLocDiTV2`] & [`MetalUnifiedCfm`] (Local Diffusion Transformer + FP32 Euler CFG-Zero\*)
 
-use std::{collections::HashMap, f32::consts::FRAC_PI_2};
+use std::{collections::HashMap, f32::consts::FRAC_PI_2, sync::Mutex};
 
 use half::bf16;
 use voxcpm_metal_runtime::{
@@ -1778,6 +1778,15 @@ impl MetalLocDiTV2 {
     }
 }
 
+/// Cached timestep schedule + sinusoidal embeddings for a given `(n_timesteps, use_cfg_zero_star)`.
+#[derive(Debug)]
+struct CachedCfmSchedule {
+    t_sin_buf: MetalBuffer,
+    dt_sin_buf: MetalBuffer,
+    step_dts: Vec<f32>,
+    zero_init_steps: usize,
+}
+
 /// Pure Metal Conditional Flow Matching (`UnifiedCFM`) Euler ODE sampler.
 ///
 /// Runs all `n_timesteps` steps in native `[patch_size, feat_dim]` layout inside a single
@@ -1788,6 +1797,7 @@ pub struct MetalUnifiedCfm {
     cfm_params: CfmConfig,
     estimator: MetalLocDiTV2,
     mean_mode: bool,
+    schedule_cache: Mutex<HashMap<(usize, bool), CachedCfmSchedule>>,
 }
 
 impl MetalUnifiedCfm {
@@ -1804,6 +1814,7 @@ impl MetalUnifiedCfm {
             cfm_params,
             estimator,
             mean_mode,
+            schedule_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1864,19 +1875,6 @@ impl MetalUnifiedCfm {
             ));
         }
 
-        let sway_coef = 1.0_f32;
-        let t_span: Vec<f32> = (0..=opts.n_timesteps)
-            .map(|i| {
-                let lin = 1.0 - (i as f32) / (opts.n_timesteps as f32);
-                lin + sway_coef * ((FRAC_PI_2 * lin).cos() - 1.0 + lin)
-            })
-            .collect();
-
-        let zero_init_steps = if opts.use_cfg_zero_star {
-            ((t_span.len() as f32 * 0.04) as usize).max(1)
-        } else {
-            0
-        };
         let single_branch = !opts.use_cfg_zero_star && (opts.cfg_value - 1.0).abs() < 1e-6;
         let cfg_batch = if single_branch { 1usize } else { 2usize };
 
@@ -1886,29 +1884,6 @@ impl MetalUnifiedCfm {
         let num_mu = 2usize;
         let seq_total = num_mu + 1 + prefix_len + p_len;
         let elems = p_len * c_dim;
-
-        // Precompute sinusoidal embeddings for all steps on CPU and upload once before encoding.
-        let mut step_t_embs: Vec<bf16> = Vec::with_capacity(opts.n_timesteps * hidden);
-        let mut step_dt_embs: Vec<bf16> = Vec::with_capacity(opts.n_timesteps * hidden);
-        let zero_sin = self.estimator.compute_sinusoidal_bf16(0.0);
-        let mut t_cur = t_span[0];
-        let mut dt_cur = t_span[0] - t_span[1];
-        let mut step_dts: Vec<f32> = Vec::with_capacity(opts.n_timesteps);
-        for step in 1..t_span.len() {
-            step_t_embs.extend_from_slice(&self.estimator.compute_sinusoidal_bf16(t_cur));
-            if self.mean_mode {
-                step_dt_embs.extend_from_slice(&self.estimator.compute_sinusoidal_bf16(dt_cur));
-            } else {
-                step_dt_embs.extend_from_slice(&zero_sin);
-            }
-            step_dts.push(dt_cur);
-            t_cur -= dt_cur;
-            if step < t_span.len() - 1 {
-                dt_cur = t_cur - t_span[step + 1];
-            }
-        }
-        let t_sin_buf = ops.ctx().buffer_from_slice(&step_t_embs)?;
-        let dt_sin_buf = ops.ctx().buffer_from_slice(&step_dt_embs)?;
 
         let mark = arena.mark();
 
@@ -1924,26 +1899,80 @@ impl MetalUnifiedCfm {
             prefix_len,
         )?;
 
-        // Project all `n_timesteps` time_mlp + delta_time_mlp rows in two batched calls!
+        // Project all `n_timesteps` time_mlp + delta_time_mlp rows using cached sinusoidal buffers
+        // (zero CPU sin/cos recomputation and zero Metal buffer allocations per patch).
         let all_t_bytes = opts.n_timesteps * hidden * 2;
         let t_mlp_slice = arena.alloc_slice(all_t_bytes)?;
         let dt_mlp_slice = arena.alloc_slice(all_t_bytes)?;
-        self.estimator.time_mlp.forward(
-            ops,
-            batch,
-            arena,
-            t_sin_buf.as_slice(),
-            t_mlp_slice,
-            opts.n_timesteps,
-        )?;
-        self.estimator.delta_time_mlp.forward(
-            ops,
-            batch,
-            arena,
-            dt_sin_buf.as_slice(),
-            dt_mlp_slice,
-            opts.n_timesteps,
-        )?;
+        let (step_dts, zero_init_steps) = {
+            let mut cache_guard = self.schedule_cache.lock().map_err(|_| {
+                VoxCpmError::InvalidInput("CFM schedule cache mutex poisoned".into())
+            })?;
+            let cache_key = (opts.n_timesteps, opts.use_cfg_zero_star);
+            let entry = match cache_guard.entry(cache_key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let sway_coef = 1.0_f32;
+                    let t_span: Vec<f32> = (0..=opts.n_timesteps)
+                        .map(|i| {
+                            let lin = 1.0 - (i as f32) / (opts.n_timesteps as f32);
+                            lin + sway_coef * ((FRAC_PI_2 * lin).cos() - 1.0 + lin)
+                        })
+                        .collect();
+                    let zero_init_steps = if opts.use_cfg_zero_star {
+                        ((t_span.len() as f32 * 0.04) as usize).max(1)
+                    } else {
+                        0
+                    };
+                    let mut step_t_embs: Vec<bf16> = Vec::with_capacity(opts.n_timesteps * hidden);
+                    let mut step_dt_embs: Vec<bf16> = Vec::with_capacity(opts.n_timesteps * hidden);
+                    let zero_sin = self.estimator.compute_sinusoidal_bf16(0.0);
+                    let mut t_cur = t_span[0];
+                    let mut dt_cur = t_span[0] - t_span[1];
+                    let mut step_dts: Vec<f32> = Vec::with_capacity(opts.n_timesteps);
+                    for step in 1..t_span.len() {
+                        step_t_embs
+                            .extend_from_slice(&self.estimator.compute_sinusoidal_bf16(t_cur));
+                        if self.mean_mode {
+                            step_dt_embs
+                                .extend_from_slice(&self.estimator.compute_sinusoidal_bf16(dt_cur));
+                        } else {
+                            step_dt_embs.extend_from_slice(&zero_sin);
+                        }
+                        step_dts.push(dt_cur);
+                        t_cur -= dt_cur;
+                        if step < t_span.len() - 1 {
+                            dt_cur = t_cur - t_span[step + 1];
+                        }
+                    }
+                    let t_sin_buf = ops.ctx().buffer_from_slice(&step_t_embs)?;
+                    let dt_sin_buf = ops.ctx().buffer_from_slice(&step_dt_embs)?;
+                    e.insert(CachedCfmSchedule {
+                        t_sin_buf,
+                        dt_sin_buf,
+                        step_dts,
+                        zero_init_steps,
+                    })
+                }
+            };
+            self.estimator.time_mlp.forward(
+                ops,
+                batch,
+                arena,
+                entry.t_sin_buf.as_slice(),
+                t_mlp_slice,
+                opts.n_timesteps,
+            )?;
+            self.estimator.delta_time_mlp.forward(
+                ops,
+                batch,
+                arena,
+                entry.dt_sin_buf.as_slice(),
+                dt_mlp_slice,
+                opts.n_timesteps,
+            )?;
+            (entry.step_dts.clone(), entry.zero_init_steps)
+        };
         ops.add_scaled_bf16(
             batch,
             t_mlp_slice,
@@ -2048,8 +2077,6 @@ impl MetalUnifiedCfm {
         }
 
         arena.restore(mark);
-        keepalive.push(t_sin_buf);
-        keepalive.push(dt_sin_buf);
         Ok(())
     }
 }
