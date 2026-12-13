@@ -5,6 +5,7 @@ members = [
     "models/cohere-asr/crates/*",
     "models/voxcpm/crates/*",
     "models/index-tts/crates/*",
+    "models/ace-music/crates/*",
     "apps/*",
 ]
 exclude = ["vendors", "apps/studio"]
@@ -38,7 +39,7 @@ flume = "0.12.0"
 futures-util = "0.3.32"
 getrandom = "0.4.3"
 governor = "0.10.4"
-half = "2.7.1"
+half = { version = "2.7.1", features = ["serde"] }
 hf-hub = { version = "1.0.0", default-features = false, features = ["rustls-tls", "blocking"] }
 hound = "3.5.1"
 indicatif = "0.18.6"
@@ -119,6 +120,14 @@ voxcpm-rs-core = { version = "0.3.1", path = "models/voxcpm/crates/core" }
 index-tts-metal-runtime = { version = "0.7.0", path = "models/index-tts/crates/metal-runtime" }
 index-tts-rs-core = { version = "0.7.0", path = "models/index-tts/crates/core" }
 index-tts-rs-director = { version = "0.7.0", path = "models/index-tts/crates/director" }
+
+# ace-music model crates
+ace-music-decoder = { version = "0.1.0", path = "models/ace-music/crates/decoder" }
+ace-music-dit = { version = "0.1.0", path = "models/ace-music/crates/dit" }
+ace-music-lm = { version = "0.1.0", path = "models/ace-music/crates/lm" }
+ace-music-metal-runtime = { version = "0.1.0", path = "models/ace-music/crates/metal-runtime" }
+ace-music-pipeline = { version = "0.1.0", path = "models/ace-music/crates/pipeline" }
+ace-music-rs-core = { version = "0.1.0", path = "models/ace-music/crates/core" }
 
 [profile.release]
 opt-level = 3

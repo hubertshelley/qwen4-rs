@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts"]
+default = ["qwen4", "asr", "tts", "indextts", "music"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -44,8 +44,17 @@ indextts = [
     "dep:index-tts-rs-director",
     "dep:tempfile",
 ]
+music = [
+    "dep:ace-music-metal-runtime",
+    "dep:ace-music-pipeline",
+    "dep:ace-music-rs-core",
+    "dep:tensa-metal",
+]
 
 [dependencies]
+ace-music-metal-runtime = { workspace = true, optional = true }
+ace-music-pipeline = { workspace = true, optional = true }
+ace-music-rs-core = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
 axum.workspace = true

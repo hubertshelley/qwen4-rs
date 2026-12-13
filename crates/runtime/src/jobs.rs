@@ -102,6 +102,12 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
     }
+
+    /// Clones the underlying atomic flag for direct polling inside blocking GPU loops.
+    #[must_use]
+    pub fn as_atomic(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
 }
 
 /// Thread-safe registry of in-flight and recent async jobs.

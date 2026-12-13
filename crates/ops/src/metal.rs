@@ -190,6 +190,12 @@ impl SharedBf16Ops {
         self.lib.supports_nax()
     }
 
+    /// Cached `bf16_gemv` compute pipeline.
+    #[must_use]
+    pub const fn bf16_gemv_pipeline(&self) -> &ComputePipeline {
+        &self.bf16_gemv
+    }
+
     /// Encodes dense BF16 `y[m, n] = x[m, k] @ weight[n, k]^T (+ bias[n])`.
     ///
     /// Automatically chooses `bf16_gemv` (`m == 1`), Metal 4 NAX `bf16_gemm_nax`

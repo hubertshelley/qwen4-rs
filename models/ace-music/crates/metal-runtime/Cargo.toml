@@ -1,0 +1,31 @@
+[package]
+name = "ace-music-metal-runtime"
+description = "Zero-MLX native Apple Metal 3/4 NAX AOT runtime, unified-memory residency/arena, direct-pread safetensors loader, and compute kernels for ace-music-rs (backed by tensa-metal & tensa-ops)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+ace-music-rs-core.workspace = true
+half.workspace = true
+serde.workspace = true
+tensa-core.workspace = true
+tensa-metal.workspace = true
+tensa-ops.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

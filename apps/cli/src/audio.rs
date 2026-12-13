@@ -342,3 +342,154 @@ pub async fn run_tts(opts: TtsCliOptions) -> Result<()> {
     writeln!(out, ")")?;
     Ok(())
 }
+
+/// Options for `tensa music`.
+#[derive(Debug)]
+pub struct MusicCliOptions {
+    pub url: String,
+    pub prompt: Option<String>,
+    pub preset: Option<String>,
+    pub list_presets: bool,
+    pub lyrics: Option<String>,
+    pub duration: Option<u16>,
+    pub bpm: Option<u16>,
+    pub seed: Option<u64>,
+    pub model: Option<String>,
+    pub keep_alive: Option<String>,
+    pub output: PathBuf,
+}
+
+/// Runs `tensa music` against `/v1/music/presets` or `/v1/music/generations` + `/v1/jobs/{id}` +
+/// `/v1/artifacts/{id}`.
+pub async fn run_music(opts: MusicCliOptions) -> Result<()> {
+    let client = reqwest::Client::new();
+    let base = trim_base(&opts.url);
+
+    if opts.list_presets {
+        let url = format!("{base}/v1/music/presets");
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("failed to connect to {url}"))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.context("failed to parse presets JSON")?;
+        if !status.is_success() {
+            bail!("failed to list music presets ({status}): {body}");
+        }
+        let mut out = io::stdout().lock();
+        writeln!(out, "Built-in ACE-Music presets:")?;
+        if let Some(presets) = body.get("presets").and_then(|v| v.as_array()) {
+            for p in presets {
+                let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                let label = p.get("label").and_then(|v| v.as_str()).unwrap_or("-");
+                let bpm = p.get("defaultBpm").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dur = p
+                    .get("defaultDurationSecs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                writeln!(out, "  {id:<20} {bpm:>3} BPM  {dur:>3}s  {label}")?;
+            }
+        }
+        return Ok(());
+    }
+
+    if opts.prompt.as_deref().is_none_or(|s| s.trim().is_empty())
+        && opts.preset.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        bail!("provide a music PROMPT or `--preset <id>` (or `--list-presets`)");
+    }
+
+    let payload = serde_json::json!({
+        "model": opts.model,
+        "prompt": opts.prompt,
+        "preset": opts.preset,
+        "lyrics": opts.lyrics,
+        "durationSecs": opts.duration,
+        "bpm": opts.bpm,
+        "seed": opts.seed,
+    });
+    let url = format!("{base}/v1/music/generations");
+    let mut req = client.post(&url).json(&payload);
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("x-tensa-keep-alive", ka);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to {url}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.context("failed to parse job JSON")?;
+    if !status.is_success() {
+        bail!("music generation request failed ({status}): {body}");
+    }
+    let job_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .context("missing job `id` in response")?
+        .to_owned();
+
+    let mut last_stage = String::new();
+    let artifact_id = loop {
+        let poll_url = format!("{base}/v1/jobs/{job_id}");
+        let job: serde_json::Value = client
+            .get(&poll_url)
+            .send()
+            .await
+            .with_context(|| format!("failed to poll {poll_url}"))?
+            .json()
+            .await
+            .context("failed to parse job status")?;
+        let state = job
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let stage = job.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+        let progress = job.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if stage != last_stage {
+            let mut out = io::stderr().lock();
+            let _ = writeln!(out, "[{:>3.0}%] {state}: {stage}", progress * 100.0);
+            last_stage = stage.to_owned();
+        }
+        match state {
+            "completed" => {
+                break job
+                    .get("artifactId")
+                    .and_then(|v| v.as_str())
+                    .context("completed music job missing `artifactId`")?
+                    .to_owned();
+            }
+            "failed" => {
+                let err = job
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                bail!("music generation failed: {err}");
+            }
+            "cancelled" => bail!("music generation cancelled"),
+            _ => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+        }
+    };
+
+    let art_url = format!("{base}/v1/artifacts/{artifact_id}");
+    let wav_bytes = client
+        .get(&art_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {art_url}"))?
+        .bytes()
+        .await
+        .context("failed to read WAV artifact")?;
+    tokio::fs::write(&opts.output, &wav_bytes)
+        .await
+        .with_context(|| format!("failed to write {}", opts.output.display()))?;
+
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Saved {} ({:.1} KiB, artifact {artifact_id})",
+        opts.output.display(),
+        wav_bytes.len() as f64 / 1024.0
+    )?;
+    Ok(())
+}

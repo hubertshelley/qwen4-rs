@@ -24,5 +24,6 @@ pub use context::{
 };
 pub use encoder::{CommandBatch, CommittedBatch};
 pub use model_runtime::{
-    AtomicScratchArena, BufferSlice, ModelMetalRuntime, ResidencyBuilder, ScopedBatch, SharedBuffer,
+    AtomicScratchArena, BufferSlice, ModelMetalRuntime, ResidencyBuilder, ScopedBatch,
+    ScopedInflightBatch, SharedBuffer,
 };
