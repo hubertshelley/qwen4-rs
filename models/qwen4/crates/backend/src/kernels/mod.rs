@@ -31,6 +31,18 @@ const FUSED_ATOMIC_MAX_S: u32 = 16;
 /// Number of blocks per token launched by `argmax_bf16_multiblock`.
 const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
 
+/// Indirect pointer-table batched kernels for per-slot stateful GDN/QSA/PLE decode steps.
+#[derive(Debug)]
+struct BatchedSlotKernels<B: Backend> {
+    gdn_pre_gbeta: B::Kernel,
+    gdn_step: B::Kernel,
+    qsa_indexer_update: B::Kernel,
+    qsa_qk_rope_kv: B::Kernel,
+    qsa_dense_sdpa_gated: B::Kernel,
+    ple_hash_lookup: B::Kernel,
+    ple_short_conv_add: B::Kernel,
+}
+
 /// Every kernel of the Qwen4 forward pass, MTP speculative decoding, sampling, and load-time
 /// re-quantization, loaded from backend `B` and launched through its [`KernelEncoder`].
 #[derive(Debug)]
@@ -145,6 +157,9 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional multi-block BF16 argmax (`S <= 16`), loaded when
     /// `LaunchTuning::multiblock_argmax` is set.
     pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Optional indirect pointer-table batched kernels for GDN/QSA/PLE continuous batching,
+    /// loaded when `LaunchTuning::batched_slot_tables` is set.
+    batched_slots: Option<BatchedSlotKernels<B>>,
     /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for `moe_router_topk_fused`.
     moe_router_done: Option<B::Buffer>,
     /// Scratch partial max values `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (f32).
@@ -167,7 +182,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
     pub fn load(dev: &B) -> Result<Self> {
         let lib = dev.load_qwen4_library()?;
         let tuning = dev.launch_tuning();
-        let quant = QuantKernels::load(&lib, tuning)?;
+        let quant = QuantKernels::load(dev, &lib, tuning)?;
         let (hc_inject_norm_down, hc_up_post_mix_presilu) = if tuning.fuse_hc_inject_norm_down {
             (
                 Some([
@@ -235,6 +250,19 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             } else {
                 (None, None, None, None)
             };
+        let batched_slots = if tuning.batched_slot_tables {
+            Some(BatchedSlotKernels {
+                gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
+                gdn_step: lib.kernel("gdn_step_batched_native")?,
+                qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_batched_native")?,
+                qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_batched_native")?,
+                qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
+                ple_hash_lookup: lib.kernel("ple_ngram_hash_lookup_batched_native")?,
+                ple_short_conv_add: lib.kernel("ple_short_conv_add_batched_native")?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             quant,
             embed_tile: lib.kernel("embedding_affine_tile")?,
@@ -329,6 +357,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_router_topk_fused,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
+            batched_slots,
             moe_router_done,
             argmax_partial_vals,
             argmax_partial_idxs,
@@ -1012,14 +1041,12 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
     }
 
-    /// Encodes all 3 fused Gated DeltaNet kernels (post `in_proj`, pre `out_proj`), fusing
-    /// `gdn_compute_g_beta` into `gdn_conv_silu_qknorm_gbeta` and inserting explicit buffer
-    /// barriers for concurrent command encoders (`clade:RFC-69`).
+    /// Encodes Stage 1 of Gated DeltaNet (`conv1d + SiLU + Q/K L2-norm + conv_state + (g, beta)`).
     ///
     /// # Errors
     ///
-    /// Propagates encoder errors.
-    pub fn gdn_core(
+    /// Propagates validation or encoder errors.
+    pub fn gdn_pre_gbeta(
         &self,
         batch: &mut B::Batch,
         proj_all: B::View<'_>,
@@ -1028,16 +1055,11 @@ impl<B: Backend> Qwen4Kernels<B> {
         conv_w: B::View<'_>,
         a_log: B::View<'_>,
         dt_bias: B::View<'_>,
-        norm_w: B::View<'_>,
-        state_in: B::View<'_>,
-        state_out: B::View<'_>,
         q_buf: B::View<'_>,
         k_buf: B::View<'_>,
         v_buf: B::View<'_>,
         g_buf: B::View<'_>,
         beta_buf: B::View<'_>,
-        y_buf: B::View<'_>,
-        gated_out: B::View<'_>,
         params: GdnParams,
     ) -> Result<()> {
         let total_heads = (params.hk as usize)
@@ -1068,23 +1090,23 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(9, g_buf)?;
         batch.set_buffer(10, beta_buf)?;
         batch.set_bytes(11, &params)?;
-        batch.dispatch_threads((32, grid_y_pre, params.s as usize), (32, 4, 1))?;
-        batch.barrier()?;
+        batch.dispatch_threads((32, grid_y_pre, params.s as usize), (32, 4, 1))
+    }
 
-        batch.set_kernel(&self.gdn_step)?;
-        batch.set_buffer(0, q_buf)?;
-        batch.set_buffer(1, k_buf)?;
-        batch.set_buffer(2, v_buf)?;
-        batch.set_buffer(3, g_buf)?;
-        batch.set_buffer(4, beta_buf)?;
-        batch.set_buffer(5, state_in)?;
-        batch.set_buffer(6, y_buf)?;
-        batch.set_buffer(7, state_out)?;
-        batch.set_bytes(8, &params)?;
-        let dv_groups = (params.d as usize).div_ceil(4);
-        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))?;
-        batch.barrier()?;
-
+    /// Encodes Stage 3 of Gated DeltaNet (strided gated RMSNorm reading gate `z` from `proj_all`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn gdn_norm_gated(
+        &self,
+        batch: &mut B::Batch,
+        y_buf: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
         batch.set_kernel(&self.gdn_norm_gated)?;
         batch.set_buffer(0, y_buf)?;
         batch.set_buffer(1, proj_all)?;
@@ -1092,6 +1114,57 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(3, gated_out)?;
         batch.set_bytes(4, &params)?;
         batch.dispatch_threads((32, params.hv as usize, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes all 3 fused Gated DeltaNet kernels (post `in_proj`, pre `out_proj`), fusing
+    /// `gdn_compute_g_beta` into `gdn_conv_silu_qknorm_gbeta` and inserting explicit buffer
+    /// barriers for concurrent command encoders (`clade:RFC-69`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn gdn_core(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        prev_conv_state: B::View<'_>,
+        new_conv_state: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        norm_w: B::View<'_>,
+        state_in: B::View<'_>,
+        state_out: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        y_buf: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        self.gdn_pre_gbeta(
+            batch,
+            proj_all,
+            prev_conv_state,
+            new_conv_state,
+            conv_w,
+            a_log,
+            dt_bias,
+            q_buf,
+            k_buf,
+            v_buf,
+            g_buf,
+            beta_buf,
+            params,
+        )?;
+        batch.barrier()?;
+        self.gdn_step_only(
+            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+        )?;
+        batch.barrier()?;
+        self.gdn_norm_gated(batch, y_buf, proj_all, norm_w, gated_out, params)
     }
 
     /// Encodes ONLY the parallel BF16 MoE router matvec (`logits[S, E] = x @ gate_w^T`), so callers
@@ -1114,7 +1187,7 @@ impl<B: Backend> Qwen4Kernels<B> {
                 reason: format!("unsupported E={} top_k={}", params.e, params.top_k),
             });
         }
-        if params.s >= 16 && params.d.is_multiple_of(64) {
+        if params.s >= 64 && params.d.is_multiple_of(64) {
             batch.set_kernel(&self.moe_router_gemm)?;
             batch.set_buffer(0, x)?;
             batch.set_buffer(1, gate_w_bf16)?;
@@ -1162,6 +1235,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(3, &params)?;
         let tg_y = (params.s as usize).min(8);
         batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
+    }
+
+    /// Whether `encode_moe_block` should dispatch expert-grouped sorted prefill MoE for sequence
+    /// length `s` on this backend.
+    #[must_use]
+    pub const fn prefer_grouped_moe(&self, s: u32) -> bool {
+        s >= self.quant.tuning().grouped_moe_min_s
     }
 
     /// Whether the fused MoE `router + top-k softmax` kernel supports this shape.
@@ -1479,10 +1559,14 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(8, up_b)?;
         batch.set_buffer(9, inter_buf)?;
         batch.set_bytes(10, &params)?;
-        batch.dispatch_threadgroups(
-            ((params.i as usize).div_ceil(64), 1, params.e as usize),
-            (32, 4, 1),
-        )?;
+        let gu_bn = self.quant.tuning().grouped_moe_gate_up_bn.max(1) as usize;
+        let grid_z = if self.quant.tuning().grouped_moe_compact_experts {
+            (params.e as usize).min((params.s as usize).saturating_mul(params.top_k as usize))
+        } else {
+            params.e as usize
+        };
+        batch
+            .dispatch_threadgroups(((params.i as usize).div_ceil(gu_bn), 1, grid_z), (32, 4, 1))?;
         batch.barrier()?;
 
         // 3. Expert-grouped tiled `down_proj` (`TM=32, BN=64, BK=64`).
@@ -1496,10 +1580,9 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(6, down_b)?;
         batch.set_buffer(7, expert_out_buf)?;
         batch.set_bytes(8, &params)?;
-        batch.dispatch_threadgroups(
-            ((params.d as usize).div_ceil(64), 1, params.e as usize),
-            (32, 4, 1),
-        )?;
+        let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
+        batch
+            .dispatch_threadgroups(((params.d as usize).div_ceil(dn_bn), 1, grid_z), (32, 4, 1))?;
         batch.barrier()?;
 
         // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *
@@ -1512,6 +1595,77 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(4, &params)?;
         let d4 = (params.d as usize) / 4;
         batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
+    /// Encodes Stage 1 of QSA: Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_qk_rope_kv(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let qk_grid_y = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_qk_rope_kv",
+                reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
+            })?;
+        batch.set_kernel(&self.qsa_qk_rope_kv)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes Stage 2 of dense QSA: causal GQA dense SDPA + fused output `mul_sigmoid` gate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_dense_sdpa_gated_only(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let use_gqa8 =
+            params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
+        if use_gqa8 {
+            batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
+        } else {
+            batch.set_kernel(&self.qsa_dense_sdpa_gated)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        let grid_y = if use_gqa8 {
+            params.hk as usize
+        } else {
+            params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
     }
 
     /// Encodes zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append, followed by
@@ -1532,44 +1686,9 @@ impl<B: Backend> Qwen4Kernels<B> {
         gated_out: B::View<'_>,
         params: QsaParams,
     ) -> Result<()> {
-        let qk_grid_y = (params.hk as usize)
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(params.hq as usize))
-            .and_then(|v| v.div_ceil(4).checked_mul(4))
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "encode_qsa_dense_gated",
-                reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
-            })?;
-        batch.set_kernel(&self.qsa_qk_rope_kv)?;
-        batch.set_buffer(0, proj_all)?;
-        batch.set_buffer(1, q_w)?;
-        batch.set_buffer(2, k_w)?;
-        batch.set_buffer(3, q_buf)?;
-        batch.set_buffer(4, k_cache)?;
-        batch.set_buffer(5, v_cache)?;
-        batch.set_bytes(6, &params)?;
-        batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))?;
+        self.qsa_qk_rope_kv(batch, proj_all, q_w, k_w, q_buf, k_cache, v_cache, params)?;
         batch.barrier()?;
-
-        let use_gqa8 =
-            params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
-        if use_gqa8 {
-            batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
-        } else {
-            batch.set_kernel(&self.qsa_dense_sdpa_gated)?;
-        }
-        batch.set_buffer(0, q_buf)?;
-        batch.set_buffer(1, k_cache)?;
-        batch.set_buffer(2, v_cache)?;
-        batch.set_buffer(3, proj_all)?;
-        batch.set_buffer(4, gated_out)?;
-        batch.set_bytes(5, &params)?;
-        let grid_y = if use_gqa8 {
-            params.hk as usize
-        } else {
-            params.hq as usize
-        };
-        batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
+        self.qsa_dense_sdpa_gated_only(batch, q_buf, k_cache, v_cache, proj_all, gated_out, params)
     }
 
     /// Encodes fused PLE n-gram hash + 16-head quantized embedding lookup + rolling tail update.
@@ -1615,6 +1734,77 @@ impl<B: Backend> Qwen4Kernels<B> {
         )
     }
 
+    /// Encodes Stage 1 of PLE: token-independent gate + RMSNorm producing `gated_buf` and
+    /// `conv_in_buf` across all `params.s` rows in one batched dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn ple_gate_norm(
+        &self,
+        batch: &mut B::Batch,
+        key_raw: B::View<'_>,
+        val_raw: B::View<'_>,
+        hidden_inout: B::View<'_>,
+        w_key: B::View<'_>,
+        w_query: B::View<'_>,
+        w_conv: B::View<'_>,
+        gated_buf: B::View<'_>,
+        conv_in_buf: B::View<'_>,
+        params: PleGateParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.ple_gate_norm)?;
+        batch.set_buffer(0, key_raw)?;
+        batch.set_buffer(1, val_raw)?;
+        batch.set_buffer(2, hidden_inout)?;
+        batch.set_buffer(3, w_key)?;
+        batch.set_buffer(4, w_query)?;
+        batch.set_buffer(5, w_conv)?;
+        batch.set_buffer(6, gated_buf)?;
+        batch.set_buffer(7, conv_in_buf)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threads(
+            (32, params.hc as usize, params.s as usize),
+            (32, params.hc as usize, 1),
+        )
+    }
+
+    /// Encodes Stage 2 of PLE: dilated causal short-conv1d + residual add straight into
+    /// `hidden_inout`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn ple_short_conv_add(
+        &self,
+        batch: &mut B::Batch,
+        conv_in_buf: B::View<'_>,
+        gated_buf: B::View<'_>,
+        prev_conv_state: B::View<'_>,
+        conv_w: B::View<'_>,
+        new_conv_state: B::View<'_>,
+        hidden_inout: B::View<'_>,
+        params: PleGateParams,
+    ) -> Result<()> {
+        let dim = params
+            .hc
+            .checked_mul(params.d)
+            .map(|v| v as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_ple_short_conv_add",
+                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+            })?;
+        batch.set_kernel(&self.ple_short_conv_add)?;
+        batch.set_buffer(0, conv_in_buf)?;
+        batch.set_buffer(1, gated_buf)?;
+        batch.set_buffer(2, prev_conv_state)?;
+        batch.set_buffer(3, conv_w)?;
+        batch.set_buffer(4, new_conv_state)?;
+        batch.set_buffer(5, hidden_inout)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
+    }
+
     /// Encodes PLE gate/norm + dilated short-conv1d + residual add straight into `hidden_inout`.
     ///
     /// # Errors
@@ -1636,39 +1826,29 @@ impl<B: Backend> Qwen4Kernels<B> {
         conv_in_buf: B::View<'_>,
         params: PleGateParams,
     ) -> Result<()> {
-        let dim = params
-            .hc
-            .checked_mul(params.d)
-            .map(|v| v as usize)
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "encode_ple_gate_and_conv",
-                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
-            })?;
-        batch.set_kernel(&self.ple_gate_norm)?;
-        batch.set_buffer(0, key_raw)?;
-        batch.set_buffer(1, val_raw)?;
-        batch.set_buffer(2, hidden_inout)?;
-        batch.set_buffer(3, w_key)?;
-        batch.set_buffer(4, w_query)?;
-        batch.set_buffer(5, w_conv)?;
-        batch.set_buffer(6, gated_buf)?;
-        batch.set_buffer(7, conv_in_buf)?;
-        batch.set_bytes(8, &params)?;
-        batch.dispatch_threads(
-            (32, params.hc as usize, params.s as usize),
-            (32, params.hc as usize, 1),
+        self.ple_gate_norm(
+            batch,
+            key_raw,
+            val_raw,
+            hidden_inout,
+            w_key,
+            w_query,
+            w_conv,
+            gated_buf,
+            conv_in_buf,
+            params,
         )?;
         batch.barrier()?;
-
-        batch.set_kernel(&self.ple_short_conv_add)?;
-        batch.set_buffer(0, conv_in_buf)?;
-        batch.set_buffer(1, gated_buf)?;
-        batch.set_buffer(2, prev_conv_state)?;
-        batch.set_buffer(3, conv_w)?;
-        batch.set_buffer(4, new_conv_state)?;
-        batch.set_buffer(5, hidden_inout)?;
-        batch.set_bytes(6, &params)?;
-        batch.dispatch_threads((dim, params.s as usize, 1), (dim.min(256), 1, 1))
+        self.ple_short_conv_add(
+            batch,
+            conv_in_buf,
+            gated_buf,
+            prev_conv_state,
+            conv_w,
+            new_conv_state,
+            hidden_inout,
+            params,
+        )
     }
 
     /// Encodes vectorized single-pass GPU argmax over BF16 `logits[S, V] -> out_ids[S]` (`u32`),
@@ -1744,6 +1924,49 @@ impl<B: Backend> Qwen4Kernels<B> {
                 (256, 1, 1),
             );
         }
+        batch.set_kernel(&self.argmax_bf16)?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, out_ids)?;
+        batch.set_buffer(2, map_view)?;
+        batch.set_bytes(
+            3,
+            &ArgmaxParams {
+                s,
+                v: vocab,
+                use_vocab_map,
+            },
+        )?;
+        batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes stateless single-threadgroup-per-row GPU argmax (no shared atomic scratch), safe to
+    /// dispatch concurrently across multiple disjoint rows in the same command list during
+    /// heterogeneous batched sampling.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn argmax_bf16_single_block_mapped(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        out_ids: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        s: u32,
+        vocab: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgmaxParams {
+            s: u32,
+            v: u32,
+            use_vocab_map: u32,
+        }
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
         batch.set_kernel(&self.argmax_bf16)?;
         batch.set_buffer(0, logits)?;
         batch.set_buffer(1, out_ids)?;
@@ -2264,25 +2487,91 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, new_blocks, 1), (32, 1, 1))
     }
 
-    /// Encodes QSA sparse indexer block scoring + Top-512 selection + zero-copy Flash-Decoding
-    /// sparse attention + fused `mul_sigmoid` gate (for long contexts `kv_len > 2048`).
+    /// Encodes Stage 1b of indexed QSA: prepare normalized + NeoX-RoPE'd indexer queries.
     ///
     /// # Errors
     ///
     /// Propagates encoder errors.
-    pub fn qsa_indexed_gated(
+    pub fn qsa_indexer_prep_q(
         &self,
         batch: &mut B::Batch,
         proj_all: B::View<'_>,
-        q_norm_w: B::View<'_>,
-        k_norm_w: B::View<'_>,
         idx_q_norm_w: B::View<'_>,
-        q_buf: B::View<'_>,
         q_idx_buf: B::View<'_>,
-        k_cache: B::View<'_>,
-        v_cache: B::View<'_>,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.qsa_indexer_prep_q)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, idx_q_norm_w)?;
+        batch.set_buffer(2, q_idx_buf)?;
+        batch.set_bytes(3, &idx_params)?;
+        batch.dispatch_threads(
+            (32, idx_params.n_heads as usize, idx_params.s as usize),
+            (32, idx_params.n_heads as usize, 1),
+        )
+    }
+
+    /// Encodes Stage 2 of indexed QSA: score visible blocks using `q_idx_buf`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_indexer_score(
+        &self,
+        batch: &mut B::Batch,
+        q_idx_buf: B::View<'_>,
         block_keys: B::View<'_>,
         block_scores: B::View<'_>,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
+        let score_grid_y =
+            block_groups
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_qsa_indexer_score",
+                    reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
+                })?;
+        batch.set_kernel(&self.qsa_indexer_score)?;
+        batch.set_buffer(0, q_idx_buf)?;
+        batch.set_buffer(1, block_keys)?;
+        batch.set_buffer(2, block_scores)?;
+        batch.set_bytes(3, &idx_params)?;
+        batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes Stage 3 of indexed QSA: Top-512 block selection + token index expansion.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_indexer_topk(
+        &self,
+        batch: &mut B::Batch,
+        block_scores: B::View<'_>,
+        tok_indices: B::View<'_>,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.qsa_indexer_topk)?;
+        batch.set_buffer(0, block_scores)?;
+        batch.set_buffer(1, tok_indices)?;
+        batch.set_bytes(2, &idx_params)?;
+        batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes Stage 4 of indexed QSA: sparse GQA SDPA + fused `mul_sigmoid` gate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_indexed_sdpa_only(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
         tok_indices: B::View<'_>,
         gated_out: B::View<'_>,
         qsa_params: QsaParams,
@@ -2294,82 +2583,17 @@ impl<B: Backend> Qwen4Kernels<B> {
             base: QsaParams,
             sel_k: u32,
         }
-        let qk_grid_y = (qsa_params.hk as usize)
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(qsa_params.hq as usize))
-            .and_then(|v| v.div_ceil(4).checked_mul(4))
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "encode_qsa_indexed_gated",
-                reason: format!(
-                    "qk grid_y overflow: hq={}, hk={}",
-                    qsa_params.hq, qsa_params.hk
-                ),
-            })?;
-        let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
-        let score_grid_y =
-            block_groups
-                .div_ceil(4)
-                .checked_mul(4)
-                .ok_or_else(|| BackendError::InvalidArgs {
-                    kernel: "encode_qsa_indexed_gated",
-                    reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
-                })?;
         let sel_k = idx_params
             .block_topk
             .checked_add(1)
             .and_then(|v| v.checked_mul(idx_params.r))
             .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "encode_qsa_indexed_gated",
+                kernel: "encode_qsa_indexed_sdpa_only",
                 reason: format!(
                     "sel_k overflow: block_topk={}, r={}",
                     idx_params.block_topk, idx_params.r
                 ),
             })?;
-
-        // 1. Q/K RMSNorm + RoPE + direct KV append (runs concurrently with `indexer_update` &
-        //    `prep_q`!)
-        batch.set_kernel(&self.qsa_qk_rope_kv)?;
-        batch.set_buffer(0, proj_all)?;
-        batch.set_buffer(1, q_norm_w)?;
-        batch.set_buffer(2, k_norm_w)?;
-        batch.set_buffer(3, q_buf)?;
-        batch.set_buffer(4, k_cache)?;
-        batch.set_buffer(5, v_cache)?;
-        batch.set_bytes(6, &qsa_params)?;
-        batch.dispatch_threads((32, qk_grid_y, qsa_params.s as usize), (32, 4, 1))?;
-
-        // 2a. Precompute normalized + NeoX-RoPE'd + scaled indexer queries `q_idx[S, 4, 128]` ONCE.
-        batch.set_kernel(&self.qsa_indexer_prep_q)?;
-        batch.set_buffer(0, proj_all)?;
-        batch.set_buffer(1, idx_q_norm_w)?;
-        batch.set_buffer(2, q_idx_buf)?;
-        batch.set_bytes(3, &idx_params)?;
-        batch.dispatch_threads(
-            (32, idx_params.n_heads as usize, idx_params.s as usize),
-            (32, idx_params.n_heads as usize, 1),
-        )?;
-        // Single barrier synchronizes `indexer_update` (if encoded right before), `qk_rope_kv`, and
-        // `prep_q`!
-        batch.barrier()?;
-
-        // 2b. Score all visible blocks via register-resident `q_idx` sweeping 16 blocks/simdgroup.
-        batch.set_kernel(&self.qsa_indexer_score)?;
-        batch.set_buffer(0, q_idx_buf)?;
-        batch.set_buffer(1, block_keys)?;
-        batch.set_buffer(2, block_scores)?;
-        batch.set_bytes(3, &idx_params)?;
-        batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))?;
-        batch.barrier()?;
-
-        // 3. Top-512 block selection + token index expansion
-        batch.set_kernel(&self.qsa_indexer_topk)?;
-        batch.set_buffer(0, block_scores)?;
-        batch.set_buffer(1, tok_indices)?;
-        batch.set_bytes(2, &idx_params)?;
-        batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))?;
-        batch.barrier()?;
-
-        // 4. Zero-copy sparse GQA SDPA + fused `mul_sigmoid` gate (GQA-8 shared-KV for `S >= 8`!)
         let use_gqa8 = qsa_params.s >= 8
             && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
             && qsa_params.d == 256;
@@ -2397,5 +2621,315 @@ impl<B: Backend> Qwen4Kernels<B> {
             qsa_params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+
+    /// Encodes QSA sparse indexer block scoring + Top-512 selection + zero-copy Flash-Decoding
+    /// sparse attention + fused `mul_sigmoid` gate (for long contexts `kv_len > 2048`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_indexed_gated(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        idx_q_norm_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        q_idx_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        block_keys: B::View<'_>,
+        block_scores: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        self.qsa_qk_rope_kv(
+            batch, proj_all, q_norm_w, k_norm_w, q_buf, k_cache, v_cache, qsa_params,
+        )?;
+        self.qsa_indexer_prep_q(batch, proj_all, idx_q_norm_w, q_idx_buf, idx_params)?;
+        batch.barrier()?;
+        self.qsa_indexer_score(batch, q_idx_buf, block_keys, block_scores, idx_params)?;
+        batch.barrier()?;
+        self.qsa_indexer_topk(batch, block_scores, tok_indices, idx_params)?;
+        batch.barrier()?;
+        self.qsa_indexed_sdpa_only(
+            batch,
+            q_buf,
+            k_cache,
+            v_cache,
+            proj_all,
+            tok_indices,
+            gated_out,
+            qsa_params,
+            idx_params,
+        )
+    }
+
+    /// Whether indirect GPU pointer-table batched kernels are available for continuous batching
+    /// (collapses per-slot GDN/QSA/PLE launches to ONE launch per layer with zero per-step CUDA
+    /// graph parameter updates).
+    #[must_use]
+    pub const fn has_batched_slot_tables(&self) -> bool {
+        self.batched_slots.is_some()
+    }
+
+    /// Encodes batched pointer-table Gated DeltaNet Stage 1 across `params.s` independent slots
+    /// in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_pre_gbeta_batched(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        slots: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_pre_gbeta_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let total_heads = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hv as usize))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "gdn_pre_gbeta_batched",
+                reason: "total_heads overflow".to_owned(),
+            })?;
+        let grid_y = (total_heads + 1).div_ceil(4) * 4;
+        batch.set_kernel(&bs.gdn_pre_gbeta)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, slots)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, q_buf)?;
+        batch.set_buffer(6, k_buf)?;
+        batch.set_buffer(7, v_buf)?;
+        batch.set_buffer(8, g_buf)?;
+        batch.set_buffer(9, beta_buf)?;
+        batch.set_bytes(10, &params)?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes batched pointer-table Gated DeltaNet Stage 2 (in-place recurrence across `params.s`
+    /// independent slots) in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_step_batched(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        slots: B::View<'_>,
+        y_buf: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let grid_y = (params.d as usize).div_ceil(4);
+        let grid_z = (params.s as usize).saturating_mul(params.hv as usize);
+        batch.set_kernel(&bs.gdn_step)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, slots)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_bytes(7, &params)?;
+        batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
+    }
+
+    /// Encodes batched pointer-table QSA sparse indexer block-key update across `params.s` slots
+    /// in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_indexer_update_batched(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        idx_k_norm_w: B::View<'_>,
+        slots: B::View<'_>,
+        params: IndexerParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_update_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        batch.set_kernel(&bs.qsa_indexer_update)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, idx_k_norm_w)?;
+        batch.set_buffer(2, slots)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threads((32, params.s as usize, 1), (32, 1, 1))
+    }
+
+    /// Encodes batched pointer-table QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append
+    /// across `params.s` slots in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_qk_rope_kv_batched(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        slots: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_qk_rope_kv_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let grid_y = ((params.hk as usize) * 2 + (params.hq as usize)).div_ceil(4) * 4;
+        batch.set_kernel(&bs.qsa_qk_rope_kv)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, slots)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes batched pointer-table QSA dense flash-decoding GQA SDPA + fused output sigmoid gate
+    /// across `params.s` slots in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_dense_sdpa_gated_batched(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        proj_all: B::View<'_>,
+        slots: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_dense_sdpa_gated_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        batch.set_kernel(&bs.qsa_dense_sdpa_gated)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, proj_all)?;
+        batch.set_buffer(2, slots)?;
+        batch.set_buffer(3, gated_out)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((1, params.hq as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Encodes batched pointer-table Layer-1 PLE n-gram hash lookup across `params.s` slots in
+    /// ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn ple_hash_lookup_batched(
+        &self,
+        batch: &mut B::Batch,
+        slots: B::View<'_>,
+        token_ids: B::View<'_>,
+        mults: B::View<'_>,
+        head_sizes: B::View<'_>,
+        head_row_offs: B::View<'_>,
+        table_w: B::View<'_>,
+        table_s: B::View<'_>,
+        table_b: B::View<'_>,
+        emb_out: B::View<'_>,
+        params: PleHashParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "ple_hash_lookup_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        batch.set_kernel(&bs.ple_hash_lookup)?;
+        batch.set_buffer(0, slots)?;
+        batch.set_buffer(1, token_ids)?;
+        batch.set_buffer(2, mults)?;
+        batch.set_buffer(3, head_sizes)?;
+        batch.set_buffer(4, head_row_offs)?;
+        batch.set_buffer(5, table_w)?;
+        batch.set_buffer(6, table_s)?;
+        batch.set_buffer(7, table_b)?;
+        batch.set_buffer(8, emb_out)?;
+        batch.set_bytes(9, &params)?;
+        let hd = params.head_dim as usize;
+        batch.dispatch_threads(
+            (hd, params.num_heads as usize, params.s as usize),
+            (hd.min(128), 1, 1),
+        )
+    }
+
+    /// Encodes batched pointer-table Layer-1 PLE dilated short-conv1d + SiLU + residual add across
+    /// `params.s` slots in ONE launch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn ple_short_conv_add_batched(
+        &self,
+        batch: &mut B::Batch,
+        conv_in: B::View<'_>,
+        gated: B::View<'_>,
+        slots: B::View<'_>,
+        conv_w: B::View<'_>,
+        hidden_inout: B::View<'_>,
+        params: PleGateParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "ple_short_conv_add_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        batch.set_kernel(&bs.ple_short_conv_add)?;
+        batch.set_buffer(0, conv_in)?;
+        batch.set_buffer(1, gated)?;
+        batch.set_buffer(2, slots)?;
+        batch.set_buffer(3, conv_w)?;
+        batch.set_buffer(4, hidden_inout)?;
+        batch.set_bytes(5, &params)?;
+        let width = (params.hc as usize).saturating_mul(params.d as usize);
+        batch.dispatch_threads((width, params.s as usize, 1), (width.min(256), 1, 1))
     }
 }

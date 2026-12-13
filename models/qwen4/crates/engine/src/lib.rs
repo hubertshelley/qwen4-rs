@@ -20,12 +20,12 @@ pub mod vocab;
 pub use cache::{LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
 pub use error::{EngineError, Result};
-pub use model::{GenReport, Qwen4Model};
+pub use model::{BatchedDecodeWorkspace, BatchedSlotSampling, GenReport, Qwen4Model};
 pub use mtp::{
     DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver, MaskAction, MtpHead, MtpReport,
     PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
 };
-pub use session::{StreamSession, StreamStepOutcome};
+pub use session::{BatchedSlotPrep, StreamSession, StreamStepOutcome, slot_sampling_views};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};
 
 /// The platform's GPU backend: Apple Metal on macOS when `cuda` feature is inactive.

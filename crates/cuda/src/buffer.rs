@@ -531,4 +531,8 @@ impl DeviceView for CudaView<'_> {
             len_bytes,
         })
     }
+
+    fn gpu_address(&self) -> Option<u64> {
+        Some(self.device_ptr())
+    }
 }

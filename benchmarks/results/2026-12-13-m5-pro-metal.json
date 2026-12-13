@@ -138,5 +138,38 @@
       "wall_s": 7.25,
       "resident_memory_gib": 5.03
     }
-  ]
+  ],
+  "continuous_batching_m5_pro": {
+    "checkpoint": "Qwen4-35B-A3B (dense_bits=4, Metal 4 NAX, grouped_moe_min_s=16, tiled_qmm_min_m=8)",
+    "load_s": 7.50,
+    "steps": 128,
+    "default_max_active_sessions": 4,
+    "engine_distinct_prompts": [
+      {"batch_size": 1, "ms_per_step": 11.84, "per_user_tok_s": 84.4, "aggregate_tok_s": 84.4, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 2, "ms_per_step": 15.03, "per_user_tok_s": 66.5, "aggregate_tok_s": 133.1, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 4, "ms_per_step": 21.54, "per_user_tok_s": 46.4, "aggregate_tok_s": 185.7, "step1_parity": "EXACT", "parity_16": "EXACT", "speedup_vs_b1": 2.20},
+      {"batch_size": 8, "ms_per_step": 49.23, "per_user_tok_s": 20.3, "aggregate_tok_s": 162.5, "step1_parity": "EXACT"}
+    ],
+    "http_sse_tensa_serve": {
+      "cold_load_first_req_s": 10.86,
+      "solo_b1_mtp_k2_unpruned": [
+        {"tokens": 256, "decode_tok_s": 101.14, "ttft_ms": 24.9},
+        {"tokens": 256, "decode_tok_s": 101.52, "ttft_ms": 24.7}
+      ],
+      "concurrent_distinct_prompts": [
+        {"batch_size": 2, "total_tokens": 512, "wall_s": 4.73, "aggregate_tok_s": 108.27, "per_req_tok_s": 54.14, "avg_ttft_ms": 167.5},
+        {"batch_size": 4, "total_tokens": 987, "wall_s": 6.31, "aggregate_tok_s": 156.45, "per_req_tok_s": 39.11, "avg_ttft_ms": 317.0}
+      ],
+      "unload_after_gib": 0.0
+    },
+    "voxcpm2_nax_32x32_restoration": {
+      "model": "mlx-community/VoxCPM2-8bit",
+      "runs": [
+        {"wall_s": 2.615, "audio_s": 5.12, "rtf": 1.96},
+        {"wall_s": 3.196, "audio_s": 6.24, "rtf": 1.95}
+      ],
+      "unload_after_gib": 0.0,
+      "note": "Reverted 32x64 dual-cooperative-tensor NAX widening back to 32x32 while keeping parallel-group QMV and cached CFM schedules (restoring 1.35-1.42x RT back to 1.90-1.96x RT)"
+    }
+  }
 }

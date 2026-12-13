@@ -1,0 +1,261 @@
+//! Continuous-batching decode parity & throughput benchmark (`B = 1, 2, 4, 8, 16`) for
+//! `Qwen4-35B-A3B` on Apple Metal and NVIDIA CUDA.
+//!
+//! Verifies that stepping `B` heterogeneous prompts (with distinct prompt lengths and independent
+//! PLE/GDN/QSA caches) together via `Qwen4Model::step_batched_decode` matches solo `B = 1` greedy
+//! output, and prints exact step latency, per-user tok/s, and aggregate tok/s for each batch size.
+
+use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
+
+use anyhow::{Context, Result, bail};
+use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
+use qwen4_rs_core::DenseBits;
+use qwen4_rs_engine::{
+    BatchedSlotSampling, DefaultBackend, ModelCache, Qwen4Model, SamplingConfig,
+};
+use tokenizers::Tokenizer;
+
+const PROMPTS: &[&str] = &[
+    "<|im_start|>user\nWrite a concise Rust function that computes Fibonacci numbers iteratively \
+     with overflow checks.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nExplain the difference between TCP and UDP in three bullet \
+     points.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nList five key properties of B-trees used in database storage \
+     engines.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nCompare Apple Metal 4 NAX matrix units with NVIDIA Ampere Tensor Cores for \
+     quantized LLM decoding.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nDescribe how Raft achieves consensus during leader election and log \
+     replication.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWrite a short Python snippet to parse a CSV file and compute column \
+     averages.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWhat are the trade-offs between LSM-trees and B+ trees for write-heavy \
+     workloads?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nSummarize the causes and mitigations of HTTP/2 rapid reset denial of \
+     service attacks.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nExplain how copy-on-write snapshots work in APFS and ZFS \
+     filesystems.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nGive three practical tips for profiling memory bandwidth bottlenecks on \
+     GPUs.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nHow does TLS 1.3 reduce handshake latency compared to TLS \
+     1.2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWrite an SQL query using window functions to rank top three sales per \
+     region.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nExplain the role of rotary positional embeddings in modern transformer \
+     architectures.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nWhy does continuous batching improve LLM serving throughput over static \
+     batching?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nCompare mutexes, read-write locks, and lock-free atomic ring buffers in \
+     Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+    "<|im_start|>user\nOutline the steps a Linux kernel takes when handling a page \
+     fault.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+];
+
+fn prefill_and_first_token(
+    model: &Qwen4Model<DefaultBackend>,
+    prompt_ids: &[u32],
+    max_ctx: u32,
+) -> Result<(ModelCache<DefaultBackend>, u32)> {
+    let mut cache = model.new_cache(max_ctx)?;
+    let cancel = AtomicBool::new(false);
+    let n = prompt_ids.len();
+    if n > 1 {
+        let _ = model.prefill_only(&prompt_ids[..n - 1], &mut cache, &cancel)?;
+    }
+    let last_id = i32::try_from(*prompt_ids.last().unwrap_or(&0)).unwrap_or(0);
+    let mut in_buf = model.ctx().alloc_buffer(4, Placement::Host)?;
+    in_buf.write_slice(&[last_id])?;
+    let out_buf = model.ctx().alloc_buffer(4, Placement::Host)?;
+    let scratch = model.new_scratch_for_ctx(1, max_ctx)?;
+    let mut batch = model.ctx().begin_concurrent_batch(false)?;
+    model.encode_forward_and_argmax(
+        &mut batch,
+        in_buf.view(),
+        1,
+        &mut cache,
+        &scratch,
+        out_buf.view(),
+        true,
+    )?;
+    batch.commit_and_wait()?;
+    let first_tok = out_buf.read_scalar::<u32>(0)?;
+    Ok((cache, first_tok))
+}
+
+#[allow(clippy::print_stdout)]
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(model_dir_str) = args.get(1) else {
+        bail!(
+            "usage: m5_batched_decode_bench <model_dir> [tokenizer_json] [dense_bits=native] \
+             [batches=1,2,4,8] [steps=128]"
+        );
+    };
+    let model_dir = PathBuf::from(model_dir_str);
+    let tok_path = args
+        .get(2)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| model_dir.join("tokenizer.json"));
+    let dense_bits: DenseBits = args
+        .get(3)
+        .map_or(Ok(DenseBits::Native), |s| s.parse())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let batch_sizes: Vec<usize> = args
+        .get(4)
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .filter(|&b| b >= 1)
+                .collect()
+        })
+        .unwrap_or_else(|| vec![1, 2, 4, 8]);
+    let steps: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(128);
+
+    let tokenizer = Tokenizer::from_file(&tok_path)
+        .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
+    let encoded_prompts: Vec<Vec<u32>> = PROMPTS
+        .iter()
+        .map(|p| {
+            tokenizer
+                .encode(*p, false)
+                .map(|enc| enc.get_ids().to_vec())
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let t_load = Instant::now();
+    let model = Qwen4Model::<DefaultBackend>::from_dir(&model_dir, dense_bits)
+        .with_context(|| format!("failed to load model from {}", model_dir.display()))?;
+    let load_secs = t_load.elapsed().as_secs_f64();
+    let max_b = batch_sizes.iter().copied().max().unwrap_or(8);
+    let max_ctx = u32::try_from(steps + 256)
+        .unwrap_or(2048)
+        .next_power_of_two()
+        .max(1024);
+
+    // Build solo B=1 reference outputs for each distinct prompt (first 16 steps for fast exact
+    // parity).
+    let parity_steps = steps.min(16);
+    let mut refs: Vec<Vec<u32>> = Vec::with_capacity(encoded_prompts.len());
+    let mut ref_ws = model.new_batched_decode_workspace(1, max_ctx)?;
+    for p in &encoded_prompts {
+        let (mut cache, mut cur) = prefill_and_first_token(&model, p, max_ctx)?;
+        let mut seq = Vec::with_capacity(parity_steps + 1);
+        seq.push(cur);
+        let slot = [BatchedSlotSampling {
+            sampling: SamplingConfig::default(),
+            step_seed: 0,
+            penalty_bufs: None,
+            grammar_mask: None,
+        }];
+        for _ in 0..parity_steps {
+            let mut caches_ref = [&mut cache];
+            let next = model.step_batched_decode(
+                &[i32::try_from(cur).unwrap_or(0)],
+                &mut caches_ref,
+                &slot,
+                &mut ref_ws,
+            )?;
+            cur = next[0];
+            seq.push(cur);
+        }
+        refs.push(seq);
+    }
+
+    println!("\n========================================================================");
+    println!(
+        " {} Continuous Batching Benchmark | device={} | dense_bits={} | load={:.2}s | steps={}",
+        DefaultBackend::NAME,
+        model.device_name(),
+        dense_bits,
+        load_secs,
+        steps
+    );
+    println!("========================================================================");
+
+    let mut ws = model.new_batched_decode_workspace(u32::try_from(max_b).unwrap_or(16), max_ctx)?;
+
+    // Pre-prefill base caches for each unique prompt once and clone per batch size.
+    let mut base_caches: Vec<(ModelCache<DefaultBackend>, u32)> =
+        Vec::with_capacity(encoded_prompts.len());
+    for p in &encoded_prompts {
+        base_caches.push(prefill_and_first_token(&model, p, max_ctx)?);
+    }
+
+    for &b in &batch_sizes {
+        let mut caches: Vec<ModelCache<DefaultBackend>> = Vec::with_capacity(b);
+        let mut cur_toks: Vec<i32> = Vec::with_capacity(b);
+        let mut history: Vec<Vec<u32>> = Vec::with_capacity(b);
+        for slot_idx in 0..b {
+            let pid = slot_idx % base_caches.len();
+            caches.push(model.clone_cache(&base_caches[pid].0)?);
+            let first = base_caches[pid].1;
+            cur_toks.push(i32::try_from(first).unwrap_or(0));
+            history.push(vec![first]);
+        }
+        let slots: Vec<BatchedSlotSampling<'_, DefaultBackend>> =
+            (0..b).map(|_| BatchedSlotSampling::default()).collect();
+
+        // Warmup 2 steps
+        let mut warmup_caches: Vec<ModelCache<DefaultBackend>> = Vec::with_capacity(b);
+        for slot_idx in 0..b {
+            let pid = slot_idx % base_caches.len();
+            warmup_caches.push(model.clone_cache(&base_caches[pid].0)?);
+        }
+        let mut warmup_toks = cur_toks.clone();
+        for _ in 0..2 {
+            let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
+                warmup_caches.iter_mut().collect();
+            let next = model.step_batched_decode(&warmup_toks, &mut refs_mut, &slots, &mut ws)?;
+            for (dst, &t) in warmup_toks.iter_mut().zip(next.iter()) {
+                *dst = i32::try_from(t).unwrap_or(0);
+            }
+        }
+        drop(warmup_caches);
+
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> = caches.iter_mut().collect();
+            let next = model.step_batched_decode(&cur_toks, &mut refs_mut, &slots, &mut ws)?;
+            for ((dst, hist), &t) in cur_toks.iter_mut().zip(history.iter_mut()).zip(next.iter()) {
+                *dst = i32::try_from(t).unwrap_or(0);
+                hist.push(t);
+            }
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let ms_per_step = elapsed * 1e3 / (steps as f64);
+        let per_user_tps = (steps as f64) / elapsed;
+        let agg_tps = ((b * steps) as f64) / elapsed;
+
+        // Check parity against solo B=1 reference across all B slots (step 1 + first
+        // `parity_steps`)
+        let mut step1_diffs = 0usize;
+        let mut mismatches = 0usize;
+        for (slot_idx, hist) in history.iter().enumerate() {
+            let pid = slot_idx % refs.len();
+            if hist.get(1) != refs[pid].get(1) {
+                step1_diffs += 1;
+            }
+            for step_i in 0..=parity_steps {
+                if hist.get(step_i) != refs[pid].get(step_i) {
+                    mismatches += 1;
+                }
+            }
+        }
+        println!(
+            " batch={b:<2} | {ms_per_step:6.2} ms/step | per-user={per_user_tps:6.1} tok/s | \
+             aggregate={agg_tps:7.1} tok/s | step1={} | parity_16={}",
+            if step1_diffs == 0 {
+                "EXACT".to_owned()
+            } else {
+                format!("{step1_diffs}_DIFF")
+            },
+            if mismatches == 0 {
+                "EXACT".to_owned()
+            } else {
+                format!("{mismatches}_DIFF")
+            }
+        );
+    }
+    println!("========================================================================\n");
+    Ok(())
+}

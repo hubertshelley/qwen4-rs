@@ -272,7 +272,7 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &k_u);
             batch.set_bytes(6, &n_u);
             batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
         } else {
             batch.set_pipeline(&self.bf16_gemm);
             batch.set_slice(0, x);
@@ -369,7 +369,7 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &n_u);
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
         } else {
             let pso = match bits {
                 8 => &self.qmm_affine_8b,

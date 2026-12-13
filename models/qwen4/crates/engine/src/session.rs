@@ -14,12 +14,82 @@ use qwen4_rs_core::{FinishReason, SamplingParams};
 use crate::{
     cache::{LayerCache, ModelCache, Scratch, VerifyTrace},
     error::{EngineError, Result},
-    model::Qwen4Model,
+    model::{BatchedSlotSampling, Qwen4Model},
     mtp::{
         DegenerateLoopDetector, GrammarDriver, MaskAction, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats,
     },
 };
+
+/// Prepared per-sequence input & sampling resources for one slot in a continuous-batching decode
+/// iteration.
+pub enum BatchedSlotPrep<B: Backend> {
+    /// Sequence is ready to enter the batched GPU forward pass.
+    Ready {
+        /// Token ID fed as this slot's input for the current iteration.
+        input_token: i32,
+        /// Sampling configuration for this slot.
+        sampling: SamplingConfig,
+        /// Deterministic Philox RNG seed for this step.
+        step_seed: u32,
+        /// Optional `(ids, counts, unique_count)` penalty buffers owned until batch completion.
+        penalty_bufs: Option<(B::Buffer, B::Buffer, u32)>,
+        /// Optional `(bitmask, mask_words)` grammar mask buffer owned until batch completion.
+        grammar_mask: Option<(B::Buffer, u32)>,
+    },
+    /// Sequence finished before the GPU step (cancelled, length cap, or grammar stop).
+    Finished(StreamGenerationStats),
+}
+
+impl<B: Backend> std::fmt::Debug for BatchedSlotPrep<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready {
+                input_token,
+                sampling,
+                step_seed,
+                ..
+            } => f
+                .debug_struct("BatchedSlotPrep::Ready")
+                .field("input_token", input_token)
+                .field("sampling", sampling)
+                .field("step_seed", step_seed)
+                .finish_non_exhaustive(),
+            Self::Finished(stats) => f
+                .debug_tuple("BatchedSlotPrep::Finished")
+                .field(stats)
+                .finish(),
+        }
+    }
+}
+
+/// Borrows the GPU views inside a slice of [`BatchedSlotPrep::Ready`] entries into
+/// [`BatchedSlotSampling`] descriptors suitable for [`Qwen4Model::step_batched_decode`].
+#[must_use]
+pub fn slot_sampling_views<'a, B: Backend>(
+    preps: &'a [BatchedSlotPrep<B>],
+) -> Vec<BatchedSlotSampling<'a, B>> {
+    preps
+        .iter()
+        .filter_map(|p| match p {
+            BatchedSlotPrep::Ready {
+                sampling,
+                step_seed,
+                penalty_bufs,
+                grammar_mask,
+                ..
+            } => Some(BatchedSlotSampling {
+                sampling: *sampling,
+                step_seed: *step_seed,
+                penalty_bufs: penalty_bufs
+                    .as_ref()
+                    .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
+                grammar_mask: grammar_mask.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
+            }),
+            BatchedSlotPrep::Finished(_) => None,
+        })
+        .collect()
+}
 
 /// Result of advancing a [`StreamSession`] by one cooperative quantum (one prefill chunk or
 /// up to `max_decode_cycles` decode steps).
@@ -45,10 +115,14 @@ struct PrefillState<B: Backend> {
 }
 
 struct SingleDecodeState<B: Backend> {
-    decode_scratch: Scratch<B>,
+    decode_scratch: Option<Scratch<B>>,
     in_buf: B::Buffer,
     last_tok: u32,
     decode_start: Instant,
+    prior_mtp_used: bool,
+    prior_drafted: usize,
+    prior_accepted: usize,
+    prior_verify_cycles: usize,
 }
 
 struct MtpDecodeState<B: Backend> {
@@ -563,7 +637,7 @@ impl<B: Backend> StreamSession<B> {
                     )));
                 }
 
-                if let Some(drv) = grammar.as_deref_mut() {
+                if let Some(drv) = grammar {
                     drv.commit_token(first_tok)
                         .map_err(EngineError::InvalidInput)?;
                 }
@@ -597,15 +671,18 @@ impl<B: Backend> StreamSession<B> {
                 }
 
                 if !self.use_mtp {
-                    let decode_scratch = model.new_scratch_for_ctx(1, cache.max_ctx)?;
                     let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
                     cache.mtp_layer = None;
                     cache.last_h = None;
                     self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
-                        decode_scratch,
+                        decode_scratch: None,
                         in_buf,
                         last_tok: first_tok,
                         decode_start: Instant::now(),
+                        prior_mtp_used: false,
+                        prior_drafted: 0,
+                        prior_accepted: 0,
+                        prior_verify_cycles: 0,
                     }));
                     return Ok(StreamStepOutcome::Continue);
                 }
@@ -715,10 +792,17 @@ impl<B: Backend> StreamSession<B> {
                             tc,
                             cache.processed_tokens + 64,
                         )?;
-                        if cache.max_ctx / idx_r + 16 > st.decode_scratch.max_idx_blocks {
-                            st.decode_scratch = model.new_scratch_for_ctx(1, cache.max_ctx)?;
-                        }
                     }
+                    let need_scratch = st
+                        .decode_scratch
+                        .as_ref()
+                        .is_none_or(|sc| cache.max_ctx / idx_r + 16 > sc.max_idx_blocks);
+                    if need_scratch {
+                        st.decode_scratch = Some(model.new_scratch_for_ctx(1, cache.max_ctx)?);
+                    }
+                    let decode_scratch = st.decode_scratch.as_ref().ok_or_else(|| {
+                        EngineError::InvalidInput("missing solo decode scratch".to_owned())
+                    })?;
                     let gmask_buf = if let Some(drv) = grammar.as_deref_mut() {
                         match drv.next_mask().map_err(EngineError::InvalidInput)? {
                             MaskAction::Unconstrained => None,
@@ -748,7 +832,7 @@ impl<B: Backend> StreamSession<B> {
                         st.in_buf.view(),
                         1,
                         cache,
-                        &st.decode_scratch,
+                        decode_scratch,
                         None,
                         None,
                         self.tok_out_buf.view(),
@@ -806,10 +890,10 @@ impl<B: Backend> StreamSession<B> {
                     Ok(StreamStepOutcome::Finished(self.make_stats(
                         decode_secs,
                         reason,
-                        false,
-                        0,
-                        0,
-                        0,
+                        st.prior_mtp_used,
+                        st.prior_drafted,
+                        st.prior_accepted,
+                        st.prior_verify_cycles,
                     )))
                 } else {
                     self.phase = StreamPhase::DecodeSingle(st);
@@ -1325,5 +1409,229 @@ impl<B: Backend> StreamSession<B> {
             cache.mtp_layer = None;
         }
         Ok(())
+    }
+
+    /// Returns `true` while this session still has prompt prefill chunks remaining.
+    #[must_use]
+    pub const fn is_prefill(&self) -> bool {
+        matches!(self.phase, StreamPhase::Prefill(_))
+    }
+
+    /// Returns `true` once prefill is complete and this session is ready to decode tokens.
+    #[must_use]
+    pub const fn is_decode_ready(&self) -> bool {
+        matches!(
+            self.phase,
+            StreamPhase::DecodeSingle(_) | StreamPhase::DecodeMtp(_)
+        )
+    }
+
+    /// Transitions a session cleanly into continuous-batching decode (flushing any deferred MTP
+    /// partial rollback and dropping unaligned MTP KV state so prefix-cache reuse stays drift-free)
+    /// and prepares its input token + optional penalty/grammar GPU buffers for the next batched
+    /// iteration.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU or grammar errors.
+    pub fn prepare_batched_slot(
+        &mut self,
+        model: &Qwen4Model<B>,
+        cache: &mut ModelCache<B>,
+        cancel: &AtomicBool,
+        grammar: Option<&mut dyn GrammarDriver>,
+    ) -> Result<BatchedSlotPrep<B>> {
+        // Transition `DecodeMtp -> DecodeSingle` cleanly on first batched step.
+        if matches!(self.phase, StreamPhase::DecodeMtp(_)) {
+            let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
+            if let StreamPhase::DecodeMtp(mut mtp_st) = prev {
+                if let Some(rb_len) = mtp_st.pending_rollback.take() {
+                    let mut b_rb = model.begin_decode_batch()?;
+                    model.encode_rollback_partial_verify(
+                        &mut b_rb,
+                        cache,
+                        &mtp_st.verify_trace,
+                        mtp_st.rollback_ids_buf.view(),
+                        rb_len,
+                    )?;
+                    b_rb.commit_and_wait()?;
+                }
+                // Drop unaligned MTP cache so subsequent prefix-cache hits never see drift.
+                cache.mtp_layer = None;
+                cache.last_h = None;
+                let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
+                self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
+                    decode_scratch: None,
+                    in_buf,
+                    last_tok: mtp_st.last_committed_tok,
+                    decode_start: mtp_st.decode_start,
+                    prior_mtp_used: mtp_st.verify_cycles > 0,
+                    prior_drafted: mtp_st.total_drafted,
+                    prior_accepted: mtp_st.total_accepted,
+                    prior_verify_cycles: mtp_st.verify_cycles,
+                }));
+            }
+        }
+
+        let (last_tok, decode_start, prior_mtp, prior_drafted, prior_accepted, prior_cycles) =
+            match &self.phase {
+                StreamPhase::DecodeSingle(st) => (
+                    st.last_tok,
+                    st.decode_start,
+                    st.prior_mtp_used,
+                    st.prior_drafted,
+                    st.prior_accepted,
+                    st.prior_verify_cycles,
+                ),
+                _ => {
+                    return Ok(BatchedSlotPrep::Finished(self.make_stats(
+                        0.0,
+                        FinishReason::Stop,
+                        false,
+                        0,
+                        0,
+                        0,
+                    )));
+                }
+            };
+
+        if cancel.load(Ordering::Relaxed) {
+            let stats = self.make_stats(
+                decode_start.elapsed().as_secs_f64(),
+                FinishReason::Cancelled,
+                prior_mtp,
+                prior_drafted,
+                prior_accepted,
+                prior_cycles,
+            );
+            self.phase = StreamPhase::Finished;
+            return Ok(BatchedSlotPrep::Finished(stats));
+        }
+        if self.generated_ids.len() >= self.max_new_tokens {
+            let stats = self.make_stats(
+                decode_start.elapsed().as_secs_f64(),
+                FinishReason::Length,
+                prior_mtp,
+                prior_drafted,
+                prior_accepted,
+                prior_cycles,
+            );
+            self.phase = StreamPhase::Finished;
+            return Ok(BatchedSlotPrep::Finished(stats));
+        }
+
+        let grammar_mask = if let Some(drv) = grammar {
+            match drv.next_mask().map_err(EngineError::InvalidInput)? {
+                MaskAction::Unconstrained => None,
+                MaskAction::Bitmask(words) => {
+                    let mw = u32::try_from(words.len()).unwrap_or(0);
+                    Some((model.ctx.buffer_from_slice(&words)?, mw))
+                }
+                MaskAction::Stop => {
+                    let stats = self.make_stats(
+                        decode_start.elapsed().as_secs_f64(),
+                        FinishReason::Stop,
+                        prior_mtp,
+                        prior_drafted,
+                        prior_accepted,
+                        prior_cycles,
+                    );
+                    self.phase = StreamPhase::Finished;
+                    return Ok(BatchedSlotPrep::Finished(stats));
+                }
+            }
+        } else {
+            None
+        };
+
+        let penalty_bufs = if self.sampling.has_penalties() {
+            model.build_penalty_bufs(&self.freq_map)?
+        } else {
+            None
+        };
+        let input_token = i32::try_from(last_tok).unwrap_or(0);
+        let step_seed = self.next_seed();
+        Ok(BatchedSlotPrep::Ready {
+            input_token,
+            sampling: self.sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+        })
+    }
+
+    /// Commits one newly sampled token produced by [`Qwen4Model::step_batched_decode`], emitting
+    /// it via `on_token` and checking EOS, `max_tokens`, grammar commit, cancellation, and
+    /// degenerate repetition loops.
+    ///
+    /// # Errors
+    ///
+    /// Propagates grammar commit errors.
+    pub fn commit_batched_token(
+        &mut self,
+        tok: u32,
+        cancel: &AtomicBool,
+        grammar: Option<&mut dyn GrammarDriver>,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<StreamStepOutcome> {
+        let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
+        let StreamPhase::DecodeSingle(mut st) = prev else {
+            return Ok(StreamStepOutcome::Finished(self.make_stats(
+                0.0,
+                FinishReason::Stop,
+                false,
+                0,
+                0,
+                0,
+            )));
+        };
+
+        // The input token (`st.last_tok`) was just consumed into `cache` by the GPU forward pass.
+        self.cached_generated_ids.push(st.last_tok);
+
+        let mut finish_reason: Option<FinishReason> = None;
+        if self.eos_ids.contains(&tok) {
+            finish_reason = Some(FinishReason::Stop);
+        } else {
+            if let Some(drv) = grammar {
+                drv.commit_token(tok).map_err(EngineError::InvalidInput)?;
+            }
+            if self.sampling.has_penalties() {
+                *self.freq_map.entry(tok).or_insert(0) += 1;
+            }
+            self.generated_ids.push(tok);
+            st.last_tok = tok;
+            if !on_token(tok) {
+                finish_reason = Some(if cancel.load(Ordering::Relaxed) {
+                    FinishReason::Cancelled
+                } else {
+                    FinishReason::Stop
+                });
+            } else if let Some(period) = self.loop_detector.push(tok) {
+                tracing::warn!(
+                    period,
+                    generated_tokens = self.generated_ids.len(),
+                    "degenerate repetition loop detected in batched decode; halting early"
+                );
+                finish_reason = Some(FinishReason::Stop);
+            } else if self.generated_ids.len() >= self.max_new_tokens {
+                finish_reason = Some(FinishReason::Length);
+            }
+        }
+
+        if let Some(reason) = finish_reason {
+            let decode_secs = st.decode_start.elapsed().as_secs_f64();
+            Ok(StreamStepOutcome::Finished(self.make_stats(
+                decode_secs,
+                reason,
+                st.prior_mtp_used,
+                st.prior_drafted,
+                st.prior_accepted,
+                st.prior_verify_cycles,
+            )))
+        } else {
+            self.phase = StreamPhase::DecodeSingle(st);
+            Ok(StreamStepOutcome::Continue)
+        }
     }
 }

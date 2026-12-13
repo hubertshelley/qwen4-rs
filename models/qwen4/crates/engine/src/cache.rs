@@ -22,6 +22,9 @@ pub struct Scratch<B: Backend> {
     pub arena: ScratchArena<B>,
     /// Maximum sequence length supported by this arena (`8` for decode/MTP, `256` for prefill).
     pub max_s: u32,
+    /// Number of output logit rows provisioned in `logits` and `logits_f32` (`max_s` for
+    /// decode/MTP/continuous-batching scratch, `1` for `last_only` prefill scratch).
+    pub logits_rows: u32,
     /// Maximum QSA indexer block count supported in `idx_scores`.
     pub max_idx_blocks: u32,
     /// 4-stream HC residual state `[max_s, HC*D]` (BF16).
@@ -152,6 +155,35 @@ impl<B: Backend> Scratch<B> {
         max_ctx: u32,
         active_vocab: u32,
     ) -> Result<Self> {
+        Self::with_layout(ctx, cfg, max_s, max_ctx, active_vocab, max_s <= 8)
+    }
+
+    /// Allocates ONE overlaid `PrivateUntracked` [`ScratchArena<B>`] for iteration-level
+    /// continuous-batching decode up to `max_batch` concurrent requests, provisioning full
+    /// `[max_batch, active_vocab]` BF16 and F32 logit overlays so all slots are projected and
+    /// sampled in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn for_batched_decode(
+        ctx: &B,
+        cfg: &TextConfig,
+        max_batch: u32,
+        max_ctx: u32,
+        active_vocab: u32,
+    ) -> Result<Self> {
+        Self::with_layout(ctx, cfg, max_batch.max(1), max_ctx, active_vocab, true)
+    }
+
+    fn with_layout(
+        ctx: &B,
+        cfg: &TextConfig,
+        max_s: u32,
+        max_ctx: u32,
+        active_vocab: u32,
+        all_logits_rows: bool,
+    ) -> Result<Self> {
         #[inline]
         const fn align256(n: usize) -> usize {
             let x = if n < 16 { 16 } else { n };
@@ -176,15 +208,16 @@ impl<B: Backend> Scratch<B> {
         let max_idx_blocks = (max_ctx / r).max(1024) + 16;
         let idx_tok_cols = ((cfg.indexer_budget / r) + 1) * r;
 
-        let logits_rows = if max_s <= 8 { s } else { 1 };
+        let logits_rows = if all_logits_rows { s } else { 1 };
+        let logits_rows_u32 = if all_logits_rows { max_s } else { 1 };
         let logits_bf16_bytes = logits_rows * vocab * 2;
         let logits_f32_bytes = logits_rows * vocab * 4;
-        let moe_grouped_out_bytes = if max_s >= 8 {
+        let moe_grouped_out_bytes = if max_s >= 4 {
             s * (cfg.num_experts_per_tok as usize) * d * 2
         } else {
             256
         };
-        let moe_offsets_bytes = ((cfg.num_experts as usize) + 1) * 4;
+        let moe_offsets_bytes = ((cfg.num_experts as usize) * 2 + 2) * 4;
         let moe_slots_bytes = (s * (cfg.num_experts_per_tok as usize) * 4).max(256);
 
         // Compute exact worst-case size across Persistent + max(Overlay A..G).
@@ -310,6 +343,7 @@ impl<B: Backend> Scratch<B> {
         Ok(Self {
             arena,
             max_s,
+            logits_rows: logits_rows_u32,
             max_idx_blocks,
             h_stream,
             h_stream_alt,

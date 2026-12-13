@@ -400,3 +400,49 @@ Q4_KERNEL qsa_indexer_select_topk_native(Q4_GRID_PARAM, const float* __restrict_
     (void)q4_threads_per_grid;
     qsa_indexer_detail::select_topk(block_scores, tok_indices, p, threadgroup_position_in_grid().x);
 }
+
+namespace qsa_indexer_detail {
+
+// Byte-identical to Rust `#[repr(C)] QsaSlotDesc` (48 bytes, 8-byte aligned).
+struct QsaSlotDesc {
+    unsigned long long k_cache;
+    unsigned long long v_cache;
+    unsigned long long pending_k;
+    unsigned long long block_keys;
+    uint offset;
+    uint max_ctx;
+    uint n_blocks;
+    uint _pad;
+};
+
+}  // namespace qsa_indexer_detail
+
+// 4. Batched pointer-table indexer block-key update for B single-token decode slots in ONE launch.
+//    dispatch_threads grid (32, B, 1), threadgroup (32, 1, 1).
+Q4_KERNEL qsa_indexer_update_blocks_batched_native(Q4_GRID_PARAM, const bfloat* __restrict__ proj_all,
+                                                   const bfloat* __restrict__ k_norm_w,
+                                                   const qsa_indexer_detail::QsaSlotDesc* __restrict__ slots,
+                                                   const qsa_indexer_detail::IndexerParams p) {
+    using namespace qsa_indexer_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;  // warp-uniform
+    }
+    const uint b = thread_position_in_grid().y;
+    if (b >= p.S) {
+        return;
+    }
+    const QsaSlotDesc desc = slots[b];
+    IndexerParams lp = p;
+    lp.S = 1u;
+    lp.prev_offset = desc.offset;
+    lp.n_blocks = desc.n_blocks;
+    update_blocks(
+        proj_all + usize(b) * usize(p.in_stride),
+        k_norm_w,
+        reinterpret_cast<bfloat*>(desc.pending_k),
+        reinterpret_cast<bfloat*>(desc.block_keys),
+        lp,
+        thread_index_in_simdgroup(),
+        0u
+    );
+}
