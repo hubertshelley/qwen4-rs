@@ -1,35 +1,25 @@
-//! Core domain types, validated boundary primitives, and YAML configuration for `qwen4-rs`.
+//! Backend-neutral GPU device, buffer, command list, kernel library, scratch arena,
+//! affine-quantized weight, and direct-`pread` safetensors contracts (`clade:RFC-109`,
+//! `clade:DES-439`).
+//!
+//! All model crates and higher-level runtimes code against these traits with `#![forbid(unsafe_code)]`;
+//! concrete backends (`tensa-metal`, `tensa-cuda`) isolate all `unsafe` FFI code behind them.
+#![forbid(unsafe_code)]
 
-pub mod config;
+pub mod arena;
+pub mod device;
 pub mod error;
-pub mod types;
+pub mod pod;
+pub mod quant;
+pub mod weights;
 
-pub use config::{
-    DenseBits, LmHeadBits, PleBits, RuntimeProfile, ServerConfig, VirtualModelAlias, VocabFilter,
-    default_aliases,
+pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
+pub use device::{
+    Backend, BatchOptions, CommandList, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
+    DeviceView, KernelEncoder, KernelLibrary, MetalTier, PendingWork, Placement, ResidencySet,
+    TieredMetallib,
 };
-pub use error::{CoreError, Result};
-pub use types::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
-    MAX_GENERATION_TOKENS, MAX_STATE_ID_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
-    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
-};
-
-/// Crate version, taken from `Cargo.toml` at compile time.
-///
-/// # Examples
-///
-/// ```
-/// assert!(!qwen4_rs_core::VERSION.is_empty());
-/// ```
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-#[cfg(test)]
-mod tests {
-    use super::VERSION;
-
-    #[test]
-    fn test_should_expose_package_version() {
-        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
-    }
-}
+pub use error::{BackendError, Result};
+pub use pod::PodElement;
+pub use quant::{QuantView, QuantWeight};
+pub use weights::{SafetensorsRepo, ShardTensorMeta};

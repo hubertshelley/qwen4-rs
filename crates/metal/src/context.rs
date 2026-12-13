@@ -1,0 +1,650 @@
+//! Native Apple Metal 2/3/4 device, command queue, multi-library pipeline cache, and
+//! macOS 14-safe residency management (`clade:RFC-109`, `clade:DES-439`).
+
+use std::{collections::HashMap, fmt, sync::RwLock};
+
+use dispatch2::DispatchData;
+use objc2::{
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+    sel,
+};
+use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_metal::{
+    MTLAllocation, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
+    MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
+};
+use tensa_core::{
+    Backend, BackendError, BatchOptions, DeviceBuffer, DeviceCaps, DeviceKind, KernelLibrary,
+    MetalTier, Placement, ResidencySet, Result, TieredMetallib,
+};
+
+use crate::{
+    buffer::{BufferView, MetalBuffer},
+    encoder::CommandBatch,
+};
+
+/// Runs `f` inside an Objective-C `@autoreleasepool` so temporary Metal/Foundation objects and
+/// dropped GPU allocations are released back to the OS immediately.
+pub fn with_autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| f())
+}
+
+/// Cached compute pipeline handle (thin cloneable wrapper over
+/// `Retained<MTLComputePipelineState>`).
+pub struct ComputePipeline {
+    raw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    max_threads_per_tg: usize,
+    simd_width: usize,
+}
+
+impl fmt::Debug for ComputePipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComputePipeline")
+            .field("max_threads_per_tg", &self.max_threads_per_tg)
+            .field("simd_width", &self.simd_width)
+            .finish()
+    }
+}
+
+// SAFETY: `MTLComputePipelineState` is immutable after creation and safe to share across threads.
+#[allow(unsafe_code)]
+unsafe impl Send for ComputePipeline {}
+#[allow(unsafe_code)]
+unsafe impl Sync for ComputePipeline {}
+
+impl ComputePipeline {
+    /// Raw Objective-C pipeline state for binding to an `MTLComputeCommandEncoder`.
+    #[must_use]
+    pub fn raw(&self) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        &self.raw
+    }
+
+    /// Hardware maximum total threads per threadgroup for this pipeline.
+    #[must_use]
+    pub const fn max_threads_per_tg(&self) -> usize {
+        self.max_threads_per_tg
+    }
+
+    /// Hardware SIMD width (32 on Apple Silicon).
+    #[must_use]
+    pub const fn simd_width(&self) -> usize {
+        self.simd_width
+    }
+}
+
+/// Native Apple Metal GPU residency set keeping model weight buffers wired in the command queue's
+/// GPU page tables (macOS 15+ / Metal 3.2+), degrading to a tracked no-op on macOS 14 hosts where
+/// `MTLResidencySet` is unavailable.
+pub struct MetalResidencySet {
+    raw: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    allocated_bytes: u64,
+    buffer_count: usize,
+}
+
+impl fmt::Debug for MetalResidencySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalResidencySet")
+            .field("active", &self.raw.is_some())
+            .field("buffer_count", &self.buffer_count)
+            .field("allocated_mib", &(self.allocated_bytes / (1024 * 1024)))
+            .finish()
+    }
+}
+
+// SAFETY: `MTLResidencySet` and `MTLCommandQueue` are thread-safe Metal runtime objects.
+#[allow(unsafe_code)]
+unsafe impl Send for MetalResidencySet {}
+#[allow(unsafe_code)]
+unsafe impl Sync for MetalResidencySet {}
+
+impl Drop for MetalResidencySet {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            self.queue.removeResidencySet(&raw);
+            raw.endResidency();
+        }
+    }
+}
+
+impl ResidencySet for MetalResidencySet {
+    fn allocated_bytes(&self) -> u64 {
+        self.allocated_bytes
+    }
+
+    fn buffer_count(&self) -> usize {
+        self.buffer_count
+    }
+}
+
+/// Detected Apple Silicon GPU hardware capability profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuProfile {
+    /// Selected Metal language/runtime tier (`Metal2`, `Metal3`, or `Metal4`).
+    pub tier: MetalTier,
+    /// Whether the GPU supports Apple10 (M5+) hardware NAX tensor ops (`MTLGPUFamily::Apple10`).
+    pub has_nax: bool,
+    /// Whether the GPU has native hardware `bfloat16` ALU support (Apple8 / M2+ and newer).
+    pub has_native_bf16: bool,
+    /// Whether this is a wide-GPU die (`Max` or `Ultra`, 30–80 GPU cores).
+    pub is_wide_gpu: bool,
+    /// Whether this is an `Ultra` die.
+    pub is_ultra: bool,
+    /// Whether this is a `Max` die.
+    pub is_max: bool,
+}
+
+impl GpuProfile {
+    /// Pure capability classifier from Metal GPU family support flags and device brand string.
+    #[must_use]
+    pub fn from_device_caps(
+        device_name: &str,
+        supports_apple8: bool,
+        supports_apple10: bool,
+    ) -> Self {
+        let upper = device_name.to_ascii_uppercase();
+        let is_ultra = upper.contains("ULTRA");
+        let is_max = upper.contains("MAX");
+        let is_wide_gpu = is_ultra || is_max;
+        let has_nax = supports_apple10 || upper.contains("M5") || upper.contains("M6");
+        let has_native_bf16 = supports_apple8 || has_nax;
+        let tier = if has_nax {
+            MetalTier::Metal4
+        } else if has_native_bf16 {
+            MetalTier::Metal3
+        } else {
+            MetalTier::Metal2
+        };
+        Self {
+            tier,
+            has_nax,
+            has_native_bf16,
+            is_wide_gpu,
+            is_ultra,
+            is_max,
+        }
+    }
+
+    /// Probes the live Metal device for Apple GPU family capabilities and die width.
+    #[must_use]
+    pub fn detect(device: &ProtocolObject<dyn MTLDevice>, device_name: &str) -> Self {
+        // Apple GPU family raw enum values: Apple7=1007 (M1), Apple8=1008 (M2),
+        // Apple9=1009 (M3/M4), Apple10=1010 (M5 with NAX).
+        let supports_apple8 = device.supportsFamily(MTLGPUFamily::Apple8);
+        let supports_apple10 = device.supportsFamily(MTLGPUFamily(1010));
+        Self::from_device_caps(device_name, supports_apple8, supports_apple10)
+    }
+
+    /// Returns a copy downgraded to portable Metal 3 (disabling NAX fast paths for testing).
+    #[must_use]
+    pub const fn downgraded_to_metal3(mut self) -> Self {
+        self.tier = MetalTier::Metal3;
+        self.has_nax = false;
+        self
+    }
+}
+
+/// Namespace-isolated Metal shader library with its own compute pipeline cache.
+///
+/// Each model crate loads its own `MetalLibrary` onto the shared [`MetalContext`], ensuring
+/// identically named kernels across models never collide.
+pub struct MetalLibrary {
+    name: String,
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    tier: MetalTier,
+    library_bytes: usize,
+    pipelines: RwLock<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+}
+
+impl fmt::Debug for MetalLibrary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalLibrary")
+            .field("name", &self.name)
+            .field("tier", &self.tier)
+            .field("library_kb", &(self.library_bytes / 1024))
+            .finish()
+    }
+}
+
+// SAFETY: `MTLDevice` and `MTLLibrary` are thread-safe Apple Metal objects; `pipelines` is guarded
+// by `RwLock`.
+#[allow(unsafe_code)]
+unsafe impl Send for MetalLibrary {}
+#[allow(unsafe_code)]
+unsafe impl Sync for MetalLibrary {}
+
+impl MetalLibrary {
+    /// Logical library name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Metal tier actually loaded for this library.
+    #[must_use]
+    pub const fn tier(&self) -> MetalTier {
+        self.tier
+    }
+
+    /// Returns `true` if a shader function named `fn_name` exists in this library.
+    #[must_use]
+    pub fn has_function(&self, fn_name: &str) -> bool {
+        let ns_name = NSString::from_str(fn_name);
+        self.library.newFunctionWithName(&ns_name).is_some()
+    }
+
+    /// Fetches (or lazily compiles and caches) a [`ComputePipeline`] for `fn_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if `fn_name` is missing or pipeline creation fails.
+    pub fn pipeline(&self, fn_name: &str) -> Result<ComputePipeline> {
+        if let Ok(guard) = self.pipelines.read()
+            && let Some(cached) = guard.get(fn_name)
+        {
+            return Ok(ComputePipeline {
+                max_threads_per_tg: cached.maxTotalThreadsPerThreadgroup(),
+                simd_width: cached.threadExecutionWidth(),
+                raw: cached.clone(),
+            });
+        }
+
+        let ns_name = NSString::from_str(fn_name);
+        let function =
+            self.library
+                .newFunctionWithName(&ns_name)
+                .ok_or_else(|| BackendError::Pipeline {
+                    name: format!("{}::{fn_name}", self.name),
+                    reason: "kernel function not found in Metal library".to_owned(),
+                })?;
+
+        let state = self
+            .device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|err| BackendError::Pipeline {
+                name: format!("{}::{fn_name}", self.name),
+                reason: err.localizedDescription().to_string(),
+            })?;
+
+        let pipeline = ComputePipeline {
+            max_threads_per_tg: state.maxTotalThreadsPerThreadgroup(),
+            simd_width: state.threadExecutionWidth(),
+            raw: state.clone(),
+        };
+
+        if let Ok(mut guard) = self.pipelines.write() {
+            guard.insert(fn_name.to_owned(), state);
+        }
+        Ok(pipeline)
+    }
+}
+
+impl KernelLibrary<MetalContext> for MetalLibrary {
+    fn kernel(&self, name: &str) -> Result<ComputePipeline> {
+        self.pipeline(name)
+    }
+
+    fn library_bytes(&self) -> usize {
+        self.library_bytes
+    }
+}
+
+/// Shared native Apple Metal execution context owning the GPU device and command queue.
+///
+/// One `MetalContext` can host any number of model-specific [`MetalLibrary`] instances and
+/// [`MetalResidencySet`] handles simultaneously.
+pub struct MetalContext {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    device_name: String,
+    gpu_profile: GpuProfile,
+    supports_residency_sets: bool,
+}
+
+impl fmt::Debug for MetalContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalContext")
+            .field("device_name", &self.device_name)
+            .field("tier", &self.gpu_profile.tier)
+            .field("supports_residency_sets", &self.supports_residency_sets)
+            .finish()
+    }
+}
+
+// SAFETY: `MTLDevice` and `MTLCommandQueue` are thread-safe Apple Metal objects.
+#[allow(unsafe_code)]
+unsafe impl Send for MetalContext {}
+#[allow(unsafe_code)]
+unsafe impl Sync for MetalContext {}
+
+impl MetalContext {
+    /// Initializes the system default Apple Silicon Metal device and command queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
+    pub fn new() -> Result<Self> {
+        Self::init(false)
+    }
+
+    /// Initializes the Metal device forced to portable Metal 3 mode (disabling Metal 4 NAX
+    /// selection for compatibility testing on M5+ hosts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
+    pub fn new_metal3() -> Result<Self> {
+        Self::init(true)
+    }
+
+    fn init(force_metal3: bool) -> Result<Self> {
+        let device = MTLCreateSystemDefaultDevice().ok_or(BackendError::NoDevice)?;
+        let device_name = device.name().to_string();
+        let mut gpu_profile = GpuProfile::detect(&device, &device_name);
+        if force_metal3 {
+            gpu_profile = gpu_profile.downgraded_to_metal3();
+        }
+        let queue = device.newCommandQueue().ok_or_else(|| {
+            BackendError::CreationFailed("newCommandQueue returned nil".to_owned())
+        })?;
+        let supports_residency_sets =
+            device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:));
+
+        tracing::info!(
+            device = %device_name,
+            tier = gpu_profile.tier.as_str(),
+            has_nax = gpu_profile.has_nax,
+            has_native_bf16 = gpu_profile.has_native_bf16,
+            is_wide_gpu = gpu_profile.is_wide_gpu,
+            supports_residency_sets,
+            "initialized tensa native Metal context"
+        );
+        Ok(Self {
+            device,
+            queue,
+            device_name,
+            gpu_profile,
+            supports_residency_sets,
+        })
+    }
+
+    /// Detected hardware capability profile for this GPU.
+    #[must_use]
+    pub const fn gpu_profile(&self) -> GpuProfile {
+        self.gpu_profile
+    }
+
+    /// Whether the host macOS version supports `MTLResidencySet` (macOS 15+).
+    #[must_use]
+    pub const fn supports_residency_sets(&self) -> bool {
+        self.supports_residency_sets
+    }
+
+    /// Raw `MTLDevice` protocol object.
+    #[must_use]
+    pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.device
+    }
+
+    /// Raw `MTLCommandQueue` protocol object.
+    #[must_use]
+    pub fn queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
+        &self.queue
+    }
+
+    /// Loads a raw AOT-compiled `.metallib` byte slice into a dedicated [`MetalLibrary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if Metal fails to load the library.
+    pub fn load_metallib_bytes(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        tier: MetalTier,
+    ) -> Result<MetalLibrary> {
+        let data = DispatchData::from_bytes(bytes);
+        let library =
+            self.device
+                .newLibraryWithData_error(&data)
+                .map_err(|err| BackendError::Pipeline {
+                    name: name.to_owned(),
+                    reason: err.localizedDescription().to_string(),
+                })?;
+        Ok(MetalLibrary {
+            name: name.to_owned(),
+            device: self.device.clone(),
+            library,
+            tier,
+            library_bytes: bytes.len(),
+            pipelines: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Loads the highest compatible tier from a [`TieredMetallib`] bundle (`Metal4` -> `Metal3`
+    /// -> `Metal2`), gracefully falling back if an OS or device rejects a higher tier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if all available tiers fail to load.
+    pub fn load_tiered_library(&self, bundle: &TieredMetallib) -> Result<MetalLibrary> {
+        let mut candidates: Vec<(MetalTier, &[u8])> = Vec::with_capacity(3);
+        if self.gpu_profile.tier >= MetalTier::Metal4
+            && let Some(m4) = bundle.metal4
+        {
+            candidates.push((MetalTier::Metal4, m4));
+        }
+        candidates.push((MetalTier::Metal3, bundle.metal3));
+        if let Some(m2) = bundle.metal2 {
+            candidates.push((MetalTier::Metal2, m2));
+        }
+
+        let mut last_err: Option<BackendError> = None;
+        for (tier, bytes) in candidates {
+            match self.load_metallib_bytes(bundle.name, bytes, tier) {
+                Ok(lib) => {
+                    tracing::debug!(
+                        library = bundle.name,
+                        tier = tier.as_str(),
+                        kb = bytes.len() / 1024,
+                        "loaded AOT Metal library"
+                    );
+                    return Ok(lib);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        library = bundle.name,
+                        tier = tier.as_str(),
+                        error = %err,
+                        "Metal library tier unavailable on this host, falling back"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| BackendError::Pipeline {
+            name: bundle.name.to_owned(),
+            reason: "no compatible metallib tier available".to_owned(),
+        }))
+    }
+
+    /// Compiles inline Metal Shading Language source at runtime into a [`MetalLibrary`] (useful
+    /// for unit tests and diagnostics).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if shader compilation fails.
+    pub fn compile_source(&self, name: &str, source: &str) -> Result<MetalLibrary> {
+        let ns_src = NSString::from_str(source);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&ns_src, None)
+            .map_err(|err| BackendError::Pipeline {
+                name: name.to_owned(),
+                reason: err.localizedDescription().to_string(),
+            })?;
+        Ok(MetalLibrary {
+            name: name.to_owned(),
+            device: self.device.clone(),
+            library,
+            tier: self.gpu_profile.tier,
+            library_bytes: source.len(),
+            pipelines: RwLock::new(HashMap::new()),
+        })
+    }
+}
+
+impl Backend for MetalContext {
+    type Buffer = MetalBuffer;
+    type View<'a> = BufferView<'a>;
+    type Batch = CommandBatch;
+    type Kernel = ComputePipeline;
+    type Library = MetalLibrary;
+    type Residency = MetalResidencySet;
+
+    const NAME: &'static str = "Metal";
+
+    fn open() -> Result<Self> {
+        Self::new()
+    }
+
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn caps(&self) -> DeviceCaps {
+        DeviceCaps {
+            kind: DeviceKind::Metal,
+            metal_tier: Some(self.gpu_profile.tier),
+            has_matrix_units: self.gpu_profile.has_nax,
+            has_native_bf16: self.gpu_profile.has_native_bf16,
+            is_wide_gpu: self.gpu_profile.is_wide_gpu,
+            compute_units: 0,
+            compute_capability: None,
+        }
+    }
+
+    fn current_allocated_bytes(&self) -> usize {
+        self.device.currentAllocatedSize()
+    }
+
+    fn recommended_max_working_set_bytes(&self) -> u64 {
+        self.device.recommendedMaxWorkingSetSize()
+    }
+
+    fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        MetalBuffer::alloc(&self.device, len_bytes, placement)
+    }
+
+    fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        // Metal zero-initializes every new `MTLBuffer` allocation.
+        MetalBuffer::alloc(&self.device, len_bytes, placement)
+    }
+
+    fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
+        MetalBuffer::from_slice(&self.device, data)
+    }
+
+    fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
+        CommandBatch::with_options(&self.queue, opts.concurrent, opts.caller_keeps_alive)
+    }
+
+    fn wire_buffers(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
+        let total_bytes: u64 = buffers
+            .iter()
+            .fold(0_u64, |acc, b| acc.saturating_add(b.len_bytes() as u64));
+        if !self.supports_residency_sets {
+            tracing::debug!(
+                buffers = buffers.len(),
+                "MTLResidencySet unavailable on this macOS version; skipping residency wiring"
+            );
+            return Ok(MetalResidencySet {
+                raw: None,
+                queue: self.queue.clone(),
+                allocated_bytes: total_bytes,
+                buffer_count: buffers.len(),
+            });
+        }
+
+        let desc = MTLResidencySetDescriptor::new();
+        let label = NSString::from_str("tensa_metal_weights");
+        desc.setLabel(Some(&label));
+        // SAFETY: `buffers.len()` is a valid non-negative `NSUInteger` initial capacity hint.
+        #[allow(unsafe_code)]
+        unsafe {
+            desc.setInitialCapacity(buffers.len());
+        }
+        let set = self
+            .device
+            .newResidencySetWithDescriptor_error(&desc)
+            .map_err(|err| {
+                BackendError::CreationFailed(format!(
+                    "newResidencySetWithDescriptor failed: {}",
+                    err.localizedDescription()
+                ))
+            })?;
+        for buf in buffers {
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buf.raw());
+            set.addAllocation(alloc);
+        }
+        set.commit();
+        set.requestResidency();
+        self.queue.addResidencySet(&set);
+        let allocated_bytes = set.allocatedSize();
+        tracing::info!(
+            buffers = buffers.len(),
+            wired_mib = allocated_bytes / (1024 * 1024),
+            "committed native Metal MTLResidencySet to command queue"
+        );
+        Ok(MetalResidencySet {
+            raw: Some(set),
+            queue: self.queue.clone(),
+            allocated_bytes,
+            buffer_count: buffers.len(),
+        })
+    }
+
+    fn reborrow<'short, 'long: 'short>(view: BufferView<'long>) -> BufferView<'short> {
+        view
+    }
+
+    fn with_autoreleasepool<R>(&self, f: impl FnOnce() -> R) -> R {
+        with_autoreleasepool(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tensa_core::MetalTier;
+
+    use super::GpuProfile;
+
+    #[test]
+    fn test_should_classify_apple_silicon_gpu_profiles_accurately() {
+        let m1_ultra = GpuProfile::from_device_caps("Apple M1 Ultra", false, false);
+        assert_eq!(m1_ultra.tier, MetalTier::Metal2);
+        assert!(!m1_ultra.has_nax);
+        assert!(!m1_ultra.has_native_bf16);
+        assert!(m1_ultra.is_wide_gpu);
+        assert!(m1_ultra.is_ultra);
+
+        let m2_max = GpuProfile::from_device_caps("Apple M2 Max", true, false);
+        assert_eq!(m2_max.tier, MetalTier::Metal3);
+        assert!(!m2_max.has_nax);
+        assert!(m2_max.has_native_bf16);
+        assert!(m2_max.is_wide_gpu);
+        assert!(m2_max.is_max);
+
+        let m5_pro = GpuProfile::from_device_caps("Apple M5 Pro", true, true);
+        assert_eq!(m5_pro.tier, MetalTier::Metal4);
+        assert!(m5_pro.has_nax);
+        assert!(m5_pro.has_native_bf16);
+        assert!(!m5_pro.is_wide_gpu);
+
+        let m5_m3 = m5_pro.downgraded_to_metal3();
+        assert_eq!(m5_m3.tier, MetalTier::Metal3);
+        assert!(!m5_m3.has_nax);
+    }
+}

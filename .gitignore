@@ -1,7 +1,7 @@
 /target
 /vendors
 .vscode
-apps/web/node_modules
-apps/web/dist
-apps/web/tsconfig.tsbuildinfo
+apps/*/node_modules
+apps/*/dist
+*.tsbuildinfo
 apps/cli/web-dist

@@ -1871,48 +1871,19 @@ dependencies = [
 name = "qwen4-rs-backend"
 version = "0.5.5"
 dependencies = [
+ "anyhow",
  "half",
+ "qwen4-rs-conformance",
+ "qwen4-rs-reference",
  "safetensors",
  "serde",
  "serde_json",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
  "thiserror",
  "tracing",
-]
-
-[[package]]
-name = "qwen4-rs-backend-cuda"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "cudarc",
- "qwen4-rs-backend",
- "qwen4-rs-conformance",
- "tracing",
-]
-
-[[package]]
-name = "qwen4-rs-cli"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "futures-util",
- "indicatif",
- "mime_guess",
- "qwen4-rs-backend",
- "qwen4-rs-core",
- "qwen4-rs-engine",
- "qwen4-rs-server",
- "qwen4-rs-tokenizer",
- "reqwest",
- "rust-embed",
- "secrecy",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -1945,34 +1916,17 @@ dependencies = [
  "anyhow",
  "half",
  "qwen4-rs-backend",
- "qwen4-rs-backend-cuda",
  "qwen4-rs-conformance",
  "qwen4-rs-core",
- "qwen4-rs-metal-runtime",
  "qwen4-rs-reference",
  "serde",
  "serde_json",
+ "tensa-cuda",
+ "tensa-metal",
  "thiserror",
  "tokenizers 0.23.2",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "qwen4-rs-metal-runtime"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "dispatch2",
- "half",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "qwen4-rs-backend",
- "qwen4-rs-conformance",
- "qwen4-rs-reference",
- "thiserror",
- "tracing",
 ]
 
 [[package]]
@@ -1981,33 +1935,6 @@ version = "0.5.5"
 dependencies = [
  "half",
  "thiserror",
-]
-
-[[package]]
-name = "qwen4-rs-server"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "arc-swap",
- "axum",
- "clap",
- "flume",
- "futures-util",
- "governor",
- "qwen4-rs-core",
- "qwen4-rs-engine",
- "qwen4-rs-tokenizer",
- "rusqlite",
- "secrecy",
- "serde",
- "serde_json",
- "tokenizers 0.23.2",
- "tokio",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -2812,6 +2739,140 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tensa"
+version = "0.1.0"
+dependencies = [
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+]
+
+[[package]]
+name = "tensa-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "clap",
+ "futures-util",
+ "indicatif",
+ "mime_guess",
+ "qwen4-rs-core",
+ "qwen4-rs-tokenizer",
+ "reqwest",
+ "rust-embed",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tensa",
+ "tensa-core",
+ "tensa-runtime",
+ "tensa-server",
+ "tokio",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "tensa-conformance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tensa-core",
+]
+
+[[package]]
+name = "tensa-core"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "tensa-conformance",
+ "tensa-core",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-metal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dispatch2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "tensa-conformance",
+ "tensa-core",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-metal-build"
+version = "0.1.0"
+
+[[package]]
+name = "tensa-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "tensa-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "flume",
+ "futures-util",
+ "governor",
+ "mime_guess",
+ "qwen4-rs-core",
+ "qwen4-rs-engine",
+ "qwen4-rs-tokenizer",
+ "rusqlite",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-runtime",
+ "thiserror",
+ "tokenizers 0.23.2",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

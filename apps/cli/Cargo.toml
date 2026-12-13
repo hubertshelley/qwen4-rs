@@ -1,6 +1,8 @@
 [package]
-name = "qwen4-rs-cli"
-description = "Unified `qwen4` CLI with automatic Hugging Face model downloads, local server + embedded Web UI, terminal chat, and hardware doctor"
+name = "tensa-cli"
+description = "Unified `tensa` CLI and local multi-model inference daemon (on-demand load/unload, OpenAI/Anthropic/multimodal API, and embedded Tensa Studio UI)"
+categories = ["command-line-utilities", "science"]
+keywords = ["tensa", "cli", "llm", "tts", "asr"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -12,28 +14,42 @@ readme.workspace = true
 include = ["Cargo.toml", "build.rs", "src/**", "web-dist/**"]
 
 [[bin]]
-name = "qwen4"
+name = "tensa"
 path = "src/main.rs"
+
+[features]
+default = ["qwen4"]
+qwen4 = [
+    "dep:arc-swap",
+    "dep:qwen4-rs-core",
+    "dep:qwen4-rs-tokenizer",
+    "tensa-server/qwen4",
+]
+cuda = ["tensa/cuda"]
 
 [dependencies]
 anyhow.workspace = true
+arc-swap = { workspace = true, optional = true }
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 indicatif.workspace = true
 mime_guess.workspace = true
-qwen4-rs-core.workspace = true
-qwen4-rs-backend.workspace = true
-qwen4-rs-engine.workspace = true
-qwen4-rs-server.workspace = true
-qwen4-rs-tokenizer.workspace = true
+qwen4-rs-core = { workspace = true, optional = true }
+qwen4-rs-tokenizer = { workspace = true, optional = true }
 reqwest.workspace = true
 rust-embed.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process"] }
+tensa.workspace = true
+tensa-core.workspace = true
+tensa-runtime.workspace = true
+tensa-server = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
+tower-http.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 url.workspace = true
 
 [lints]

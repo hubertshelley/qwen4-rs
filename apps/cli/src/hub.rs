@@ -583,7 +583,7 @@ async fn download_repo_files(
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(180))
         .redirect(no_downgrade_redirect_policy())
-        .user_agent(format!("qwen4-rs/{}", qwen4_rs_core::VERSION))
+        .user_agent(format!("tensa/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to initialize HTTPS client")?;
 

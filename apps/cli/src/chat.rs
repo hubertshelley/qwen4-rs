@@ -1,5 +1,5 @@
-//! Interactive and one-shot terminal chat client (`qwen4 chat`) streaming SSE from a running
-//! `qwen4 serve` server (OpenAI `/v1/chat/completions`).
+//! Interactive and one-shot terminal chat client (`tensa chat`) streaming SSE from a running
+//! `tensa serve` server (OpenAI `/v1/chat/completions`).
 
 use std::{
     io::{self, Write},
@@ -67,11 +67,11 @@ pub async fn run_chat(opts: ChatCliOptions) -> Result<()> {
     match health {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => bail!(
-            "server at {base_str} is not healthy (HTTP {}). Check `qwen4 serve` logs.",
+            "server at {base_str} is not healthy (HTTP {}). Check `tensa serve` logs.",
             resp.status()
         ),
         Err(err) => bail!(
-            "cannot connect to qwen4 server at {base_str} ({err}).\nStart it first with:  qwen4 \
+            "cannot connect to tensa server at {base_str} ({err}).\nStart it first with:  tensa \
              serve"
         ),
     }
@@ -94,7 +94,7 @@ pub async fn run_chat(opts: ChatCliOptions) -> Result<()> {
         let mut out = io::stdout().lock();
         writeln!(
             out,
-            "qwen4 chat ({base_str}, model={current_model}) — type /model <name>, /clear, or /exit"
+            "tensa chat ({base_str}, model={current_model}) — type /model <name>, /clear, or /exit"
         )?;
     }
 

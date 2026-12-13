@@ -1,0 +1,124 @@
+//! Model metadata, capability taxonomy, and plugin traits implemented by each model family.
+
+use std::{any::Any, fmt, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+
+/// High-level user-facing capability served by a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelCapability {
+    /// Text generation / chat completions / responses.
+    Chat,
+    /// Text-to-speech synthesis & voice cloning.
+    Tts,
+    /// Automatic speech recognition & alignment.
+    Asr,
+    /// Music generation / composition.
+    Music,
+    /// Video generation.
+    Video,
+    /// Raster-to-SVG vectorization.
+    Svg,
+}
+
+impl ModelCapability {
+    /// Canonical lowercase slug for URL query filters and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Tts => "tts",
+            Self::Asr => "asr",
+            Self::Music => "music",
+            Self::Video => "video",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+/// Lifecycle state of a registered model inside [`crate::ModelManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelState {
+    /// Registered in the catalog, weights not resident in GPU memory.
+    Unloaded,
+    /// Currently loading weights / pipelines on a blocking worker.
+    Loading,
+    /// Resident in GPU memory and ready to serve requests.
+    Ready,
+    /// Currently dropping GPU allocations and reclaiming memory.
+    Unloading,
+}
+
+/// Static catalog entry describing a loadable model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDescriptor {
+    /// Stable model identifier exposed in `/v1/models` and CLI (e.g. `"qwen4-35b-a3b"`).
+    pub id: String,
+    /// Model family slug (e.g. `"qwen4"`, `"voxcpm"`, `"cohere-transcribe"`).
+    pub family: String,
+    /// Capabilities served by this model.
+    pub capabilities: Vec<ModelCapability>,
+    /// Conservative estimate of GPU working-set bytes required when loaded.
+    pub estimated_bytes: u64,
+    /// Optional local checkpoint directory or file path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    /// Optional default idle TTL in seconds (`None` inherits runtime default; `Some(0)` unloads
+    /// immediately after each request; `Some(u64::MAX)` disables TTL expiry).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_keep_alive_s: Option<u64>,
+}
+
+/// Point-in-time runtime snapshot of a registered model for `tensa ps`, `/v1/runtime/models`,
+/// and Studio UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSnapshot {
+    /// Catalog descriptor.
+    pub descriptor: ModelDescriptor,
+    /// Current lifecycle state.
+    pub state: ModelState,
+    /// Resident GPU memory reported by the loaded model (0 when unloaded).
+    pub allocated_bytes: u64,
+    /// Number of in-flight requests currently pinning this model via [`crate::ModelLease`].
+    pub active_leases: usize,
+    /// Whether the operator explicitly pinned this model against LRU eviction and TTL expiry.
+    pub pinned: bool,
+    /// Active idle TTL in seconds (`None` = pinned / never auto-expire).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_alive_s: Option<u64>,
+    /// Seconds elapsed since the last lease was released (`None` when unloaded or busy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
+    /// Unix timestamp (seconds) when the model finished loading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_at_unix_s: Option<u64>,
+}
+
+/// Type-erased handle to a resident GPU model owned by [`crate::ModelManager`].
+pub trait LoadedModel: fmt::Debug + Send + Sync + 'static {
+    /// Approximate GPU memory footprint in bytes held by this model instance.
+    fn memory_bytes(&self) -> u64;
+
+    /// Capabilities served by this loaded instance.
+    fn capabilities(&self) -> &[ModelCapability];
+
+    /// Downcast escape hatch so capability handlers retrieve their concrete model engine.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Synchronous factory invoked on a blocking worker pool to load a model onto the shared GPU
+/// backend.
+pub trait ModelLoader: fmt::Debug + Send + Sync + 'static {
+    /// Loads the model described by `desc` into GPU memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError`] if checkpoint files are missing or GPU allocation fails.
+    fn load(&self, desc: &ModelDescriptor) -> Result<Box<dyn LoadedModel>>;
+}
