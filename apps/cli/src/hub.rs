@@ -118,12 +118,19 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         approx_size: "~3.5 GB",
         description: "TTS (IndexTTS-2.5 expressive 8-class emotion + [[emo=...]] director scripts)",
     },
+    ModelPreset {
+        name: "unlimited-svg",
+        repo_id: "baidu/Unlimited-SVG",
+        companion_tokenizer_repo: None,
+        approx_size: "~6.7 GB",
+        description: "SVG (DeepEncoder SAM+CLIP + 12-layer MoE image-to-SVG vectorization)",
+    },
 ];
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in
 /// `~/.cache/huggingface/hub` containing `config.json`.
 #[cfg(all(
-    any(feature = "asr", feature = "tts"),
+    any(feature = "asr", feature = "tts", feature = "svg"),
     target_os = "macos",
     not(feature = "cuda")
 ))]

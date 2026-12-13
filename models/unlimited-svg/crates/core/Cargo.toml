@@ -1,0 +1,22 @@
+[package]
+name = "unlimited-svg-core"
+description = "Core domain types, image preprocessing, and SVG extraction/validation for unlimited-svg-rs"
+categories = ["graphics", "multimedia::images", "science"]
+keywords = ["svg", "vectorization", "metal", "vlm", "image-to-svg"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+image.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

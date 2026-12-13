@@ -1,0 +1,32 @@
+[package]
+name = "unlimited-svg"
+description = "Zero-MLX native Apple Metal 4 image-to-SVG inference engine for baidu/Unlimited-SVG"
+categories = ["graphics", "multimedia::images", "science"]
+keywords = ["svg", "vectorization", "metal", "apple-silicon", "vlm"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+half.workspace = true
+indicatif.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-metal.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+unlimited-svg-core.workspace = true
+unlimited-svg-metal-runtime.workspace = true
+
+[lints]
+workspace = true

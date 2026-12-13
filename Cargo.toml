@@ -7,6 +7,7 @@ members = [
     "models/index-tts/crates/*",
     "models/ace-music/crates/*",
     "models/ltx/crates/*",
+    "models/unlimited-svg/crates/*",
     "apps/*",
 ]
 exclude = ["vendors", "apps/studio"]
@@ -19,6 +20,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 documentation = "https://tyrchen.github.io/tensa/"
+homepage = "https://tyrchen.github.io/tensa/"
 repository = "https://github.com/tyrchen/tensa"
 readme = "README.md"
 
@@ -43,6 +45,7 @@ governor = "0.10.4"
 half = { version = "2.7.1", features = ["serde"] }
 hf-hub = { version = "1.0.0", default-features = false, features = ["rustls-tls", "blocking"] }
 hound = "3.5.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
 indicatif = "0.18.6"
 llguidance = "1.9.1"
 mime_guess = "2.0.5"
@@ -59,6 +62,7 @@ rand = "0.9"
 realfft = "3.5.1"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }
+roxmltree = "0.21"
 rstest = "0.29.1"
 rubato = "5.1.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -137,6 +141,11 @@ ltx-gemma = { version = "0.1.0", path = "models/ltx/crates/gemma" }
 ltx-metal-runtime = { version = "0.1.0", path = "models/ltx/crates/metal-runtime" }
 ltx-pipeline = { version = "0.1.0", path = "models/ltx/crates/pipeline" }
 ltx-vae = { version = "0.1.0", path = "models/ltx/crates/vae" }
+
+# unlimited-svg model crates
+unlimited-svg = { version = "0.1.0", path = "models/unlimited-svg/crates/unlimited-svg" }
+unlimited-svg-core = { version = "0.1.0", path = "models/unlimited-svg/crates/core" }
+unlimited-svg-metal-runtime = { version = "0.1.1", path = "models/unlimited-svg/crates/metal-runtime" }
 
 [profile.release]
 opt-level = 3

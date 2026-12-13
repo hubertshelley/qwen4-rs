@@ -19,6 +19,8 @@ pub mod music;
 pub mod qwen4;
 pub mod registry;
 pub mod routes;
+#[cfg(feature = "svg")]
+pub mod svg;
 #[cfg(feature = "tts")]
 pub mod tts;
 #[cfg(feature = "video")]
@@ -99,7 +101,8 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
             feature = "asr",
             feature = "tts",
             feature = "music",
-            feature = "video"
+            feature = "video",
+            feature = "svg"
         )),
         allow(unused_mut)
     )]
@@ -154,6 +157,11 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
     #[cfg(feature = "video")]
     {
         v1 = v1.merge(video::build_video_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "svg")]
+    {
+        v1 = v1.merge(svg::build_svg_v1_router(state.clone()));
     }
 
     let mut router = Router::new()
