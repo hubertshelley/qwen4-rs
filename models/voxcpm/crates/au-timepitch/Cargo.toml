@@ -16,9 +16,11 @@ default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin"]
 
 [dependencies]
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2-audio-toolbox.workspace = true
 objc2-core-audio-types.workspace = true
-thiserror.workspace = true
 
 [lints.rust]
 unsafe_code = "allow"

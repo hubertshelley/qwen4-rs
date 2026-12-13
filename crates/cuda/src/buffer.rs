@@ -76,13 +76,17 @@ impl Allocation {
         };
         allocated.fetch_add(alloc_len, Ordering::Relaxed);
         if placement == Placement::Host {
-            alloc.keep_on_host()?;
+            if alloc_len <= 64 * 1024 {
+                alloc.keep_on_host()?;
+            } else {
+                alloc.prefer_device()?;
+            }
         }
         Ok(alloc)
     }
 
-    /// Makes a managed allocation prefer host memory and maps it for the device, so neither side's
-    /// access migrates its pages.
+    /// Makes a small managed allocation prefer host memory and maps it for the device, so neither
+    /// side's access migrates its pages (ideal for scalar readbacks / token IDs).
     fn keep_on_host(&self) -> Result<()> {
         let host = sys::CUmemLocation {
             type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST,
@@ -113,6 +117,44 @@ impl Allocation {
         .map_err(|err| {
             BackendError::Allocation(format!(
                 "cuMemAdvise failed for {} managed bytes: {err}",
+                self.len_bytes
+            ))
+        })
+    }
+
+    /// Places large managed allocations (scratch arenas, KV caches, weights) in device HBM so GPU
+    /// kernels run at full HBM bandwidth rather than traversing PCIe, while remaining safely
+    /// host-readable for weight loading and output readback.
+    fn prefer_device(&self) -> Result<()> {
+        let host = sys::CUmemLocation {
+            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST,
+            id: 0,
+        };
+        let device = sys::CUmemLocation {
+            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: i32::try_from(self.ctx.ordinal()).unwrap_or(0),
+        };
+        // SAFETY: `ptr`/`len_bytes` describe exactly this live managed allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            result::mem_advise(
+                self.ptr,
+                self.len_bytes,
+                sys::CUmem_advise::CU_MEM_ADVISE_SET_PREFERRED_LOCATION,
+                device,
+            )
+            .and_then(|()| {
+                result::mem_advise(
+                    self.ptr,
+                    self.len_bytes,
+                    sys::CUmem_advise::CU_MEM_ADVISE_SET_ACCESSED_BY,
+                    host,
+                )
+            })
+        }
+        .map_err(|err| {
+            BackendError::Allocation(format!(
+                "cuMemAdvise(prefer_device) failed for {} managed bytes: {err}",
                 self.len_bytes
             ))
         })

@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use tensa_metal::ComputePipeline;
-
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext, ScratchArena},
+    context::{
+        BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext, ScratchArena,
+    },
     loader::LinearWeight,
 };
 

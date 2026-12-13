@@ -12,15 +12,23 @@ repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "dep:tensa-ops", "tensa-ops/cuda"]
+
 [dependencies]
 half.workspace = true
 tensa-core.workspace = true
-tensa-metal.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 unlimited-svg-core.workspace = true
 
-[build-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
 tensa-metal-build.workspace = true
 
 [lints]

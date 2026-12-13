@@ -1,0 +1,135 @@
+#include "common.cuh"
+
+// ============================================================================
+// Unlimited-SVG GPU-side Two-Pass Argmax & Logits Conversion Kernels
+// ============================================================================
+
+struct ArgmaxParams {
+    uint vocab_size;
+    uint num_blocks;
+};
+
+// Pass 1: Grid (blocks): (num_blocks = 256, 1, 1), Block: (256, 1, 1).
+TENSA_KERNEL argmax_pass1_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* logits,
+    float* block_vals,
+    uint* block_ids,
+    ArgmaxParams p
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    const uint stride = p.num_blocks * 256u;
+    const uint start = tgid * 256u + tid;
+
+    float best_v = -1e30f;
+    uint best_i = 0u;
+    for (uint i = start; i < p.vocab_size; i += stride) {
+        const float v = bf16_to_f32(__ldg(logits + i));
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+#pragma unroll
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        const float ov = simd_shuffle_down(best_v, offset);
+        const uint oi = simd_shuffle_down(best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float s_vals[8];
+    __shared__ uint s_ids[8];
+    if (lane == 0u) {
+        s_vals[sgitg] = best_v;
+        s_ids[sgitg] = best_i;
+    }
+    __syncthreads();
+
+    if (sgitg == 0u) {
+        float v = (lane < 8u) ? s_vals[lane] : -1e30f;
+        uint id = (lane < 8u) ? s_ids[lane] : 0u;
+#pragma unroll
+        for (uint offset = 4u; offset > 0u; offset >>= 1) {
+            const float ov = simd_shuffle_down(v, offset);
+            const uint oi = simd_shuffle_down(id, offset);
+            if (ov > v || (ov == v && oi < id)) {
+                v = ov;
+                id = oi;
+            }
+        }
+        if (lane == 0u) {
+            block_vals[tgid] = v;
+            block_ids[tgid] = id;
+        }
+    }
+}
+
+// Pass 2: Grid (blocks): (1, 1, 1), Block: (256, 1, 1).
+TENSA_KERNEL argmax_pass2_f32(
+    TENSA_GRID_PARAM,
+    const float* block_vals,
+    const uint* block_ids,
+    uint* out_token,
+    ArgmaxParams p
+) {
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    float v = (tid < p.num_blocks) ? block_vals[tid] : -1e30f;
+    uint id = (tid < p.num_blocks) ? block_ids[tid] : 0u;
+
+#pragma unroll
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        const float ov = simd_shuffle_down(v, offset);
+        const uint oi = simd_shuffle_down(id, offset);
+        if (ov > v || (ov == v && oi < id)) {
+            v = ov;
+            id = oi;
+        }
+    }
+
+    __shared__ float s_vals[8];
+    __shared__ uint s_ids[8];
+    if (lane == 0u) {
+        s_vals[sgitg] = v;
+        s_ids[sgitg] = id;
+    }
+    __syncthreads();
+
+    if (sgitg == 0u) {
+        float bv = (lane < 8u) ? s_vals[lane] : -1e30f;
+        uint bid = (lane < 8u) ? s_ids[lane] : 0u;
+#pragma unroll
+        for (uint offset = 4u; offset > 0u; offset >>= 1) {
+            const float ov = simd_shuffle_down(bv, offset);
+            const uint oi = simd_shuffle_down(bid, offset);
+            if (ov > bv || (ov == bv && oi < bid)) {
+                bv = ov;
+                bid = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_token[0] = bid;
+        }
+    }
+}
+
+TENSA_KERNEL logits_bf16_to_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    float* dst,
+    uint n
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= n) return;
+    dst[gid] = bf16_to_f32(src[gid]);
+}

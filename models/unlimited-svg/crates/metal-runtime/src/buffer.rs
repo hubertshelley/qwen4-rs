@@ -1,14 +1,17 @@
-//! Re-exports shared [`tensa_metal::MetalBuffer`] and [`tensa_metal::BufferView`] along with
-//! Unlimited-SVG's [`StorageMode`] placement alias (`clade:DES-401`, `clade:RFC-109`).
+//! Re-exports shared GPU buffer and view handles along with Unlimited-SVG's [`StorageMode`]
+//! placement alias (`clade:DES-401`, `clade:RFC-109`).
 
 use tensa_core::Placement;
 pub use tensa_core::{DeviceBuffer, DeviceView};
+#[cfg(feature = "cuda")]
+pub use tensa_cuda::{CudaBuffer as MetalBuffer, CudaView as BufferView};
+#[cfg(not(feature = "cuda"))]
 pub use tensa_metal::{BufferView, MetalBuffer};
 
 /// Storage placement for a [`MetalBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageMode {
-    /// Unified CPU+GPU shared memory (zero-copy host read/write on Apple Silicon).
+    /// Unified CPU+GPU shared memory (zero-copy host read/write on Apple Silicon / CUDA managed).
     Shared,
     /// GPU-private memory (highest hardware compression & bandwidth for weights / KV cache).
     Private,

@@ -9,7 +9,7 @@ use unlimited_svg_core::{
     TraceResult, extract_and_validate_svg, preprocess_bytes, preprocess_file,
 };
 use unlimited_svg_metal_runtime::{
-    MetalContext, MetalResidencySet, ResidencySet, SafetensorsReader,
+    DeviceContext, MetalContext, MetalResidencySet, ResidencySet, SafetensorsReader,
 };
 
 use crate::{
@@ -134,15 +134,12 @@ impl SvgEngine {
         Self::from_model_files(ctx, files, config.precision, config.max_seq_len)
     }
 
-    /// Synchronously loads the engine on an existing shared [`tensa_metal::MetalContext`].
+    /// Synchronously loads the engine on an existing shared [`DeviceContext`].
     ///
     /// # Errors
     ///
     /// Returns [`EngineError`] if the model is not cached locally or initialization fails.
-    pub fn from_local_on(
-        shared: Arc<tensa_metal::MetalContext>,
-        config: EngineConfig,
-    ) -> Result<Self> {
+    pub fn from_local_on(shared: Arc<DeviceContext>, config: EngineConfig) -> Result<Self> {
         let files = resolve_local_only(Some(&config.model))?;
         let ctx = MetalContext::from_shared(shared)?;
         Self::from_model_files(ctx, files, config.precision, config.max_seq_len)
@@ -153,20 +150,20 @@ impl SvgEngine {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] on missing files or Metal errors.
+    /// Returns [`EngineError`] on missing files or GPU errors.
     pub fn from_dir(dir: &Path, precision: Precision, max_seq_len: usize) -> Result<Self> {
         let files = ModelFiles::from_dir(dir)?;
         let ctx = MetalContext::new()?;
         Self::from_model_files(ctx, files, precision, max_seq_len)
     }
 
-    /// Loads the engine from a directory onto an existing shared [`tensa_metal::MetalContext`].
+    /// Loads the engine from a directory onto an existing shared [`DeviceContext`].
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] on missing files or Metal errors.
+    /// Returns [`EngineError`] on missing files or GPU errors.
     pub fn from_dir_on(
-        shared: Arc<tensa_metal::MetalContext>,
+        shared: Arc<DeviceContext>,
         dir: &Path,
         precision: Precision,
         max_seq_len: usize,

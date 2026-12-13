@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use index_tts_metal_runtime::{
-    AudioMetalOps, BufferSlice, MetalBuffer, MetalContext, MetalError, MetalOps,
+    AudioMetalOps, BufferSlice, DeviceContext, MetalBuffer, MetalContext, MetalError, MetalOps,
 };
 
 use crate::error::{IndexTtsError, Result};
@@ -25,14 +25,14 @@ pub struct CoreMetal {
 
 impl CoreMetal {
     /// Initializes the process-wide shared [`CoreMetal`] runtime on top of an existing
-    /// [`tensa_metal::MetalContext`] owned by `tensa-runtime`.
+    /// [`DeviceContext`] owned by `tensa-runtime`.
     ///
     /// If `CoreMetal` was already initialized, returns the existing handle.
     ///
     /// # Errors
     ///
     /// Returns [`IndexTtsError::Mlx`] if shader library loading fails.
-    pub fn init_shared_context(shared: Arc<tensa_metal::MetalContext>) -> Result<Arc<Self>> {
+    pub fn init_shared_context(shared: Arc<DeviceContext>) -> Result<Arc<Self>> {
         if let Some(rt) = SHARED_METAL.get() {
             return Ok(Arc::clone(rt));
         }

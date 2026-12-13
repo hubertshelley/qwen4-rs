@@ -1,10 +1,16 @@
-//! Native Apple Metal 3/4 context wrapper over shared [`tensa_metal::MetalContext`] and
-//! namespace-isolated [`tensa_metal::MetalLibrary`] (`clade:DES-401`, `clade:RFC-109`).
+//! Native GPU context wrapper over shared [`DeviceContext`] (`tensa_metal::MetalContext` or
+//! `tensa_cuda::CudaContext`) and namespace-isolated kernel library (`clade:DES-401`,
+//! `clade:RFC-109`).
 
 use std::sync::Arc;
 
 pub use tensa_core::ResidencySet;
-use tensa_core::{Backend, BatchOptions, KernelLibrary, MetalTier, TieredMetallib};
+use tensa_core::{Backend, BatchOptions, KernelLibrary};
+#[cfg(not(feature = "cuda"))]
+use tensa_core::{MetalTier, TieredMetallib};
+#[cfg(feature = "cuda")]
+pub use tensa_cuda::{CudaKernel as ComputePipeline, CudaResidencySet as MetalResidencySet};
+#[cfg(not(feature = "cuda"))]
 pub use tensa_metal::{ComputePipeline, MetalResidencySet};
 
 use crate::{
@@ -14,49 +20,99 @@ use crate::{
     error::Result,
 };
 
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 include!(concat!(env!("OUT_DIR"), "/unlimited_svg_metallib.rs"));
 
-/// Top-level native Metal 3/4 execution context for Unlimited-SVG backed by the shared
-/// `tensa_metal::MetalContext` and an isolated AOT [`tensa_metal::MetalLibrary`].
+/// Embedded NVRTC CUDA C++ source bundle for all Unlimited-SVG compute kernels.
+#[cfg(feature = "cuda")]
+pub const UNLIMITED_SVG_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSourceBundle {
+    name: "unlimited_svg_kernels.cu",
+    prelude_name: "common.cuh",
+    prelude: tensa_ops::TENSA_CUDA_PRELUDE,
+    sources: &[
+        ("dense_ops.cu", include_str!("../cuda/dense_ops.cu")),
+        ("vision_ops.cu", include_str!("../cuda/vision_ops.cu")),
+        ("attn_ops.cu", include_str!("../cuda/attn_ops.cu")),
+        ("moe_ops.cu", include_str!("../cuda/moe_ops.cu")),
+        ("sampler.cu", include_str!("../cuda/sampler.cu")),
+    ],
+};
+
+/// Shared underlying GPU backend context (`tensa_cuda::CudaContext` when `feature = "cuda"`,
+/// `tensa_metal::MetalContext` on macOS Metal).
+#[cfg(feature = "cuda")]
+pub type DeviceContext = tensa_cuda::CudaContext;
+
+/// Shared underlying GPU backend context (`tensa_cuda::CudaContext` when `feature = "cuda"`,
+/// `tensa_metal::MetalContext` on macOS Metal).
+#[cfg(not(feature = "cuda"))]
+pub type DeviceContext = tensa_metal::MetalContext;
+
+#[cfg(feature = "cuda")]
+type BackendLibrary = tensa_cuda::CudaLibrary;
+#[cfg(not(feature = "cuda"))]
+type BackendLibrary = tensa_metal::MetalLibrary;
+
+/// Top-level native GPU execution context for Unlimited-SVG backed by a shared [`DeviceContext`]
+/// and an isolated shader library.
 #[derive(Debug)]
 pub struct MetalContext {
-    inner: Arc<tensa_metal::MetalContext>,
-    library: tensa_metal::MetalLibrary,
+    inner: Arc<DeviceContext>,
+    library: BackendLibrary,
     aot_metallib_bytes: usize,
 }
 
 impl MetalContext {
-    /// Initializes a standalone Metal context and loads the embedded Unlimited-SVG AOT metallib.
+    /// Initializes a standalone GPU context and loads the embedded Unlimited-SVG kernel library.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::MetalError`] if no Metal device is present or the embedded library fails
+    /// Returns [`crate::MetalError`] if no GPU device is present or the embedded library fails
     /// to load.
     pub fn new() -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let shared = Arc::new(tensa_cuda::CudaContext::open()?);
+        #[cfg(not(feature = "cuda"))]
         let shared = Arc::new(tensa_metal::MetalContext::new()?);
         Self::from_shared(shared)
     }
 
-    /// Attaches Unlimited-SVG's embedded AOT shader library onto an existing shared
-    /// [`tensa_metal::MetalContext`] so all `tensa` models share one GPU device and queue.
+    /// Attaches Unlimited-SVG's embedded shader library onto an existing shared [`DeviceContext`]
+    /// so all `tensa` models share one GPU device and queue/stream.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::MetalError`] if the embedded metallib fails to load.
-    pub fn from_shared(shared: Arc<tensa_metal::MetalContext>) -> Result<Self> {
-        let metallib: &TieredMetallib = &UNLIMITED_SVG_METALLIB;
-        let library = shared.load_tiered_library(metallib)?;
-        let selected_bytes = match library.tier() {
-            MetalTier::Metal4 => metallib.metal4.unwrap_or(metallib.metal3).len(),
-            MetalTier::Metal2 => metallib.metal2.unwrap_or(metallib.metal3).len(),
-            MetalTier::Metal3 => metallib.metal3.len(),
+    /// Returns [`crate::MetalError`] if the embedded shader library fails to load.
+    pub fn from_shared(shared: Arc<DeviceContext>) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let (library, selected_bytes) = {
+            let library = shared.load_source_bundle(&UNLIMITED_SVG_CUDA_BUNDLE)?;
+            let selected_bytes = library.library_bytes();
+            tracing::info!(
+                device = %shared.device_name(),
+                compute_capability = ?shared.compute_capability(),
+                source_kb = selected_bytes / 1024,
+                "initialized shared CUDA NVRTC runtime for Unlimited-SVG"
+            );
+            (library, selected_bytes)
         };
-        tracing::info!(
-            device = %shared.device_name(),
-            tier = ?library.tier(),
-            metallib_kb = selected_bytes / 1024,
-            "initialized shared Metal AOT runtime for Unlimited-SVG"
-        );
+        #[cfg(not(feature = "cuda"))]
+        let (library, selected_bytes) = {
+            let metallib: &TieredMetallib = &UNLIMITED_SVG_METALLIB;
+            let library = shared.load_tiered_library(metallib)?;
+            let selected_bytes = match library.tier() {
+                MetalTier::Metal4 => metallib.metal4.unwrap_or(metallib.metal3).len(),
+                MetalTier::Metal2 => metallib.metal2.unwrap_or(metallib.metal3).len(),
+                MetalTier::Metal3 => metallib.metal3.len(),
+            };
+            tracing::info!(
+                device = %shared.device_name(),
+                tier = ?library.tier(),
+                metallib_kb = selected_bytes / 1024,
+                "initialized shared Metal AOT runtime for Unlimited-SVG"
+            );
+            (library, selected_bytes)
+        };
         Ok(Self {
             inner: shared,
             library,
@@ -64,31 +120,31 @@ impl MetalContext {
         })
     }
 
-    /// Shared underlying `tensa_metal::MetalContext`.
+    /// Shared underlying [`DeviceContext`].
     #[must_use]
-    pub fn shared(&self) -> &Arc<tensa_metal::MetalContext> {
+    pub fn shared(&self) -> &Arc<DeviceContext> {
         &self.inner
     }
 
-    /// Host GPU name (e.g. `"Apple M5 Pro"`).
+    /// Host GPU name (e.g. `"Apple M5 Pro"` or `"NVIDIA H100"`).
     #[must_use]
     pub fn device_name(&self) -> &str {
         self.inner.device_name()
     }
 
-    /// Embedded AOT Metal library size in bytes.
+    /// Embedded shader library size in bytes (AOT `.metallib` or NVRTC source bundle).
     #[must_use]
     pub const fn aot_metallib_bytes(&self) -> usize {
         self.aot_metallib_bytes
     }
 
-    /// Current GPU memory allocated by this Metal device in bytes.
+    /// Current GPU memory allocated by this device in bytes.
     #[must_use]
     pub fn current_allocated_bytes(&self) -> usize {
         self.inner.current_allocated_bytes()
     }
 
-    /// Apple Silicon recommended maximum GPU working-set size in bytes.
+    /// Recommended maximum GPU working-set size in bytes.
     #[must_use]
     pub fn recommended_max_working_set_bytes(&self) -> u64 {
         self.inner.recommended_max_working_set_bytes()
@@ -98,7 +154,7 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
+    /// Propagates GPU allocation errors.
     pub fn alloc_buffer(&self, len_bytes: usize, mode: StorageMode) -> Result<MetalBuffer> {
         Ok(self.inner.alloc_buffer(len_bytes, mode.into_placement())?)
     }
@@ -107,7 +163,7 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
+    /// Propagates GPU allocation errors.
     pub fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
         Ok(self.inner.buffer_from_slice(data)?)
     }
@@ -116,7 +172,7 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Propagates Metal allocation errors.
+    /// Propagates GPU allocation errors.
     pub fn alloc_arena(&self, capacity_bytes: usize, mode: StorageMode) -> Result<ScratchArena> {
         Ok(ScratchArena::new(
             &*self.inner,
@@ -129,7 +185,7 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::MetalError::CreationFailed`] on command buffer/encoder allocation failure.
+    /// Returns [`crate::MetalError::CreationFailed`] on command batch allocation failure.
     pub fn begin_batch(&self) -> Result<CommandBatch> {
         Ok(self.inner.begin(BatchOptions::default())?)
     }
@@ -138,7 +194,7 @@ impl MetalContext {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::MetalError::CreationFailed`] on command buffer/encoder allocation failure.
+    /// Returns [`crate::MetalError::CreationFailed`] on command batch allocation failure.
     pub fn begin_concurrent_batch(&self, unretained: bool) -> Result<CommandBatch> {
         Ok(self.inner.begin(BatchOptions {
             concurrent: true,
@@ -146,7 +202,7 @@ impl MetalContext {
         })?)
     }
 
-    /// Looks up or compiles a named compute kernel from Unlimited-SVG's isolated AOT metallib.
+    /// Looks up or compiles a named compute kernel from Unlimited-SVG's isolated shader library.
     ///
     /// # Errors
     ///
@@ -155,11 +211,11 @@ impl MetalContext {
         Ok(self.library.kernel(name)?)
     }
 
-    /// Creates an `MTLResidencySet` wiring all supplied buffers onto the command queue.
+    /// Wires all supplied buffers onto the device residency set / prefetches to CUDA device.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::MetalError::CreationFailed`] if residency set creation fails.
+    /// Returns [`crate::MetalError::CreationFailed`] if residency wiring fails.
     pub fn create_residency_set(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
         Ok(self.inner.wire_buffers(buffers)?)
     }

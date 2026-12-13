@@ -15,8 +15,8 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 use typed_builder::TypedBuilder;
 use voxcpm_metal_runtime::{
-    AudioVaeOps, LoraWeights, MetalContext, MetalOps, MetalResidencySet, SafetensorsReader,
-    ScratchArena,
+    AudioVaeOps, DeviceContext, LoraWeights, MetalContext, MetalOps, MetalResidencySet,
+    SafetensorsReader, ScratchArena,
 };
 
 use crate::{
@@ -394,26 +394,23 @@ impl VoxCpm2Model {
         Self::from_resolved_files(&resolved)
     }
 
-    /// Load a VoxCPM2 native Metal model onto a shared [`tensa_metal::MetalContext`] owned by
+    /// Load a VoxCPM2 native GPU model onto a shared [`DeviceContext`] owned by
     /// `tensa-runtime`.
-    pub fn from_pretrained_on(
-        shared_ctx: Arc<tensa_metal::MetalContext>,
-        model_spec: &str,
-    ) -> Result<Self> {
+    pub fn from_pretrained_on(shared_ctx: Arc<DeviceContext>, model_spec: &str) -> Result<Self> {
         let resolved = resolve_model_files(model_spec)?;
         Self::from_resolved_files_on(shared_ctx, &resolved)
     }
 
-    /// Load a VoxCPM2 native Metal model from pre-resolved local file paths.
+    /// Load a VoxCPM2 native GPU model from pre-resolved local file paths.
     pub fn from_resolved_files(files: &ResolvedModelFiles) -> Result<Self> {
         let ctx = Arc::new(MetalContext::new()?);
         Self::from_resolved_files_with_ctx(ctx, files)
     }
 
-    /// Load a VoxCPM2 native Metal model from pre-resolved local file paths onto a shared
-    /// [`tensa_metal::MetalContext`].
+    /// Load a VoxCPM2 native GPU model from pre-resolved local file paths onto a shared
+    /// [`DeviceContext`].
     pub fn from_resolved_files_on(
-        shared_ctx: Arc<tensa_metal::MetalContext>,
+        shared_ctx: Arc<DeviceContext>,
         files: &ResolvedModelFiles,
     ) -> Result<Self> {
         let ctx = Arc::new(MetalContext::from_shared(shared_ctx)?);
@@ -631,9 +628,9 @@ impl VoxCpm2Model {
         self.residency.total_bytes()
     }
 
-    /// Underlying shared [`tensa_metal::MetalContext`].
+    /// Underlying shared [`DeviceContext`].
     #[must_use]
-    pub fn shared_ctx(&self) -> Arc<tensa_metal::MetalContext> {
+    pub fn shared_ctx(&self) -> Arc<DeviceContext> {
         self.ctx.shared_context()
     }
 

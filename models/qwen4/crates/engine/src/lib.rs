@@ -28,9 +28,9 @@ pub use mtp::{
 pub use session::{StreamSession, StreamStepOutcome};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};
 
-/// The platform's GPU backend: Apple Metal on macOS.
-#[cfg(target_os = "macos")]
+/// The platform's GPU backend: Apple Metal on macOS when `cuda` feature is inactive.
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 pub type DefaultBackend = tensa_metal::MetalContext;
-/// The platform's GPU backend: NVIDIA CUDA outside macOS.
-#[cfg(not(target_os = "macos"))]
+/// The platform's GPU backend: NVIDIA CUDA outside macOS or when `cuda` feature is enabled.
+#[cfg(any(feature = "cuda", not(target_os = "macos")))]
 pub type DefaultBackend = tensa_cuda::CudaContext;

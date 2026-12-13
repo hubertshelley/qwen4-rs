@@ -17,10 +17,10 @@ pub use tensa_cuda as cuda;
 pub use tensa_metal as metal;
 pub use tensa_ops as ops;
 
-/// Default platform GPU backend: Apple Metal on macOS.
-#[cfg(target_os = "macos")]
+/// Default platform GPU backend: Apple Metal on macOS when `cuda` feature is not active.
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 pub type DefaultBackend = tensa_metal::MetalContext;
 
-/// Default platform GPU backend: NVIDIA CUDA on non-macOS hosts with the `cuda` feature enabled.
-#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+/// Default platform GPU backend: NVIDIA CUDA whenever the `cuda` feature is enabled.
+#[cfg(feature = "cuda")]
 pub type DefaultBackend = tensa_cuda::CudaContext;

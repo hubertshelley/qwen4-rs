@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 use tensa_ops::SharedBf16Ops;
+#[cfg(feature = "cuda")]
+use tensa_ops::cuda::SharedBf16Ops;
 
 use crate::{
     MetalError,

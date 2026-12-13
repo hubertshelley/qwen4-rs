@@ -12,6 +12,10 @@ license.workspace = true
 documentation.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "index-tts-metal-runtime/cuda"]
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
@@ -29,12 +33,15 @@ serde.workspace = true
 serde_json.workspace = true
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "mp3", "flac", "pcm", "isomp4", "opt-simd"] }
 tensa-core.workspace = true
-tensa-metal.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 typed-builder.workspace = true
 validator.workspace = true
 winnow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
 
 [dev-dependencies]
 approx.workspace = true

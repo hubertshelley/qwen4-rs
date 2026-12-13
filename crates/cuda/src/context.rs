@@ -297,7 +297,7 @@ impl Backend for CudaContext {
         DeviceCaps {
             kind: DeviceKind::Cuda,
             metal_tier: None,
-            has_matrix_units: false,
+            has_matrix_units: self.compute_capability.0 >= 8,
             has_native_bf16: self.compute_capability.0 >= 8,
             is_wide_gpu: self.sm_count >= WIDE_GPU_SM_COUNT,
             compute_units: self.sm_count,

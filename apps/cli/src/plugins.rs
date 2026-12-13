@@ -11,28 +11,19 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tensa_server::PluginRegistry;
 #[cfg(any(
     feature = "qwen4",
-    all(
-        any(
-            feature = "asr",
-            feature = "tts",
-            feature = "indextts",
-            feature = "music",
-            feature = "video",
-            feature = "svg"
-        ),
-        target_os = "macos",
-        not(feature = "cuda")
-    )
+    feature = "asr",
+    feature = "tts",
+    feature = "indextts",
+    feature = "music",
+    feature = "video",
+    feature = "svg"
 ))]
 use tensa_server::{CapabilityPlugin, PluginContext, PluginRegistration};
 
 #[cfg(feature = "qwen4")]
 use crate::hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model};
 
-#[cfg(any(
-    feature = "qwen4",
-    all(feature = "video", target_os = "macos", not(feature = "cuda"))
-))]
+#[cfg(any(feature = "qwen4", feature = "video"))]
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Model discovery and override arguments parsed by `tensa serve`.
@@ -45,9 +36,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
         feature = "indextts",
         feature = "music",
         feature = "video",
-        feature = "svg",
-        target_os = "macos",
-        not(feature = "cuda")
+        feature = "svg"
     )),
     allow(dead_code)
 )]
@@ -94,7 +83,7 @@ pub async fn build_default_registry(
         }));
     }
 
-    #[cfg(all(feature = "asr", target_os = "macos", not(feature = "cuda")))]
+    #[cfg(feature = "asr")]
     {
         registry.push(Box::new(CohereAsrPlugin {
             backend: Arc::clone(&backend),
@@ -103,7 +92,7 @@ pub async fn build_default_registry(
         }));
     }
 
-    #[cfg(all(feature = "tts", target_os = "macos", not(feature = "cuda")))]
+    #[cfg(feature = "tts")]
     {
         registry.push(Box::new(VoxCpmPlugin {
             backend: Arc::clone(&backend),
@@ -113,7 +102,7 @@ pub async fn build_default_registry(
         }));
     }
 
-    #[cfg(all(feature = "indextts", target_os = "macos", not(feature = "cuda")))]
+    #[cfg(feature = "indextts")]
     {
         registry.push(Box::new(IndexTtsPlugin {
             backend: Arc::clone(&backend),
@@ -122,7 +111,7 @@ pub async fn build_default_registry(
         }));
     }
 
-    #[cfg(all(feature = "music", target_os = "macos", not(feature = "cuda")))]
+    #[cfg(feature = "music")]
     {
         registry.push(Box::new(AceMusicPlugin {
             backend: Arc::clone(&backend),
@@ -131,7 +120,7 @@ pub async fn build_default_registry(
         }));
     }
 
-    #[cfg(all(feature = "video", target_os = "macos", not(feature = "cuda")))]
+    #[cfg(feature = "video")]
     {
         registry.push(Box::new(LtxPlugin {
             backend: Arc::clone(&backend),
@@ -140,7 +129,7 @@ pub async fn build_default_registry(
         }));
     }
 
-    #[cfg(all(feature = "svg", target_os = "macos", not(feature = "cuda")))]
+    #[cfg(feature = "svg")]
     {
         registry.push(Box::new(UnlimitedSvgPlugin {
             backend,
@@ -293,15 +282,15 @@ async fn resolve_qwen4_paths(
 // 2. Cohere Transcribe 2 ASR plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "asr", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "asr")]
 #[derive(Debug)]
 struct CohereAsrPlugin {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
 }
 
-#[cfg(all(feature = "asr", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "asr")]
 impl CapabilityPlugin for CohereAsrPlugin {
     fn name(&self) -> &'static str {
         "cohere-asr"
@@ -353,16 +342,16 @@ impl CapabilityPlugin for CohereAsrPlugin {
 // 3. VoxCPM2 48 kHz TTS + Voice Cloning plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "tts", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "tts")]
 #[derive(Debug)]
 struct VoxCpmPlugin {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_spec: Option<String>,
     model_id: String,
     lora: Option<PathBuf>,
 }
 
-#[cfg(all(feature = "tts", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "tts")]
 impl CapabilityPlugin for VoxCpmPlugin {
     fn name(&self) -> &'static str {
         "voxcpm"
@@ -447,15 +436,15 @@ impl CapabilityPlugin for VoxCpmPlugin {
 // 4. IndexTTS-2.5 Expressive Emotion + Director TTS plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "indextts", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "indextts")]
 #[derive(Debug)]
 struct IndexTtsPlugin {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
 }
 
-#[cfg(all(feature = "indextts", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "indextts")]
 impl CapabilityPlugin for IndexTtsPlugin {
     fn name(&self) -> &'static str {
         "index-tts"
@@ -504,15 +493,15 @@ impl CapabilityPlugin for IndexTtsPlugin {
 // 5. ACE-Music-V1-Flash Music Generation plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "music", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "music")]
 #[derive(Debug)]
 struct AceMusicPlugin {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
 }
 
-#[cfg(all(feature = "music", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "music")]
 impl CapabilityPlugin for AceMusicPlugin {
     fn name(&self) -> &'static str {
         "ace-music"
@@ -566,15 +555,15 @@ impl CapabilityPlugin for AceMusicPlugin {
 // 6. LTX-2.5 Audio-Video Generation plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "video", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "video")]
 #[derive(Debug)]
 struct LtxPlugin {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
 }
 
-#[cfg(all(feature = "video", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "video")]
 impl CapabilityPlugin for LtxPlugin {
     fn name(&self) -> &'static str {
         "ltx"
@@ -624,16 +613,16 @@ impl CapabilityPlugin for LtxPlugin {
 // 7. Unlimited-SVG Image-to-SVG Vectorization plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "svg", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "svg")]
 #[derive(Debug)]
 struct UnlimitedSvgPlugin {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
     precision: String,
 }
 
-#[cfg(all(feature = "svg", target_os = "macos", not(feature = "cuda")))]
+#[cfg(feature = "svg")]
 impl CapabilityPlugin for UnlimitedSvgPlugin {
     fn name(&self) -> &'static str {
         "unlimited-svg"

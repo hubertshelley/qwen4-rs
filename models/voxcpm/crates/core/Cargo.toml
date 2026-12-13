@@ -15,6 +15,10 @@ readme.workspace = true
 default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin"]
 
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "voxcpm-metal-runtime/cuda"]
+
 [dependencies]
 dirs.workspace = true
 getrandom.workspace = true
@@ -25,7 +29,7 @@ rubato.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
-tensa-metal.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 thiserror.workspace = true
 tokenizers.workspace = true
 tokio.workspace = true
@@ -33,6 +37,9 @@ tracing.workspace = true
 typed-builder.workspace = true
 voxcpm-au-timepitch.workspace = true
 voxcpm-metal-runtime.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

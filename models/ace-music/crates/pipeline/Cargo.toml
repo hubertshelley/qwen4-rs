@@ -10,6 +10,15 @@ documentation.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = [
+    "ace-music-metal-runtime/cuda",
+    "ace-music-lm/cuda",
+    "ace-music-dit/cuda",
+    "ace-music-decoder/cuda",
+]
+
 [dependencies]
 ace-music-decoder.workspace = true
 ace-music-dit.workspace = true

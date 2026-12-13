@@ -10,12 +10,17 @@ repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = ["qwen4-rs-backend/cuda", "dep:tensa-cuda"]
+
 [dependencies]
 half.workspace = true
 qwen4-rs-core.workspace = true
 qwen4-rs-backend.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 

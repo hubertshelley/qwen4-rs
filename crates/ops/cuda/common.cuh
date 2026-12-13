@@ -1,0 +1,320 @@
+// Shared NVIDIA CUDA prelude for all Tensa model kernels (`clade:RFC-109`).
+//
+// Matches the exact `tensa-cuda::CommandBatch` launch ABI: every kernel starts with
+// `TENSA_GRID_PARAM` (two `uint3` parameters: `tensa_threads_per_grid` and
+// `tensa_block_offset`), followed by `[[buffer(i)]]` pointers and inline `set_bytes` scalars in
+// exact index order.
+//
+// Provides:
+// - IEEE-faithful BF16/FP16 storage & conversion helpers (`bf16_t`, `bfloat`, `half`)
+// - Warp-level collectives (`simd_sum`, `simd_max`, `simd_min`, `simd_shuffle*`)
+// - Grid/block position helpers compatible with `tensa-cuda` grid splitting (>65535 y/z)
+// - Ampere/Hopper/Blackwell (SM80+) BF16 Tensor Core PTX `mma.sync.aligned.m16n8k16`
+#ifndef TENSA_COMMON_CUH
+#define TENSA_COMMON_CUH
+
+typedef unsigned int uint;
+typedef unsigned short ushort;
+typedef unsigned char uchar;
+typedef unsigned long long ulong;
+typedef ushort bf16_t;
+
+#define TENSA_GRID_PARAM const uint3 tensa_threads_per_grid, const uint3 tensa_block_offset
+#define TENSA_KERNEL extern "C" __global__ void
+#define TENSA_KERNEL_BOUNDS(MAX_THREADS, MIN_BLOCKS) \
+    extern "C" __global__ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void
+
+#ifndef INFINITY
+#define INFINITY __int_as_float(0x7f800000)
+#endif
+
+// ---------------------------------------------------------------------------
+// BF16 / FP16 storage & conversion helpers
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float bf16_to_f32(ushort bits) {
+    return __uint_as_float(static_cast<uint>(bits) << 16);
+}
+
+// Round-to-nearest-even, NaN-preserving (matches Metal bfloat conversion).
+__device__ __forceinline__ ushort f32_to_bf16(float f) {
+    uint u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<ushort>((u >> 16) | 0x0040u);
+    }
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<ushort>(u >> 16);
+}
+
+__device__ __forceinline__ float f16_to_f32(ushort bits) {
+    float f;
+    asm("{ .reg .b16 h; mov.b16 h, %1; cvt.f32.f16 %0, h; }" : "=f"(f) : "h"(bits));
+    return f;
+}
+
+__device__ __forceinline__ ushort f32_to_f16(float f) {
+    ushort bits;
+    asm("{ .reg .b16 h; cvt.rn.f16.f32 h, %1; mov.b16 %0, h; }" : "=h"(bits) : "f"(f));
+    return bits;
+}
+
+struct bfloat {
+    ushort bits;
+    bfloat() = default;
+    __device__ __forceinline__ bfloat(float f) : bits(f32_to_bf16(f)) {}
+    __device__ __forceinline__ operator float() const { return bf16_to_f32(bits); }
+};
+
+struct half {
+    ushort bits;
+    half() = default;
+    __device__ __forceinline__ half(float f) : bits(f32_to_f16(f)) {}
+    __device__ __forceinline__ operator float() const { return f16_to_f32(bits); }
+};
+
+__device__ __forceinline__ float4 bf16x4_to_f32x4(const ushort* p) {
+    uint2 raw = *reinterpret_cast<const uint2*>(p);
+    return make_float4(
+        bf16_to_f32(static_cast<ushort>(raw.x & 0xffffu)),
+        bf16_to_f32(static_cast<ushort>(raw.x >> 16)),
+        bf16_to_f32(static_cast<ushort>(raw.y & 0xffffu)),
+        bf16_to_f32(static_cast<ushort>(raw.y >> 16))
+    );
+}
+
+__device__ __forceinline__ float tensa_dot4(float4 a, float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+__device__ __forceinline__ float tensa_silu_f32(float x) {
+    return (x >= -80.0f) ? (x / (1.0f + expf(-x))) : 0.0f;
+}
+
+__device__ __forceinline__ float tensa_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float tensa_gelu_exact_f32(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+}
+
+__device__ __forceinline__ float tensa_gelu_tanh_f32(float x) {
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + tanhf(SQRT_2_OVER_PI * (x + 0.044715f * x * x * x)));
+}
+
+__device__ __forceinline__ float tensa_quick_gelu_f32(float x) {
+    return x * tensa_sigmoid_f32(1.702f * x);
+}
+
+// ---------------------------------------------------------------------------
+// Thread / block position helpers matching tensa-cuda::CommandBatch ABI
+// ---------------------------------------------------------------------------
+
+namespace tensa_detail {
+__device__ __forceinline__ uint3 block_position(const uint3 offset) {
+    return make_uint3(offset.x + blockIdx.x, offset.y + blockIdx.y, offset.z + blockIdx.z);
+}
+__device__ __forceinline__ uint3 grid_position(const uint3 offset) {
+    const uint3 b = block_position(offset);
+    return make_uint3(
+        b.x * blockDim.x + threadIdx.x,
+        b.y * blockDim.y + threadIdx.y,
+        b.z * blockDim.z + threadIdx.z
+    );
+}
+__device__ __forceinline__ bool in_grid(const uint3 offset, const uint3 threads) {
+    const uint3 p = grid_position(offset);
+    return p.x < threads.x && p.y < threads.y && p.z < threads.z;
+}
+}  // namespace tensa_detail
+
+#define thread_position_in_grid() tensa_detail::grid_position(tensa_block_offset)
+#define threadgroup_position_in_grid() tensa_detail::block_position(tensa_block_offset)
+#define threads_per_grid() (tensa_threads_per_grid)
+#define tensa_in_grid() tensa_detail::in_grid(tensa_block_offset, tensa_threads_per_grid)
+
+__device__ __forceinline__ uint3 thread_position_in_threadgroup() {
+    return make_uint3(threadIdx.x, threadIdx.y, threadIdx.z);
+}
+__device__ __forceinline__ uint3 threads_per_threadgroup() {
+    return make_uint3(blockDim.x, blockDim.y, blockDim.z);
+}
+__device__ __forceinline__ uint thread_index_in_threadgroup() {
+    return threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+}
+__device__ __forceinline__ uint thread_index_in_simdgroup() {
+    return thread_index_in_threadgroup() & 31u;
+}
+__device__ __forceinline__ uint simdgroup_index_in_threadgroup() {
+    return thread_index_in_threadgroup() >> 5;
+}
+__device__ __forceinline__ uint simdgroups_per_threadgroup() {
+    return (blockDim.x * blockDim.y * blockDim.z + 31u) >> 5;
+}
+
+#define threadgroup_barrier_all() __syncthreads()
+#define simdgroup_barrier_all() __syncwarp()
+
+// ---------------------------------------------------------------------------
+// Warp-level collectives (Metal simd_* equivalents)
+// ---------------------------------------------------------------------------
+
+#define TENSA_FULL_MASK 0xffffffffu
+
+template <typename T>
+__device__ __forceinline__ T simd_shuffle(T v, uint lane) {
+    return __shfl_sync(TENSA_FULL_MASK, v, static_cast<int>(lane));
+}
+template <typename T>
+__device__ __forceinline__ T simd_broadcast(T v, uint lane) {
+    return __shfl_sync(TENSA_FULL_MASK, v, static_cast<int>(lane));
+}
+template <typename T>
+__device__ __forceinline__ T simd_broadcast_first(T v) {
+    return __shfl_sync(TENSA_FULL_MASK, v, 0);
+}
+template <typename T>
+__device__ __forceinline__ T simd_shuffle_xor(T v, uint mask) {
+    return __shfl_xor_sync(TENSA_FULL_MASK, v, static_cast<int>(mask));
+}
+template <typename T>
+__device__ __forceinline__ T simd_shuffle_down(T v, uint delta) {
+    return __shfl_down_sync(TENSA_FULL_MASK, v, delta);
+}
+template <typename T>
+__device__ __forceinline__ T simd_shuffle_up(T v, uint delta) {
+    return __shfl_up_sync(TENSA_FULL_MASK, v, delta);
+}
+template <typename T>
+__device__ __forceinline__ T simd_sum(T v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(TENSA_FULL_MASK, v, o);
+    }
+    return v;
+}
+template <typename T>
+__device__ __forceinline__ T simd_max(T v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const T other = __shfl_xor_sync(TENSA_FULL_MASK, v, o);
+        v = other > v ? other : v;
+    }
+    return v;
+}
+template <typename T>
+__device__ __forceinline__ T simd_min(T v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const T other = __shfl_xor_sync(TENSA_FULL_MASK, v, o);
+        v = other < v ? other : v;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// SM80+ BF16 Tensor Core MMA (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`)
+// Computes D[16, 8] = A[16, 16] @ B[8, 16]^T + C[16, 8] where A is row-major and B is row-major
+// [8, 16] (i.e. col-major [16, 8]).
+// ---------------------------------------------------------------------------
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint tensa_pack_bf16x2(ushort lo, ushort hi) {
+    return static_cast<uint>(lo) | (static_cast<uint>(hi) << 16);
+}
+
+// Hardware round-to-nearest-even float2 -> packed bf16x2 (SM80+ single instruction).
+__device__ __forceinline__ uint tensa_f32x2_to_bf16x2(float lo, float hi) {
+    uint out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
+__device__ __forceinline__ void tensa_mma_m16n8k16_bf16(
+    float (&d)[4],
+    const uint (&a)[4],
+    const uint (&b)[2],
+    const float (&c)[4]
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+}
+
+__device__ __forceinline__ uint tensa_smem_addr(const void* ptr) {
+    return static_cast<uint>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void tensa_ldmatrix_x4(
+    uint (&r)[4],
+    const void* smem_ptr
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(addr)
+    );
+}
+
+__device__ __forceinline__ void tensa_ldmatrix_x2(
+    uint (&r)[2],
+    const void* smem_ptr
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r[0]), "=r"(r[1])
+        : "r"(addr)
+    );
+}
+
+__device__ __forceinline__ void tensa_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :
+        : "r"(addr), "l"(gmem_ptr)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void tensa_cp_async_16_z(
+    void* smem_ptr,
+    const void* gmem_ptr,
+    bool pred
+) {
+    uint addr = tensa_smem_addr(smem_ptr);
+    uint src_size = pred ? 16u : 0u;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :
+        : "r"(addr), "l"(gmem_ptr), "r"(src_size)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void tensa_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void tensa_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void tensa_cp_async_wait_all() {
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+}
+#endif
+
+#endif  // TENSA_COMMON_CUH

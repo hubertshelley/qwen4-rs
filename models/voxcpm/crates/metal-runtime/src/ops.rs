@@ -2,12 +2,16 @@
 
 use std::sync::Arc;
 
-use tensa_metal::ComputePipeline;
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 use tensa_ops::SharedBf16Ops;
+#[cfg(feature = "cuda")]
+use tensa_ops::cuda::SharedBf16Ops;
 
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext, ScratchArena},
+    context::{
+        BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext, ScratchArena,
+    },
     loader::{EmbeddingWeight, LinearWeight, LoraWeights},
 };
 
@@ -1045,7 +1049,7 @@ fn check_f32_bounds(label: &str, slice: BufferSlice<'_>, count: usize) -> Result
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos", not(feature = "cuda")))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use half::bf16;

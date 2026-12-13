@@ -11,7 +11,23 @@ pub mod ops;
 
 use thiserror::Error;
 
+#[cfg(target_os = "macos")]
 include!(concat!(env!("OUT_DIR"), "/cohere_transcribe_metallib.rs"));
+
+/// Embedded NVIDIA CUDA C++ source bundle for Cohere Transcribe 2 (NVRTC-compiled at load time).
+#[cfg(feature = "cuda")]
+pub const COHERE_TRANSCRIBE_CUDA_BUNDLE: tensa_core::CudaSourceBundle =
+    tensa_core::CudaSourceBundle {
+        name: "cohere_transcribe_kernels.cu",
+        prelude_name: "common.cuh",
+        prelude: tensa_ops::TENSA_CUDA_PRELUDE,
+        sources: &[
+            ("dense_ops.cu", include_str!("../cuda/dense_ops.cu")),
+            ("conformer_ops.cu", include_str!("../cuda/conformer_ops.cu")),
+            ("decoder_ops.cu", include_str!("../cuda/decoder_ops.cu")),
+            ("align_ops.cu", include_str!("../cuda/align_ops.cu")),
+        ],
+    };
 
 /// Errors produced by the Cohere Transcribe Metal runtime and safetensors loader.
 #[derive(Debug, Error)]
@@ -55,6 +71,8 @@ impl From<tensa_core::BackendError> for MetalError {
     }
 }
 
-pub use context::{CommandBatch, MetalBuffer, MetalContext, MetalResidencySet, ScratchArena};
+pub use context::{
+    CommandBatch, DeviceContext, MetalBuffer, MetalContext, MetalResidencySet, ScratchArena,
+};
 pub use loader::{SafetensorsReader, WeightMatrix};
 pub use ops::MetalOps;

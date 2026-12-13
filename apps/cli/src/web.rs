@@ -4,6 +4,8 @@
 //! static assets are bundled via `rust-embed` with zero runtime filesystem dependency.
 
 use axum::Router;
+#[cfg(not(any(qwen4_embedded_web_local, qwen4_embedded_web)))]
+use rust_embed as _;
 
 // `rust_embed`'s debug-mode `impl RustEmbed` calls `std::fs::symlink_metadata`;
 // release builds embed all bytes directly into the binary with zero filesystem I/O.

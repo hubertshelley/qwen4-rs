@@ -7,12 +7,11 @@
     reason = "Metal shader `uint` dimensions and tensor axes"
 )]
 
-use tensa_metal::ComputePipeline;
 use tensa_ops::SharedF32Ops;
 
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
     loader::{AnyLinearF32, LinearWeightF32, QuantizedLinearF32},
 };
 
@@ -215,14 +214,24 @@ impl MetalOps {
             batch.set_bytes(6, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
         } else {
-            let pso = if let Some(nax) = self.shared.f32_gemm_nax()
+            #[cfg(feature = "cuda")]
+            let (pso, tile) = if let Some(nax) = self.shared.f32_gemm_nax()
+                && m >= 32
+                && n >= 32
+            {
+                (nax, 64usize)
+            } else {
+                (self.shared.f32_gemm(), 32usize)
+            };
+            #[cfg(not(feature = "cuda"))]
+            let (pso, tile) = if let Some(nax) = self.shared.f32_gemm_nax()
                 && m >= 32
                 && n >= 32
                 && k.is_multiple_of(32)
             {
-                nax
+                (nax, 32usize)
             } else {
-                self.shared.f32_gemm()
+                (self.shared.f32_gemm(), 32usize)
             };
             batch.set_pipeline(pso);
             batch.set_slice(0, x);
@@ -233,7 +242,7 @@ impl MetalOps {
             batch.set_bytes(5, &(k as u32));
             batch.set_bytes(6, &(n as u32));
             batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(tile), m.div_ceil(tile), 1), (128, 1, 1));
         }
     }
 
@@ -284,6 +293,10 @@ impl MetalOps {
         let has_bias: u32 = u32::from(bias.is_some());
 
         if m == 1 {
+            #[cfg(feature = "cuda")]
+            let rows_per_tg = 8usize;
+            #[cfg(not(feature = "cuda"))]
+            let rows_per_tg = 16usize;
             batch.set_pipeline(self.shared.qmv_affine_8b_f32());
             batch.set_slice(0, x);
             batch.set_slice(1, wq);
@@ -295,7 +308,7 @@ impl MetalOps {
             batch.set_bytes(7, &(n as u32));
             batch.set_bytes(8, &(group_size as u32));
             batch.set_bytes(9, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(16), 1, 1), (128, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
         } else {
             batch.set_pipeline(self.shared.qmm_affine_8b_f32());
             batch.set_slice(0, x);

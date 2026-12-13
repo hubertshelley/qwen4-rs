@@ -32,12 +32,12 @@ pub struct LoadedIndexTts {
 }
 
 impl LoadedIndexTts {
-    /// Starts IndexTTS-2.5 bound to the shared daemon [`tensa_metal::MetalContext`].
+    /// Starts IndexTTS-2.5 bound to the shared daemon [`tensa::DefaultBackend`].
     ///
     /// # Errors
     /// Returns [`RuntimeError::LoadFailed`] if Metal sharing or model initialization fails.
     pub fn spawn_on(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_dir: PathBuf,
         voices_dir: Option<PathBuf>,
@@ -106,10 +106,10 @@ impl LoadedModel for LoadedIndexTts {
     }
 }
 
-/// On-demand [`ModelLoader`] for IndexTTS-2.5 sharing a single [`tensa_metal::MetalContext`].
+/// On-demand [`ModelLoader`] for IndexTTS-2.5 sharing a single [`tensa::DefaultBackend`].
 #[derive(Debug)]
 pub struct IndexTtsLoader {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: PathBuf,
     voices_dir: Option<PathBuf>,
 }
@@ -118,7 +118,7 @@ impl IndexTtsLoader {
     /// Creates a new on-demand IndexTTS-2.5 loader sharing `backend`.
     #[must_use]
     pub const fn new(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_dir: PathBuf,
         voices_dir: Option<PathBuf>,
     ) -> Self {

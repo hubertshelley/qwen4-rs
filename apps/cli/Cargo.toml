@@ -27,11 +27,9 @@ qwen4 = [
 ]
 asr = [
     "dep:cohere-transcribe",
-    "dep:tensa-metal",
     "tensa-server/asr",
 ]
 tts = [
-    "dep:tensa-metal",
     "dep:voxcpm-rs-core",
     "tensa-server/tts",
 ]
@@ -42,20 +40,24 @@ indextts = [
 ]
 music = [
     "dep:ace-music-rs-core",
-    "dep:tensa-metal",
     "tensa-server/music",
 ]
 video = [
     "dep:ltx-pipeline",
-    "dep:tensa-metal",
     "tensa-server/video",
 ]
 svg = [
-    "dep:tensa-metal",
     "dep:unlimited-svg-core",
     "tensa-server/svg",
 ]
-cuda = ["tensa/cuda"]
+cuda = [
+    "tensa/cuda",
+    "tensa-server/cuda",
+    "cohere-transcribe?/cuda",
+    "voxcpm-rs-core?/cuda",
+    "index-tts-rs-core?/cuda",
+    "ltx-pipeline?/cuda",
+]
 
 [dependencies]
 ace-music-rs-core = { workspace = true, optional = true }
@@ -79,7 +81,6 @@ serde.workspace = true
 serde_json.workspace = true
 tensa.workspace = true
 tensa-core.workspace = true
-tensa-metal = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tensa-server = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }

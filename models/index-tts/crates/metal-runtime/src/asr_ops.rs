@@ -6,11 +6,9 @@
     reason = "Metal shader `uint` dimensions and tensor axes (`b, m, k, n, x, w, y`)"
 )]
 
-use tensa_metal::ComputePipeline;
-
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
 };
 
 /// Elementwise FP16 operation matching `elem_f16` in `asr_f16_ops.metal`.
