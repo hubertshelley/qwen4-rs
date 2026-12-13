@@ -600,7 +600,8 @@ impl<B: Backend> MtpHead<B> {
         let proj_emb_v = a.view(scratch.mtp_proj_emb)?;
         let hid_norm_v = a.view(scratch.mtp_hid_norm)?;
         let proj_hid_v = a.view(scratch.mtp_proj_hid)?;
-        let h_view = a.view(scratch.h_stream)?;
+        let mut h_view = a.view(scratch.h_stream)?;
+        let mut h_alt_view = a.view(scratch.h_stream_alt)?;
         let normed_v = a.view(scratch.normed)?;
         let hc_down_v = a.view(scratch.hc_down)?;
         let hc_w_v = a.view(scratch.hc_w)?;
@@ -679,11 +680,12 @@ impl<B: Backend> MtpHead<B> {
             d,
             eps: tc.rms_norm_eps,
         };
-        encode_hc_block(
+        let next_h = encode_hc_block(
             batch,
             pipes,
             &self.layer.attn_hc,
             h_view,
+            h_alt_view,
             None,
             normed_v,
             hc_down_v,
@@ -694,6 +696,9 @@ impl<B: Backend> MtpHead<B> {
             norm_p,
             lr,
         )?;
+        if next_h == h_alt_view {
+            std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
         if let Mixer::Qsa(qsa) = &self.layer.mixer {
             encode_qsa_block(batch, pipes, tc, qsa, mtp_cache, scratch, s)?;
         }
@@ -703,11 +708,12 @@ impl<B: Backend> MtpHead<B> {
             return Ok(());
         };
 
-        encode_hc_block(
+        let next_h = encode_hc_block(
             batch,
             pipes,
             &self.layer.mlp_hc,
             h_view,
+            h_alt_view,
             Some((block_out_v, inj_a_v)),
             normed_v,
             hc_down_v,
@@ -718,25 +724,30 @@ impl<B: Backend> MtpHead<B> {
             norm_p,
             lr,
         )?;
+        if next_h == h_alt_view {
+            std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
         encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
 
         // 5. Final MTP `hyper_connection_mixer` on the last position (`proj_s = 1`) -> updates
-        //    `h_tail` in-place with the deferred MLP residual AND computes `mixed_v[1, D]`!
-        let (h_tail, bo_tail, inj_tail) = if s > 1 {
+        //    `h_tail` with the deferred MLP residual AND computes `mixed_v[1, D]`!
+        let (h_tail, h_alt_tail, bo_tail, inj_tail) = if s > 1 {
             let last = (s - 1) as usize;
             (
                 h_view.subslice(last * (hc * d) as usize * 2, (hc * d) as usize * 2)?,
+                h_alt_view.subslice(last * (hc * d) as usize * 2, (hc * d) as usize * 2)?,
                 block_out_v.subslice(last * d as usize * 2, d as usize * 2)?,
                 inj_b_v.subslice(last * hc as usize * 2, hc as usize * 2)?,
             )
         } else {
-            (h_view, block_out_v, inj_b_v)
+            (h_view, h_alt_view, block_out_v, inj_b_v)
         };
-        encode_hc_block(
+        let final_h_tail = encode_hc_block(
             batch,
             pipes,
             &self.final_hc,
             h_tail,
+            h_alt_tail,
             Some((bo_tail, inj_tail)),
             normed_v,
             hc_down_v,
@@ -752,9 +763,9 @@ impl<B: Backend> MtpHead<B> {
             },
             lr,
         )?;
-        // Concurrent: `[copy h_tail -> out_h_last || 3-bit shortlist draft_lm_head]`!
+        // Concurrent: `[copy final_h_tail -> out_h_last || 3-bit shortlist draft_lm_head]`!
         if let Some(h_dst) = out_h_last {
-            pipes.copy_bf16_slice(batch, h_tail, h_dst, 0, 0, hc * d)?;
+            pipes.copy_bf16_slice(batch, final_h_tail, h_dst, 0, 0, hc * d)?;
         }
 
         // 6. 3-bit shortlist `draft_lm_head` + GPU argmax / Top-P sampler (emitting original IDs!)

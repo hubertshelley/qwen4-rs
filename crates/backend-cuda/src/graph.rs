@@ -83,19 +83,37 @@ impl Recorded<'_> {
         h.finish()
     }
 
-    /// Fills `out` with one pointer per parameter of `launch`, into the argument arena.
-    fn param_ptrs(&mut self, launch: &Launch, out: &mut Vec<*mut c_void>) {
-        out.clear();
+    /// Fills `stack` (or `overflow` when a kernel has more than 32 parameters) with one pointer
+    /// per parameter of `launch`, into the argument arena, and returns the active slice.
+    fn param_ptrs<'b>(
+        &mut self,
+        launch: &Launch,
+        stack: &'b mut [*mut c_void; 32],
+        overflow: &'b mut Vec<*mut c_void>,
+    ) -> &'b mut [*mut c_void] {
         let base = self.args.as_mut_ptr();
-        for &word in self
+        let offsets = self
             .param_offsets
             .get(launch.params.clone())
-            .unwrap_or_default()
-        {
-            // SAFETY: every offset was recorded by `CommandBatch::push_param` and indexes `args`,
-            // which is neither moved nor resized while the pointers are in use.
-            #[allow(unsafe_code)]
-            out.push(unsafe { base.add(word) }.cast::<c_void>());
+            .unwrap_or_default();
+        if let Some(slice) = stack.get_mut(..offsets.len()) {
+            for (dst, &word) in slice.iter_mut().zip(offsets) {
+                // SAFETY: every offset was recorded by `CommandBatch::push_*` and indexes `args`,
+                // which is neither moved nor resized while the pointers are in use.
+                #[allow(unsafe_code)]
+                {
+                    *dst = unsafe { base.add(word) }.cast::<c_void>();
+                }
+            }
+            slice
+        } else {
+            overflow.clear();
+            for &word in offsets {
+                // SAFETY: see above.
+                #[allow(unsafe_code)]
+                overflow.push(unsafe { base.add(word) }.cast::<c_void>());
+            }
+            overflow.as_mut_slice()
         }
     }
 }
@@ -176,7 +194,8 @@ impl CachedGraph {
 
     /// Adds one kernel node per launch, wired as a chain or as barrier-separated segments.
     fn add_nodes(&mut self, rec: &mut Recorded<'_>) -> Result<()> {
-        let mut params: Vec<*mut c_void> = Vec::with_capacity(32);
+        let mut stack_params = [ptr::null_mut::<c_void>(); 32];
+        let mut overflow_params: Vec<*mut c_void> = Vec::new();
         // Nodes every launch of the current segment depends on, and the segment's own nodes.
         let mut frontier: Vec<sys::CUgraphNode> = Vec::new();
         let mut segment: Vec<sys::CUgraphNode> = Vec::new();
@@ -196,9 +215,8 @@ impl CachedGraph {
                     }
                 }
             }
-            params.clear();
-            rec.param_ptrs(launch, &mut params);
-            let node_params = node_params(launch, &mut params);
+            let params = rec.param_ptrs(launch, &mut stack_params, &mut overflow_params);
+            let node_params = node_params(launch, params);
             let mut node: sys::CUgraphNode = ptr::null_mut();
             // SAFETY: `self.graph` is live; `frontier` holds nodes of this graph; `node_params`
             // points at one parameter pointer per kernel argument, each valid for the call (the
@@ -238,7 +256,8 @@ impl CachedGraph {
 
     /// Rewrites the nodes whose parameter words differ from `rec`.
     fn update(&mut self, rec: &mut Recorded<'_>) -> Result<usize> {
-        let mut params: Vec<*mut c_void> = Vec::with_capacity(32);
+        let mut stack_params = [ptr::null_mut::<c_void>(); 32];
+        let mut overflow_params: Vec<*mut c_void> = Vec::new();
         let mut updated = 0;
         let launches = rec.launches;
         for (launch, &node) in launches.iter().zip(&self.nodes) {
@@ -251,8 +270,8 @@ impl CachedGraph {
                 continue;
             }
             old.copy_from_slice(new);
-            rec.param_ptrs(launch, &mut params);
-            let node_params = node_params(launch, &mut params);
+            let params = rec.param_ptrs(launch, &mut stack_params, &mut overflow_params);
+            let node_params = node_params(launch, params);
             // SAFETY: `node` is the kernel node of `launch` in the graph `self.exec` was
             // instantiated from; only the parameter values change, never the function or shape.
             #[allow(unsafe_code)]

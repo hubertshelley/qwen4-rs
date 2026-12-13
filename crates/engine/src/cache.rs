@@ -26,6 +26,9 @@ pub struct Scratch<B: Backend> {
     pub max_idx_blocks: u32,
     /// 4-stream HC residual state `[max_s, HC*D]` (BF16).
     pub h_stream: ArenaSlot,
+    /// Alternate 4-stream HC residual state `[max_s, HC*D]` (BF16) for race-free ping-pong in
+    /// fused `hc_inject_norm_down`.
+    pub h_stream_alt: ArenaSlot,
     /// Grouped RMSNorm output `[max_s, HC*D]` (BF16).
     pub normed: ArenaSlot,
     /// HC down-projection `[max_s, lowrank + HC]` (BF16).
@@ -185,7 +188,7 @@ impl<B: Backend> Scratch<B> {
         let moe_slots_bytes = (s * (cfg.num_experts_per_tok as usize) * 4).max(256);
 
         // Compute exact worst-case size across Persistent + max(Overlay A..G).
-        let sz_persist = align256(s * hc * d * 2)
+        let sz_persist = align256(s * hc * d * 2) * 2
             + align256(s * d * 2)
             + align256(s * d * 2)
             + align256(s * hc * 2) * 2
@@ -234,6 +237,7 @@ impl<B: Backend> Scratch<B> {
 
         // Persistent slots (live across phase boundaries; never aliased).
         let h_stream = arena.reserve(s * hc * d * 2)?;
+        let h_stream_alt = arena.reserve(s * hc * d * 2)?;
         let mixed_in = arena.reserve(s * d * 2)?;
         let block_out = arena.reserve(s * d * 2)?;
         let inject_a = arena.reserve(s * hc * 2)?;
@@ -308,6 +312,7 @@ impl<B: Backend> Scratch<B> {
             max_s,
             max_idx_blocks,
             h_stream,
+            h_stream_alt,
             normed,
             hc_down,
             hc_w,
@@ -595,8 +600,8 @@ impl<B: Backend> ModelCache<B> {
                     let tail_init = vec![eos_token_id; ngram_keep];
                     (
                         Some([
-                            ctx.alloc_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
-                            ctx.alloc_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
+                            ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
+                            ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                         ]),
                         Some([
                             ctx.buffer_from_slice(&tail_init)?,
@@ -608,11 +613,12 @@ impl<B: Backend> ModelCache<B> {
                 };
                 layers.push(LayerCache::DeltaNet {
                     conv_state: [
-                        ctx.alloc_buffer(conv_bytes, Placement::DeviceUntracked)?,
-                        ctx.alloc_buffer(conv_bytes, Placement::DeviceUntracked)?,
+                        ctx.alloc_zeroed_buffer(conv_bytes, Placement::DeviceUntracked)?,
+                        ctx.alloc_zeroed_buffer(conv_bytes, Placement::DeviceUntracked)?,
                     ],
                     conv_active: 0,
-                    recurrent_state: ctx.alloc_buffer(rec_bytes, Placement::DeviceUntracked)?,
+                    recurrent_state: ctx
+                        .alloc_zeroed_buffer(rec_bytes, Placement::DeviceUntracked)?,
                     ple_conv_state,
                     ple_ngram_tail,
                     ple_active: 0,

@@ -8,11 +8,11 @@
 
 use std::{
     ffi::c_void,
-    fmt,
+    fmt, ptr,
     sync::{Arc, Mutex, PoisonError},
 };
 
-use cudarc::driver::{CudaEvent, CudaFunction, CudaStream, result, sys};
+use cudarc::driver::{CudaEvent, CudaModule, CudaStream, result, sys};
 use qwen4_rs_backend::{
     BackendError, BatchOptions, CommandList, KernelEncoder, PendingWork, Result,
 };
@@ -45,13 +45,10 @@ enum Slot {
     },
 }
 
-/// Records kernel launches and submits them to the context's stream.
-pub struct CommandBatch {
-    stream: Arc<CudaStream>,
-    graphs: Arc<Mutex<GraphCache>>,
-    retain: bool,
-    concurrent: bool,
-    kernel: Option<CudaFunction>,
+/// Reusable heap storage pooled across [`CommandBatch`] instances on a [`CudaContext`],
+/// avoiding per-step allocation/deallocation of the recording vectors.
+#[derive(Default)]
+pub(crate) struct BatchStorage {
     slots: Vec<Slot>,
     /// Bytes of every uniform set on this batch, referenced by `Slot::Bytes`.
     uniforms: Vec<u8>,
@@ -62,11 +59,64 @@ pub struct CommandBatch {
     launches: Vec<Launch>,
     /// Launch indices at which a barrier was placed (sorted, deduplicated).
     barriers: Vec<usize>,
-    /// Kernels referenced by recorded launches, kept loaded until submission.
-    functions: Vec<CudaFunction>,
+}
+
+impl BatchStorage {
+    fn with_capacity() -> Self {
+        Self {
+            slots: Vec::with_capacity(16),
+            uniforms: Vec::with_capacity(16_384),
+            args: Vec::with_capacity(16_384),
+            param_offsets: Vec::with_capacity(8_192),
+            launches: Vec::with_capacity(640),
+            barriers: Vec::with_capacity(640),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.uniforms.clear();
+        self.args.clear();
+        self.param_offsets.clear();
+        self.launches.clear();
+        self.barriers.clear();
+    }
+}
+
+// SAFETY: `BatchStorage` only holds raw `CUfunction` handles in `launches` while a `CommandBatch`
+// is actively recording; the pool stores it cleared, and CUDA driver function handles are not tied
+// to the thread that loaded them.
+#[allow(unsafe_code)]
+unsafe impl Send for BatchStorage {}
+
+/// Records kernel launches and submits them to the context's stream.
+pub struct CommandBatch {
+    stream: Arc<CudaStream>,
+    graphs: Arc<Mutex<GraphCache>>,
+    pool: Arc<Mutex<Option<BatchStorage>>>,
+    retain: bool,
+    concurrent: bool,
+    kernel: Option<sys::CUfunction>,
+    storage: BatchStorage,
+    /// Primary CUDA module referenced by recorded launches (retained once per batch).
+    module: Option<Arc<CudaModule>>,
+    /// Any additional modules beyond [`Self::module`] (empty for single-module contexts).
+    extra_modules: Vec<Arc<CudaModule>>,
     /// Allocations bound while `retain` is set, kept alive until the batch completes.
     keep_alive: Vec<Arc<Allocation>>,
     dispatch_count: usize,
+}
+
+impl Drop for CommandBatch {
+    fn drop(&mut self) {
+        let mut storage = std::mem::take(&mut self.storage);
+        storage.clear();
+        if let Ok(mut slot) = self.pool.lock()
+            && slot.is_none()
+        {
+            *slot = Some(storage);
+        }
+    }
 }
 
 impl fmt::Debug for CommandBatch {
@@ -80,36 +130,58 @@ impl fmt::Debug for CommandBatch {
 }
 
 impl CommandBatch {
-    /// Opens an empty batch on `stream`.
+    /// Opens an empty batch on `stream`, reusing pooled recording buffers when available.
     pub(crate) fn new(
         stream: Arc<CudaStream>,
         graphs: Arc<Mutex<GraphCache>>,
+        pool: Arc<Mutex<Option<BatchStorage>>>,
         opts: BatchOptions,
     ) -> Self {
+        let mut storage = pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(BatchStorage::with_capacity);
+        storage.clear();
         Self {
             stream,
             graphs,
+            pool,
             retain: !opts.caller_keeps_alive,
             concurrent: opts.concurrent,
             kernel: None,
-            slots: Vec::with_capacity(16),
-            uniforms: Vec::with_capacity(4096),
-            args: Vec::with_capacity(4096),
-            param_offsets: Vec::with_capacity(2048),
-            launches: Vec::with_capacity(256),
-            barriers: Vec::with_capacity(256),
-            functions: Vec::with_capacity(256),
+            storage,
+            module: None,
+            extra_modules: Vec::new(),
             keep_alive: Vec::new(),
             dispatch_count: 0,
         }
     }
 
+    #[inline]
     fn slot_mut(&mut self, index: usize) -> &mut Slot {
-        if index >= self.slots.len() {
-            self.slots.resize(index + 1, Slot::Unbound);
+        if index >= self.storage.slots.len() {
+            self.storage.slots.resize(index + 1, Slot::Unbound);
         }
         // `resize` above guarantees the index exists.
-        &mut self.slots[index]
+        &mut self.storage.slots[index]
+    }
+
+    /// Appends one `u64` scalar (pointer) as an 8-byte aligned kernel parameter.
+    #[inline]
+    fn push_u64(args: &mut Vec<u64>, param_offsets: &mut Vec<usize>, word: u64) {
+        param_offsets.push(args.len());
+        args.push(word);
+    }
+
+    /// Appends a 16-byte `uint3` + pad parameter as two native-endian `u64` words.
+    #[inline]
+    fn push_u32x4(args: &mut Vec<u64>, param_offsets: &mut Vec<usize>, words: [u32; 4]) {
+        param_offsets.push(args.len());
+        let lo = u64::from(words[0]) | (u64::from(words[1]) << 32);
+        let hi = u64::from(words[2]) | (u64::from(words[3]) << 32);
+        args.push(lo);
+        args.push(hi);
     }
 
     /// Appends `bytes` as one 8-byte aligned kernel parameter and records its offset.
@@ -133,13 +205,10 @@ impl CommandBatch {
         block: (usize, usize, usize),
         threads: (usize, usize, usize),
     ) -> Result<()> {
-        let kernel = self
-            .kernel
-            .clone()
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "CommandBatch::dispatch",
-                reason: "no kernel bound".to_owned(),
-            })?;
+        let function = self.kernel.ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "CommandBatch::dispatch",
+            reason: "no kernel bound".to_owned(),
+        })?;
         let invalid = |reason: String| BackendError::InvalidArgs {
             kernel: "CommandBatch::dispatch",
             reason,
@@ -181,67 +250,56 @@ impl CommandBatch {
             self.dispatch_count = self.dispatch_count.saturating_add(1);
             return Ok(());
         }
-        if let Some(i) = self.slots.iter().position(|s| matches!(s, Slot::Unbound)) {
+        let s = &mut self.storage;
+        if let Some(i) = s.slots.iter().position(|sl| matches!(sl, Slot::Unbound)) {
             return Err(invalid(format!(
                 "argument {i} of {} is not bound",
-                self.slots.len()
+                s.slots.len()
             )));
         }
 
-        let function = kernel.cu_function();
         let mut z0 = 0;
         while z0 < blocks.2 {
             let gz = (blocks.2 - z0).min(MAX_GRID_YZ);
             let mut y0 = 0;
             while y0 < blocks.1 {
                 let gy = (blocks.1 - y0).min(MAX_GRID_YZ);
-                let start = self.param_offsets.len();
-                let grid_words = [threads[0], threads[1], threads[2], 0];
-                let offset_words = [0_u32, y0, z0, 0];
-                Self::push_param(
-                    &mut self.args,
-                    &mut self.param_offsets,
-                    &u32s_to_bytes(&grid_words),
+                let start = s.param_offsets.len();
+                Self::push_u32x4(
+                    &mut s.args,
+                    &mut s.param_offsets,
+                    [threads[0], threads[1], threads[2], 0],
                 );
-                Self::push_param(
-                    &mut self.args,
-                    &mut self.param_offsets,
-                    &u32s_to_bytes(&offset_words),
-                );
-                for slot in &self.slots {
+                Self::push_u32x4(&mut s.args, &mut s.param_offsets, [0_u32, y0, z0, 0]);
+                for slot in &s.slots {
                     match *slot {
                         Slot::Ptr(ptr) => {
-                            Self::push_param(
-                                &mut self.args,
-                                &mut self.param_offsets,
-                                &ptr.to_ne_bytes(),
-                            );
+                            Self::push_u64(&mut s.args, &mut s.param_offsets, ptr);
                         }
                         Slot::Bytes { start, len } => {
-                            let bytes = self.uniforms.get(start..start + len).unwrap_or_default();
-                            Self::push_param(&mut self.args, &mut self.param_offsets, bytes);
+                            let bytes = s.uniforms.get(start..start + len).unwrap_or_default();
+                            Self::push_param(&mut s.args, &mut s.param_offsets, bytes);
                         }
                         Slot::Unbound => {}
                     }
                 }
-                self.launches.push(Launch {
+                s.launches.push(Launch {
                     function,
                     grid: (blocks.0, gy, gz),
                     block,
-                    params: start..self.param_offsets.len(),
+                    params: start..s.param_offsets.len(),
                 });
                 y0 += gy;
             }
             z0 += gz;
         }
-        self.functions.push(kernel);
         self.dispatch_count = self.dispatch_count.saturating_add(1);
         Ok(())
     }
 
     /// Issues every recorded launch on the stream.
     fn submit(&mut self) -> Result<()> {
-        if self.launches.is_empty() {
+        if self.storage.launches.is_empty() {
             return Ok(());
         }
         self.stream
@@ -250,10 +308,10 @@ impl CommandBatch {
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let stream = self.stream.cu_stream();
         let mut recorded = Recorded {
-            launches: &self.launches,
-            param_offsets: &self.param_offsets,
-            args: &mut self.args,
-            barriers: &self.barriers,
+            launches: &self.storage.launches,
+            param_offsets: &self.storage.param_offsets,
+            args: &mut self.storage.args,
+            barriers: &self.storage.barriers,
             concurrent: self.concurrent,
         };
         if self
@@ -264,25 +322,41 @@ impl CommandBatch {
         {
             return Ok(());
         }
-        let base = self.args.as_mut_ptr();
-        let mut params: Vec<*mut c_void> = Vec::with_capacity(32);
-        for launch in &self.launches {
-            params.clear();
-            for &word in self
+        let base = self.storage.args.as_mut_ptr();
+        let mut stack_params = [ptr::null_mut::<c_void>(); 32];
+        let mut heap_params: Vec<*mut c_void> = Vec::new();
+        for launch in &self.storage.launches {
+            let offsets = self
+                .storage
                 .param_offsets
                 .get(launch.params.clone())
-                .unwrap_or_default()
-            {
-                // SAFETY: every offset was recorded by `push_param` and indexes `self.args`, which
-                // is not resized while the pointers are in use.
-                #[allow(unsafe_code)]
-                params.push(unsafe { base.add(word) }.cast::<c_void>());
-            }
-            // SAFETY: `function` belongs to a module kept loaded by `self.functions`; `params`
-            // holds one pointer per kernel parameter in declaration order (grid, block offset, then
-            // the Metal buffer indices), each pointing at storage of at least the parameter's size
-            // that outlives the call (the driver copies parameters at launch). Buffer arguments are
-            // live device addresses kept alive by the caller or `keep_alive`.
+                .unwrap_or_default();
+            let params: &mut [*mut c_void] =
+                if let Some(slice) = stack_params.get_mut(..offsets.len()) {
+                    for (dst, &word) in slice.iter_mut().zip(offsets) {
+                        // SAFETY: every offset was recorded by `push_*` and indexes
+                        // `self.storage.args`, which is not resized while the pointers are in use.
+                        #[allow(unsafe_code)]
+                        {
+                            *dst = unsafe { base.add(word) }.cast::<c_void>();
+                        }
+                    }
+                    slice
+                } else {
+                    heap_params.clear();
+                    for &word in offsets {
+                        // SAFETY: see above.
+                        #[allow(unsafe_code)]
+                        heap_params.push(unsafe { base.add(word) }.cast::<c_void>());
+                    }
+                    &mut heap_params
+                };
+            // SAFETY: `function` belongs to a module kept loaded by `self.module` /
+            // `self.extra_modules`; `params` holds one pointer per kernel parameter in declaration
+            // order (grid, block offset, then the Metal buffer indices), each pointing at storage
+            // of at least the parameter's size that outlives the call (the driver copies parameters
+            // at launch). Buffer arguments are live device addresses kept alive by the caller or
+            // `keep_alive`.
             #[allow(unsafe_code)]
             unsafe {
                 result::launch_kernel(
@@ -291,7 +365,7 @@ impl CommandBatch {
                     launch.block,
                     0,
                     stream,
-                    &mut params,
+                    params,
                 )
             }
             .map_err(|err| BackendError::Execution(format!("cuLaunchKernel failed: {err}")))?;
@@ -300,18 +374,19 @@ impl CommandBatch {
     }
 }
 
-/// Native-endian bytes of four `u32` words (one `uint3` parameter padded to 16 bytes).
-fn u32s_to_bytes(words: &[u32; 4]) -> [u8; 16] {
-    let mut out = [0_u8; 16];
-    for (dst, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-        *dst = w.to_ne_bytes();
-    }
-    out
-}
-
 impl KernelEncoder<CudaContext> for CommandBatch {
     fn set_kernel(&mut self, kernel: &CudaKernel) -> Result<()> {
-        self.kernel = Some(kernel.function().clone());
+        self.kernel = Some(kernel.cu_function());
+        let k_mod = kernel.module();
+        match &self.module {
+            Some(m) if Arc::ptr_eq(m, k_mod) => {}
+            None => self.module = Some(Arc::clone(k_mod)),
+            Some(_) => {
+                if !self.extra_modules.iter().any(|m| Arc::ptr_eq(m, k_mod)) {
+                    self.extra_modules.push(Arc::clone(k_mod));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -331,9 +406,9 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 reason: format!("uniform of {len} bytes exceeds {MAX_UNIFORM_BYTES} bytes"),
             });
         }
-        let start = self.uniforms.len();
-        self.uniforms.resize(start + len, 0);
-        let dst = self.uniforms.get_mut(start..).unwrap_or_default();
+        let start = self.storage.uniforms.len();
+        self.storage.uniforms.resize(start + len, 0);
+        let dst = self.storage.uniforms.get_mut(start..).unwrap_or_default();
         // SAFETY: `T: Copy` has `len` initialized bytes (the Qwen4 uniforms are padding-free
         // `#[repr(C)]` structs and scalars); `dst` holds exactly `len` bytes and does not overlap
         // `value`.
@@ -395,9 +470,9 @@ impl CommandList for CommandBatch {
     fn barrier(&mut self) -> Result<()> {
         // Direct submission runs launches in recording order anyway; graph replay of a concurrent
         // batch turns the barriers into dependencies.
-        let at = self.launches.len();
-        if at > 0 && self.barriers.last() != Some(&at) {
-            self.barriers.push(at);
+        let at = self.storage.launches.len();
+        if at > 0 && self.storage.barriers.last() != Some(&at) {
+            self.storage.barriers.push(at);
         }
         Ok(())
     }
@@ -414,6 +489,8 @@ impl CommandList for CommandBatch {
         });
         CommittedBatch {
             event,
+            _module: self.module.take(),
+            _extra_modules: std::mem::take(&mut self.extra_modules),
             _keep_alive: std::mem::take(&mut self.keep_alive),
         }
     }
@@ -426,6 +503,8 @@ impl CommandList for CommandBatch {
 /// Submitted CUDA work, tracked by an event recorded after its last launch.
 pub struct CommittedBatch {
     event: Result<CudaEvent>,
+    _module: Option<Arc<CudaModule>>,
+    _extra_modules: Vec<Arc<CudaModule>>,
     _keep_alive: Vec<Arc<Allocation>>,
 }
 

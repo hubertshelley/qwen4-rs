@@ -33,6 +33,13 @@ struct SharedFusedParams {
     uint g_sg;
 };
 
+// Byte-identical to the #[repr(C)] MoeDownSharedParams in the moe_down_shared_combine launcher.
+struct MoeDownSharedParams {
+    MoeParams base;
+    uint shared_I;
+    uint shared_G;
+};
+
 // Grouped prefill tile: TM tokens x BN output rows, BK = one 64-weight quantization group.
 constexpr uint GROUPED_TM = 32;
 constexpr uint GROUPED_BN = 64;
@@ -88,8 +95,8 @@ __device__ __forceinline__ void unpack_8_u4(uint packed, float (&w)[8]) {
 // 1a. Router matvec over bf16 gate rows: one expert row per warp (LaunchTuning::
 // router_rows_per_simdgroup = 1), each lane streaming 16-byte row segments with U in flight so a
 // D = 2048 row is one pass. Grid (32, E rounded to 4, S), TG (32, 4, 1).
-__device__ __forceinline__ void load_bf16x8_ldg(const bfloat* p, float (&v)[8]) {
-    uint w[4];
+// Loads 8 raw bf16 values as 4 uint words (16-byte load when aligned).
+__device__ __forceinline__ void load_bf16x8_raw_ldg(const bfloat* p, uint (&w)[4]) {
     if ((reinterpret_cast<size_t>(p) & 15u) == 0) {
         const uint4 q = __ldg(reinterpret_cast<const uint4*>(p));
         w[0] = q.x; w[1] = q.y; w[2] = q.z; w[3] = q.w;
@@ -99,58 +106,55 @@ __device__ __forceinline__ void load_bf16x8_ldg(const bfloat* p, float (&v)[8]) 
         const uint2 b = __ldg(q + 1);
         w[0] = a.x; w[1] = a.y; w[2] = b.x; w[3] = b.y;
     }
+}
+
+__device__ __forceinline__ float router_dot_row(const bfloat* __restrict__ xs, const bfloat* __restrict__ w_row,
+                                                uint D, uint lane) {
+    constexpr uint U = 8;
+    float acc = 0.0f;
+    for (uint db = 0; db < D; db += 256 * U) {
+        uint ww[U][4];
+        uint dd[U];
+        bool valid[U];
+        // Phase 1: issue all U weight loads up front so DRAM latency overlaps.
 #pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        v[2 * i] = bf16_lo(w[i]);
-        v[2 * i + 1] = bf16_hi(w[i]);
+        for (uint u = 0; u < U; ++u) {
+            const uint d = db + u * 256 + lane * 8;
+            valid[u] = d < D;
+            dd[u] = valid[u] ? d : 0u;
+            load_bf16x8_raw_ldg(w_row + dd[u], ww[u]);
+        }
+        // Phase 2: read cache-hot activations and accumulate.
+#pragma unroll
+        for (uint u = 0; u < U; ++u) {
+            float xv[8];
+            load_bf16x8(xs + dd[u], xv);
+            float a = 0.0f;
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                a = fmaf(xv[2 * i], bf16_lo(ww[u][i]), a);
+                a = fmaf(xv[2 * i + 1], bf16_hi(ww[u][i]), a);
+            }
+            acc += valid[u] ? a : 0.0f;
+        }
     }
+    return simd_sum(acc);
 }
 
 __device__ __forceinline__ void router_matvec(const bfloat* __restrict__ x, const bfloat* __restrict__ gate_w,
                                               float* __restrict__ logits_out, const MoeParams& p,
                                               const uint3 gid) {
-    constexpr uint NR = 1;
-    constexpr uint U = 8;
     const uint lane = thread_index_in_simdgroup();
-    const uint e0 = gid.y * NR;
+    const uint e = gid.y;
     const uint s = gid.z;
-    if (e0 >= p.E || s >= p.S) {
+    if (e >= p.E || s >= p.S) {
         return;  // warp-uniform: gid.y and gid.z are shared by the whole warp
     }
-
     const bfloat* xs = x + static_cast<size_t>(s) * p.D;
-    const bfloat* w_rows[NR];
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        w_rows[r] = gate_w + static_cast<size_t>(min(e0 + r, p.E - 1)) * p.D;
-    }
-    float acc[NR] = {};
-    for (uint db = 0; db < p.D; db += 256 * U) {
-#pragma unroll
-        for (uint u = 0; u < U; ++u) {
-            const uint d = db + u * 256 + lane * 8;
-            const bool valid = d < p.D;
-            const uint dd = valid ? d : 0u;
-            float xv[8];
-            load_bf16x8(xs + dd, xv);
-#pragma unroll
-            for (uint r = 0; r < NR; ++r) {
-                float wv[8];
-                load_bf16x8_ldg(w_rows[r] + dd, wv);
-                float a = 0.0f;
-#pragma unroll
-                for (uint i = 0; i < 8; ++i) a = fmaf(xv[i], wv[i], a);
-                acc[r] += valid ? a : 0.0f;
-            }
-        }
-    }
-
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        const float val = simd_sum(acc[r]);
-        if (lane == 0 && (e0 + r) < p.E) {
-            logits_out[static_cast<size_t>(s) * p.E + (e0 + r)] = val;
-        }
+    const bfloat* w_row = gate_w + static_cast<size_t>(e) * p.D;
+    const float val = router_dot_row(xs, w_row, p.D, lane);
+    if (lane == 0) {
+        logits_out[static_cast<size_t>(s) * p.E + e] = val;
     }
 }
 
@@ -158,7 +162,7 @@ __device__ __forceinline__ void router_matvec(const bfloat* __restrict__ x, cons
 // Requires E % 32 == 0, E <= 512 and top_k <= 16 (validated by the launcher). Each lane keeps its
 // E / 32 logits in registers (loops unrolled to the compile-time bound MAX_ELEMS, so nothing is
 // indexed dynamically), and lane k holds the k-th pick, so the softmax runs across lanes.
-template <uint MAX_ELEMS>
+template <uint MAX_ELEMS, bool USE_LDCG>
 __device__ __forceinline__ void topk_softmax_regs(const float* __restrict__ row, int* __restrict__ out_idx,
                                                   float* __restrict__ out_weights, const MoeParams& p,
                                                   const uint lane) {
@@ -166,7 +170,11 @@ __device__ __forceinline__ void topk_softmax_regs(const float* __restrict__ row,
     float vals[MAX_ELEMS];
 #pragma unroll
     for (uint i = 0; i < MAX_ELEMS; ++i) {
-        vals[i] = (i < elems) ? row[lane + i * 32] : -INFINITY;
+        if (i < elems) {
+            vals[i] = USE_LDCG ? q4q::q4_ldcg_f32(row + lane + i * 32) : row[lane + i * 32];
+        } else {
+            vals[i] = -INFINITY;
+        }
     }
 
     int my_idx = 0;
@@ -222,21 +230,67 @@ __device__ __forceinline__ void topk_softmax(const float* __restrict__ logits, i
     int* oi = top_idx + static_cast<size_t>(s) * p.top_k;
     float* ow = top_weights + static_cast<size_t>(s) * p.top_k;
     if (p.E <= 256) {
-        topk_softmax_regs<8>(row, oi, ow, p, lane);
+        topk_softmax_regs<8, false>(row, oi, ow, p, lane);
     } else {
-        topk_softmax_regs<16>(row, oi, ow, p, lane);
+        topk_softmax_regs<16, false>(row, oi, ow, p, lane);
     }
 }
 
-// 2. Routed 4-bit gate + up + SwiGLU, 2 rows per warp: the gate and up rows of both outputs form
-// one 4-row q4q product (16-byte chunks, the whole K = 2048 row in one unrolled pass).
-// Grid (32, ceil(I/2) rounded to 4, S * top_k), TG (32, 4, 1).
+// 1c. Fused multi-block router matvec + last-block atomic top-k softmax (bit-identical to 1a + 1b).
+// Grid (threadgroups): (ceil(E/4), S, 1) = 64 blocks for E = 256, block (32, 4, 1).
+__device__ __forceinline__ void router_topk_fused(const bfloat* __restrict__ x, const bfloat* __restrict__ gate_w,
+                                                  float* __restrict__ logits_scratch, int* __restrict__ top_idx,
+                                                  float* __restrict__ top_weights, uint* __restrict__ done,
+                                                  const MoeParams& p, const uint3 tgid) {
+    __shared__ bool is_last;
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint s = tgid.y;
+    if (s >= p.S) {
+        return;  // block-uniform
+    }
+    const uint e = tgid.x * 4u + warp;
+    if (e < p.E) {
+        const bfloat* xs = x + static_cast<size_t>(s) * p.D;
+        const bfloat* w_row = gate_w + static_cast<size_t>(e) * p.D;
+        const float val = router_dot_row(xs, w_row, p.D, lane);
+        if (lane == 0) {
+            logits_scratch[static_cast<size_t>(s) * p.E + e] = val;
+            // Flush every warp's global store to L2 before the CTA barrier and atomic counter.
+            __threadfence();
+        }
+    }
+    threadgroup_barrier_all();
+    if (warp == 0 && lane == 0) {
+        const uint prev = atomicAdd(&done[s], 1u);
+        is_last = (prev == gridDim.x - 1u);
+        if (is_last) {
+            atomicExch(&done[s], 0u);
+        }
+    }
+    threadgroup_barrier_all();
+    if (is_last && warp == 0) {
+        const float* row = logits_scratch + static_cast<size_t>(s) * p.E;
+        int* oi = top_idx + static_cast<size_t>(s) * p.top_k;
+        float* ow = top_weights + static_cast<size_t>(s) * p.top_k;
+        if (p.E <= 256) {
+            topk_softmax_regs<8, true>(row, oi, ow, p, lane);
+        } else {
+            topk_softmax_regs<16, true>(row, oi, ow, p, lane);
+        }
+    }
+}
+
+// 2. Routed 4-bit gate + up + SwiGLU, 1 row per warp (LaunchTuning rows.moe_gate_up = 1): the gate
+// and up rows of one output form a 2-row q4q product (16-byte chunks, K = 2048 in one unrolled pass)
+// with twice the warps per SM and lower register pressure than NR = 2.
+// Grid (32, ceil(I) rounded to 4, S * top_k), TG (32, 4, 1).
 __device__ __forceinline__ void gate_up_swiglu_qmv_4b(
     const bfloat* __restrict__ x, const int* __restrict__ top_idx, const uchar* __restrict__ gate_w,
     const bfloat* __restrict__ gate_s, const bfloat* __restrict__ gate_b, const uchar* __restrict__ up_w,
     const bfloat* __restrict__ up_s, const bfloat* __restrict__ up_b, bfloat* __restrict__ inter_out,
     const MoeParams& p, const uint3 gid) {
-    constexpr uint NR = 2;
+    constexpr uint NR = 1;
     constexpr uint CW = q4q::DefaultCw<4>::value;
     const uint lane = thread_index_in_simdgroup();
     const uint row0 = gid.y * NR;
@@ -257,7 +311,7 @@ __device__ __forceinline__ void gate_up_swiglu_qmv_4b(
         rows[r] = q4q::row_of<4>(gate_w, gate_s, gate_b, row, K, g_shift);
         rows[NR + r] = q4q::row_of<4>(up_w, up_s, up_b, row, K, g_shift);
     }
-    float acc[2 * NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[2 * NR] = {0.0f, 0.0f};
     q4q::rows_dot<4, CW, 2 * NR, 2, 32>(rows, q4q::XBf16{x + static_cast<size_t>(s) * K}, K, g_shift, lane, acc);
 
     const size_t out_base = static_cast<size_t>(slot_global) * p.I;
@@ -271,28 +325,18 @@ __device__ __forceinline__ void gate_up_swiglu_qmv_4b(
     }
 }
 
-// 3. Routed 4-bit down_proj over all top_k experts + weighted sum + sigmoid(shared gate) * shared.
-// One row per warp (LaunchTuning rows.moe_down = 1). 16-byte chunks cover K = I = 512 with LPR = 16
-// lanes, so the two half-warps work on different expert slots, SLOT_U slots each per step: all 8
-// slots' weight loads are in flight per warp. The slots' expert ids and routing weights are read once (lane j holds slot j) and
-// broadcast with shuffles. Grid (32, D rounded to 4, S), TG (32, 4, 1).
-__device__ __forceinline__ void down_combine_qmv_4b(
+// Shared two-phase routed down_proj accumulation for one output row across all top_k slots:
+// issues all SLOT_U = 4 slots' weight/scale/bias loads per half-warp UP FRONT before reading
+// activations and computing, keeping 4 wide weight loads in flight per lane.
+__device__ __forceinline__ float routed_down_row_4b(
     const bfloat* __restrict__ inter, const int* __restrict__ top_idx, const float* __restrict__ top_weights,
     const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s, const bfloat* __restrict__ down_b,
-    const bfloat* __restrict__ shared_out, const bfloat* __restrict__ shared_gate_logit, bfloat* __restrict__ out,
-    const MoeParams& p, const uint3 gid) {
-    constexpr uint NR = 1;
-    constexpr uint CW = q4q::DefaultCw<4>::value;
+    const MoeParams& p, uint row, uint s, uint lane) {
+    constexpr uint CW = q4q::DefaultCw<4>::value;  // 32 weights = 16 bytes
     constexpr uint LPR = 16;
     constexpr uint SG = 32 / LPR;
     constexpr uint SLOT_U = 4;
-    const uint lane = thread_index_in_simdgroup();
-    const uint row0 = gid.y * NR;
-    const uint s = gid.z;
-    if (row0 >= p.D || s >= p.S) {
-        return;  // warp-uniform
-    }
-
+    constexpr uint STEP = LPR * CW;  // 512: covers I = 512 in one pass
     const uint K = p.I;
     const uint g_shift = ctz(p.G);
     const uint sub = lane / LPR;
@@ -301,39 +345,110 @@ __device__ __forceinline__ void down_combine_qmv_4b(
     const int my_expert = top_idx[my_slot];
     const float my_weight = top_weights[my_slot];
 
-    float acc[NR] = {};
+    float acc = 0.0f;
     for (uint slot0 = 0; slot0 < p.top_k; slot0 += SG * SLOT_U) {
+        q4q::Row slot_rows[SLOT_U];
+        float slot_wt[SLOT_U];
+        uint slot_src[SLOT_U];
 #pragma unroll
         for (uint u = 0; u < SLOT_U; ++u) {
             const uint slot = slot0 + u * SG + sub;
             const uint src = min(slot, p.top_k - 1);
-            // Every lane takes part in the shuffles; out-of-range slots contribute weight 0.
+            slot_src[u] = src;
             const size_t expert = static_cast<size_t>(simd_shuffle(my_expert, src));
             const float wt_src = simd_shuffle(my_weight, src);
-            const float wt = slot < p.top_k ? wt_src : 0.0f;
-            q4q::Row rows[NR];
+            slot_wt[u] = (slot < p.top_k) ? wt_src : 0.0f;
+            slot_rows[u] = q4q::row_of<4>(down_w, down_s, down_b, expert * p.D + row, K, g_shift);
+        }
+        for (uint kb = 0; kb < K; kb += STEP) {
+            const uint k = kb + sl * CW;
+            const bool valid = k < K;
+            const uint kk = valid ? k : 0u;
+            const uint g = kk >> g_shift;
+            const size_t byte = (static_cast<size_t>(kk) * 4u) >> 3;
+            q4q::Raw raw[SLOT_U];
+            float sc[SLOT_U];
+            float bi[SLOT_U];
+            // Phase 1: issue all 4 slots' weight, scale and bias loads together.
 #pragma unroll
-            for (uint r = 0; r < NR; ++r) {
-                rows[r] = q4q::row_of<4>(down_w, down_s, down_b, expert * p.D + min(row0 + r, p.D - 1), K, g_shift);
+            for (uint u = 0; u < SLOT_U; ++u) {
+                raw[u] = q4q::load_raw<4, CW>(slot_rows[u].w + byte);
+                sc[u] = q4q::ldg_bf16(slot_rows[u].s + g);
+                bi[u] = q4q::ldg_bf16(slot_rows[u].b + g);
             }
-            float part[NR] = {};
-            const bfloat* xs = inter + (static_cast<size_t>(s) * p.top_k + src) * K;
-            q4q::rows_dot<4, CW, NR, 1, LPR>(rows, q4q::XBf16{xs}, K, g_shift, sl, part);
+            // Phase 2: stream 8 activations at a time (8 regs instead of 32!) and compute.
 #pragma unroll
-            for (uint r = 0; r < NR; ++r) acc[r] = fmaf(wt, part[r], acc[r]);
+            for (uint u = 0; u < SLOT_U; ++u) {
+                const bfloat* xs = inter + (static_cast<size_t>(s) * p.top_k + slot_src[u]) * K;
+                float dot = 0.0f;
+                float xsum = 0.0f;
+#pragma unroll
+                for (uint s8 = 0; s8 < CW / 8u; ++s8) {
+                    float xv[8];
+                    xsum += q4q::XBf16{xs}.load8(kk + s8 * 8u, xv);
+                    dot += q4q::dot8_raw<4>(raw[u], s8, xv);
+                }
+                const float d = fmaf(dot, sc[u], xsum * bi[u]);
+                acc = fmaf(valid ? slot_wt[u] : 0.0f, d, acc);
+            }
         }
     }
+    return q4q::subgroup_sum<32>(acc);
+}
 
+// 3. Routed 4-bit down_proj over all top_k experts + weighted sum + sigmoid(shared gate) * shared.
+// Grid (32, D rounded to 4, S), TG (32, 4, 1).
+__device__ __forceinline__ void down_combine_qmv_4b(
+    const bfloat* __restrict__ inter, const int* __restrict__ top_idx, const float* __restrict__ top_weights,
+    const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s, const bfloat* __restrict__ down_b,
+    const bfloat* __restrict__ shared_out, const bfloat* __restrict__ shared_gate_logit, bfloat* __restrict__ out,
+    const MoeParams& p, const uint3 gid) {
+    const uint lane = thread_index_in_simdgroup();
+    const uint row = gid.y;
+    const uint s = gid.z;
+    if (row >= p.D || s >= p.S) {
+        return;  // warp-uniform
+    }
+    const float routed = routed_down_row_4b(inter, top_idx, top_weights, down_w, down_s, down_b, p, row, s, lane);
     const float sg = q4_sigmoid(static_cast<float>(shared_gate_logit[s]));
-    const size_t out_base = static_cast<size_t>(s) * p.D;
-#pragma unroll
-    for (uint r = 0; r < NR; ++r) {
-        // Sums both half-warps, i.e. every expert slot.
-        const float routed = q4q::subgroup_sum<32>(acc[r]);
-        if (lane == 0 && (row0 + r) < p.D) {
-            const float sh = static_cast<float>(shared_out[out_base + row0 + r]);
-            out[out_base + row0 + r] = bfloat(fmaf(sg, sh, routed));
-        }
+    if (lane == 0) {
+        const size_t idx = static_cast<size_t>(s) * p.D + row;
+        out[idx] = bfloat(fmaf(sg, static_cast<float>(shared_out[idx]), routed));
+    }
+}
+
+// 3b. Fused routed 4-bit down_proj + shared_expert.down_proj (8/6/4-bit) + gated combine.
+// Eliminates the standalone shared_down launch and shared_out DRAM round-trip while staying at
+// <= 64 registers/thread (50% occupancy via launch bounds).
+// Grid (32, D rounded to 4, S), TG (32, 4, 1).
+template <int SH_BITS>
+__device__ __forceinline__ void down_shared_combine_impl(
+    const bfloat* __restrict__ inter, const int* __restrict__ top_idx, const float* __restrict__ top_weights,
+    const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s, const bfloat* __restrict__ down_b,
+    const bfloat* __restrict__ shared_act, const uchar* __restrict__ sh_w, const bfloat* __restrict__ sh_s,
+    const bfloat* __restrict__ sh_b, const bfloat* __restrict__ shared_gate_logit, bfloat* __restrict__ out,
+    const MoeDownSharedParams& sp, const uint3 gid) {
+    const MoeParams& p = sp.base;
+    const uint lane = thread_index_in_simdgroup();
+    const uint row = gid.y;
+    const uint s = gid.z;
+    if (row >= p.D || s >= p.S) {
+        return;  // warp-uniform
+    }
+
+    constexpr uint SH_CW = q4q::DefaultCw<SH_BITS>::value;
+    const uint sh_g_shift = ctz(sp.shared_G);
+    q4q::Row sh_rows[1] = {q4q::row_of<SH_BITS>(sh_w, sh_s, sh_b, row, sp.shared_I, sh_g_shift)};
+    float sh_acc[1] = {0.0f};
+    q4q::rows_dot<SH_BITS, SH_CW, 1, 1, 32>(
+        sh_rows, q4q::XBf16{shared_act + static_cast<size_t>(s) * sp.shared_I}, sp.shared_I, sh_g_shift, lane,
+        sh_acc);
+    const float sh_val = q4q::subgroup_sum<32>(sh_acc[0]);
+
+    const float routed = routed_down_row_4b(inter, top_idx, top_weights, down_w, down_s, down_b, p, row, s, lane);
+    const float sg = q4_sigmoid(static_cast<float>(shared_gate_logit[s]));
+    if (lane == 0) {
+        out[static_cast<size_t>(s) * p.D + row] = bfloat(fmaf(sg, sh_val, routed));
     }
 }
 
@@ -826,6 +941,15 @@ Q4_KERNEL moe_topk8_softmax_native(Q4_GRID_PARAM, const float* __restrict__ logi
     moe_detail::topk_softmax(logits, top_idx, top_weights, p, thread_position_in_grid());
 }
 
+Q4_KERNEL moe_router_topk_fused_native(Q4_GRID_PARAM, const bfloat* __restrict__ x, const bfloat* __restrict__ gate_w,
+                                       float* __restrict__ logits_scratch, int* __restrict__ top_idx,
+                                       float* __restrict__ top_weights, uint* __restrict__ done,
+                                       const moe_detail::MoeParams p) {
+    (void)q4_threads_per_grid;  // dispatch_threadgroups: every thread is inside the grid
+    moe_detail::router_topk_fused(x, gate_w, logits_scratch, top_idx, top_weights, done, p,
+                                  threadgroup_position_in_grid());
+}
+
 Q4_KERNEL moe_gate_up_swiglu_qmv_4b(Q4_GRID_PARAM, const bfloat* __restrict__ x, const int* __restrict__ top_idx,
                                     const uchar* __restrict__ gate_w, const bfloat* __restrict__ gate_s,
                                     const bfloat* __restrict__ gate_b, const uchar* __restrict__ up_w,
@@ -844,6 +968,29 @@ Q4_KERNEL moe_down_combine_qmv_4b(Q4_GRID_PARAM, const bfloat* __restrict__ inte
     moe_detail::down_combine_qmv_4b(inter, top_idx, top_weights, down_w, down_s, down_b, shared_out,
                                     shared_gate_logit, out, p, thread_position_in_grid());
 }
+
+#define MOE_DOWN_SHARED_PARAMS                                                                                 \
+    Q4_GRID_PARAM, const bfloat *__restrict__ inter, const int *__restrict__ top_idx,                          \
+        const float *__restrict__ top_weights, const uchar *__restrict__ down_w,                               \
+        const bfloat *__restrict__ down_s, const bfloat *__restrict__ down_b,                                  \
+        const bfloat *__restrict__ shared_act, const uchar *__restrict__ sh_w, const bfloat *__restrict__ sh_s,\
+        const bfloat *__restrict__ sh_b, const bfloat *__restrict__ shared_gate_logit, bfloat *__restrict__ out,\
+        const moe_detail::MoeDownSharedParams sp
+
+#define MOE_DEFINE_DOWN_SHARED(BITS)                                                                           \
+    Q4_KERNEL_BOUNDS(128, 8) moe_down_shared_combine_##BITS##b(MOE_DOWN_SHARED_PARAMS) {                       \
+        if (!q4_in_grid(q4_threads_per_grid)) return;                                                          \
+        moe_detail::down_shared_combine_impl<BITS>(inter, top_idx, top_weights, down_w, down_s, down_b,        \
+                                                   shared_act, sh_w, sh_s, sh_b, shared_gate_logit, out, sp,   \
+                                                   thread_position_in_grid());                                 \
+    }
+
+MOE_DEFINE_DOWN_SHARED(8)
+MOE_DEFINE_DOWN_SHARED(6)
+MOE_DEFINE_DOWN_SHARED(4)
+
+#undef MOE_DEFINE_DOWN_SHARED
+#undef MOE_DOWN_SHARED_PARAMS
 
 #define MOE_OPS_SHARED_PARAMS                                                                          \
     Q4_GRID_PARAM, const bfloat *__restrict__ x, const uchar *__restrict__ gu_w,                       \

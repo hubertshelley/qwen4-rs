@@ -179,10 +179,16 @@ impl GpuProfile {
             qmv_split_k_warps: 1,
             rows: SimdgroupRows {
                 moe_router: 4,
+                moe_gate_up: 2,
                 moe_down: 4,
                 moe_shared: 2,
                 hc_up: [4, 4, 4, 2],
             },
+            concurrent_decode: false,
+            fuse_hc_inject_norm_down: false,
+            fuse_moe_router_topk: false,
+            fuse_moe_shared_down: false,
+            multiblock_argmax: false,
         }
     }
 }
@@ -383,6 +389,11 @@ impl Backend for MetalContext {
     ///
     /// Propagates Metal allocation errors.
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        MetalBuffer::alloc(&self.device, len_bytes, placement)
+    }
+
+    fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
+        // Metal zero-initializes every new `MTLBuffer` allocation.
         MetalBuffer::alloc(&self.device, len_bytes, placement)
     }
 

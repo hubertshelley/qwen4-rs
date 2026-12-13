@@ -15,7 +15,7 @@ use qwen4_rs_backend::{
 };
 
 use crate::{
-    batch::CommandBatch,
+    batch::{BatchStorage, CommandBatch},
     buffer::{Allocation, CudaBuffer, CudaView},
     graph::GraphCache,
     library,
@@ -35,7 +35,9 @@ const GRAPHS_ENV: &str = "QWEN4_CUDA_GRAPHS";
 #[derive(Clone)]
 pub struct CudaKernel {
     name: Arc<str>,
-    function: CudaFunction,
+    module: Arc<CudaModule>,
+    raw: sys::CUfunction,
+    _function: CudaFunction,
 }
 
 impl fmt::Debug for CudaKernel {
@@ -53,8 +55,12 @@ impl CudaKernel {
         &self.name
     }
 
-    pub(crate) const fn function(&self) -> &CudaFunction {
-        &self.function
+    pub(crate) const fn cu_function(&self) -> sys::CUfunction {
+        self.raw
+    }
+
+    pub(crate) const fn module(&self) -> &Arc<CudaModule> {
+        &self.module
     }
 }
 
@@ -63,6 +69,7 @@ impl CudaKernel {
 pub struct CudaContext {
     // Dropped first: the cached graphs reference the module's functions.
     graphs: Arc<Mutex<GraphCache>>,
+    batch_pool: Arc<Mutex<Option<BatchStorage>>>,
     ctx: Arc<DriverContext>,
     stream: Arc<CudaStream>,
     module: OnceLock<Arc<CudaModule>>,
@@ -149,6 +156,7 @@ impl CudaContext {
                 Arc::clone(&ctx),
                 graphs_enabled,
             ))),
+            batch_pool: Arc::new(Mutex::new(None)),
             ctx,
             stream,
             module: OnceLock::new(),
@@ -249,15 +257,21 @@ impl Backend for CudaContext {
             // A narrow row is short (K = 2048 is 2 KiB at 8 bits): four warps per row give the
             // A100 four times the memory-level parallelism of one warp per row.
             qmv_split_k_warps: QMV_SPLIT_K_WARPS,
-            // Must match the CUDA kernels' compile-time row counts: one router logit, MoE down row
-            // and shared-expert row per warp (the A100 needs thousands of warps in flight), two
-            // HC columns per warp (one per half-warp at K = lowrank = 256).
+            // Must match the CUDA kernels' compile-time row counts: one router logit, MoE gate/up,
+            // MoE down row, shared-expert row, and HC column per warp so the A100 keeps thousands
+            // of warps in flight with low register pressure.
             rows: SimdgroupRows {
                 moe_router: 1,
+                moe_gate_up: 1,
                 moe_down: 1,
                 moe_shared: 1,
-                hc_up: [2; 4],
+                hc_up: [1; 4],
             },
+            concurrent_decode: true,
+            fuse_hc_inject_norm_down: true,
+            fuse_moe_router_topk: true,
+            fuse_moe_shared_down: true,
+            multiblock_argmax: true,
         }
     }
 
@@ -278,6 +292,36 @@ impl Backend for CudaContext {
         Ok(CudaBuffer::new(Arc::new(alloc), len_bytes))
     }
 
+    fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<CudaBuffer> {
+        let mut buf = self.alloc_buffer(len_bytes, placement)?;
+        if buf.allocation().len_bytes() > 0 {
+            if placement == Placement::Host {
+                buf.as_mut_bytes()?.fill(0);
+            } else {
+                self.ctx.bind_to_thread().map_err(|err| {
+                    BackendError::Allocation(format!("cuCtxSetCurrent failed: {err}"))
+                })?;
+                // SAFETY: `buf.allocation()` is a live device allocation of `len_bytes` bytes; the
+                // context is bound and `self.stream` is valid. Ordering the memset on `self.stream`
+                // guarantees every subsequent launch on this context sees zeroes.
+                #[allow(unsafe_code)]
+                unsafe {
+                    sys::cuMemsetD8Async(
+                        buf.allocation().ptr(),
+                        0,
+                        buf.allocation().len_bytes(),
+                        self.stream.cu_stream(),
+                    )
+                }
+                .result()
+                .map_err(|err| {
+                    BackendError::Allocation(format!("cuMemsetD8Async failed: {err}"))
+                })?;
+            }
+        }
+        Ok(buf)
+    }
+
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<CudaBuffer> {
         let mut buf = self.alloc_buffer(size_of_val(data), Placement::Host)?;
         buf.write_slice(data)?;
@@ -288,6 +332,7 @@ impl Backend for CudaContext {
         Ok(CommandBatch::new(
             Arc::clone(&self.stream),
             Arc::clone(&self.graphs),
+            Arc::clone(&self.batch_pool),
             opts,
         ))
     }
@@ -349,16 +394,19 @@ impl Backend for CudaContext {
     }
 
     fn kernel(&self, name: &str) -> Result<CudaKernel> {
-        let function =
-            self.module()?
-                .load_function(name)
-                .map_err(|err| BackendError::Pipeline {
-                    name: name.to_owned(),
-                    reason: format!("kernel not found in the CUDA module: {err}"),
-                })?;
+        let module = Arc::clone(self.module()?);
+        let function = module
+            .load_function(name)
+            .map_err(|err| BackendError::Pipeline {
+                name: name.to_owned(),
+                reason: format!("kernel not found in the CUDA module: {err}"),
+            })?;
+        let raw = function.cu_function();
         Ok(CudaKernel {
             name: Arc::from(name),
-            function,
+            module,
+            raw,
+            _function: function,
         })
     }
 }

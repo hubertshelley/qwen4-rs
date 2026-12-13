@@ -14,7 +14,7 @@ mod quant;
 use quant::QuantKernels;
 
 use crate::{
-    device::{Backend, CommandList, DeviceBuffer, KernelEncoder},
+    device::{Backend, CommandList, DeviceBuffer, KernelEncoder, LaunchTuning, Placement},
     error::{BackendError, Result},
     params::{
         EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PleGateParams,
@@ -22,6 +22,12 @@ use crate::{
     },
     quant::QuantView,
 };
+
+/// Maximum sequence length supported by the atomic-counter fused kernels (`moe_router_topk_fused`
+/// and `argmax_bf16_multiblock`), covering decode (`S=1`) and MTP verification (`S=2..=4`).
+const FUSED_ATOMIC_MAX_S: u32 = 16;
+/// Number of blocks per token launched by `argmax_bf16_multiblock`.
+const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
 
 /// Every kernel of the Qwen4 forward pass, MTP speculative decoding, sampling, and load-time
 /// re-quantization, loaded from backend `B` and launched through its [`KernelEncoder`].
@@ -120,6 +126,30 @@ pub struct Qwen4Kernels<B: Backend> {
     pub qsa_indexer_topk: B::Kernel,
     /// Affine re-quantization `(bits, g) -> (3|4|6, 64)` for load-time dense compression.
     pub requantize: B::Kernel,
+    /// Optional fused HC `inject + norm + down_proj + pre-SiLU` (`[8b/6b/4b]`), loaded when
+    /// `LaunchTuning::fuse_hc_inject_norm_down` is set.
+    pub hc_inject_norm_down: Option<[B::Kernel; 3]>,
+    /// Optional pre-SiLU HC `up_proj + post_mix` (`[s-1][8b/6b/4b]`), paired with
+    /// [`Self::hc_inject_norm_down`].
+    pub hc_up_post_mix_presilu: Option<[[B::Kernel; 3]; 4]>,
+    /// Optional fused MoE `router + top-k softmax` (`S <= 16`), loaded when
+    /// `LaunchTuning::fuse_moe_router_topk` is set.
+    pub moe_router_topk_fused: Option<B::Kernel>,
+    /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
+    /// `LaunchTuning::fuse_moe_shared_down` is set.
+    pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
+    /// Optional multi-block BF16 argmax (`S <= 16`), loaded when
+    /// `LaunchTuning::multiblock_argmax` is set.
+    pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for `moe_router_topk_fused`.
+    moe_router_done: Option<B::Buffer>,
+    /// Scratch partial max values `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (f32).
+    argmax_partial_vals: Option<B::Buffer>,
+    /// Scratch partial argmax indices `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (u32).
+    argmax_partial_idxs: Option<B::Buffer>,
+    /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for
+    /// `argmax_bf16_multiblock`.
+    argmax_done: Option<B::Buffer>,
     /// 4-byte dummy buffer bound when `vocab_map` is unused (`use_vocab_map == 0`).
     pub dummy_vocab_map: B::Buffer,
 }
@@ -131,8 +161,77 @@ impl<B: Backend> Qwen4Kernels<B> {
     ///
     /// Returns [`BackendError::Pipeline`] if any kernel fails to load.
     pub fn load(dev: &B) -> Result<Self> {
+        let quant = QuantKernels::load(dev)?;
+        let tuning = quant.tuning();
+        let (hc_inject_norm_down, hc_up_post_mix_presilu) = if tuning.fuse_hc_inject_norm_down {
+            (
+                Some([
+                    dev.kernel("hc_inject_norm_down_8b")?,
+                    dev.kernel("hc_inject_norm_down_6b")?,
+                    dev.kernel("hc_inject_norm_down_4b")?,
+                ]),
+                Some([
+                    [
+                        dev.kernel("hc_up_post_mix_presilu_m1_8b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m1_6b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m1_4b")?,
+                    ],
+                    [
+                        dev.kernel("hc_up_post_mix_presilu_m2_8b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m2_6b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m2_4b")?,
+                    ],
+                    [
+                        dev.kernel("hc_up_post_mix_presilu_m3_8b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m3_6b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m3_4b")?,
+                    ],
+                    [
+                        dev.kernel("hc_up_post_mix_presilu_m4_8b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m4_6b")?,
+                        dev.kernel("hc_up_post_mix_presilu_m4_4b")?,
+                    ],
+                ]),
+            )
+        } else {
+            (None, None)
+        };
+        let (moe_router_topk_fused, moe_router_done) = if tuning.fuse_moe_router_topk {
+            (
+                Some(dev.kernel("moe_router_topk_fused_native")?),
+                Some(
+                    dev.alloc_zeroed_buffer((FUSED_ATOMIC_MAX_S as usize) * 4, Placement::Device)?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let moe_down_shared_combine = if tuning.fuse_moe_shared_down {
+            Some([
+                dev.kernel("moe_down_shared_combine_8b")?,
+                dev.kernel("moe_down_shared_combine_6b")?,
+                dev.kernel("moe_down_shared_combine_4b")?,
+            ])
+        } else {
+            None
+        };
+        let (argmax_bf16_multiblock, argmax_partial_vals, argmax_partial_idxs, argmax_done) =
+            if tuning.multiblock_argmax {
+                let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+                (
+                    Some(dev.kernel("gpu_argmax_bf16_multiblock_native")?),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    Some(dev.alloc_zeroed_buffer(
+                        (FUSED_ATOMIC_MAX_S as usize) * 4,
+                        Placement::Device,
+                    )?),
+                )
+            } else {
+                (None, None, None, None)
+            };
         Ok(Self {
-            quant: QuantKernels::load(dev)?,
+            quant,
             embed_tile: dev.kernel("embedding_affine_tile")?,
             hc_norm: dev.kernel("hc_grouped_rms_norm_native")?,
             hc_inject_norm: dev.kernel("hc_inject_and_norm_native")?,
@@ -220,8 +319,23 @@ impl<B: Backend> Qwen4Kernels<B> {
             qsa_indexer_score: dev.kernel("qsa_indexer_score_blocks_native")?,
             qsa_indexer_topk: dev.kernel("qsa_indexer_select_topk_native")?,
             requantize: dev.kernel("requantize_affine_g64")?,
+            hc_inject_norm_down,
+            hc_up_post_mix_presilu,
+            moe_router_topk_fused,
+            moe_down_shared_combine,
+            argmax_bf16_multiblock,
+            moe_router_done,
+            argmax_partial_vals,
+            argmax_partial_idxs,
+            argmax_done,
             dummy_vocab_map: dev.buffer_from_slice(&[0_u32])?,
         })
+    }
+
+    /// Launch heuristics of the device these kernels were loaded for.
+    #[must_use]
+    pub const fn tuning(&self) -> LaunchTuning {
+        self.quant.tuning()
     }
 }
 
@@ -348,6 +462,143 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(4, normed_out)?;
         batch.set_bytes(5, &params)?;
         batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Whether the fused HC `inject + norm + down_proj + pre-SiLU` kernel supports this shape and
+    /// bit-width.
+    #[must_use]
+    pub const fn can_fuse_hc_inject_norm_down(
+        &self,
+        s: u32,
+        hc: u32,
+        d: u32,
+        bits: u32,
+        group_size: u32,
+    ) -> bool {
+        self.hc_inject_norm_down.is_some()
+            && self.hc_up_post_mix_presilu.is_some()
+            && matches!(s, 1..=4)
+            && hc == 4
+            && d > 0
+            && d <= 2048
+            && d.is_multiple_of(256)
+            && matches!(bits, 8 | 6 | 4)
+            && group_size > 0
+            && (hc * d).is_multiple_of(8 * group_size)
+    }
+
+    /// Encodes fused HC `[optional inject into h_out] + grouped RMSNorm -> normed_out + down_proj`,
+    /// pre-SiLU `w_silu_out` (f32 `[S, lowrank]`), and optional `inject_out` (`[S, HC]`) in ONE
+    /// dispatch (`S = 1..=4`, 8 warps/block, NR=3 rows/block, ping-pong `h_in -> h_out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// the shape/bit-width is unsupported.
+    pub fn hc_inject_norm_down<'h, 'i>(
+        &self,
+        batch: &mut B::Batch,
+        h_in: B::View<'h>,
+        h_out: B::View<'h>,
+        prev_x: B::View<'_>,
+        inject: B::View<'i>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
+        down: QuantView<'_, B>,
+        w_silu_out: B::View<'_>,
+        inject_out: B::View<'i>,
+        params: HcNormParams,
+        lowrank: u32,
+        has_inject: bool,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcInjectNormDownParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let Some(kernels) = &self.hc_inject_norm_down else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: "fused HC inject+norm+down kernel not loaded on this backend".to_owned(),
+            });
+        };
+        if !self.can_fuse_hc_inject_norm_down(
+            params.s,
+            params.hc,
+            params.d,
+            down.bits,
+            down.group_size,
+        ) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: format!(
+                    "unsupported shape s={} hc={} d={} bits={} g={}",
+                    params.s, params.hc, params.d, down.bits, down.group_size
+                ),
+            });
+        }
+        if has_inject && h_in == h_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: "h_in and h_out must not alias when has_inject is true".to_owned(),
+            });
+        }
+        if has_inject && emit_inject && inject == inject_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down",
+                reason: "inject and inject_out must not alias when both are active".to_owned(),
+            });
+        }
+        let slot = match down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_inject_norm_down",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, h_in)?;
+        batch.set_buffer(1, h_out)?;
+        batch.set_buffer(2, prev_x)?;
+        batch.set_buffer(3, inject)?;
+        batch.set_buffer(4, w_norm)?;
+        batch.set_buffer(5, normed_out)?;
+        batch.set_buffer(6, down.w_q)?;
+        batch.set_buffer(7, down.scales)?;
+        batch.set_buffer(8, down.biases)?;
+        batch.set_buffer(9, w_silu_out)?;
+        batch.set_buffer(10, inject_out)?;
+        batch.set_bytes(
+            11,
+            &HcInjectNormDownParams {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down.out_dim,
+                lowrank,
+                g: down.group_size,
+                has_inject: u32::from(has_inject),
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            ((down.out_dim as usize).div_ceil(3), params.s as usize, 1),
+            (32, 8, 1),
+        )
     }
 
     /// Encodes `w_out[S, lowrank] = silu(down[..lowrank] / HC)`.
@@ -554,6 +805,83 @@ impl<B: Backend> Qwen4Kernels<B> {
                 down_dim,
                 g: up.group_size,
                 emit_inject: u32::from(emit_inject),
+            },
+        )?;
+        let nr = self.quant.tuning().rows.hc_up[(s - 1) as usize].max(1) as usize;
+        let num_sgs = (d as usize).div_ceil(nr);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
+    }
+
+    /// Encodes pre-SiLU `S = 1..4` HC `up_proj + post_mix`, reading `w_silu` (`f32 [S, lowrank]`)
+    /// emitted by [`Self::hc_inject_norm_down`] with zero shared memory and zero prologue barriers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// `s`/`up.bits` is unsupported.
+    pub fn hc_up_post_mix_presilu_m(
+        &self,
+        batch: &mut B::Batch,
+        w_silu: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_dim: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcUpFusedParams {
+            hc: u32,
+            d: u32,
+            lowrank: u32,
+            down_dim: u32,
+            g: u32,
+            emit_inject: u32,
+        }
+        let Some(kernels) = &self.hc_up_post_mix_presilu else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_presilu",
+                reason: "pre-SiLU HC up+post_mix kernel not loaded on this backend".to_owned(),
+            });
+        };
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_presilu",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_post_mix_presilu",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[(s - 1) as usize][slot])?;
+        batch.set_buffer(0, w_silu)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_bytes(
+            6,
+            &HcUpFusedParams {
+                hc,
+                d,
+                lowrank,
+                down_dim,
+                g: up.group_size,
+                emit_inject: 0,
             },
         )?;
         let nr = self.quant.tuning().rows.hc_up[(s - 1) as usize].max(1) as usize;
@@ -825,7 +1153,22 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
     }
 
-    /// Encodes full-GPU parallel BF16 MoE router matvec + Top-K selection + Softmax.
+    /// Whether the fused MoE `router + top-k softmax` kernel supports this shape.
+    #[must_use]
+    pub const fn can_fuse_moe_router_topk(&self, params: MoeParams) -> bool {
+        self.moe_router_topk_fused.is_some()
+            && params.s > 0
+            && params.s <= FUSED_ATOMIC_MAX_S
+            && params.e > 0
+            && params.e.is_multiple_of(32)
+            && params.e <= 512
+            && params.top_k > 0
+            && params.top_k <= 16
+    }
+
+    /// Encodes full-GPU parallel BF16 MoE router matvec + Top-K selection + Softmax. Uses the
+    /// single-launch atomic-completion kernel when enabled by the backend (`S <= 16`), otherwise
+    /// falls back to `moe_router_mv` + barrier + `moe_topk8`.
     ///
     /// # Errors
     ///
@@ -840,6 +1183,21 @@ impl<B: Backend> Qwen4Kernels<B> {
         top_weights_out: B::View<'_>,
         params: MoeParams,
     ) -> Result<()> {
+        if let (Some(kernel), Some(done)) = (&self.moe_router_topk_fused, &self.moe_router_done)
+            && self.can_fuse_moe_router_topk(params)
+        {
+            let rows = self.quant.tuning().rows.moe_router.max(1) as usize;
+            let blocks_x = (params.e as usize).div_ceil(rows * 4);
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_buffer(3, top_idx_out)?;
+            batch.set_buffer(4, top_weights_out)?;
+            batch.set_buffer(5, done.view())?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((blocks_x, params.s as usize, 1), (32, 4, 1));
+        }
         self.moe_router_mv(batch, x, gate_w_bf16, logits_scratch, params)?;
         batch.barrier()?;
         self.moe_topk8(batch, logits_scratch, top_idx_out, top_weights_out, params)
@@ -864,7 +1222,8 @@ impl<B: Backend> Qwen4Kernels<B> {
         inter_out: B::View<'_>,
         params: MoeParams,
     ) -> Result<()> {
-        let num_sgs = (params.i as usize).div_ceil(2);
+        let rows = self.quant.tuning().rows.moe_gate_up.max(1) as usize;
+        let num_sgs = (params.i as usize).div_ceil(rows);
         let grid_y =
             num_sgs
                 .div_ceil(4)
@@ -934,6 +1293,119 @@ impl<B: Backend> Qwen4Kernels<B> {
                 .checked_mul(4)
                 .ok_or_else(|| BackendError::InvalidArgs {
                     kernel: "encode_moe_down_combine_4b",
+                    reason: format!("grid_y overflow for d={}", params.d),
+                })?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Whether the fused MoE `down_combine + shared_down` kernel supports this shape and weight.
+    #[must_use]
+    pub const fn can_fuse_moe_shared_down(
+        &self,
+        params: MoeParams,
+        shared_inter: u32,
+        shared_bits: u32,
+        shared_g: u32,
+    ) -> bool {
+        self.moe_down_shared_combine.is_some()
+            && params.s > 0
+            && params.s <= 4
+            && shared_inter > 0
+            && shared_inter.is_multiple_of(shared_g)
+            && matches!(shared_bits, 8 | 6 | 4)
+            && matches!(shared_g, 64 | 128)
+    }
+
+    /// Encodes fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + sigmoid(shared_gate) *
+    /// (shared_act @ shared_down^T)` in ONE dispatch, eliminating the standalone `shared_down`
+    /// launch and `[S, D]` `shared_out` DRAM round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// the shape/bit-width is unsupported.
+    pub fn moe_down_shared_combine(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_act: B::View<'_>,
+        shared_down: QuantView<'_, B>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeDownSharedParams {
+            base: MoeParams,
+            shared_i: u32,
+            shared_g: u32,
+        }
+        let Some(kernels) = &self.moe_down_shared_combine else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_shared_combine",
+                reason: "fused MoE down+shared_down kernel not loaded on this backend".to_owned(),
+            });
+        };
+        if !self.can_fuse_moe_shared_down(
+            params,
+            shared_down.in_dim,
+            shared_down.bits,
+            shared_down.group_size,
+        ) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_shared_combine",
+                reason: format!(
+                    "unsupported shape s={} shared_i={} bits={} g={}",
+                    params.s, shared_down.in_dim, shared_down.bits, shared_down.group_size
+                ),
+            });
+        }
+        let slot = match shared_down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "moe_down_shared_combine",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, down_b)?;
+        batch.set_buffer(6, shared_act)?;
+        batch.set_buffer(7, shared_down.w_q)?;
+        batch.set_buffer(8, shared_down.scales)?;
+        batch.set_buffer(9, shared_down.biases)?;
+        batch.set_buffer(10, shared_gate_logit)?;
+        batch.set_buffer(11, out)?;
+        batch.set_bytes(
+            12,
+            &MoeDownSharedParams {
+                base: params,
+                shared_i: shared_down.in_dim,
+                shared_g: shared_down.group_size,
+            },
+        )?;
+        let rows = self.quant.tuning().rows.moe_down.max(1) as usize;
+        let num_sgs = (params.d as usize).div_ceil(rows);
+        let grid_y =
+            num_sgs
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "moe_down_shared_combine",
                     reason: format!("grid_y overflow for d={}", params.d),
                 })?;
         batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
@@ -1232,6 +1704,35 @@ impl<B: Backend> Qwen4Kernels<B> {
             Some(view) => B::reborrow(view),
             None => B::reborrow(self.dummy_vocab_map.view()),
         };
+        if let (Some(kernel), Some(pvals), Some(pidxs), Some(done)) = (
+            &self.argmax_bf16_multiblock,
+            &self.argmax_partial_vals,
+            &self.argmax_partial_idxs,
+            &self.argmax_done,
+        ) && s > 0
+            && s <= FUSED_ATOMIC_MAX_S
+            && vocab >= 4096
+        {
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, logits)?;
+            batch.set_buffer(1, out_ids)?;
+            batch.set_buffer(2, map_view)?;
+            batch.set_buffer(3, pvals.view())?;
+            batch.set_buffer(4, pidxs.view())?;
+            batch.set_buffer(5, done.view())?;
+            batch.set_bytes(
+                6,
+                &ArgmaxParams {
+                    s,
+                    v: vocab,
+                    use_vocab_map,
+                },
+            )?;
+            return batch.dispatch_threadgroups(
+                (ARGMAX_MULTIBLOCK_BLOCKS as usize, s as usize, 1),
+                (256, 1, 1),
+            );
+        }
         batch.set_kernel(&self.argmax_bf16)?;
         batch.set_buffer(0, logits)?;
         batch.set_buffer(1, out_ids)?;

@@ -742,7 +742,7 @@ impl<B: Backend> StreamSession<B> {
                     let step_seed = self.next_seed();
                     st.in_buf
                         .write_slice(&[i32::try_from(st.last_tok).unwrap_or(0)])?;
-                    let mut b = model.ctx.begin_unretained_batch()?;
+                    let mut b = model.begin_decode_batch()?;
                     model.encode_forward_core(
                         &mut b,
                         st.in_buf.view(),
@@ -853,7 +853,7 @@ impl<B: Backend> StreamSession<B> {
                         st.pending_toks_buf.write_slice(&st.pending_sync_toks)?;
                         st.verify_ids_buf
                             .write_slice(&[i32::try_from(st.last_committed_tok).unwrap_or(0)])?;
-                        let mut b = model.ctx.begin_unretained_batch()?;
+                        let mut b = model.begin_decode_batch()?;
                         if let Some(rb_len) = st.pending_rollback.take() {
                             model.encode_rollback_partial_verify(
                                 &mut b,
@@ -952,7 +952,7 @@ impl<B: Backend> StreamSession<B> {
                             .write_slice(&[i32::try_from(st.last_committed_tok).unwrap_or(0)])?;
                     }
 
-                    let mut batch = model.ctx.begin_unretained_batch()?;
+                    let mut batch = model.begin_decode_batch()?;
                     if let Some(rb_len) = st.pending_rollback.take() {
                         model.encode_rollback_partial_verify(
                             &mut batch,
@@ -1266,7 +1266,7 @@ impl<B: Backend> StreamSession<B> {
         let final_h = model
             .ctx
             .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?;
-        let mut b_end = model.ctx.begin_unretained_batch()?;
+        let mut b_end = model.begin_decode_batch()?;
         if let Some(rb_len) = st.pending_rollback.take() {
             model.encode_rollback_partial_verify(
                 &mut b_end,

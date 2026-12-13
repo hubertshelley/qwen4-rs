@@ -201,7 +201,8 @@ __device__ __forceinline__ void qmv_splitk_impl(const bfloat* __restrict__ x, co
         xs[m] = q4q::XBf16{x + static_cast<size_t>(m) * static_cast<size_t>(p.K) + k0};
         acc[0][m] = 0.0f;
     }
-    // K / W is a few chunks per lane: one chunk per step, no masked unroll slots.
+    // With 2048+ blocks x 4 warps = 8192+ warps in flight, U = 1 minimizes register pressure and
+    // loop overhead while keeping SMs saturated.
     q4q::rows_dot_multi<BITS, CW, 1, M, 1, 32>(rows, xs, k_len, g_shift, lane, acc);
 #pragma unroll
     for (uint m = 0; m < M; ++m) {
@@ -463,6 +464,15 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
                     thread_position_in_grid().y);                                            \
     }
 
+#define QMV_AFFINE_BOUNDED_KERNEL(NAME, ...)                                                 \
+    Q4_KERNEL_BOUNDS(128, 8) NAME(QMV_AFFINE_ARGS) {                                         \
+        if (!q4_in_grid(q4_threads_per_grid)) {                                              \
+            return;                                                                          \
+        }                                                                                    \
+        __VA_ARGS__(x, w_q, scales, biases, y, p, thread_index_in_simdgroup(),               \
+                    thread_position_in_grid().y);                                            \
+    }
+
 #define QMV_AFFINE_SPLITK_KERNEL(NAME, BITS, M)                                                    \
     Q4_KERNEL NAME(QMV_AFFINE_ARGS) {                                                              \
         qmv_detail::qmv_splitk_impl<BITS, M>(x, w_q, scales, biases, y, p,                         \
@@ -470,7 +480,7 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     }
 
 #define QMV_AFFINE_DEFINE_KERNELS(BITS)                                                            \
-    QMV_AFFINE_WARP_KERNEL(qmv_affine_##BITS##b, qmv_detail::qmv_affine_impl<BITS, 4>)             \
+    QMV_AFFINE_BOUNDED_KERNEL(qmv_affine_##BITS##b, qmv_detail::qmv_affine_impl<BITS, 4>)          \
     QMV_AFFINE_WARP_KERNEL(qmv_narrow_##BITS##b, qmv_detail::qmv_affine_impl<BITS, 1>)             \
     QMV_AFFINE_WARP_KERNEL(qmm_m2_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 2, 4>)             \
     QMV_AFFINE_WARP_KERNEL(qmm_m3_##BITS##b, qmv_detail::qmm_fixed_m_impl<BITS, 3, 4>)             \
@@ -493,5 +503,6 @@ QMV_AFFINE_DEFINE_KERNELS(3)
 
 #undef QMV_AFFINE_DEFINE_KERNELS
 #undef QMV_AFFINE_SPLITK_KERNEL
+#undef QMV_AFFINE_BOUNDED_KERNEL
 #undef QMV_AFFINE_WARP_KERNEL
 #undef QMV_AFFINE_ARGS

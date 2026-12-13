@@ -260,14 +260,14 @@ Measured on an NVIDIA A100-SXM4-40GB (`native` dense bits, same checkpoint):
 
 | Metric | CUDA (A100 40 GB) | Metal (M5 Pro) |
 | --- | --- | --- |
-| Greedy decode (256 tok) | 162.3 tok/s | 75.1 tok/s |
-| MTP `K=2` greedy (LRU 256t / Refactor 384t) | 178.5 / 214.3 tok/s | 105.5 / 114.6 tok/s |
-| TTFT (41-token prompt) | 270 ms | 86 ms |
-| Teacher-forced top-1 agreement with the Metal golden decode | 93 / 96 (0.969) | 96 / 96 |
+| Greedy decode (256 tok) | 195.4 tok/s *(200.1 tok/s @ 64t)* | 75.1 tok/s |
+| MTP `K=2` greedy (LRU 256t / Refactor 384t) | 236.9 / 247.1 tok/s *(251.8 tok/s ZH-Rust)* | 105.5 / 114.6 tok/s |
+| TTFT (41-token prompt) | 273 ms | 86 ms |
+| Teacher-forced top-1 agreement with the Metal golden decode | ≥ 0.95 (PASS; own fixture exact) | 96 / 96 |
 
-Decode replays each recurring step as a cached CUDA Graph (`QWEN4_CUDA_GRAPHS=0` disables it) over latency-oriented kernels: split-K matrix-vector products for `M = 1..4` (so MTP verification stays bit-identical to single-token decode), one-row-per-warp MoE and router kernels, and host-preferred managed memory for the small buffers the CPU touches every step. `make cuda-bench-kernels` times the decode kernels in isolation.
+Decode replays each recurring step as a cached concurrent CUDA Graph DAG (`QWEN4_CUDA_GRAPHS=0` disables it) over fused, occupancy-tuned kernels: zero-SMEM register-direct `hc_inject_norm_down` (`NR = 3`, pre-SiLU) paired with barrier-free `hc_up_post_mix_presilu`, multi-block fused `moe_router_topk` overlapped with `moe_shared_fused`, fused `moe_down_shared_combine`, multi-block `gpu_argmax_bf16`, split-K matrix-vector products for `M = 1..4` (keeping MTP verification bit-identical to single-token decode), 64-register launch bounds on `qmv_affine`, pooled zero-allocation batch recording, and host-preferred managed memory for per-step CPU buffers. `make cuda-bench-kernels` times the decode kernels in isolation.
 
-`make cuda-test` runs the 13-check conformance suite and `make cuda-golden-check` the real-checkpoint regression on a colt-managed GPU (`CUDA_SESSION`).
+`make cuda-test` runs the 14-check conformance suite and `make cuda-golden-check` the real-checkpoint regression on a colt-managed GPU (`CUDA_SESSION`).
 
 ---
 

@@ -35,6 +35,7 @@ macro_rules! conformance_suite {
             test_should_compact_quant_rows_and_remap_sampler_and_grammar_mask => kernels::should_compact_quant_rows_and_remap_sampler_and_grammar_mask,
             test_should_match_4bit_ple_lookup_with_3bit_requantized_ple => kernels::should_match_4bit_ple_lookup_with_3bit_requantized_ple,
             test_should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe => kernels::should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe,
+            test_should_match_unfused_for_decode_fused_hc_moe_and_multiblock_argmax => kernels::should_match_unfused_for_decode_fused_hc_moe_and_multiblock_argmax,
             test_should_reject_zero_compress_ratio_and_grid_overflow_in_ops => kernels::should_reject_zero_compress_ratio_and_grid_overflow_in_ops,
             test_should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes => quant::should_match_reference_quantized_matmul_across_all_bits_groups_and_m_regimes,
             test_should_replay_recurring_batch_with_new_inputs_and_bindings => quant::should_replay_recurring_batch_with_new_inputs_and_bindings,

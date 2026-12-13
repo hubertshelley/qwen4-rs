@@ -19,9 +19,9 @@ use std::{
 };
 
 use qwen4_rs_backend::{
-    Backend, BackendError, CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams,
-    GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PendingWork, Placement,
-    PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Kernels, ResidencySet,
+    Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView,
+    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PendingWork,
+    Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Kernels, ResidencySet,
     SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
@@ -565,6 +565,15 @@ impl<B: Backend> Qwen4Model<B> {
         )))
     }
 
+    /// Opens an unretained batch for decode / MTP steps, enabling concurrent DAG execution when
+    /// the backend's [`qwen4_rs_backend::LaunchTuning::concurrent_decode`] opts into it.
+    pub(crate) fn begin_decode_batch(&self) -> Result<B::Batch> {
+        Ok(self.ctx.begin(BatchOptions {
+            concurrent: self.pipes.tuning().concurrent_decode,
+            caller_keeps_alive: true,
+        })?)
+    }
+
     /// Reference to the underlying backend `B`.
     #[must_use]
     pub const fn ctx(&self) -> &B {
@@ -989,7 +998,8 @@ impl<B: Backend> Qwen4Model<B> {
         })?;
         let a = &scratch.arena;
 
-        let h_view = a.view(scratch.h_stream)?;
+        let mut h_view = a.view(scratch.h_stream)?;
+        let mut h_alt_view = a.view(scratch.h_stream_alt)?;
         let normed_v = a.view(scratch.normed)?;
         let hc_down_v = a.view(scratch.hc_down)?;
         let hc_w_v = a.view(scratch.hc_w)?;
@@ -1143,11 +1153,12 @@ impl<B: Backend> Qwen4Model<B> {
             } else {
                 inj_a_v
             };
-            encode_hc_block(
+            let next_h = encode_hc_block(
                 batch,
                 &self.pipes,
                 &layer.attn_hc,
                 h_view,
+                h_alt_view,
                 if has_pending {
                     Some((block_out_v, pending_inj))
                 } else {
@@ -1162,6 +1173,9 @@ impl<B: Backend> Qwen4Model<B> {
                 norm_p,
                 lr,
             )?;
+            if next_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
             pending_inj = next_inj;
 
             // Sequence Mixer (Gated DeltaNet or QSA) -> block_out[S, D]
@@ -1250,11 +1264,12 @@ impl<B: Backend> Qwen4Model<B> {
             } else {
                 inj_a_v
             };
-            encode_hc_block(
+            let next_h = encode_hc_block(
                 batch,
                 &self.pipes,
                 &layer.mlp_hc,
                 h_view,
+                h_alt_view,
                 Some((block_out_v, pending_inj)),
                 normed_v,
                 hc_down_v,
@@ -1265,6 +1280,9 @@ impl<B: Backend> Qwen4Model<B> {
                 norm_p,
                 lr,
             )?;
+            if next_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
             pending_inj = mlp_inj;
             has_pending = true;
 
@@ -1321,7 +1339,7 @@ impl<B: Backend> Qwen4Model<B> {
             true
         };
 
-        let (proj_s, h_tail, bo_tail, inj_tail) = if last_only && s > 1 {
+        let (proj_s, h_tail, h_alt_tail, bo_tail, inj_tail) = if last_only && s > 1 {
             let tail_err =
                 || EngineError::InvalidInput("final tail subslice byte offset overflow".to_owned());
             let last = s.saturating_sub(1) as usize;
@@ -1334,18 +1352,23 @@ impl<B: Backend> Qwen4Model<B> {
                     last.checked_mul(hc_d_bytes).ok_or_else(tail_err)?,
                     hc_d_bytes,
                 )?,
+                h_alt_view.subslice(
+                    last.checked_mul(hc_d_bytes).ok_or_else(tail_err)?,
+                    hc_d_bytes,
+                )?,
                 block_out_v.subslice(last.checked_mul(d_bytes).ok_or_else(tail_err)?, d_bytes)?,
                 pending_inj.subslice(last.checked_mul(hc_bytes).ok_or_else(tail_err)?, hc_bytes)?,
             )
         } else {
-            (s, h_view, block_out_v, pending_inj)
+            (s, h_view, h_alt_view, block_out_v, pending_inj)
         };
 
-        encode_hc_block(
+        let final_h = encode_hc_block(
             batch,
             &self.pipes,
             &self.final_hc,
             h_tail,
+            h_alt_tail,
             if pending_for_final {
                 Some((bo_tail, inj_tail))
             } else {
@@ -1365,6 +1388,9 @@ impl<B: Backend> Qwen4Model<B> {
             },
             lr,
         )?;
+        if !(last_only && s > 1) && final_h == h_alt_view {
+            std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
 
         // Concurrent: `[copy h_view -> save_h_out || lm_head]`!
         if let Some(h_dst) = save_h_out {
@@ -1535,7 +1561,7 @@ impl<B: Backend> Qwen4Model<B> {
         let decode_scratch = self.new_scratch_for_ctx(1, cache.max_ctx)?;
         for &forced in forced_ids.iter().take(forced_ids.len().saturating_sub(1)) {
             tok_in.write_slice(&[i32::try_from(forced).unwrap_or(0)])?;
-            let mut batch = self.ctx.begin_unretained_batch()?;
+            let mut batch = self.begin_decode_batch()?;
             self.encode_forward_and_argmax(
                 &mut batch,
                 tok_in.view(),
@@ -1625,7 +1651,7 @@ impl<B: Backend> Qwen4Model<B> {
 
         // Kick off step 1 asynchronously reading `tok_slots[0]` -> writing `tok_slots[1]`.
         let t_enc0 = Instant::now();
-        let mut b1 = self.ctx.begin_unretained_batch()?;
+        let mut b1 = self.begin_decode_batch()?;
         self.encode_forward_and_argmax(
             &mut b1,
             tok_slots[0].view(),
@@ -1645,7 +1671,7 @@ impl<B: Backend> Qwen4Model<B> {
             let next_out_slot = 1 - cur_out_slot;
             let next_inflight = if has_next {
                 let t_enc = Instant::now();
-                let mut bn = self.ctx.begin_unretained_batch()?;
+                let mut bn = self.begin_decode_batch()?;
                 self.encode_forward_and_argmax(
                     &mut bn,
                     tok_slots[cur_out_slot].view(),
@@ -2019,7 +2045,7 @@ impl<B: Backend> Qwen4Model<B> {
 
             if can_double_buf {
                 let t_e0 = Instant::now();
-                let mut b1 = self.ctx.begin_unretained_batch()?;
+                let mut b1 = self.begin_decode_batch()?;
                 self.encode_forward_core(
                     &mut b1,
                     tok_slots[0].view(),
@@ -2046,7 +2072,7 @@ impl<B: Backend> Qwen4Model<B> {
                     let next_out = 1 - cur_out;
                     let next_h = if has_next {
                         let t_e = Instant::now();
-                        let mut bn = self.ctx.begin_unretained_batch()?;
+                        let mut bn = self.begin_decode_batch()?;
                         self.encode_forward_core(
                             &mut bn,
                             tok_slots[cur_out].view(),
@@ -2105,7 +2131,7 @@ impl<B: Backend> Qwen4Model<B> {
                     };
                     in_buf.write_slice(&[i32::try_from(last_tok).unwrap_or(0)])?;
                     let t_e = Instant::now();
-                    let mut b = self.ctx.begin_unretained_batch()?;
+                    let mut b = self.begin_decode_batch()?;
                     self.encode_forward_core(
                         &mut b,
                         in_buf.view(),
@@ -2237,7 +2263,7 @@ impl<B: Backend> Qwen4Model<B> {
             if cur_k == 0 {
                 // Only 1 token left to emit — flush any deferred rollback + S=1 in ONE batch!
                 verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
-                let mut b = self.ctx.begin_unretained_batch()?;
+                let mut b = self.begin_decode_batch()?;
                 if let Some(rb_len) = pending_rollback.take() {
                     self.encode_rollback_partial_verify(
                         &mut b,
@@ -2296,7 +2322,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
 
             let t_enc = Instant::now();
-            let mut batch = self.ctx.begin_unretained_batch()?;
+            let mut batch = self.begin_decode_batch()?;
 
             // 0.00 ms Deferred Partial Rollback: runs 100% CONCURRENTLY with MTP drafting!
             if let Some(rb_len) = pending_rollback.take() {
@@ -2818,7 +2844,7 @@ impl<B: Backend> Qwen4Model<B> {
 
         // Warm up 5 steps so all weights are resident in GPU page tables.
         for _ in 0..5 {
-            let mut b = self.ctx.begin_unretained_batch()?;
+            let mut b = self.begin_decode_batch()?;
             self.encode_forward_and_argmax(
                 &mut b,
                 tok.view(),
@@ -2833,12 +2859,14 @@ impl<B: Backend> Qwen4Model<B> {
 
         let a = &scratch.arena;
         let h_v = a.view(scratch.h_stream)?;
+        let h_alt_v = a.view(scratch.h_stream_alt)?;
         let normed_v = a.view(scratch.normed)?;
         let hc_down_v = a.view(scratch.hc_down)?;
         let hc_w_v = a.view(scratch.hc_w)?;
         let hc_up_v = a.view(scratch.hc_up)?;
         let mixed_v = a.view(scratch.mixed_in)?;
         let inj_a_v = a.view(scratch.inject_a)?;
+        let inj_b_v = a.view(scratch.inject_b)?;
         let in_proj_v = a.view(scratch.in_proj_all)?;
         let q_v = a.view(scratch.q_buf)?;
         let k_v = a.view(scratch.k_buf)?;
@@ -2848,13 +2876,6 @@ impl<B: Backend> Qwen4Model<B> {
         let gdn_y_v = a.view(scratch.gdn_y)?;
         let attn_gated_v = a.view(scratch.attn_gated)?;
         let block_out_v = a.view(scratch.block_out)?;
-        let moe_logits_v = a.view(scratch.moe_logits)?;
-        let moe_idx_v = a.view(scratch.moe_top_idx)?;
-        let moe_w_v = a.view(scratch.moe_top_w)?;
-        let moe_inter_v = a.view(scratch.moe_inter)?;
-        let sh_act_v = a.view(scratch.shared_act)?;
-        let sh_out_v = a.view(scratch.shared_out)?;
-        let sh_gate_v = a.view(scratch.shared_gate)?;
         let logits_v = a.view(scratch.logits)?;
 
         let (d, hc, lr) = (tc.hidden_size, tc.hc_count, tc.hc_lowrank_dim);
@@ -2869,7 +2890,7 @@ impl<B: Backend> Qwen4Model<B> {
         let bench = |f: &mut dyn FnMut(&mut B::Batch) -> Result<()>| -> Result<f64> {
             let t0 = Instant::now();
             for _ in 0..iters {
-                let mut b = self.ctx.begin_unretained_batch()?;
+                let mut b = self.begin_decode_batch()?;
                 f(&mut b)?;
                 b.commit_and_wait()?;
             }
@@ -2877,12 +2898,15 @@ impl<B: Backend> Qwen4Model<B> {
         };
 
         let ms_hc = bench(&mut |b| {
+            let mut hc_cur = h_v;
+            let mut hc_alt = h_alt_v;
             for layer in &self.layers {
-                encode_hc_block(
+                let n1 = encode_hc_block(
                     b,
                     &self.pipes,
                     &layer.attn_hc,
-                    h_v,
+                    hc_cur,
+                    hc_alt,
                     None,
                     normed_v,
                     hc_down_v,
@@ -2893,28 +2917,36 @@ impl<B: Backend> Qwen4Model<B> {
                     norm_p,
                     lr,
                 )?;
-                encode_hc_block(
+                if n1 == hc_alt {
+                    std::mem::swap(&mut hc_cur, &mut hc_alt);
+                }
+                let n2 = encode_hc_block(
                     b,
                     &self.pipes,
                     &layer.mlp_hc,
-                    h_v,
+                    hc_cur,
+                    hc_alt,
                     Some((block_out_v, inj_a_v)),
                     normed_v,
                     hc_down_v,
                     hc_w_v,
                     hc_up_v,
                     mixed_v,
-                    inj_a_v,
+                    inj_b_v,
                     norm_p,
                     lr,
                 )?;
+                if n2 == hc_alt {
+                    std::mem::swap(&mut hc_cur, &mut hc_alt);
+                }
             }
-            encode_hc_block(
+            let _ = encode_hc_block(
                 b,
                 &self.pipes,
                 &self.final_hc,
-                h_v,
-                Some((block_out_v, inj_a_v)),
+                hc_cur,
+                hc_alt,
+                Some((block_out_v, inj_b_v)),
                 normed_v,
                 hc_down_v,
                 hc_w_v,
@@ -2923,7 +2955,8 @@ impl<B: Backend> Qwen4Model<B> {
                 inj_a_v,
                 norm_p,
                 lr,
-            )
+            )?;
+            Ok(())
         })?;
 
         let ms_gdn_proj = bench(&mut |b| {
@@ -3047,66 +3080,8 @@ impl<B: Backend> Qwen4Model<B> {
         })?;
 
         let ms_moe = bench(&mut |b| {
-            let moe_p = MoeParams {
-                s: 1,
-                d,
-                i: tc.moe_intermediate_size,
-                e: tc.num_experts,
-                top_k: tc.num_experts_per_tok,
-                g: 64,
-            };
             for layer in &self.layers {
-                self.pipes.moe_router_mv(
-                    b,
-                    mixed_v,
-                    layer.mlp.gate_w.view(),
-                    moe_logits_v,
-                    moe_p,
-                )?;
-                self.pipes.moe_shared_fused(
-                    b,
-                    mixed_v,
-                    layer.mlp.shared_gate_up.as_view(),
-                    layer.mlp.shared_gate.as_view(),
-                    sh_act_v,
-                    sh_gate_v,
-                    d,
-                    tc.shared_expert_intermediate_size,
-                )?;
-                b.barrier()?;
-                self.pipes
-                    .moe_topk8(b, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
-                self.pipes
-                    .qmv_or_qmm(b, sh_act_v, layer.mlp.shared_down.as_view(), sh_out_v, 1)?;
-                b.barrier()?;
-                self.pipes.moe_gate_up_swiglu_4b(
-                    b,
-                    mixed_v,
-                    moe_idx_v,
-                    layer.mlp.switch_gate_w.view(),
-                    layer.mlp.switch_gate_s.view(),
-                    layer.mlp.switch_gate_b.view(),
-                    layer.mlp.switch_up_w.view(),
-                    layer.mlp.switch_up_s.view(),
-                    layer.mlp.switch_up_b.view(),
-                    moe_inter_v,
-                    moe_p,
-                )?;
-                b.barrier()?;
-                self.pipes.moe_down_combine_4b(
-                    b,
-                    moe_inter_v,
-                    moe_idx_v,
-                    moe_w_v,
-                    layer.mlp.switch_down_w.view(),
-                    layer.mlp.switch_down_s.view(),
-                    layer.mlp.switch_down_b.view(),
-                    sh_out_v,
-                    sh_gate_v,
-                    block_out_v,
-                    moe_p,
-                )?;
-                b.barrier()?;
+                encode_moe_block(b, &self.pipes, tc, &layer.mlp, &scratch, 1)?;
             }
             Ok(())
         })?;
@@ -3144,7 +3119,7 @@ impl<B: Backend> Qwen4Model<B> {
         let t_rand = Instant::now();
         for step in 0..20_i32 {
             tbuf.write_slice(&[1000 + step * 997])?;
-            let mut b = self.ctx.begin_unretained_batch()?;
+            let mut b = self.begin_decode_batch()?;
             self.encode_forward_and_argmax(
                 &mut b,
                 tbuf.view(),
@@ -3172,11 +3147,12 @@ impl<B: Backend> Qwen4Model<B> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_hc_block<B: Backend>(
+pub(crate) fn encode_hc_block<'a, B: Backend>(
     batch: &mut B::Batch,
     pipes: &Qwen4Kernels<B>,
     hc: &GatedResidual<B>,
-    h_view: B::View<'_>,
+    h_view: B::View<'a>,
+    h_alt_view: B::View<'a>,
     pending: Option<(B::View<'_>, B::View<'_>)>,
     normed_v: B::View<'_>,
     hc_down_v: B::View<'_>,
@@ -3186,7 +3162,59 @@ pub(crate) fn encode_hc_block<B: Backend>(
     inject_out_v: B::View<'_>,
     norm_p: HcNormParams,
     lowrank: u32,
-) -> Result<()> {
+) -> Result<B::View<'a>> {
+    if pipes.can_fuse_hc_inject_norm_down(
+        norm_p.s,
+        norm_p.hc,
+        norm_p.d,
+        hc.down.bits,
+        hc.down.group_size,
+    ) && matches!(hc.up.bits, 8 | 6 | 4)
+        && hc_up_v.len_bytes() >= (norm_p.s as usize) * (lowrank as usize) * 4
+    {
+        let (has_inject, px, pinj, next_h) = match pending {
+            Some((px, pinj)) => (true, B::reborrow(px), B::reborrow(pinj), h_alt_view),
+            None => (
+                false,
+                B::reborrow(mixed_v),
+                B::reborrow(inject_out_v),
+                h_view,
+            ),
+        };
+        // Reuse `hc_up_v` (`S * HC * D * 2` bytes, unused on the fused path) as f32 `w_silu`
+        // (`S * lowrank * 4` bytes).
+        pipes.hc_inject_norm_down(
+            batch,
+            h_view,
+            h_alt_view,
+            px,
+            pinj,
+            hc.hc_norm.view(),
+            normed_v,
+            hc.down.as_view(),
+            hc_up_v,
+            B::reborrow(inject_out_v),
+            norm_p,
+            lowrank,
+            has_inject,
+            hc.emit_inject,
+        )?;
+        batch.barrier()?;
+        pipes.hc_up_post_mix_presilu_m(
+            batch,
+            hc_up_v,
+            normed_v,
+            hc.up.as_view(),
+            mixed_v,
+            norm_p.s,
+            norm_p.hc,
+            norm_p.d,
+            lowrank,
+            hc.down.out_dim,
+        )?;
+        batch.barrier()?;
+        return Ok(next_h);
+    }
     if let Some((px, pinj)) = pending {
         pipes.hc_inject_and_norm(batch, h_view, px, pinj, hc.hc_norm.view(), normed_v, norm_p)?;
     } else {
@@ -3211,7 +3239,7 @@ pub(crate) fn encode_hc_block<B: Backend>(
             hc.emit_inject,
         )?;
         batch.barrier()?;
-        return Ok(());
+        return Ok(h_view);
     }
     let mix_p = HcMixParams {
         s: norm_p.s,
@@ -3235,7 +3263,7 @@ pub(crate) fn encode_hc_block<B: Backend>(
         mix_p,
     )?;
     batch.barrier()?;
-    Ok(())
+    Ok(h_view)
 }
 
 /// Encodes one QSA attention block (used by both the 10 main QSA layers AND the 1-layer MTP head):
@@ -3404,9 +3432,29 @@ pub(crate) fn encode_moe_block<B: Backend>(
     let use_fused_shared = matches!(s, 1..=4)
         && mlp.shared_gate_up.bits == mlp.shared_gate.bits
         && matches!(mlp.shared_gate_up.bits, 8 | 6 | 4);
+    let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
+    let fuse_shared_down = use_fused_shared
+        && pipes.can_fuse_moe_shared_down(
+            moe_p,
+            tc.shared_expert_intermediate_size,
+            mlp.shared_down.bits,
+            mlp.shared_down.group_size,
+        );
 
-    // Concurrent Stage 1: `[router || shared_fused (or shared_gate_up || shared_gate)]`!
-    pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
+    // Concurrent Stage 1: `[router(+topk) || shared_fused (or shared_gate_up || shared_gate)]`!
+    if fuse_router_topk {
+        pipes.moe_router_topk(
+            batch,
+            mixed_v,
+            mlp.gate_w.view(),
+            moe_logits_v,
+            moe_idx_v,
+            moe_w_v,
+            moe_p,
+        )?;
+    } else {
+        pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
+    }
     if use_fused_shared {
         pipes.moe_shared_fused_m(
             batch,
@@ -3425,20 +3473,27 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    // Concurrent Stage 2: `[moe_topk8 || shared_down (or swiglu_split_last)]`!
-    pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
-    if use_fused_shared {
-        pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
-    } else {
-        pipes.swiglu_split_last(
-            batch,
-            sh_gu_v,
-            sh_act_v,
-            s,
-            tc.shared_expert_intermediate_size,
-        )?;
+    // Concurrent Stage 2: `[moe_topk8 || shared_down (or swiglu_split_last)]` — skipped entirely
+    // when both `router+topk` and `shared_down+down_combine` are fused!
+    if !fuse_router_topk || !fuse_shared_down {
+        if !fuse_router_topk {
+            pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+        }
+        if use_fused_shared {
+            if !fuse_shared_down {
+                pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
+            }
+        } else {
+            pipes.swiglu_split_last(
+                batch,
+                sh_gu_v,
+                sh_act_v,
+                s,
+                tc.shared_expert_intermediate_size,
+            )?;
+        }
+        batch.barrier()?;
     }
-    batch.barrier()?;
 
     // Stage 3: if `!use_fused_shared`, launch `shared_down` concurrently with routed experts
     // (`shared_out` is not read until the final `combine` step!).
@@ -3487,19 +3542,36 @@ pub(crate) fn encode_moe_block<B: Backend>(
             moe_p,
         )?;
         batch.barrier()?;
-        pipes.moe_down_combine_4b(
-            batch,
-            moe_inter_v,
-            moe_idx_v,
-            moe_w_v,
-            mlp.switch_down_w.view(),
-            mlp.switch_down_s.view(),
-            mlp.switch_down_b.view(),
-            sh_out_v,
-            sh_gate_v,
-            block_out_v,
-            moe_p,
-        )?;
+        if fuse_shared_down {
+            pipes.moe_down_shared_combine(
+                batch,
+                moe_inter_v,
+                moe_idx_v,
+                moe_w_v,
+                mlp.switch_down_w.view(),
+                mlp.switch_down_s.view(),
+                mlp.switch_down_b.view(),
+                sh_act_v,
+                mlp.shared_down.as_view(),
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+            )?;
+        } else {
+            pipes.moe_down_combine_4b(
+                batch,
+                moe_inter_v,
+                moe_idx_v,
+                moe_w_v,
+                mlp.switch_down_w.view(),
+                mlp.switch_down_s.view(),
+                mlp.switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+            )?;
+        }
     }
     batch.barrier()?;
     Ok(())
