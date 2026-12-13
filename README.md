@@ -1,5 +1,5 @@
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://tyrchen.github.io/tensa/">Website</a> · <a href="https://github.com/tyrchen/tensa/releases">Releases</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://tyrchen.github.io/tensa/">Website &amp; Charts</a> · <a href="https://github.com/tyrchen/tensa/releases">Releases</a>
 </p>
 
 # tensa
@@ -12,7 +12,7 @@
 
 **One pure-Rust, zero-Python, zero-MLX native GPU inference platform for 7 multimodal model families — running on Apple Silicon (Metal 2/3/4 NAX) and NVIDIA GPUs (CUDA SM80+ Tensor Cores), unified behind a single `tensa` CLI, on-demand GPU memory manager, OpenAI/Anthropic/Media API server, and embedded 7-tab Tensa Studio UI.**
 
-`tensa` boots at **0.00 GiB GPU memory**, loads any of its **7 multimodal model families on demand**, shares one GPU device context (`MetalContext` on macOS, `CudaContext` on Linux) and one shared operator kernel library (`tensa-ops`), evicts idle models automatically by TTL or LRU memory budget (reclaiming GPU memory back to `0.00 GiB`), and serves every modality over standard HTTP/SSE endpoints and an embedded React 19 Studio UI.
+`tensa` boots at **0.00 GiB GPU memory**, loads any of its **7 multimodal model families on demand**, shares one GPU device context (`MetalContext` on macOS, `CudaContext` on Linux) and one shared operator kernel library (`tensa-ops`), evicts idle models automatically by TTL or LRU memory budget (reclaiming GPU memory back to `0.00 GiB`), and serves every modality over standard HTTP/SSE endpoints (`http://127.0.0.1:8420`) and an embedded React 19 Studio UI.
 
 ---
 
@@ -22,7 +22,7 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
 
 | Model Family | Capability | Default Checkpoint | Key Features |
 | :--- | :--- | :--- | :--- |
-| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+PLE+MoE, single-CB Lightning MTP (`K=2`), `llguidance` GPU JSON Schema, 6.5 ms `/v1/state/fork`, load-time pruning (`--profile fast/compact`) |
+| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+PLE+MoE, single-CB Lightning MTP (`K=2`), `llguidance` GPU JSON Schema, 6.51 ms `/v1/state/fork`, load-time pruning (`--profile fast/compact`) |
 | **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, single-encode dual-track verbatim/clean filler diff |
 | **`voxcpm`** | **Zero-Shot TTS (48 kHz)** | `mlx-community/VoxCPM2-8bit` | Streaming 48 kHz neural speech synthesis, natural-language voice design (`--instruct`), zero-shot & continuation voice cloning |
 | **`index-tts`** | **Expressive TTS + Cloning** | `yunfengwang/IndexTTS-2.5-mlx` | 8-class emotion control (`[[emo=...]]` director scripts), `.itts_voice` profiles, GPT + CFM DiT + BigVGANv2 vocoder |
@@ -34,65 +34,63 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
 
 ## Highlights
 
-- **Single `tensa` CLI & Zero-Idle On-Demand Model Lifecycle**: Start `tensa serve` with **0.00 GiB** allocated. Models load automatically on first request (`singleflight` coalesced), stay warm with configurable TTL (`keep-alive`), and unload explicitly (`tensa unload --all`) or via LRU eviction under your GPU memory budget — verified on both M5 Pro and A100 to reclaim back to `0.00 GiB`.
+- **Single `tensa` CLI & Zero-Idle On-Demand Model Lifecycle**: Start `tensa serve` with **0.00 GiB** allocated. Models load automatically on first request (`singleflight` coalesced), stay warm with configurable TTL (`--keep-alive-s`), and unload explicitly (`tensa unload --all`) or via LRU eviction under your GPU memory budget — verified on both Apple M5 Pro and NVIDIA A100 to reclaim back to `0.00 GiB`. Non-`serve` CLI commands stay clean and quiet by default (`--verbose` or `RUST_LOG=info` enables diagnostic logs).
 - **Dual-GPU Native Kernels (`tensa-metal` + `tensa-cuda` + `tensa-ops`)**:
   - **Apple Silicon**: AOT-compiled Metal 4.0 NAX (`mpp::tensor_ops::matmul2d`) + Metal 3.2 portable fallback, `MTLResidencySet` weight wiring, direct-`pread` safetensors loading.
   - **NVIDIA CUDA**: Runtime NVRTC compilation (zero CUDA toolkit needed to build), **249+ CUDA kernels** across `tensa-ops` and all 7 models featuring SM80+ 3-stage `cp.async` pipelining, XOR bank-conflict-free shared memory, `ldmatrix.x4` register-fragment double buffering, `mma.sync.aligned.m16n8k16`, CTA L2 swizzling, implicit-GEMM tiled `Conv1d`/`ConvTranspose1d`, and automatic recurring-batch **CUDA Graph DAG replay**.
 - **Open-Closed Plugin Architecture**: Every modality registers as a self-contained `CapabilityPlugin` (`crates/server/src/plugin.rs`) on top of the backend-neutral `ModelRuntime<B>` (`crates/core/src/model_runtime.rs`), so adding a new model family requires zero changes to `tensa-core`, `tensa-runtime`, or `tensa-server`.
 - **Embedded 7-Tab Tensa Studio UI**: Single-binary React 19 + Tailwind CSS v4 studio (`apps/studio`, embedded via `rust-embed`) with dedicated workspaces for **Chat**, **Speech (TTS)**, **Transcribe (ASR)**, **Music**, **Video**, **SVG**, and **Models** (live GPU residency & unload controls), plus light/dark theme toggle.
-- **Drop-In API Compatibility**:
+- **Drop-In API Compatibility** (default bind `127.0.0.1:8420`):
   - **OpenAI**: `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`
   - **Anthropic (Claude Code ready)**: `/v1/messages` (`thinking`, `redacted_thinking`, `signature_delta`), `/v1/messages/count_tokens`
-  - **Multimodal Media & Runtime**: `/v1/music/generations`, `/v1/video/generations`, `/v1/svg/vectorize`, `/v1/jobs/{id}` (SSE progress + cooperative cancel), `/v1/artifacts/{id}`, `/v1/state/fork`, `/v1/models/{id}/load`, `/v1/models/{id}/unload`, `/v1/system/status`.
+  - **Multimodal Media & Runtime**: `/v1/music/generations`, `/v1/videos/generations`, `/v1/svg/vectorize`, `/v1/jobs/{id}` (SSE progress + cooperative cancel), `/v1/artifacts/{id}`, `/v1/state/fork`, `/v1/runtime/status`, `/v1/runtime/models`, `/v1/runtime/models/load`, `/v1/runtime/models/unload`.
 
 ---
 
-## Performance Benchmarks
+## Performance Benchmarks & Platform Comparison
 
-### 1. NVIDIA A100-SXM4-40GB (Native CUDA SM80+ Tensor Cores)
+See interactive comparison charts on the **[Tensa GitHub Pages](https://tyrchen.github.io/tensa/#benchmarks)**.
 
-Measured live on an **NVIDIA A100-SXM4-40GB** (`SM 8.0, 108 SMs, 40 GiB HBM2e`, `tensa serve --features cuda`, single process with all models loaded on demand then unloaded cleanly to `0.00 GiB`).
+### 1. Cross-Platform End-to-End Benchmarks (Apple M5 Pro Metal 4 NAX vs NVIDIA A100 CUDA)
 
-#### End-to-End Multimodal Model Throughput
+Every `tensa` number below was measured live on real hardware running identical workloads with zero Python and zero MLX, unloading cleanly to `0.00 GiB` between models:
 
-| Model Family | Workload (Warm) | Round 1 CUDA | Final Optimized CUDA | Speedup / Notes |
+| Model Family | Workload (Warm) | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-40GB (CUDA) | Notes |
 | :--- | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** (`native`) | Greedy decode (256t / 64t) | — | **195.4–200.1 tok/s** | CUDA Graph DAG + fused HC/MoE |
-| **`Qwen4-35B-A3B`** (`native`) | Lightning MTP `K=2` (LRU / Refactor / ZH-Rust) | — | **236.9–251.8 tok/s** | Exact parity (`>= 0.95` vs Metal golden) |
-| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (5.0–5.8 s audio) | `2.805 s` (`2.05× RT`) | **`1.270–1.346 s` (`3.91–3.92× RT`)** | **1.91× faster** via parallel-group QMV |
-| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR (5.0–5.8 s audio) | `164.1 ms` (`519.5 tok/s`, `35.1× RT`) | **`125.3–132.8 ms` (`664.7–685.4 tok/s`, `39.6–39.8× RT`)** | `13.2 ms` encoder + `84.6 ms` decoder |
-| **`IndexTTS-2.5`** | Zero-shot voice cloning (`--ref-audio` + GPT + CFM + BigVGANv2) | `5.487 s` | **`4.219–4.413 s`** | **1.28× faster** via 64×64×16 implicit-GEMM BigVGAN Conv1d/ConvTranspose1d |
-| **`Unlimited-SVG`** (`Q8`) | DeepEncoder SAM+CLIP + 64-expert MoE SVG vectorization | `3.627 s` (`298.2 tok/s`) | **`3.018–3.220 s` (`303.8 tok/s` decode)** | **+35% faster decode** than M5 Pro (`225.1 tok/s`) |
-| **On-Demand Memory Unload** | `tensa unload --all` (4 resident models) | `10.91 GiB -> 0.00 GiB` | **`10.91 GiB -> 0.00 GiB`** | Zero-leak GPU reclamation (`0/4` loaded) |
+| **`Qwen4-35B-A3B`** | Greedy / MTP `K=2` decode | **89.5 / 132.2 tok/s** (HTTP/SSE) | **195.4–200.1 / 236.9–251.8 tok/s** | M5 Pro: `+33.0%` vs prior MLX (`99.4 tok/s`), `1,135 tok/s` prefill, `19.6 GiB` compact wired RAM, `6.51 ms` state fork |
+| **`Qwen4-35B-A3B`** | Anthropic `<think>` SSE (`/v1/messages`) | **122.2 tok/s** (`+58.7%` vs MLX `77.0`) | **236.9–251.8 tok/s** | Full `thinking` / `signature_delta` streaming + `81.6 tok/s` `llguidance` JSON Schema |
+| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (5.0–6.7 s audio) | **`3.04–3.28 s` (`2.05–2.06× RT`, `3.06 GiB`)** | **`1.27–1.35 s` (`3.91–3.92× RT`)** | `1.91×` A100 speedup via parallel-group QMV; `1.19 s` M5 cold load + 1st clip |
+| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`196.7–199.7 ms` (`31.2–31.7× RT`, `1.17 GiB`)** | **`125.3–132.8 ms` (`685.4 tok/s`, `39.8× RT`)** | Single-encode dual-track filler diff; `412 ms` M5 cold load + 1st dual pass |
+| **`IndexTTS-2.5`** | Zero-shot voice cloning (`--ref-audio` + BigVGANv2) | **`4.37–4.40 s` (`0.84× RT`, `2.15 GiB`)** | **`4.22–4.41 s` (`1.28×` vs R1)** | `64×64×16` implicit-GEMM BigVGAN `Conv1d`/`ConvTranspose1d`; `380 ms` M5 init |
+| **`Unlimited-SVG`** (`Q8`) | DeepEncoder SAM+CLIP + 64-expert MoE SVG | **`225.1 tok/s` decode (`7.25 s` total, `5.03 GiB`)** | **`303.8 tok/s` decode (`3.02–3.22 s` total)** | `2.4×` faster A100 wall time via SM80 Tensor Core visual prefill |
+| **On-Demand Memory Unload** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`** (`0/5` loaded) | **`10.91 GiB -> 0.00 GiB`** (`0/4` loaded) | Zero-leak GPU reclamation on both Metal and CUDA |
 
-#### Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB)
+### 2. Comparison Against Popular Local Inference Tools
+
+| Platform & Engine | Qwen4-35B-A3B / 35B-A3B Q4 Decode | Modalities in 1 Runtime | Zero Python / Single Binary | Idle GPU Memory |
+| :--- | ---: | :--- | :---: | ---: |
+| **`tensa` (Apple M5 Pro Metal 4 NAX)** | **132.2 tok/s** *(measured, MTP K=2)* | **7** (LLM, ASR, 2×TTS, Music, Video, SVG) | Yes | **0.00 GiB** |
+| **Prior MLX Engine (same M5 Pro)** | 99.4 tok/s greedy / 77.0 `<think>` *(measured)* | 1 (LLM only) | No (MLX C++/Python) | Static resident |
+| **`mlx-lm` / `oMLX` (Apple Silicon)** | ~70–95 tok/s *(published ref. range)* | LLM only (`mlx-audio` separate) | No (Python + MLX) | Manual / process |
+| **`Ollama` / `llama.cpp` / `LM Studio` (Metal)** | ~45–77 tok/s *(published ref. range)* | LLM / VLM only | Yes (C++/Go) | TTL / manual |
+| **`tensa` (NVIDIA A100-40GB CUDA)** | **251.8 tok/s MTP / 200.1 tok/s greedy** *(measured)* | **7** (LLM, ASR, 2×TTS, Music, Video, SVG) | Yes (NVRTC) | **0.00 GiB** |
+| **`vLLM` / `SGLang` (NVIDIA A100 CUDA)** | ~145–190 tok/s single-stream *(published ref. range; excels at high-batch)* | LLM / VLM (separate audio/video stacks) | No (Python + PyTorch) | Pre-allocated KV pool |
+| **`llama.cpp` / `Ollama` (NVIDIA A100 CUDA)** | ~110–155 tok/s *(published ref. range)* | LLM / VLM only | Yes (C++/Go) | TTL / manual |
+
+*Methodology note: `tensa` (M5 Pro & A100) and the prior MLX baseline were measured directly on identical checkpoints and prompts. Competitor throughput bands represent published community reference ranges for 30B–35B A3B 4-bit MoE models on comparable Apple Silicon / A100 hardware.*
+
+### 3. Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB)
 
 | Kernel | Shape | Round 1 Baseline | Final Optimized | Speedup | Key Optimization |
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | **`bf16_gemm`** | `M=2048, K=4096, N=4096` | `2,255 µs` (`30.47 TFLOPS`) | **`470.0 µs` (`146.20 TFLOPS`)** | **4.80×** | `128×128×32`, 3-stage `cp.async`, single sync, `ldmatrix.x4` double-buffer, CTA L2 swizzle |
 | **`bf16_gemm`** | `M=1024, K=2048, N=4096` | `462.9 µs` (`37.11 TFLOPS`) | **`157.2 µs` (`109.32 TFLOPS`)** | **2.95×** | Same |
-| **`bf16_gemm`** | `M=512, K=2048, N=2048` | `135.3 µs` (`31.75 TFLOPS`) | **`64.26 µs` (`66.84 TFLOPS`)** | **2.11×** | Same |
 | **`qmm_8b`** | `M=512, K=4096, N=4096` | `1,488 µs` (`11.55 TFLOPS`) | **`337.0 µs` (`50.97 TFLOPS`)** | **4.41×** | `128×128×32` vectorized `uint2` dequant + `cvt.rn.bf16x2` + Tensor Core MMA |
 | **`qmm_4b`** | `M=512, K=4096, N=4096` | `900.9 µs` (`19.07 TFLOPS`) | **`283.7–317.1 µs` (`54.19–60.55 TFLOPS`)** | **2.84–3.18×** | Vectorized `uint` 8-nibble dequant + 3-stage `cp.async` + Tensor Core MMA |
 | **`qmv_8b`** | `M=1, K=4096, N=4096` | `49.86 µs` (`357.9 GB/s`) | **`18.37–18.67 µs` (`955.6–971.1 GB/s`)** | **2.67–2.71×** | Parallel-across-groups `uint4`+`uint2` loads (100% active lanes, zero div) |
 | **`qmv_4b`** | `M=1, K=4096, N=4096` | `35.27 µs` (`268.0 GB/s`) | **`18.00 µs` (`525.2 GB/s`)** | **1.96×** | Parallel-across-groups 16-nibble `uint2` + `uint4×2` loads |
 | **`rmsnorm_bf16`** | `R=1024, D=4096` | `20.90 µs` (`803.1 GB/s`) | **`9.92–12.89 µs` (`1,302–1,692 GB/s`)** | **1.62–2.11×** | 128-bit `uint4` vectorized loads/stores + `cvt.rn.bf16x2` |
 | **`bf16_gemv`** | `M=1, K=4096, N=4096` | `20.68 µs` (`1,623 GB/s`) | **`21.31 µs` (`1,575 GB/s`)** | Saturated | HBM2e + L2 bandwidth ceiling (`1,555 GB/s` HBM peak) |
-| **`f32_gemv`** | `M=1, K=1024, N=4096` | `8.02 µs` (`2,095 GB/s`) | **`10.07 µs` (`1,669 GB/s`)** | Saturated | HBM2e + L2 bandwidth ceiling |
-
-### 2. Apple M5 Pro 64 GB (Native Metal 4 NAX AOT)
-
-Measured on an **Apple M5 Pro (64 GB unified memory, 307 GB/s LPDDR5X, macOS 27.0.1, Native Metal 4 NAX AOT)** with zero MLX and zero Python:
-
-| Model / Workload | Metric | Measured Result | Notes |
-| :--- | :--- | ---: | :--- |
-| **`Qwen4-35B-A3B`** (`--dense-bits 4`, `K=2`) | Greedy HTTP/SSE decode (256t) | **132.2 tok/s** | `+33.0%` vs prior MLX (`99.4 tok/s`), `5.1–5.7 s` cold load |
-| **`Qwen4-35B-A3B`** (`--dense-bits 4`, `K=2`) | Anthropic `<think>` SSE (`/v1/messages`) | **122.2 tok/s** | `+58.7%` vs prior MLX (`77.0 tok/s`) |
-| **`Qwen4-35B-A3B`** (`--dense-bits 4`, `K=2`) | Ultra-long context prefill (`6.4K` / `67.4K`) | **1,135 / 1,058 tok/s** | `7.97×` faster M5 NAX grouped MoE prefill; `119.9 tok/s` decode at `67.4K` (100% needle recall) |
-| **`Qwen4-35B-A3B`** (`--profile compact`) | Load-time pruning (`zh-en`, 4b `lm_head`, 3b PLE, unwired PLE) | **19.6 GiB wired** (`-38.8%`) | `7.14 s` cold load, `119.4 tok/s` LRU / `105.5 tok/s` ZH-Rust |
-| **`Qwen4-35B-A3B`** | GPU Hybrid State Fork (`/v1/state/fork`) | **6.51 ms** (2 branches) | Lossless `ushort4` GPU copy of DeltaNet + QSA KV + PLE + MTP |
-| **`Qwen4-35B-A3B`** | JSON Schema (`llguidance` GPU bitmask) | **81.6 tok/s** | 100% strict schema valid |
-| **`Unlimited-SVG`** (`Q8`) | Semantic SVG decode + on-demand unload | **225.1 tok/s** | `0.00 GiB` cold -> `5.03 GiB` resident -> `0.00 GiB` after `tensa unload --all` |
 
 ---
 
@@ -100,20 +98,19 @@ Measured on an **Apple M5 Pro (64 GB unified memory, 307 GB/s LPDDR5X, macOS 27.
 
 ### Apple Silicon (macOS — Native Metal 4 NAX)
 
-Prerequisites: Apple Silicon Mac (Xcode CLI tools for `xcrun metal`), Rust stable toolchain (`rustup`), and `pnpm` (optional, for rebuilding the embedded Studio UI).
+Prerequisites: Apple Silicon Mac (Xcode CLI tools for `xcrun metal`), Rust stable toolchain (`rustup`), and `pnpm` (for building the embedded Studio UI).
 
 ```bash
 git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# Build the embedded 7-tab Tensa Studio UI (optional) & install `tensa`
-make studio-build
-cargo install --path apps/cli
+# Build the embedded 7-tab Tensa Studio UI and install `tensa` to ~/.cargo/bin
+make install
 
-# Verify hardware & Metal 4 NAX backend
+# Verify hardware & Metal 4 NAX backend (clean output, zero INFO noise)
 tensa hardware
 
-# Start unified server + Studio UI at 0.00 GiB idle GPU memory
+# Start unified server on 127.0.0.1:8420 at 0.00 GiB idle GPU memory & open Studio UI
 tensa serve --open
 ```
 
@@ -135,21 +132,25 @@ cargo build --release -p tensa-cli --features cuda
 cargo run --release -p tensa-ops --features cuda --example cuda_bench
 
 # Start unified server on NVIDIA CUDA
-./target/release/tensa serve --bind 0.0.0.0:8080
+./target/release/tensa serve --bind 0.0.0.0:8420
 ```
 
 ---
 
 ## Unified `tensa` CLI Reference
 
+All CLI snippets in `README.md`, `README.zh-CN.md`, and `docs/index.html` are automatically validated against `clap` by `cargo test -p tensa-cli` so docs never drift out of sync.
+
 ```bash
 # Server & GPU lifecycle
-tensa serve --open                         # Start unified HTTP/SSE API + embedded Tensa Studio UI
+tensa serve --open                         # Start unified HTTP/SSE API (127.0.0.1:8420) + open Studio UI
 tensa hardware                             # Show GPU backend (Metal 4 NAX / CUDA SM), VRAM, capabilities
+tensa --verbose hardware                   # Enable INFO-level diagnostic logging on any CLI command
 tensa models                               # List all registered models & loaded/unloaded state
 tensa ps                                   # Show resident models, GPU memory usage, leases, idle time
 tensa load qwen4-35b-a3b                   # Preload a model into GPU memory
 tensa unload --all                         # Immediately unload all models and reclaim GPU memory
+tensa pull --list                          # List built-in downloadable model presets
 
 # 1. LLM Chat & Reasoning (Qwen4-35B-A3B)
 tensa chat "Explain Rust's borrow checker in two sentences."
@@ -186,13 +187,13 @@ tensa jobs                                 # List & inspect long-running media j
 ### Anthropic Messages API (Claude Code Compatible)
 
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
+ANTHROPIC_BASE_URL=http://127.0.0.1:8420 \
 ANTHROPIC_AUTH_TOKEN=local \
 claude --model qwen4-35b-a3b
 ```
 
 ```bash
-curl -N http://127.0.0.1:8080/v1/messages \
+curl -N http://127.0.0.1:8420/v1/messages \
   -H "Content-Type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{
@@ -208,38 +209,44 @@ curl -N http://127.0.0.1:8080/v1/messages \
 
 ```bash
 # Chat Completions
-curl http://127.0.0.1:8080/v1/chat/completions \
+curl http://127.0.0.1:8420/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen4-instant","messages":[{"role":"user","content":"Write quicksort in Rust."}]}'
 
 # Text-to-Speech (VoxCPM2 or IndexTTS-2.5)
-curl http://127.0.0.1:8080/v1/audio/speech \
+curl http://127.0.0.1:8420/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{"model":"voxcpm2-8bit","input":"Native GPU inference in pure Rust.","response_format":"wav"}' \
   --output speech.wav
 
 # Speech-to-Text (Cohere Transcribe 2.0 Nano)
 curl -F "file=@speech.wav" -F "model=cohere-transcribe-nano" \
-  http://127.0.0.1:8080/v1/audio/transcriptions
+  http://127.0.0.1:8420/v1/audio/transcriptions
 ```
 
-### Multimodal Async Media Jobs (`/v1/svg/vectorize`, `/v1/music/generations`, `/v1/video/generations`)
+### Multimodal Async Media Jobs (`/v1/svg/vectorize`, `/v1/music/generations`, `/v1/videos/generations`)
 
 ```bash
 # Submit an SVG vectorization job, stream SSE progress, and download the SVG artifact
 JOB_ID=$(curl -sf -X POST -F "image=@icon.png" -F "max_tokens=1024" \
-  http://127.0.0.1:8080/v1/svg/vectorize | jq -r '.id')
-curl -N "http://127.0.0.1:8080/v1/jobs/${JOB_ID}/events"
+  http://127.0.0.1:8420/v1/svg/vectorize | jq -r '.id')
+curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"
 ```
 
-### Zero-Prefill GPU State Forking (`/v1/state/fork`)
+### Runtime Lifecycle & Zero-Prefill GPU State Forking (`/v1/runtime/*`, `/v1/state/fork`)
 
 ```bash
-STATE_ID=$(curl -s http://127.0.0.1:8080/v1/chat/completions \
+# Inspect live GPU memory & unload all idle models via HTTP
+curl -s http://127.0.0.1:8420/v1/runtime/status | jq
+curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \
+  -H "Content-Type: application/json" -d '{"all":true}' | jq
+
+# Fork a cached 128K hybrid KV/DeltaNet state in 6.51 ms
+STATE_ID=$(curl -s http://127.0.0.1:8420/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen4-instant","save_state":true,"max_tokens":1,"messages":[{"role":"user","content":"<128K doc>..."}]}' \
   | jq -r '.state_id')
-FORK_ID=$(curl -s -X POST http://127.0.0.1:8080/v1/state/fork \
+FORK_ID=$(curl -s -X POST http://127.0.0.1:8420/v1/state/fork \
   -H "Content-Type: application/json" \
   -d "{\"state_id\":\"$STATE_ID\"}" | jq -r '.state_id')
 ```

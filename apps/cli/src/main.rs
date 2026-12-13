@@ -55,6 +55,10 @@ struct Cli {
     #[arg(long, env = "TENSA_URL", default_value = DEFAULT_URL, global = true)]
     url: String,
 
+    /// Enable verbose (`info`-level) diagnostic logging on CLI commands.
+    #[arg(long, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -64,6 +68,9 @@ struct ServeArgs {
     /// Bind address (`host:port`).
     #[arg(long, default_value = "127.0.0.1:8420")]
     bind: SocketAddr,
+    /// Open Tensa Studio in the default web browser once the server is listening.
+    #[arg(long)]
+    open: bool,
     /// Explicit GPU memory budget in GiB (defaults to 78% of recommended working set).
     #[arg(long)]
     memory_budget_gib: Option<u64>,
@@ -389,16 +396,96 @@ enum Command {
     },
 }
 
+fn default_log_filter(is_serve: bool, verbose: bool) -> &'static str {
+    if is_serve || verbose { "info" } else { "warn" }
+}
+
+fn browser_url_for_bind(bind: SocketAddr) -> String {
+    match bind {
+        SocketAddr::V4(v4) => {
+            let host = if v4.ip().is_unspecified() {
+                "127.0.0.1".to_owned()
+            } else {
+                v4.ip().to_string()
+            };
+            format!("http://{host}:{}", v4.port())
+        }
+        SocketAddr::V6(v6) => {
+            let host = if v6.ip().is_unspecified() {
+                "::1".to_owned()
+            } else {
+                v6.ip().to_string()
+            };
+            format!("http://[{host}]:{}", v6.port())
+        }
+    }
+}
+
+fn spawn_open_browser_when_ready(bind: SocketAddr) -> tokio::task::JoinHandle<()> {
+    let base_url = browser_url_for_bind(bind);
+    let health_url = format!("{base_url}/health");
+    tokio::spawn(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+        else {
+            return;
+        };
+        for _ in 0..100 {
+            if let Ok(resp) = client.get(&health_url).send().await
+                && resp.status().is_success()
+            {
+                if let Err(err) = open_in_browser(&base_url) {
+                    tracing::warn!(url = %base_url, error = %err, "failed to launch browser for Tensa Studio");
+                } else {
+                    tracing::info!(url = %base_url, "opened Tensa Studio in default browser");
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tracing::warn!(url = %base_url, "timed out waiting for server health check before opening browser");
+    })
+}
+
+fn open_in_browser(url: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let is_serve = matches!(cli.command, Command::Serve(_));
+    let default_filter = default_log_filter(is_serve, cli.verbose);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
         )
         .init();
 
-    let cli = Cli::parse();
     match cli.command {
         Command::Hardware => cmd_hardware(),
         Command::Serve(args) => cmd_serve(*args).await,
@@ -791,6 +878,12 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         .collect::<Vec<_>>()
         .join(",");
 
+    let open_browser_task = if args.open {
+        Some(spawn_open_browser_when_ready(args.bind))
+    } else {
+        None
+    };
+
     let result = tensa_server::serve(
         router,
         args.bind,
@@ -799,6 +892,9 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         model_summary,
     )
     .await;
+    if let Some(task) = open_browser_task {
+        task.abort();
+    }
     watchdog.stop().await;
     let _ = models.unload_all_idle().await;
     result.context("tensa server exited with error")
@@ -926,4 +1022,202 @@ fn default_data_dir() -> PathBuf {
         .join("Library")
         .join("Application Support")
         .join("tensa")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("apps/cli sits two levels below workspace root")
+            .to_path_buf()
+    }
+
+    /// Splits a shell command line into argv tokens, stopping at unquoted `#` comments.
+    fn split_shell_command(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut chars = line.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                } else {
+                    current.push(ch);
+                }
+            } else if in_double {
+                if ch == '"' {
+                    in_double = false;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                match ch {
+                    '#' if current.is_empty() => break,
+                    '\'' => in_single = true,
+                    '"' => in_double = true,
+                    c if c.is_whitespace() => {
+                        if !current.is_empty() {
+                            args.push(std::mem::take(&mut current));
+                        }
+                    }
+                    c => current.push(c),
+                }
+            }
+        }
+        if !current.is_empty() {
+            args.push(current);
+        }
+        args
+    }
+
+    /// Extracts every documented `tensa ...` invocation from Markdown fenced bash blocks or
+    /// JavaScript template literals in `docs/index.html`.
+    fn extract_tensa_commands(content: &str) -> Vec<(usize, Vec<String>)> {
+        let mut out = Vec::new();
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            let candidate = trimmed
+                .strip_prefix("$ ")
+                .unwrap_or(trimmed)
+                .trim_start_matches("`");
+            let rest = candidate
+                .strip_prefix("tensa ")
+                .or_else(|| candidate.strip_prefix("./target/release/tensa "));
+            let Some(rest) = rest else {
+                continue;
+            };
+            // Skip prose lines or HTML lines that only mention `tensa ` inside text.
+            if rest.starts_with("is ")
+                || rest.starts_with("unifies ")
+                || rest.starts_with("boots ")
+                || rest.starts_with("shares ")
+                || rest.starts_with("reaches ")
+                || rest.starts_with("runs ")
+                || rest.starts_with("将")
+                || rest.starts_with("冷启动")
+                || rest.starts_with("原生")
+                || rest.contains("</div>")
+                || rest.contains("</p>")
+                || rest.contains("</td>")
+            {
+                continue;
+            }
+            let cleaned = rest.trim_end_matches("`,");
+            let mut argv = vec!["tensa".to_owned()];
+            argv.extend(split_shell_command(cleaned));
+            if argv.len() >= 2 {
+                out.push((idx + 1, argv));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_should_default_to_warn_logging_for_non_serve_commands() {
+        assert_eq!(default_log_filter(false, false), "warn");
+        assert_eq!(default_log_filter(false, true), "info");
+        assert_eq!(default_log_filter(true, false), "info");
+        assert_eq!(default_log_filter(true, true), "info");
+    }
+
+    #[test]
+    fn test_should_parse_serve_open_and_verbose_flags() {
+        let cli = Cli::try_parse_from(["tensa", "serve", "--open"]).expect("serve --open parses");
+        assert!(!cli.verbose);
+        match cli.command {
+            Command::Serve(args) => {
+                assert!(args.open);
+                assert_eq!(args.bind.to_string(), "127.0.0.1:8420");
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let hw = Cli::try_parse_from(["tensa", "--verbose", "hardware"]).expect("--verbose parses");
+        assert!(hw.verbose);
+        assert!(matches!(hw.command, Command::Hardware));
+    }
+
+    #[test]
+    fn test_should_format_browser_url_for_unspecified_bind_addresses() {
+        let v4_any: SocketAddr = "0.0.0.0:8420".parse().expect("valid v4");
+        assert_eq!(browser_url_for_bind(v4_any), "http://127.0.0.1:8420");
+        let v4_local: SocketAddr = "127.0.0.1:9000".parse().expect("valid v4");
+        assert_eq!(browser_url_for_bind(v4_local), "http://127.0.0.1:9000");
+        let v6_any: SocketAddr = "[::]:8420".parse().expect("valid v6");
+        assert_eq!(browser_url_for_bind(v6_any), "http://[::1]:8420");
+    }
+
+    #[tokio::test]
+    async fn test_should_parse_all_documented_tensa_cli_commands() {
+        let root = workspace_root();
+        let doc_files = ["README.md", "README.zh-CN.md", "docs/index.html"];
+        let mut total_checked = 0usize;
+
+        for rel in doc_files {
+            let path = root.join(rel);
+            let content = tokio::fs::read_to_string(&path)
+                .await
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let commands = extract_tensa_commands(&content);
+            assert!(
+                !commands.is_empty(),
+                "expected at least one documented `tensa` command in {rel}"
+            );
+            for (line_no, argv) in commands {
+                if let Err(err) = Cli::try_parse_from(&argv) {
+                    panic!(
+                        "stale or invalid CLI command in {rel}:{line_no}: {:?}\n{err}",
+                        argv
+                    );
+                }
+                total_checked += 1;
+            }
+        }
+
+        assert!(
+            total_checked >= 25,
+            "expected >= 25 documented CLI commands to be validated, got {total_checked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_should_keep_docs_free_of_stale_ports_targets_and_routes() {
+        let root = workspace_root();
+        let doc_files = ["README.md", "README.zh-CN.md", "docs/index.html"];
+        let forbidden = [
+            "127.0.0.1:8080",
+            "make studio-build",
+            "/v1/video/generations",
+            "/v1/models/{id}/load",
+            "/v1/models/{id}/unload",
+            "/v1/models/{id}/{load,unload}",
+            "/v1/system/status",
+        ];
+
+        for rel in doc_files {
+            let path = root.join(rel);
+            let content = tokio::fs::read_to_string(&path)
+                .await
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for pattern in forbidden {
+                assert!(
+                    !content.contains(pattern),
+                    "found stale reference `{pattern}` in {rel}"
+                );
+            }
+        }
+    }
 }
