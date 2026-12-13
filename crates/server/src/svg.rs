@@ -361,26 +361,14 @@ fn resolve_svg_model_id(
     state: &TensaServerState,
     requested: Option<&str>,
 ) -> Result<String, Response> {
-    let snapshots = state.models.list_models();
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && snapshots.iter().any(|m| {
-            m.descriptor.id == req && m.descriptor.capabilities.contains(&ModelCapability::Svg)
-        })
-    {
-        return Ok(req.to_owned());
-    }
-    snapshots
-        .into_iter()
-        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Svg))
-        .map(|m| m.descriptor.id)
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "svg_model_unavailable",
-                "no Unlimited-SVG model is registered on this tensa daemon; download \
-                 `baidu/Unlimited-SVG` or pass `--svg-model-dir`",
-            )
-        })
+    crate::routes::resolve_model_for_capability(
+        state,
+        requested,
+        ModelCapability::Svg,
+        "svg_model_unavailable",
+        "no Unlimited-SVG model is registered on this tensa daemon; download \
+         `baidu/Unlimited-SVG` or pass `--svg-model-dir`",
+    )
 }
 
 /// `POST /v1/svg/vectorize` — submit an async image-to-SVG vectorization job (supports both

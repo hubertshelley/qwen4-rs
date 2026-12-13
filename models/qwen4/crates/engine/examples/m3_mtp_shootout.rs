@@ -18,7 +18,8 @@ const PROMPT_LRU: &str = "<|im_start|>user\nWrite a complete, idiomatic Rust imp
                           thread-safe LRU cache with O(1) get and put operations, including unit \
                           tests.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
 
-const PROMPT_REFACTOR: &str = "<|im_start|>user\nRefactor this Rust code to add `#[derive(Debug, Clone, PartialEq)]`, doc \
+const PROMPT_REFACTOR: &str =
+    "<|im_start|>user\nRefactor this Rust code to add `#[derive(Debug, Clone, PartialEq)]`, doc \
      comments on every field and method, and a `validate(&self) -> Result<(), String>` method, \
      preserving every field name and type verbatim:\n```rust\npub struct InferenceConfig {\npub \
      listen_addr: String,\npub model_dir: String,\npub wired_limit_gib: usize,\npub mtp_enabled: \

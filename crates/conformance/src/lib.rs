@@ -6,11 +6,10 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, bail, ensure};
+pub use tensa_core::Backend as ConformanceBackend;
 use tensa_core::{
     Backend, BackendError, DeviceBuffer, DeviceView, Placement, ResidencySet, ScratchArena,
 };
-
-pub use tensa_core::Backend as ConformanceBackend;
 
 /// Verifies host buffer creation, typed slice roundtrips, scalar reads, and zeroed allocations.
 ///
@@ -137,7 +136,8 @@ pub fn should_wire_residency_and_reclaim_memory_on_drop<B: Backend>(dev: &B) -> 
     );
     ensure!(
         after < peak,
-        "expected memory to be reclaimed after drop (peak={peak}, after={after}, baseline={baseline})"
+        "expected memory to be reclaimed after drop (peak={peak}, after={after}, \
+         baseline={baseline})"
     );
     Ok(())
 }

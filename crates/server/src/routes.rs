@@ -48,12 +48,7 @@ pub fn parse_keep_alive_header(headers: &HeaderMap) -> Option<Duration> {
 }
 
 /// Builds a structured JSON API error response.
-#[cfg(any(feature = "asr", feature = "tts"))]
-pub(crate) fn api_error(
-    status: StatusCode,
-    code: &'static str,
-    msg: impl Into<String>,
-) -> Response {
+pub fn api_error(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Response {
     (
         status,
         Json(ErrorBody {
@@ -491,4 +486,31 @@ pub async fn list_history(
         Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
         Err(err) => error_response(err),
     }
+}
+
+/// Resolves a model ID supporting `capability` from [`TensaServerState::models`].
+///
+/// Honors an explicit `requested` ID when registered with `capability`, otherwise falls back to
+/// the first registered model exposing `capability`, or returns a `503 Service Unavailable` API
+/// error using `error_code` and `missing_hint`.
+pub fn resolve_model_for_capability(
+    state: &TensaServerState,
+    requested: Option<&str>,
+    capability: ModelCapability,
+    error_code: &'static str,
+    missing_hint: &str,
+) -> Result<String, Response> {
+    let snapshots = state.models.list_models();
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
+        && snapshots
+            .iter()
+            .any(|m| m.descriptor.id == req && m.descriptor.capabilities.contains(&capability))
+    {
+        return Ok(req.to_owned());
+    }
+    snapshots
+        .into_iter()
+        .find(|m| m.descriptor.capabilities.contains(&capability))
+        .map(|m| m.descriptor.id)
+        .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, error_code, missing_hint))
 }

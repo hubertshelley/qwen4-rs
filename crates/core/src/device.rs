@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::error::Result;
+use crate::{error::Result, pod::PodElement};
 
 /// Intended use of a device allocation. Each backend maps it onto its own memory kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +377,14 @@ pub trait DeviceBuffer<B: Backend>: fmt::Debug + Sized + Send + Sync {
     /// Returns [`crate::BackendError::InvalidArgs`] for device-only buffers or an out-of-range
     /// index.
     fn read_scalar<T: Copy + Default>(&self, index: usize) -> Result<T>;
+
+    /// Zero-copy typed read view over the first `count` elements in host-visible memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if the buffer is device-only, misaligned for
+    /// `T`, or smaller than `count * size_of::<T>()` bytes.
+    fn as_typed_slice<T: PodElement>(&self, count: usize) -> Result<&[T]>;
 
     /// Copies the first `dst.len()` elements into `dst`.
     ///

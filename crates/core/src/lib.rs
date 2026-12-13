@@ -10,6 +10,7 @@
 pub mod arena;
 pub mod device;
 pub mod error;
+pub mod model_runtime;
 pub mod pod;
 pub mod quant;
 pub mod weights;
@@ -21,6 +22,10 @@ pub use device::{
     TieredMetallib,
 };
 pub use error::{BackendError, Result};
+pub use model_runtime::{
+    AtomicScratchArena, BufferSlice, ModelRuntime, ResidencyBuilder, ScopedBatch,
+    ScopedInflightBatch, SharedBuffer,
+};
 pub use pod::PodElement;
 pub use quant::{QuantView, QuantWeight};
 pub use weights::{SafetensorsRepo, ShardTensorMeta};

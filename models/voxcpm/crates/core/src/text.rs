@@ -685,7 +685,8 @@ mod tests {
 
     #[test]
     fn test_should_normalize_markdown_symbols_and_cjk_spacing() {
-        let raw = "## 标题\n这是 **VoxCPM2** 在 `Mac` 上实现 99.5% 准确率的 [项目](https://example.com) \
+        let raw =
+            "## 标题\n这是 **VoxCPM2** 在 `Mac` 上实现 99.5% 准确率的 [项目](https://example.com) \
              —— 非常自然！";
         let norm = normalize_text(raw);
         assert!(!norm.contains("##"));

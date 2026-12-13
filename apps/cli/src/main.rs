@@ -11,6 +11,7 @@ mod audio;
 mod chat;
 mod client;
 mod hub;
+mod plugins;
 mod web;
 
 use std::{
@@ -26,7 +27,7 @@ use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use tensa_core::Backend;
 use tensa_runtime::{ArtifactStore, BackendMemoryDriver, JobManager, ModelManager, RuntimeConfig};
-use tensa_server::{TensaServerState, build_unified_router};
+use tensa_server::{PluginContext, TensaServerState, build_unified_router_with_extensions};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
@@ -672,48 +673,20 @@ async fn cmd_pull(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 async fn cmd_serve(args: ServeArgs) -> Result<()> {
-    let ServeArgs {
-        bind,
-        memory_budget_gib,
-        keep_alive_s,
-        preload,
-        data_dir,
-        uds,
-        config: config_path,
-        qwen4_model_dir,
-        tokenizer: tokenizer_override,
-        qwen4_model_id,
-        asr_model_dir,
-        asr_model_id,
-        tts_model,
-        tts_model_id,
-        tts_lora,
-        indextts_model_dir,
-        indextts_model_id,
-        music_model_dir,
-        music_model_id,
-        video_model_dir,
-        video_model_id,
-        svg_model_dir,
-        svg_model_id,
-        svg_precision,
-        studio_dir,
-    } = args;
     let backend =
         Arc::new(tensa::DefaultBackend::open().context("failed to initialize shared GPU backend")?);
     let driver = Arc::new(BackendMemoryDriver::new(Arc::clone(&backend)));
     let models = ModelManager::new(
         driver,
         RuntimeConfig {
-            memory_budget_bytes: memory_budget_gib.map(|g| g.saturating_mul(GIB)),
-            default_keep_alive: Duration::from_secs(keep_alive_s),
+            memory_budget_bytes: args.memory_budget_gib.map(|g| g.saturating_mul(GIB)),
+            default_keep_alive: Duration::from_secs(args.keep_alive_s),
             ..RuntimeConfig::default()
         },
     );
 
-    let resolved_data_dir = data_dir.unwrap_or_else(default_data_dir);
+    let resolved_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let jobs = JobManager::new();
     let artifacts = ArtifactStore::open(&resolved_data_dir).with_context(|| {
         format!(
@@ -722,387 +695,64 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         )
     })?;
 
-    #[cfg_attr(
-        not(any(feature = "qwen4", feature = "asr", feature = "tts")),
-        allow(unused_mut)
-    )]
-    let mut advertised_caps = Vec::new();
-    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
     let mut server_state = TensaServerState::new(models.clone(), jobs, artifacts, VERSION);
+    let registry = plugins::build_default_registry(
+        Arc::clone(&backend),
+        plugins::ModelServeOptions {
+            bind: args.bind,
+            config: args.config,
+            qwen4_model_dir: args.qwen4_model_dir,
+            tokenizer: args.tokenizer,
+            qwen4_model_id: args.qwen4_model_id,
+            asr_model_dir: args.asr_model_dir,
+            asr_model_id: args.asr_model_id,
+            tts_model: args.tts_model,
+            tts_model_id: args.tts_model_id,
+            tts_lora: args.tts_lora,
+            indextts_model_dir: args.indextts_model_dir,
+            indextts_model_id: args.indextts_model_id,
+            music_model_dir: args.music_model_dir,
+            music_model_id: args.music_model_id,
+            video_model_dir: args.video_model_dir,
+            video_model_id: args.video_model_id,
+            svg_model_dir: args.svg_model_dir,
+            svg_model_id: args.svg_model_id,
+            svg_precision: args.svg_precision,
+        },
+    )
+    .await;
 
-    #[cfg(feature = "qwen4")]
-    {
-        let resolved_qwen4 = resolve_qwen4_paths(qwen4_model_dir, tokenizer_override).await;
-        if let Some((model_dir, tok_path, chat_tmpl)) = resolved_qwen4 {
-            let mut server_cfg = if let Some(ref cfg_file) = config_path {
-                qwen4_rs_core::ServerConfig::load(Some(cfg_file))
-                    .with_context(|| format!("failed to load config {}", cfg_file.display()))?
-            } else {
-                qwen4_rs_core::ServerConfig::default()
-            };
-            server_cfg.model_dir = model_dir.clone();
-            server_cfg.tokenizer_path = Some(tok_path.clone());
-            server_cfg.chat_template_path = chat_tmpl.or(server_cfg.chat_template_path);
-            server_cfg.listen_addr = bind;
-
-            let tokenizer = qwen4_rs_tokenizer::Qwen4Tokenizer::from_files(
-                &tok_path,
-                server_cfg.chat_template_path.as_deref(),
-            )
-            .with_context(|| format!("failed to load tokenizer {}", tok_path.display()))?;
-            let guidance = qwen4_rs_tokenizer::GuidanceFactory::from_tokenizer_file(
-                &tok_path, None,
-            )
-            .map_err(|err| {
-                tracing::warn!(error = %err, "structured output guidance factory unavailable");
-                err
-            })
-            .ok();
-            let message_end_tokens = tokenizer
-                .encode("<|im_end|>\n")
-                .unwrap_or_else(|_| vec![248_046]);
-
-            let metrics = Arc::new(tensa_server::qwen4::metrics::ServerMetrics::new());
-            let loader = Arc::new(tensa_server::qwen4::actor::Qwen4EngineLoader::new(
-                Arc::clone(&backend),
-                server_cfg.clone(),
-                Arc::clone(&metrics),
-                message_end_tokens,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: qwen4_model_id.clone(),
-                    family: "qwen4".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Chat],
-                    estimated_bytes: 20 * GIB,
-                    source_path: Some(model_dir),
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-
-            let conv_db = resolved_data_dir.join("conversations.sqlite3");
-            let conv_store = tensa_server::qwen4::store::ConversationStore::open(&conv_db)
-                .map_err(|err| {
-                    tracing::warn!(error = %err, "failed to open conversations store");
-                    err
-                })
-                .ok();
-            let rate_limiter = tensa_server::qwen4::middleware::build_rate_limiter(&server_cfg);
-            let max_concurrency = server_cfg.max_concurrency.max(1);
-
-            let chat_state = tensa_server::qwen4::AppState {
-                config: Arc::new(arc_swap::ArcSwap::from_pointee(server_cfg)),
-                backend: tensa_server::qwen4::ChatBackend::OnDemand {
-                    manager: models.clone(),
-                    model_id: qwen4_model_id.clone(),
-                },
-                tokenizer,
-                guidance,
-                metrics,
-                concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
-                rate_limiter: Arc::new(arc_swap::ArcSwap::from_pointee(rate_limiter)),
-                store: conv_store,
-            };
-            server_state = server_state.with_chat(chat_state);
-            advertised_caps.push("chat".to_owned());
-
-            if preload {
-                tracing::info!(model = %qwen4_model_id, "pre-loading Qwen4 model on startup");
-                models
-                    .preload(
-                        &qwen4_model_id,
-                        tensa_runtime::AcquireOptions {
-                            keep_alive: Some(Duration::from_secs(keep_alive_s)),
-                            pin: false,
-                        },
-                    )
-                    .await
-                    .context("failed to pre-load Qwen4 model")?;
-            }
-        }
-    }
-    #[cfg(not(feature = "qwen4"))]
-    let _ = (
-        config_path,
-        qwen4_model_dir,
-        tokenizer_override,
-        qwen4_model_id,
-        preload,
-    );
-
-    #[cfg(all(feature = "asr", target_os = "macos", not(feature = "cuda")))]
-    {
-        let resolved_asr = asr_model_dir
-            .or_else(|| hub::find_cached_hf_snapshot(cohere_transcribe::NANO_MODEL))
-            .or_else(|| hub::find_cached_hf_snapshot(cohere_transcribe::FULL_MODEL));
-        if let Some(dir) = resolved_asr {
-            let estimated_bytes = if dir.to_string_lossy().contains("cohere-transcribe-2.0-nano") {
-                1_200 * 1024 * 1024
-            } else {
-                4_200 * 1024 * 1024
-            };
-            let loader = Arc::new(tensa_server::asr::CohereAsrLoader::new(
-                Arc::clone(&backend),
-                cohere_transcribe::Precision::Bf16,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: asr_model_id.clone(),
-                    family: "cohere-asr".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Asr],
-                    estimated_bytes,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-            advertised_caps.push("asr".to_owned());
-            tracing::info!(
-                model = %asr_model_id,
-                dir = %dir.display(),
-                "registered on-demand Cohere Transcribe 2 ASR model"
-            );
-        }
-    }
-    #[cfg(not(all(feature = "asr", target_os = "macos", not(feature = "cuda"))))]
-    let _ = (asr_model_dir, asr_model_id);
-
-    #[cfg(all(feature = "tts", target_os = "macos", not(feature = "cuda")))]
-    {
-        let resolved_tts: Option<(String, Option<PathBuf>, u64)> = if let Some(spec) = tts_model {
-            let expanded = voxcpm_rs_core::expand_model_shorthand(&spec);
-            let p = PathBuf::from(&expanded);
-            let src_path = if p.is_dir() {
-                Some(p)
-            } else {
-                hub::find_cached_hf_snapshot(&expanded)
-            };
-            let est = if expanded.contains("4bit") {
-                900 * 1024 * 1024
-            } else if expanded.contains("bf16") {
-                2_400 * 1024 * 1024
-            } else {
-                1_400 * 1024 * 1024
-            };
-            Some((expanded, src_path, est))
-        } else if let Some(dir) = hub::find_cached_hf_snapshot("mlx-community/VoxCPM2-8bit") {
-            Some((
-                "mlx-community/VoxCPM2-8bit".to_owned(),
-                Some(dir),
-                1_400 * 1024 * 1024,
-            ))
-        } else if let Some(dir) = hub::find_cached_hf_snapshot("mlx-community/VoxCPM2-4bit") {
-            Some((
-                "mlx-community/VoxCPM2-4bit".to_owned(),
-                Some(dir),
-                900 * 1024 * 1024,
-            ))
-        } else {
-            hub::find_cached_hf_snapshot("mlx-community/VoxCPM2-bf16").map(|dir| {
-                (
-                    "mlx-community/VoxCPM2-bf16".to_owned(),
-                    Some(dir),
-                    2_400 * 1024 * 1024,
-                )
-            })
+    let applied = {
+        let mut ctx = PluginContext {
+            models: &models,
+            server_state: &mut server_state,
+            data_dir: &resolved_data_dir,
+            default_keep_alive_s: args.keep_alive_s,
         };
+        registry
+            .register_all(&mut ctx)
+            .map_err(anyhow::Error::msg)?
+    };
 
-        if let Some((spec, src_path, estimated_bytes)) = resolved_tts {
-            let loader = Arc::new(tensa_server::tts::VoxCpmLoader::new(
-                Arc::clone(&backend),
-                spec.clone(),
-                tts_lora,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: tts_model_id.clone(),
-                    family: "voxcpm".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Tts],
-                    estimated_bytes,
-                    source_path: src_path,
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-            advertised_caps.push("tts".to_owned());
-            tracing::info!(
-                model = %tts_model_id,
-                spec = %spec,
-                "registered on-demand VoxCPM2 TTS model"
-            );
+    if args.preload {
+        for model_id in &applied.preload_models {
+            tracing::info!(model = %model_id, "pre-loading model on startup");
+            models
+                .preload(
+                    model_id,
+                    tensa_runtime::AcquireOptions {
+                        keep_alive: Some(Duration::from_secs(args.keep_alive_s)),
+                        pin: false,
+                    },
+                )
+                .await
+                .with_context(|| format!("failed to pre-load model `{model_id}`"))?;
         }
     }
-    #[cfg(not(all(feature = "tts", target_os = "macos", not(feature = "cuda"))))]
-    let _ = (tts_model, tts_model_id, tts_lora);
-
-    #[cfg(all(feature = "indextts", target_os = "macos", not(feature = "cuda")))]
-    {
-        let resolved_itts = indextts_model_dir.or_else(|| {
-            index_tts_rs_core::models::resolve_model_dir(
-                None,
-                index_tts_rs_core::config::DEFAULT_MODEL_REPO,
-            )
-            .ok()
-        });
-        if let Some(dir) = resolved_itts {
-            let loader = Arc::new(tensa_server::indextts::IndexTtsLoader::new(
-                Arc::clone(&backend),
-                dir.clone(),
-                None,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: indextts_model_id.clone(),
-                    family: "index-tts".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Tts],
-                    estimated_bytes: 2_200 * 1024 * 1024,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-            if !advertised_caps.iter().any(|c| c == "tts") {
-                advertised_caps.push("tts".to_owned());
-            }
-            tracing::info!(
-                model = %indextts_model_id,
-                dir = %dir.display(),
-                "registered on-demand IndexTTS-2.5 expressive TTS model"
-            );
-        }
-    }
-    #[cfg(not(all(feature = "indextts", target_os = "macos", not(feature = "cuda"))))]
-    let _ = (indextts_model_dir, indextts_model_id);
-
-    #[cfg(all(feature = "music", target_os = "macos", not(feature = "cuda")))]
-    {
-        let resolved_music = music_model_dir.or_else(|| {
-            let home = PathBuf::from(std::env::var_os("HOME")?);
-            let candidates = [
-                home.join("Library/Caches/ace-music/models/ace-music-v1-flash"),
-                home.join(".cache/ace-music/models/ace-music-v1-flash"),
-                home.join("models/ACE-Music-V1-Flash"),
-            ];
-            candidates
-                .into_iter()
-                .find(|p| p.join("config.json").is_file())
-        });
-        if let Some(dir) = resolved_music {
-            let loader = Arc::new(tensa_server::music::AceMusicLoader::new(
-                Arc::clone(&backend),
-                dir.clone(),
-                ace_music_rs_core::WeightPrecision::Int4,
-                ace_music_rs_core::LoopDepth::Two,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: music_model_id.clone(),
-                    family: "ace-music".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Music],
-                    estimated_bytes: 7_200 * 1024 * 1024,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-            advertised_caps.push("music".to_owned());
-            tracing::info!(
-                model = %music_model_id,
-                dir = %dir.display(),
-                "registered on-demand ACE-Music-V1-Flash music generation model"
-            );
-        }
-    }
-    #[cfg(not(all(feature = "music", target_os = "macos", not(feature = "cuda"))))]
-    let _ = (music_model_dir, music_model_id);
-
-    #[cfg(all(feature = "video", target_os = "macos", not(feature = "cuda")))]
-    {
-        let resolved_video = video_model_dir.or_else(|| {
-            let dir = ltx_pipeline::default_models_dir();
-            if dir.join(ltx_pipeline::models::DIT_DISTILLED_REL).is_file() {
-                Some(dir)
-            } else {
-                None
-            }
-        });
-        if let Some(dir) = resolved_video {
-            let loader = Arc::new(tensa_server::video::LtxLoader::new(
-                Arc::clone(&backend),
-                dir.clone(),
-                ltx_pipeline::ResidencyPolicy::Auto,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: video_model_id.clone(),
-                    family: "ltx".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Video],
-                    estimated_bytes: 22 * GIB,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-            advertised_caps.push("video".to_owned());
-            tracing::info!(
-                model = %video_model_id,
-                dir = %dir.display(),
-                "registered on-demand LTX-2.5 audio-video generation model"
-            );
-        }
-    }
-    #[cfg(not(all(feature = "video", target_os = "macos", not(feature = "cuda"))))]
-    let _ = (video_model_dir, video_model_id);
-
-    #[cfg(all(feature = "svg", target_os = "macos", not(feature = "cuda")))]
-    {
-        let resolved_svg = svg_model_dir
-            .or_else(|| hub::find_cached_hf_snapshot(unlimited_svg_core::DEFAULT_MODEL_REPO));
-        if let Some(dir) = resolved_svg {
-            let precision = match svg_precision.trim().to_ascii_lowercase().as_str() {
-                "bf16" => unlimited_svg_core::Precision::Bf16,
-                "q4" => unlimited_svg_core::Precision::Q4,
-                _ => unlimited_svg_core::Precision::Q8,
-            };
-            let estimated_bytes = match precision {
-                unlimited_svg_core::Precision::Bf16 => 7_200 * 1024 * 1024,
-                unlimited_svg_core::Precision::Q8 => 4_000 * 1024 * 1024,
-                unlimited_svg_core::Precision::Q4 => 2_500 * 1024 * 1024,
-                _ => 4_000 * 1024 * 1024,
-            };
-            let loader = Arc::new(tensa_server::svg::UnlimitedSvgLoader::new(
-                Arc::clone(&backend),
-                dir.clone(),
-                precision,
-                18_432,
-            ));
-            models.register_model(
-                tensa_runtime::ModelDescriptor {
-                    id: svg_model_id.clone(),
-                    family: "unlimited-svg".to_owned(),
-                    capabilities: vec![tensa_runtime::ModelCapability::Svg],
-                    estimated_bytes,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(keep_alive_s),
-                },
-                loader,
-            );
-            advertised_caps.push("svg".to_owned());
-            tracing::info!(
-                model = %svg_model_id,
-                dir = %dir.display(),
-                precision = precision.as_str(),
-                "registered on-demand Unlimited-SVG image-to-SVG model"
-            );
-        }
-    }
-    #[cfg(not(all(feature = "svg", target_os = "macos", not(feature = "cuda"))))]
-    let _ = (svg_model_dir, svg_model_id, svg_precision);
 
     let watchdog = models.spawn_watchdog();
 
-    let studio_fallback = if let Some(dir) = studio_dir {
+    let studio_fallback = if let Some(dir) = args.studio_dir {
         if tokio::fs::try_exists(dir.join("index.html"))
             .await
             .unwrap_or(false)
@@ -1131,7 +781,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         web::embedded_web_router()
     };
 
-    let router = build_unified_router(server_state, studio_fallback);
+    let router =
+        build_unified_router_with_extensions(server_state, applied.extensions, studio_fallback);
 
     let model_summary = models
         .list_models()
@@ -1140,44 +791,17 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         .collect::<Vec<_>>()
         .join(",");
 
-    let result = tensa_server::serve(router, bind, uds, advertised_caps, model_summary).await;
+    let result = tensa_server::serve(
+        router,
+        args.bind,
+        args.uds,
+        applied.advertised_capabilities,
+        model_summary,
+    )
+    .await;
     watchdog.stop().await;
     let _ = models.unload_all_idle().await;
     result.context("tensa server exited with error")
-}
-
-#[cfg(feature = "qwen4")]
-async fn resolve_qwen4_paths(
-    explicit_dir: Option<PathBuf>,
-    explicit_tok: Option<PathBuf>,
-) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
-    if let Some(dir) = explicit_dir {
-        let tok = explicit_tok.unwrap_or_else(|| dir.join("tokenizer.json"));
-        let tmpl = dir.join("chat_template.jinja");
-        let tmpl_opt = tokio::fs::try_exists(&tmpl)
-            .await
-            .unwrap_or(false)
-            .then_some(tmpl);
-        return Some((dir, tok, tmpl_opt));
-    }
-    // Check offline HF cache for the default Qwen4 preset so `tensa serve` picks it up
-    // automatically without triggering any network download or loading weights at startup.
-    let hub_opts = HubOptions::from_env(None, true);
-    match resolve_or_download_model(
-        DEFAULT_MODEL_PRESET,
-        explicit_tok.as_deref(),
-        None,
-        &hub_opts,
-    )
-    .await
-    {
-        Ok(resolved) => Some((
-            resolved.model_dir,
-            resolved.tokenizer_path,
-            resolved.chat_template_path,
-        )),
-        Err(_) => None,
-    }
 }
 
 async fn cmd_ps(url: &str) -> Result<()> {

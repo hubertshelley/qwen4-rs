@@ -213,26 +213,14 @@ fn resolve_music_model_id(
     state: &TensaServerState,
     requested: Option<&str>,
 ) -> Result<String, Response> {
-    let snapshots = state.models.list_models();
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && snapshots.iter().any(|m| {
-            m.descriptor.id == req && m.descriptor.capabilities.contains(&ModelCapability::Music)
-        })
-    {
-        return Ok(req.to_owned());
-    }
-    snapshots
-        .into_iter()
-        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Music))
-        .map(|m| m.descriptor.id)
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "music_model_unavailable",
-                "no music model is registered on this tensa daemon; pass `--music-model-dir` or \
-                 set `ACEMUSIC_MODELS_DIR`",
-            )
-        })
+    crate::routes::resolve_model_for_capability(
+        state,
+        requested,
+        ModelCapability::Music,
+        "music_model_unavailable",
+        "no music model is registered on this tensa daemon; pass `--music-model-dir` or set \
+         `ACEMUSIC_MODELS_DIR`",
+    )
 }
 
 /// `GET /v1/music/presets` — list built-in ACE-Music style presets.
