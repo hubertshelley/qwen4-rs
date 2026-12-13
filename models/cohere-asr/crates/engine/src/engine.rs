@@ -47,6 +47,12 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
 }
 
+impl From<tensa_core::BackendError> for EngineError {
+    fn from(err: tensa_core::BackendError) -> Self {
+        Self::Metal(MetalError::from(err))
+    }
+}
+
 /// Configuration for initializing [`TranscribeEngine`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]

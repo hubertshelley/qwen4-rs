@@ -2,8 +2,9 @@
 //! affine-quantized weight, and direct-`pread` safetensors contracts (`clade:RFC-109`,
 //! `clade:DES-439`).
 //!
-//! All model crates and higher-level runtimes code against these traits with `#![forbid(unsafe_code)]`;
-//! concrete backends (`tensa-metal`, `tensa-cuda`) isolate all `unsafe` FFI code behind them.
+//! All model crates and higher-level runtimes code against these traits with
+//! `#![forbid(unsafe_code)]`; concrete backends (`tensa-metal`, `tensa-cuda`) isolate all `unsafe`
+//! FFI code behind them.
 #![forbid(unsafe_code)]
 
 pub mod arena;

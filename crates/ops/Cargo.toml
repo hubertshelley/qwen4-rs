@@ -1,0 +1,28 @@
+[package]
+name = "tensa-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared cross-model Metal 2/3/4 and CUDA compute kernels (BF16/FP32 GEMV/GEMM/NAX, affine Q4/Q8, norms, embeddings, activations) for Tensa"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda"]
+
+[dependencies]
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+half.workspace = true

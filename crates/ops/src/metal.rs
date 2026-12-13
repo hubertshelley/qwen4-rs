@@ -1,0 +1,909 @@
+//! Shared Metal 2/3/4 NAX compute pipelines and zero-allocation dispatchers (`clade:RFC-109`).
+
+use std::sync::Arc;
+
+use tensa_core::{BackendError, MetalTier, Result};
+use tensa_metal::{
+    BufferSlice, ComputePipeline, MetalContext, MetalLibrary, ModelMetalRuntime, ScopedBatch,
+    SharedBuffer,
+};
+
+include!(concat!(env!("OUT_DIR"), "/tensa_ops_metallib.rs"));
+
+/// Loaded shared Tensa AOT Metal library bound to a [`MetalContext`].
+#[derive(Debug)]
+pub struct SharedOpsLibrary {
+    shared: Arc<MetalContext>,
+    library: MetalLibrary,
+    supports_nax: bool,
+}
+
+impl SharedOpsLibrary {
+    /// Loads [`TENSA_OPS_METALLIB`] onto `shared` using the context's active Metal tier.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if library compilation or loading fails.
+    pub fn load(shared: Arc<MetalContext>) -> Result<Self> {
+        let library = shared.load_tiered_library(&TENSA_OPS_METALLIB)?;
+        let supports_nax =
+            library.tier() == MetalTier::Metal4 && library.has_function("bf16_gemm_nax");
+        Ok(Self {
+            shared,
+            library,
+            supports_nax,
+        })
+    }
+
+    /// Loads [`TENSA_OPS_METALLIB`] onto `runtime`'s underlying shared [`MetalContext`].
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if library loading fails.
+    pub fn for_runtime(runtime: &ModelMetalRuntime) -> Result<Self> {
+        Self::load(runtime.shared_context())
+    }
+
+    /// Underlying [`MetalContext`].
+    #[must_use]
+    pub fn shared_context(&self) -> Arc<MetalContext> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Loaded [`MetalLibrary`].
+    #[must_use]
+    pub const fn library(&self) -> &MetalLibrary {
+        &self.library
+    }
+
+    /// Active Metal shader tier loaded for this shared library.
+    #[must_use]
+    pub const fn tier(&self) -> MetalTier {
+        self.library.tier()
+    }
+
+    /// Whether Metal 4 NAX tensor-op pipelines are active.
+    #[must_use]
+    pub const fn supports_nax(&self) -> bool {
+        self.supports_nax
+    }
+
+    /// Resolves a named compute pipeline from [`TENSA_OPS_METALLIB`].
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Pipeline`] if `name` is missing or compilation fails.
+    pub fn pipeline(&self, name: &str) -> Result<ComputePipeline> {
+        self.library.pipeline(name)
+    }
+}
+
+/// Pre-compiled shared BF16 + MLX affine Q8/Q4 Metal compute pipelines and typed dispatchers.
+///
+/// Consumed by `voxcpm-metal-runtime`, `cohere-transcribe-metal-runtime`, and future BF16 models.
+pub struct SharedBf16Ops {
+    lib: SharedOpsLibrary,
+    dummy_buf: SharedBuffer,
+    bf16_gemv: ComputePipeline,
+    bf16_gemm: ComputePipeline,
+    bf16_gemm_nax: Option<ComputePipeline>,
+    qmv_affine_8b: ComputePipeline,
+    qmv_affine_4b: ComputePipeline,
+    qmm_affine_8b: ComputePipeline,
+    qmm_affine_4b: ComputePipeline,
+    qmm_nax_8b: Option<ComputePipeline>,
+    qmm_nax_4b: Option<ComputePipeline>,
+    embed_lookup_bf16: ComputePipeline,
+    embed_lookup_q8: ComputePipeline,
+    embed_lookup_q4: ComputePipeline,
+    rmsnorm_bf16: ComputePipeline,
+    swiglu_bf16: ComputePipeline,
+    silu_bf16: ComputePipeline,
+    add_scaled_bf16: ComputePipeline,
+    f32_to_bf16: ComputePipeline,
+    bf16_to_f32: ComputePipeline,
+}
+
+impl std::fmt::Debug for SharedBf16Ops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedBf16Ops")
+            .field("tier", &self.lib.tier())
+            .field("supports_nax", &self.lib.supports_nax())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedBf16Ops {
+    /// Compiles and caches all shared BF16 + affine Q8/Q4 pipelines on `shared`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if library loading, buffer allocation, or pipeline compilation
+    /// fails.
+    pub fn new(shared: Arc<MetalContext>) -> Result<Self> {
+        let lib = SharedOpsLibrary::load(shared)?;
+        Self::from_library(lib)
+    }
+
+    /// Compiles and caches all shared BF16 + affine Q8/Q4 pipelines on `runtime`'s shared
+    /// [`MetalContext`].
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if library loading or pipeline compilation fails.
+    pub fn for_runtime(runtime: &ModelMetalRuntime) -> Result<Self> {
+        let dummy_buf = runtime.alloc_buffer(64)?;
+        let lib = SharedOpsLibrary::for_runtime(runtime)?;
+        Self::from_parts(lib, dummy_buf)
+    }
+
+    /// Builds [`SharedBf16Ops`] from an already-loaded [`SharedOpsLibrary`].
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if dummy buffer allocation or pipeline compilation fails.
+    pub fn from_library(lib: SharedOpsLibrary) -> Result<Self> {
+        let tmp_rt = ModelMetalRuntime::from_shared(
+            lib.shared_context(),
+            &TENSA_OPS_METALLIB,
+            "bf16_gemm_nax",
+        )?;
+        let dummy_buf = tmp_rt.alloc_buffer(64)?;
+        Self::from_parts(lib, dummy_buf)
+    }
+
+    fn from_parts(lib: SharedOpsLibrary, dummy_buf: SharedBuffer) -> Result<Self> {
+        let use_nax = lib.supports_nax();
+        Ok(Self {
+            bf16_gemv: lib.pipeline("bf16_gemv")?,
+            bf16_gemm: lib.pipeline("bf16_gemm")?,
+            bf16_gemm_nax: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax")?)
+            } else {
+                None
+            },
+            qmv_affine_8b: lib.pipeline("qmv_affine_8b")?,
+            qmv_affine_4b: lib.pipeline("qmv_affine_4b")?,
+            qmm_affine_8b: lib.pipeline("qmm_affine_8b")?,
+            qmm_affine_4b: lib.pipeline("qmm_affine_4b")?,
+            qmm_nax_8b: if use_nax {
+                Some(lib.pipeline("qmm_nax_8b")?)
+            } else {
+                None
+            },
+            qmm_nax_4b: if use_nax {
+                Some(lib.pipeline("qmm_nax_4b")?)
+            } else {
+                None
+            },
+            embed_lookup_bf16: lib.pipeline("embed_lookup_bf16")?,
+            embed_lookup_q8: lib.pipeline("embed_lookup_q8")?,
+            embed_lookup_q4: lib.pipeline("embed_lookup_q4")?,
+            rmsnorm_bf16: lib.pipeline("rmsnorm_bf16")?,
+            swiglu_bf16: lib.pipeline("swiglu_bf16")?,
+            silu_bf16: lib.pipeline("silu_bf16")?,
+            add_scaled_bf16: lib.pipeline("add_scaled_bf16")?,
+            f32_to_bf16: lib.pipeline("f32_to_bf16")?,
+            bf16_to_f32: lib.pipeline("bf16_to_f32")?,
+            lib,
+            dummy_buf,
+        })
+    }
+
+    /// Whether Metal 4 NAX tensor-op kernels are active.
+    #[must_use]
+    pub const fn supports_nax(&self) -> bool {
+        self.lib.supports_nax()
+    }
+
+    /// Encodes dense BF16 `y[m, n] = x[m, k] @ weight[n, k]^T (+ bias[n])`.
+    ///
+    /// Automatically chooses `bf16_gemv` (`m == 1`), Metal 4 NAX `bf16_gemm_nax`
+    /// (`allow_nax && m >= 4`), or `simdgroup_matrix` `bf16_gemm`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on dimension overflow or out-of-bounds buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        bias: Option<&SharedBuffer>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+        allow_nax: bool,
+    ) -> Result<()> {
+        check_bf16_bounds("linear_bf16.x", x, m, k)?;
+        check_bf16_bounds("linear_bf16.y", y, m, n)?;
+        let w_need = checked_bf16_bytes("linear_bf16.weight", n, k)?;
+        if weight.byte_len() < w_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "linear_bf16",
+                reason: format!(
+                    "weight buffer too small ({} < {w_need} bytes for {n}x{k} bf16)",
+                    weight.byte_len()
+                ),
+            });
+        }
+        if let Some(b) = bias {
+            let b_need = checked_bf16_bytes("linear_bf16.bias", 1, n)?;
+            if b.byte_len() < b_need {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "linear_bf16",
+                    reason: format!("bias buffer too small ({} < {b_need} bytes)", b.byte_len()),
+                });
+            }
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+
+        let m_u = to_u32("linear_bf16.m", m)?;
+        let k_u = to_u32("linear_bf16.k", k)?;
+        let n_u = to_u32("linear_bf16.n", n)?;
+        let (bias_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+
+        if m == 1 {
+            batch.set_pipeline(&self.bf16_gemv);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &k_u);
+            batch.set_bytes(5, &n_u);
+            batch.set_bytes(6, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        } else if allow_nax
+            && let Some(nax) = &self.bf16_gemm_nax
+            && m >= 4
+        {
+            batch.set_pipeline(nax);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &m_u);
+            batch.set_bytes(5, &k_u);
+            batch.set_bytes(6, &n_u);
+            batch.set_bytes(7, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+        } else {
+            batch.set_pipeline(&self.bf16_gemm);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &m_u);
+            batch.set_bytes(5, &k_u);
+            batch.set_bytes(6, &n_u);
+            batch.set_bytes(7, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+        }
+        Ok(())
+    }
+
+    /// Encodes MLX affine quantized 8-bit or 4-bit linear projection
+    /// `y[m, n] = x[m, k] @ dequant(W[n, k])^T (+ bias[n])`.
+    ///
+    /// Automatically dispatches `qmv_affine_{8b,4b}` (`m == 1`), Metal 4 NAX `qmm_nax_{8b,4b}`
+    /// (`m >= 4` on M5+), or `simdgroup_matrix` `qmm_affine_{8b,4b}`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on unsupported `bits`, dimension overflow, or
+    /// buffer bounds violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_affine_quantized(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        scales: &SharedBuffer,
+        zeros: &SharedBuffer,
+        bias: Option<&SharedBuffer>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+        group_size: usize,
+        bits: u8,
+    ) -> Result<()> {
+        check_bf16_bounds("linear_q.x", x, m, k)?;
+        check_bf16_bounds("linear_q.y", y, m, n)?;
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let m_u = to_u32("linear_q.m", m)?;
+        let k_u = to_u32("linear_q.k", k)?;
+        let n_u = to_u32("linear_q.n", n)?;
+        let gs_u = to_u32("linear_q.group_size", group_size)?;
+        let (bias_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+
+        if m == 1 {
+            let pso = match bits {
+                8 => &self.qmv_affine_8b,
+                4 => &self.qmv_affine_4b,
+                other => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "linear_affine_quantized",
+                        reason: format!("unsupported affine bits {other}"),
+                    });
+                }
+            };
+            batch.set_pipeline(pso);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &k_u);
+            batch.set_bytes(7, &n_u);
+            batch.set_bytes(8, &gs_u);
+            batch.set_bytes(9, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(16), 1, 1), (128, 1, 1));
+        } else if m >= 4
+            && let Some(nax) = match bits {
+                8 => self.qmm_nax_8b.as_ref(),
+                4 => self.qmm_nax_4b.as_ref(),
+                _ => None,
+            }
+        {
+            batch.set_pipeline(nax);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+        } else {
+            let pso = match bits {
+                8 => &self.qmm_affine_8b,
+                4 => &self.qmm_affine_4b,
+                other => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "linear_affine_quantized",
+                        reason: format!("unsupported affine bits {other}"),
+                    });
+                }
+            };
+            batch.set_pipeline(pso);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+        }
+        Ok(())
+    }
+
+    /// Encodes BF16 embedding lookup `out[seq_len, embed_dim] = table[ids] * scale`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on alignment or bounds violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_lookup_bf16(
+        &self,
+        batch: &ScopedBatch,
+        ids: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        out: BufferSlice<'_>,
+        seq_len: usize,
+        embed_dim: usize,
+        vocab_size: usize,
+        scale: f32,
+    ) -> Result<()> {
+        check_u32_ids_bounds(ids, seq_len)?;
+        check_bf16_bounds("embed.out", out, seq_len, embed_dim)?;
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let s_u = to_u32("embed.seq_len", seq_len)?;
+        let d_u = to_u32("embed.embed_dim", embed_dim)?;
+        let v_u = to_u32("embed.vocab_size", vocab_size)?;
+        batch.set_pipeline(&self.embed_lookup_bf16);
+        batch.set_slice(0, ids);
+        batch.set_buffer(1, weight, 0);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &s_u);
+        batch.set_bytes(4, &d_u);
+        batch.set_bytes(5, &v_u);
+        batch.set_bytes(6, &scale);
+        batch.dispatch_threads((embed_dim, seq_len, 1), (64, 4, 1));
+        Ok(())
+    }
+
+    /// Encodes MLX affine quantized 8-bit or 4-bit embedding lookup.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on unsupported `bits`, alignment, or bounds
+    /// violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_lookup_affine_quantized(
+        &self,
+        batch: &ScopedBatch,
+        ids: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        scales: &SharedBuffer,
+        zeros: &SharedBuffer,
+        out: BufferSlice<'_>,
+        seq_len: usize,
+        embed_dim: usize,
+        vocab_size: usize,
+        group_size: usize,
+        bits: u8,
+        scale: f32,
+    ) -> Result<()> {
+        check_u32_ids_bounds(ids, seq_len)?;
+        check_bf16_bounds("embed.out", out, seq_len, embed_dim)?;
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let s_u = to_u32("embed.seq_len", seq_len)?;
+        let d_u = to_u32("embed.embed_dim", embed_dim)?;
+        let v_u = to_u32("embed.vocab_size", vocab_size)?;
+        let gs_u = to_u32("embed.group_size", group_size)?;
+        let pso = match bits {
+            8 => &self.embed_lookup_q8,
+            4 => &self.embed_lookup_q4,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "embed_lookup_affine_quantized",
+                    reason: format!("unsupported embedding affine bits {other}"),
+                });
+            }
+        };
+        batch.set_pipeline(pso);
+        batch.set_slice(0, ids);
+        batch.set_buffer(1, weight, 0);
+        batch.set_buffer(2, scales, 0);
+        batch.set_buffer(3, zeros, 0);
+        batch.set_slice(4, out);
+        batch.set_bytes(5, &s_u);
+        batch.set_bytes(6, &d_u);
+        batch.set_bytes(7, &v_u);
+        batch.set_bytes(8, &gs_u);
+        batch.set_bytes(9, &scale);
+        batch.dispatch_threads((embed_dim, seq_len, 1), (64, 4, 1));
+        Ok(())
+    }
+
+    /// Encodes per-row BF16 RMSNorm `y[rows, d_dim] = weight * rmsnorm(x, eps)`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on zero `d_dim` or bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        y: BufferSlice<'_>,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if d_dim == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "rmsnorm_bf16",
+                reason: "d_dim must be non-zero".to_owned(),
+            });
+        }
+        check_bf16_bounds("rmsnorm.x", x, rows, d_dim)?;
+        check_bf16_bounds("rmsnorm.y", y, rows, d_dim)?;
+        let w_need = checked_bf16_bytes("rmsnorm.w", 1, d_dim)?;
+        if weight.byte_len() < w_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "rmsnorm_bf16",
+                reason: format!(
+                    "weight buffer too small ({} < {w_need} bytes)",
+                    weight.byte_len()
+                ),
+            });
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let d_u = to_u32("rmsnorm.d", d_dim)?;
+        batch.set_pipeline(&self.rmsnorm_bf16);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, weight, 0);
+        batch.set_slice(2, y);
+        batch.set_bytes(3, &d_u);
+        batch.set_bytes(4, &eps);
+        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Encodes elementwise SwiGLU `out[i] = silu(gate[i]) * up[i]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds mismatch.
+    pub fn swiglu_bf16(
+        &self,
+        batch: &ScopedBatch,
+        gate: BufferSlice<'_>,
+        up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        check_bf16_bounds("swiglu.gate", gate, 1, count)?;
+        check_bf16_bounds("swiglu.up", up, 1, count)?;
+        check_bf16_bounds("swiglu.out", out, 1, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("swiglu.count", count)?;
+        batch.set_pipeline(&self.swiglu_bf16);
+        batch.set_slice(0, gate);
+        batch.set_slice(1, up);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &n_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Encodes elementwise `out[i] = silu(x[i])`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds mismatch.
+    pub fn silu_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        check_bf16_bounds("silu.x", x, 1, count)?;
+        check_bf16_bounds("silu.out", out, 1, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("silu.count", count)?;
+        batch.set_pipeline(&self.silu_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, out);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Encodes scaled residual add `dst[i] = a[i] + scale * b[i]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds mismatch.
+    pub fn add_scaled_bf16(
+        &self,
+        batch: &ScopedBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        scale: f32,
+        count: usize,
+    ) -> Result<()> {
+        check_bf16_bounds("add_scaled.a", a, 1, count)?;
+        check_bf16_bounds("add_scaled.b", b, 1, count)?;
+        check_bf16_bounds("add_scaled.dst", dst, 1, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("add_scaled.count", count)?;
+        batch.set_pipeline(&self.add_scaled_bf16);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_slice(2, dst);
+        batch.set_bytes(3, &scale);
+        batch.set_bytes(4, &n_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Converts FP32 slice `src[count]` to BF16 slice `dst[count]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on alignment or bounds mismatch.
+    pub fn f32_to_bf16(
+        &self,
+        batch: &ScopedBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        check_f32_bounds("f32_to_bf16.src", src, count)?;
+        check_bf16_bounds("f32_to_bf16.dst", dst, 1, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("f32_to_bf16.count", count)?;
+        batch.set_pipeline(&self.f32_to_bf16);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Converts BF16 slice `src[count]` to FP32 slice `dst[count]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on alignment or bounds mismatch.
+    pub fn bf16_to_f32(
+        &self,
+        batch: &ScopedBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        check_bf16_bounds("bf16_to_f32.src", src, 1, count)?;
+        check_f32_bounds("bf16_to_f32.dst", dst, count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let n_u = to_u32("bf16_to_f32.count", count)?;
+        batch.set_pipeline(&self.bf16_to_f32);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+}
+
+/// Pre-compiled shared FP32 + affine Q8 Metal compute pipelines (`dense_f32.metal`).
+///
+/// Consumed by `index-tts-metal-runtime` and upcoming FP32 video/audio backends.
+pub struct SharedF32Ops {
+    lib: SharedOpsLibrary,
+    f32_gemv: ComputePipeline,
+    f32_gemm: ComputePipeline,
+    f32_gemm_nax: Option<ComputePipeline>,
+    qmv_affine_8b_f32: ComputePipeline,
+    qmm_affine_8b_f32: ComputePipeline,
+    layernorm_f32: ComputePipeline,
+    rmsnorm_f32: ComputePipeline,
+    swiglu_f32: ComputePipeline,
+}
+
+impl std::fmt::Debug for SharedF32Ops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedF32Ops")
+            .field("tier", &self.lib.tier())
+            .field("supports_nax", &self.f32_gemm_nax.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedF32Ops {
+    /// Compiles and caches all shared FP32 pipelines on `runtime`'s shared [`MetalContext`].
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if library loading or pipeline compilation fails.
+    pub fn for_runtime(runtime: &ModelMetalRuntime) -> Result<Self> {
+        let lib = SharedOpsLibrary::for_runtime(runtime)?;
+        let f32_gemm_nax = if lib.supports_nax() {
+            lib.pipeline("f32_gemm_nax").ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            f32_gemv: lib.pipeline("f32_gemv")?,
+            f32_gemm: lib.pipeline("f32_gemm")?,
+            f32_gemm_nax,
+            qmv_affine_8b_f32: lib.pipeline("qmv_affine_8b_f32")?,
+            qmm_affine_8b_f32: lib.pipeline("qmm_affine_8b_f32")?,
+            layernorm_f32: lib.pipeline("layernorm_f32")?,
+            rmsnorm_f32: lib.pipeline("rmsnorm_f32")?,
+            swiglu_f32: lib.pipeline("swiglu_f32")?,
+            lib,
+        })
+    }
+
+    /// Cached `f32_gemv` pipeline.
+    #[must_use]
+    pub const fn f32_gemv(&self) -> &ComputePipeline {
+        &self.f32_gemv
+    }
+
+    /// Cached `f32_gemm` pipeline (`simdgroup_matrix`).
+    #[must_use]
+    pub const fn f32_gemm(&self) -> &ComputePipeline {
+        &self.f32_gemm
+    }
+
+    /// Optional Metal 4 NAX `f32_gemm_nax` pipeline.
+    #[must_use]
+    pub const fn f32_gemm_nax(&self) -> Option<&ComputePipeline> {
+        self.f32_gemm_nax.as_ref()
+    }
+
+    /// Cached `qmv_affine_8b_f32` pipeline.
+    #[must_use]
+    pub const fn qmv_affine_8b_f32(&self) -> &ComputePipeline {
+        &self.qmv_affine_8b_f32
+    }
+
+    /// Cached `qmm_affine_8b_f32` pipeline.
+    #[must_use]
+    pub const fn qmm_affine_8b_f32(&self) -> &ComputePipeline {
+        &self.qmm_affine_8b_f32
+    }
+
+    /// Cached `layernorm_f32` pipeline.
+    #[must_use]
+    pub const fn layernorm_f32(&self) -> &ComputePipeline {
+        &self.layernorm_f32
+    }
+
+    /// Cached `rmsnorm_f32` pipeline.
+    #[must_use]
+    pub const fn rmsnorm_f32(&self) -> &ComputePipeline {
+        &self.rmsnorm_f32
+    }
+
+    /// Cached `swiglu_f32` pipeline.
+    #[must_use]
+    pub const fn swiglu_f32(&self) -> &ComputePipeline {
+        &self.swiglu_f32
+    }
+}
+
+fn to_u32(label: &'static str, v: usize) -> Result<u32> {
+    u32::try_from(v).map_err(|_| BackendError::InvalidArgs {
+        kernel: label,
+        reason: format!("dimension {v} exceeds u32::MAX"),
+    })
+}
+
+fn checked_bf16_bytes(label: &'static str, rows: usize, cols: usize) -> Result<usize> {
+    rows.checked_mul(cols)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| BackendError::InvalidArgs {
+            kernel: label,
+            reason: format!("bf16 size overflow for {rows}x{cols}"),
+        })
+}
+
+fn check_bf16_bounds(
+    label: &'static str,
+    slice: BufferSlice<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    if !slice.offset().is_multiple_of(2) {
+        return Err(BackendError::InvalidArgs {
+            kernel: label,
+            reason: format!("offset {} is not 2-byte aligned", slice.offset()),
+        });
+    }
+    let need = checked_bf16_bytes(label, rows, cols)?;
+    if slice.len() < need {
+        return Err(BackendError::InvalidArgs {
+            kernel: label,
+            reason: format!(
+                "buffer slice too small ({} < {need} bytes for {rows}x{cols} bf16)",
+                slice.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_f32_bounds(label: &'static str, slice: BufferSlice<'_>, elems: usize) -> Result<()> {
+    if !slice.offset().is_multiple_of(4) {
+        return Err(BackendError::InvalidArgs {
+            kernel: label,
+            reason: format!("offset {} is not 4-byte aligned", slice.offset()),
+        });
+    }
+    let need = elems
+        .checked_mul(4)
+        .ok_or_else(|| BackendError::InvalidArgs {
+            kernel: label,
+            reason: format!("f32 size overflow for {elems}"),
+        })?;
+    if slice.len() < need {
+        return Err(BackendError::InvalidArgs {
+            kernel: label,
+            reason: format!("buffer slice too small ({} < {need} bytes)", slice.len()),
+        });
+    }
+    Ok(())
+}
+
+fn check_u32_ids_bounds(ids: BufferSlice<'_>, seq_len: usize) -> Result<()> {
+    if !ids.offset().is_multiple_of(4) {
+        return Err(BackendError::InvalidArgs {
+            kernel: "embed_lookup",
+            reason: format!("ids offset {} is not 4-byte aligned", ids.offset()),
+        });
+    }
+    let need = seq_len
+        .checked_mul(4)
+        .ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "embed_lookup",
+            reason: "ids size overflow".to_owned(),
+        })?;
+    if ids.len() < need {
+        return Err(BackendError::InvalidArgs {
+            kernel: "embed_lookup",
+            reason: format!("ids buffer too small: {} < {need}", ids.len()),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use half::bf16;
+
+    use super::*;
+
+    #[test]
+    fn test_should_compile_and_run_shared_bf16_and_f32_ops() {
+        let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "bf16_gemm_nax", None)
+            .expect("open Metal runtime");
+        let bf16_ops = SharedBf16Ops::for_runtime(&rt).expect("init SharedBf16Ops");
+        let f32_ops = SharedF32Ops::for_runtime(&rt).expect("init SharedF32Ops");
+        assert!(f32_ops.f32_gemv().max_threads_per_tg() > 0);
+
+        // Verify BF16 GEMV + GEMM against CPU reference
+        let m = 5usize;
+        let k = 64usize;
+        let n = 16usize;
+        let x_f32: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let x_bf: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let w_bf: Vec<u16> = w_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+
+        let x_buf = rt.buffer_from_slice(&x_bf).expect("x buf");
+        let w_buf = rt.buffer_from_slice(&w_bf).expect("w buf");
+        let y_buf = rt.alloc_buffer(m * n * 2).expect("y buf");
+
+        let batch = rt.begin_batch().expect("batch");
+        bf16_ops
+            .linear_bf16(
+                &batch,
+                x_buf.as_slice(),
+                &w_buf,
+                None,
+                y_buf.as_slice(),
+                m,
+                k,
+                n,
+                true,
+            )
+            .expect("linear_bf16");
+        batch.commit_and_wait().expect("commit");
+
+        let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
+        for r in 0..m {
+            for c in 0..n {
+                let mut ref_val = 0.0f32;
+                for j in 0..k {
+                    ref_val += bf16::from_bits(x_bf[r * k + j]).to_f32()
+                        * bf16::from_bits(w_bf[c * k + j]).to_f32();
+                }
+                let got = bf16::from_bits(y_out[r * n + c]).to_f32();
+                assert!(
+                    (got - ref_val).abs() < 5e-2,
+                    "mismatch at ({r},{c}): got={got} ref={ref_val}"
+                );
+            }
+        }
+    }
+}

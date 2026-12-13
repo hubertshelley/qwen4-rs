@@ -74,3 +74,9 @@ impl VoxCpmError {
         }
     }
 }
+
+impl From<tensa_core::BackendError> for VoxCpmError {
+    fn from(err: tensa_core::BackendError) -> Self {
+        Self::Metal(voxcpm_metal_runtime::MetalError::from(err))
+    }
+}

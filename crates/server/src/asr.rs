@@ -331,7 +331,8 @@ impl LoadedModel for LoadedCohereAsr {
     }
 }
 
-/// On-demand [`ModelLoader`] for Cohere Transcribe 2 sharing a single [`tensa_metal::MetalContext`].
+/// On-demand [`ModelLoader`] for Cohere Transcribe 2 sharing a single
+/// [`tensa_metal::MetalContext`].
 #[derive(Debug)]
 pub struct CohereAsrLoader {
     backend: Arc<tensa_metal::MetalContext>,
@@ -348,11 +349,15 @@ impl CohereAsrLoader {
 
 impl ModelLoader for CohereAsrLoader {
     fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
-        let model_dir = desc.source_path.clone().ok_or_else(|| RuntimeError::LoadFailed {
-            id: desc.id.clone(),
-            reason: "ASR model descriptor missing local `source_path`; download with `tensa pull cohere-asr`"
-                .to_owned(),
-        })?;
+        let model_dir = desc
+            .source_path
+            .clone()
+            .ok_or_else(|| RuntimeError::LoadFailed {
+                id: desc.id.clone(),
+                reason: "ASR model descriptor missing local `source_path`; download with `tensa \
+                         pull cohere-asr`"
+                    .to_owned(),
+            })?;
         let loaded = LoadedCohereAsr::spawn_on(
             Arc::clone(&self.backend),
             desc.id.clone(),
@@ -388,17 +393,14 @@ fn resolve_asr_model_id(
     }
     snapshots
         .into_iter()
-        .find(|m| {
-            m.descriptor
-                .capabilities
-                .contains(&ModelCapability::Asr)
-        })
+        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Asr))
         .map(|m| m.descriptor.id)
         .ok_or_else(|| {
             api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "asr_model_unavailable",
-                "no ASR model is registered on this tensa daemon; run `tensa pull cohere-asr` and restart `tensa serve`",
+                "no ASR model is registered on this tensa daemon; run `tensa pull cohere-asr` and \
+                 restart `tensa serve`",
             )
         })
 }

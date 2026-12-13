@@ -1,0 +1,24 @@
+# Default runtime configuration for index-tts-rs
+model_repo: "yunfengwang/IndexTTS-2.5-mlx"
+default_language: "zh"
+# Registered voice used when a request omits voice / voiceFile / refAudio.
+# default_voice: "narrator"
+text_pos_capacity: 602
+max_text_tokens_per_segment: 120
+use_normalization: true
+sample_rate: 22050
+interval_silence_ms: 200
+
+sampling:
+  greedy: false
+  top_k: 3
+  top_p: 0.8
+  temperature: 0.8
+  repetition_penalty: 10.0
+  max_mel_tokens: 1500
+
+cfm:
+  # speed 1.2 (speed = 1 / duration_factor)
+  duration_factor: 0.8333333
+  n_timesteps: 25
+  cfg_rate: 0.7

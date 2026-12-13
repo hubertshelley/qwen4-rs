@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tensa_metal::ComputePipeline;
+use tensa_ops::SharedBf16Ops;
 
 use crate::{
     MetalError,
@@ -15,31 +16,13 @@ type Pso = ComputePipeline;
 /// Pre-compiled Metal compute pipelines and safe dispatchers for VoxCPM2 inference.
 pub struct MetalOps {
     ctx: Arc<MetalContext>,
-    dummy_buf: MetalBuffer,
-    bf16_gemv: Pso,
-    bf16_gemm: Pso,
-    bf16_gemm_nax: Option<Pso>,
-    qmv_affine_8b: Pso,
-    qmv_affine_4b: Pso,
-    qmm_affine_8b: Pso,
-    qmm_affine_4b: Pso,
-    qmm_nax_8b: Option<Pso>,
-    qmm_nax_4b: Option<Pso>,
-    embed_lookup_bf16: Pso,
-    embed_lookup_q8: Pso,
-    embed_lookup_q4: Pso,
-    rmsnorm_bf16: Pso,
-    swiglu_bf16: Pso,
-    silu_bf16: Pso,
+    shared: SharedBf16Ops,
     fsq_tanh_round_bf16: Pso,
-    add_scaled_bf16: Pso,
     masked_blend_bf16: Pso,
     mask_rows_bf16: Pso,
     concat_last_dim_bf16: Pso,
     prepend_cls_token_bf16: Pso,
     gather_seq_pos_bf16: Pso,
-    f32_to_bf16: Pso,
-    bf16_to_f32: Pso,
     transpose_3d_12_bf16: Pso,
     f32_euler_step: Pso,
     cfm_cfg_euler_step: Pso,
@@ -55,56 +38,26 @@ impl std::fmt::Debug for MetalOps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetalOps")
             .field("device", &self.ctx.device_name())
-            .field("nax", &self.ctx.supports_nax())
+            .field("nax", &self.shared.supports_nax())
             .finish()
     }
 }
 
 impl MetalOps {
-    /// Compiles and caches all core compute pipelines from the embedded AOT `.metallib`.
+    /// Compiles and caches all core compute pipelines from the embedded AOT `.metallib` and
+    /// shared [`tensa_ops::SharedBf16Ops`].
     ///
     /// # Errors
     /// Returns [`MetalError`] if any shader pipeline fails to compile.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
-        let dummy_buf = ctx.alloc_buffer(64)?;
-        let use_nax = ctx.supports_nax();
+        let shared = SharedBf16Ops::for_runtime(&ctx)?;
         Ok(Self {
-            bf16_gemv: ctx.pipeline("bf16_gemv")?,
-            bf16_gemm: ctx.pipeline("bf16_gemm")?,
-            bf16_gemm_nax: if use_nax {
-                Some(ctx.pipeline("bf16_gemm_nax")?)
-            } else {
-                None
-            },
-            qmv_affine_8b: ctx.pipeline("qmv_affine_8b")?,
-            qmv_affine_4b: ctx.pipeline("qmv_affine_4b")?,
-            qmm_affine_8b: ctx.pipeline("qmm_affine_8b")?,
-            qmm_affine_4b: ctx.pipeline("qmm_affine_4b")?,
-            qmm_nax_8b: if use_nax {
-                Some(ctx.pipeline("qmm_nax_8b")?)
-            } else {
-                None
-            },
-            qmm_nax_4b: if use_nax {
-                Some(ctx.pipeline("qmm_nax_4b")?)
-            } else {
-                None
-            },
-            embed_lookup_bf16: ctx.pipeline("embed_lookup_bf16")?,
-            embed_lookup_q8: ctx.pipeline("embed_lookup_q8")?,
-            embed_lookup_q4: ctx.pipeline("embed_lookup_q4")?,
-            rmsnorm_bf16: ctx.pipeline("rmsnorm_bf16")?,
-            swiglu_bf16: ctx.pipeline("swiglu_bf16")?,
-            silu_bf16: ctx.pipeline("silu_bf16")?,
             fsq_tanh_round_bf16: ctx.pipeline("fsq_tanh_round_bf16")?,
-            add_scaled_bf16: ctx.pipeline("add_scaled_bf16")?,
             masked_blend_bf16: ctx.pipeline("masked_blend_bf16")?,
             mask_rows_bf16: ctx.pipeline("mask_rows_bf16")?,
             concat_last_dim_bf16: ctx.pipeline("concat_last_dim_bf16")?,
             prepend_cls_token_bf16: ctx.pipeline("prepend_cls_token_bf16")?,
             gather_seq_pos_bf16: ctx.pipeline("gather_seq_pos_bf16")?,
-            f32_to_bf16: ctx.pipeline("f32_to_bf16")?,
-            bf16_to_f32: ctx.pipeline("bf16_to_f32")?,
             transpose_3d_12_bf16: ctx.pipeline("transpose_3d_12_bf16")?,
             f32_euler_step: ctx.pipeline("f32_euler_step")?,
             cfm_cfg_euler_step: ctx.pipeline("cfm_cfg_euler_step")?,
@@ -115,7 +68,7 @@ impl MetalOps {
             sdpa_causal_gqa_bf16: ctx.pipeline("sdpa_causal_gqa_bf16")?,
             sdpa_full_bf16: ctx.pipeline("sdpa_full_bf16")?,
             ctx,
-            dummy_buf,
+            shared,
         })
     }
 
@@ -126,11 +79,11 @@ impl MetalOps {
     }
 
     /// Encodes `y[M, N] = x[M, K] @ W[N, K]^T (+ bias)` for dense BF16 or MLX affine 4/8-bit
-    /// weights, automatically choosing GEMV/QMV (`M == 1`), NAX (`M >= 8` on M5+), or Metal 3
-    /// GEMM/QMM.
+    /// weights, automatically choosing GEMV/QMV (`M == 1`), NAX (`M >= 4` on M5+), or Metal 3
+    /// GEMM/QMM via [`SharedBf16Ops`].
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] if dimensions or buffer sizes are invalid.
+    /// Returns [`MetalError`] if dimensions or buffer sizes are invalid.
     pub fn linear(
         &self,
         batch: &CommandBatch,
@@ -141,57 +94,10 @@ impl MetalOps {
     ) -> Result<(), MetalError> {
         let k = w.in_features();
         let n = w.out_features();
-        check_bf16_bounds("linear.x", x, m, k)?;
-        check_bf16_bounds("linear.y", y, m, n)?;
-        if m == 0 || k == 0 || n == 0 {
-            return Ok(());
-        }
-
-        let m_u = to_u32("linear.m", m)?;
-        let k_u = to_u32("linear.k", k)?;
-        let n_u = to_u32("linear.n", n)?;
-
         match w {
             LinearWeight::Bf16 { weight, bias, .. } => {
-                let (bias_buf, has_bias) = match bias {
-                    Some(b) => (b, 1u32),
-                    None => (&self.dummy_buf, 0u32),
-                };
-                if m == 1 {
-                    batch.set_pipeline(&self.bf16_gemv);
-                    batch.set_slice(0, x);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &k_u);
-                    batch.set_bytes(5, &n_u);
-                    batch.set_bytes(6, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
-                } else if let Some(nax) = &self.bf16_gemm_nax
-                    && m >= 4
-                {
-                    batch.set_pipeline(nax);
-                    batch.set_slice(0, x);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &m_u);
-                    batch.set_bytes(5, &k_u);
-                    batch.set_bytes(6, &n_u);
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-                } else {
-                    batch.set_pipeline(&self.bf16_gemm);
-                    batch.set_slice(0, x);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &m_u);
-                    batch.set_bytes(5, &k_u);
-                    batch.set_bytes(6, &n_u);
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-                }
+                self.shared
+                    .linear_bf16(batch, x, weight, bias.as_ref(), y, m, k, n, true)?;
             }
             LinearWeight::AffineQuantized {
                 weight,
@@ -202,77 +108,22 @@ impl MetalOps {
                 bits,
                 ..
             } => {
-                let gs_u = to_u32("linear.group_size", *group_size)?;
-                let (bias_buf, has_bias) = match bias {
-                    Some(b) => (b, 1u32),
-                    None => (&self.dummy_buf, 0u32),
-                };
-                if m == 1 {
-                    let pso = match bits {
-                        8 => &self.qmv_affine_8b,
-                        4 => &self.qmv_affine_4b,
-                        other => {
-                            return Err(MetalError::Shape(format!(
-                                "unsupported affine bits {other}"
-                            )));
-                        }
-                    };
-                    batch.set_pipeline(pso);
-                    batch.set_slice(0, x);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, scales, 0);
-                    batch.set_buffer(3, biases, 0);
-                    batch.set_buffer(4, bias_buf, 0);
-                    batch.set_slice(5, y);
-                    batch.set_bytes(6, &k_u);
-                    batch.set_bytes(7, &n_u);
-                    batch.set_bytes(8, &gs_u);
-                    batch.set_bytes(9, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(16), 1, 1), (128, 1, 1));
-                } else if m >= 4
-                    && let Some(nax) = match bits {
-                        8 => self.qmm_nax_8b.as_ref(),
-                        4 => self.qmm_nax_4b.as_ref(),
-                        _ => None,
-                    }
-                {
-                    batch.set_pipeline(nax);
-                    batch.set_slice(0, x);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, scales, 0);
-                    batch.set_buffer(3, biases, 0);
-                    batch.set_buffer(4, bias_buf, 0);
-                    batch.set_slice(5, y);
-                    batch.set_bytes(6, &m_u);
-                    batch.set_bytes(7, &k_u);
-                    batch.set_bytes(8, &n_u);
-                    batch.set_bytes(9, &gs_u);
-                    batch.set_bytes(10, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-                } else {
-                    let pso = match bits {
-                        8 => &self.qmm_affine_8b,
-                        4 => &self.qmm_affine_4b,
-                        other => {
-                            return Err(MetalError::Shape(format!(
-                                "unsupported affine bits {other}"
-                            )));
-                        }
-                    };
-                    batch.set_pipeline(pso);
-                    batch.set_slice(0, x);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, scales, 0);
-                    batch.set_buffer(3, biases, 0);
-                    batch.set_buffer(4, bias_buf, 0);
-                    batch.set_slice(5, y);
-                    batch.set_bytes(6, &m_u);
-                    batch.set_bytes(7, &k_u);
-                    batch.set_bytes(8, &n_u);
-                    batch.set_bytes(9, &gs_u);
-                    batch.set_bytes(10, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-                }
+                let bits_u8 = u8::try_from(*bits)
+                    .map_err(|_| MetalError::Shape(format!("unsupported affine bits {bits}")))?;
+                self.shared.linear_affine_quantized(
+                    batch,
+                    x,
+                    weight,
+                    scales,
+                    biases,
+                    bias.as_ref(),
+                    y,
+                    m,
+                    k,
+                    n,
+                    *group_size,
+                    bits_u8,
+                )?;
             }
         }
         Ok(())
@@ -304,7 +155,7 @@ impl MetalOps {
         let d_slice = arena.alloc_slice(d_bytes)?;
 
         // Down-projection: h[m, rank] = x[m, in] @ A[rank, in]^T
-        self.bf16_linear_raw(
+        self.shared.linear_bf16(
             batch,
             x,
             &lora.lora_a,
@@ -313,10 +164,11 @@ impl MetalOps {
             m,
             lora.in_features,
             lora.rank,
+            false,
         )?;
 
         // Up-projection: delta[m, out] = h[m, rank] @ B[out, rank]^T
-        self.bf16_linear_raw(
+        self.shared.linear_bf16(
             batch,
             h_slice,
             &lora.lora_b,
@@ -325,6 +177,7 @@ impl MetalOps {
             m,
             lora.rank,
             lora.out_features,
+            false,
         )?;
 
         // Accumulate: y += scale * delta
@@ -336,75 +189,10 @@ impl MetalOps {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn bf16_linear_raw(
-        &self,
-        batch: &CommandBatch,
-        x: BufferSlice<'_>,
-        weight: &MetalBuffer,
-        bias: Option<&MetalBuffer>,
-        y: BufferSlice<'_>,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> Result<(), MetalError> {
-        check_bf16_bounds("bf16_linear.x", x, m, k)?;
-        check_bf16_bounds("bf16_linear.y", y, m, n)?;
-        let w_need = checked_bf16_bytes("bf16_linear.w", n, k)?;
-        if weight.byte_len() < w_need {
-            return Err(MetalError::Shape(format!(
-                "bf16_linear.w: buffer too small ({} < {w_need} bytes for {n}x{k} bf16)",
-                weight.byte_len()
-            )));
-        }
-        if let Some(b) = bias {
-            let b_need = checked_bf16_bytes("bf16_linear.bias", 1, n)?;
-            if b.byte_len() < b_need {
-                return Err(MetalError::Shape(format!(
-                    "bf16_linear.bias: buffer too small ({} < {b_need} bytes)",
-                    b.byte_len()
-                )));
-            }
-        }
-        if m == 0 || n == 0 {
-            return Ok(());
-        }
-        let m_u = to_u32("bf16_linear.m", m)?;
-        let k_u = to_u32("bf16_linear.k", k)?;
-        let n_u = to_u32("bf16_linear.n", n)?;
-        let (bias_buf, has_bias) = match bias {
-            Some(b) => (b, 1u32),
-            None => (&self.dummy_buf, 0u32),
-        };
-        if m == 1 {
-            batch.set_pipeline(&self.bf16_gemv);
-            batch.set_slice(0, x);
-            batch.set_buffer(1, weight, 0);
-            batch.set_buffer(2, bias_buf, 0);
-            batch.set_slice(3, y);
-            batch.set_bytes(4, &k_u);
-            batch.set_bytes(5, &n_u);
-            batch.set_bytes(6, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
-        } else {
-            batch.set_pipeline(&self.bf16_gemm);
-            batch.set_slice(0, x);
-            batch.set_buffer(1, weight, 0);
-            batch.set_buffer(2, bias_buf, 0);
-            batch.set_slice(3, y);
-            batch.set_bytes(4, &m_u);
-            batch.set_bytes(5, &k_u);
-            batch.set_bytes(6, &n_u);
-            batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-        }
-        Ok(())
-    }
-
     /// Encodes embedding lookup `out[seq_len, embed_dim] = table[ids] * scale`.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     pub fn embed_lookup(
         &self,
         batch: &CommandBatch,
@@ -415,43 +203,20 @@ impl MetalOps {
         scale: f32,
     ) -> Result<(), MetalError> {
         let embed_dim = table.embed_dim();
-        let ids_need = seq_len
-            .checked_mul(4)
-            .ok_or_else(|| MetalError::Shape("embed ids size overflow".to_owned()))?;
-        if !ids.offset().is_multiple_of(4) {
-            return Err(MetalError::Shape(format!(
-                "embed ids offset {} is not 4-byte aligned",
-                ids.offset()
-            )));
-        }
-        if ids.len() < ids_need {
-            return Err(MetalError::Shape(format!(
-                "embed ids buffer too small: {} < {ids_need}",
-                ids.len()
-            )));
-        }
-        check_bf16_bounds("embed.out", out, seq_len, embed_dim)?;
-        if seq_len == 0 {
-            return Ok(());
-        }
-
-        let s_u = to_u32("embed.seq_len", seq_len)?;
-        let d_u = to_u32("embed.embed_dim", embed_dim)?;
-
         match table {
             EmbeddingWeight::Bf16 {
                 weight, vocab_size, ..
             } => {
-                let v_u = to_u32("embed.vocab_size", *vocab_size)?;
-                batch.set_pipeline(&self.embed_lookup_bf16);
-                batch.set_slice(0, ids);
-                batch.set_buffer(1, weight, 0);
-                batch.set_slice(2, out);
-                batch.set_bytes(3, &s_u);
-                batch.set_bytes(4, &d_u);
-                batch.set_bytes(5, &v_u);
-                batch.set_bytes(6, &scale);
-                batch.dispatch_threads((embed_dim, seq_len, 1), (64, 4, 1));
+                self.shared.embed_lookup_bf16(
+                    batch,
+                    ids,
+                    weight,
+                    out,
+                    seq_len,
+                    embed_dim,
+                    *vocab_size,
+                    scale,
+                )?;
             }
             EmbeddingWeight::AffineQuantized {
                 weight,
@@ -462,29 +227,23 @@ impl MetalOps {
                 bits,
                 ..
             } => {
-                let v_u = to_u32("embed.vocab_size", *vocab_size)?;
-                let gs_u = to_u32("embed.group_size", *group_size)?;
-                let pso = match bits {
-                    8 => &self.embed_lookup_q8,
-                    4 => &self.embed_lookup_q4,
-                    other => {
-                        return Err(MetalError::Shape(format!(
-                            "unsupported embedding affine bits {other}"
-                        )));
-                    }
-                };
-                batch.set_pipeline(pso);
-                batch.set_slice(0, ids);
-                batch.set_buffer(1, weight, 0);
-                batch.set_buffer(2, scales, 0);
-                batch.set_buffer(3, biases, 0);
-                batch.set_slice(4, out);
-                batch.set_bytes(5, &s_u);
-                batch.set_bytes(6, &d_u);
-                batch.set_bytes(7, &v_u);
-                batch.set_bytes(8, &gs_u);
-                batch.set_bytes(9, &scale);
-                batch.dispatch_threads((embed_dim, seq_len, 1), (64, 4, 1));
+                let bits_u8 = u8::try_from(*bits).map_err(|_| {
+                    MetalError::Shape(format!("unsupported embedding affine bits {bits}"))
+                })?;
+                self.shared.embed_lookup_affine_quantized(
+                    batch,
+                    ids,
+                    weight,
+                    scales,
+                    biases,
+                    out,
+                    seq_len,
+                    embed_dim,
+                    *vocab_size,
+                    *group_size,
+                    bits_u8,
+                    scale,
+                )?;
             }
         }
         Ok(())
@@ -493,48 +252,27 @@ impl MetalOps {
     /// Encodes per-row RMSNorm `y[rows, d] = weight * rmsnorm(x, eps)`.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_bf16(
         &self,
         batch: &CommandBatch,
         x: BufferSlice<'_>,
-        weight: &MetalBuffer,
+        weight: &crate::context::MetalBuffer,
         y: BufferSlice<'_>,
         rows: usize,
         d_dim: usize,
         eps: f32,
     ) -> Result<(), MetalError> {
-        if d_dim == 0 {
-            return Err(MetalError::Shape("rmsnorm.d must be non-zero".to_owned()));
-        }
-        check_bf16_bounds("rmsnorm.x", x, rows, d_dim)?;
-        check_bf16_bounds("rmsnorm.y", y, rows, d_dim)?;
-        let w_need = checked_bf16_bytes("rmsnorm.w", 1, d_dim)?;
-        if weight.byte_len() < w_need {
-            return Err(MetalError::Shape(format!(
-                "rmsnorm.w: buffer too small ({} < {w_need} bytes)",
-                weight.byte_len()
-            )));
-        }
-        if rows == 0 {
-            return Ok(());
-        }
-        let d_u = to_u32("rmsnorm.d", d_dim)?;
-        batch.set_pipeline(&self.rmsnorm_bf16);
-        batch.set_slice(0, x);
-        batch.set_buffer(1, weight, 0);
-        batch.set_slice(2, y);
-        batch.set_bytes(3, &d_u);
-        batch.set_bytes(4, &eps);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        self.shared
+            .rmsnorm_bf16(batch, x, weight, y, rows, d_dim, eps)?;
         Ok(())
     }
 
     /// Encodes SwiGLU `out[i] = silu(gate[i]) * up[i]`.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     pub fn swiglu_bf16(
         &self,
         batch: &CommandBatch,
@@ -543,26 +281,14 @@ impl MetalOps {
         out: BufferSlice<'_>,
         count: usize,
     ) -> Result<(), MetalError> {
-        check_bf16_bounds("swiglu.gate", gate, 1, count)?;
-        check_bf16_bounds("swiglu.up", up, 1, count)?;
-        check_bf16_bounds("swiglu.out", out, 1, count)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let n_u = to_u32("swiglu.count", count)?;
-        batch.set_pipeline(&self.swiglu_bf16);
-        batch.set_slice(0, gate);
-        batch.set_slice(1, up);
-        batch.set_slice(2, out);
-        batch.set_bytes(3, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        self.shared.swiglu_bf16(batch, gate, up, out, count)?;
         Ok(())
     }
 
     /// Encodes `out[i] = silu(x[i])`.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     pub fn silu_bf16(
         &self,
         batch: &CommandBatch,
@@ -570,17 +296,7 @@ impl MetalOps {
         out: BufferSlice<'_>,
         count: usize,
     ) -> Result<(), MetalError> {
-        check_bf16_bounds("silu.x", x, 1, count)?;
-        check_bf16_bounds("silu.out", out, 1, count)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let n_u = to_u32("silu.count", count)?;
-        batch.set_pipeline(&self.silu_bf16);
-        batch.set_slice(0, x);
-        batch.set_slice(1, out);
-        batch.set_bytes(2, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        self.shared.silu_bf16(batch, x, out, count)?;
         Ok(())
     }
 
@@ -614,7 +330,7 @@ impl MetalOps {
     /// Encodes `dst[i] = a[i] + scale * b[i]`.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     pub fn add_scaled_bf16(
         &self,
         batch: &CommandBatch,
@@ -624,20 +340,8 @@ impl MetalOps {
         scale: f32,
         count: usize,
     ) -> Result<(), MetalError> {
-        check_bf16_bounds("add_scaled.a", a, 1, count)?;
-        check_bf16_bounds("add_scaled.b", b, 1, count)?;
-        check_bf16_bounds("add_scaled.dst", dst, 1, count)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let n_u = to_u32("add_scaled.count", count)?;
-        batch.set_pipeline(&self.add_scaled_bf16);
-        batch.set_slice(0, a);
-        batch.set_slice(1, b);
-        batch.set_slice(2, dst);
-        batch.set_bytes(3, &scale);
-        batch.set_bytes(4, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        self.shared
+            .add_scaled_bf16(batch, a, b, dst, scale, count)?;
         Ok(())
     }
 
@@ -834,7 +538,7 @@ impl MetalOps {
     /// Casts F32 buffer to BF16.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     pub fn f32_to_bf16(
         &self,
         batch: &CommandBatch,
@@ -842,24 +546,14 @@ impl MetalOps {
         dst: BufferSlice<'_>,
         count: usize,
     ) -> Result<(), MetalError> {
-        check_f32_bounds("f32_to_bf16.src", src, count)?;
-        check_bf16_bounds("f32_to_bf16.dst", dst, 1, count)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let n_u = to_u32("f32_to_bf16.count", count)?;
-        batch.set_pipeline(&self.f32_to_bf16);
-        batch.set_slice(0, src);
-        batch.set_slice(1, dst);
-        batch.set_bytes(2, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        self.shared.f32_to_bf16(batch, src, dst, count)?;
         Ok(())
     }
 
     /// Casts BF16 buffer to F32.
     ///
     /// # Errors
-    /// Returns [`MetalError::Shape`] on bounds mismatch.
+    /// Returns [`MetalError`] on bounds mismatch.
     pub fn bf16_to_f32(
         &self,
         batch: &CommandBatch,
@@ -867,17 +561,7 @@ impl MetalOps {
         dst: BufferSlice<'_>,
         count: usize,
     ) -> Result<(), MetalError> {
-        check_bf16_bounds("bf16_to_f32.src", src, 1, count)?;
-        check_f32_bounds("bf16_to_f32.dst", dst, count)?;
-        if count == 0 {
-            return Ok(());
-        }
-        let n_u = to_u32("bf16_to_f32.count", count)?;
-        batch.set_pipeline(&self.bf16_to_f32);
-        batch.set_slice(0, src);
-        batch.set_slice(1, dst);
-        batch.set_bytes(2, &n_u);
-        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+        self.shared.bf16_to_f32(batch, src, dst, count)?;
         Ok(())
     }
 

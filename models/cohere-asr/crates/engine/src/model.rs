@@ -1451,7 +1451,7 @@ impl CohereAsrModel {
             )?;
         }
 
-        batch.commit_and_wait();
+        batch.commit_and_wait()?;
         self.caches.valid_enc_frames = v3;
 
         let (ctc_logits, boundary_logits) = if with_alignment {
@@ -1864,7 +1864,7 @@ impl CohereAsrModel {
                 &self.caches.argmax_out,
                 vocab,
             )?;
-            batch.commit_and_wait();
+            batch.commit_and_wait()?;
             let id = self.caches.argmax_out.read_vec::<u32>(0, 1)?[0];
             Ok(id)
         } else {
@@ -1875,7 +1875,7 @@ impl CohereAsrModel {
                 &self.caches.logits_f32,
                 vocab,
             )?;
-            batch.commit_and_wait();
+            batch.commit_and_wait()?;
             let logits = self.caches.logits_f32.read_vec::<f32>(0, vocab)?;
             Ok(sample_temperature(&logits, temperature))
         }

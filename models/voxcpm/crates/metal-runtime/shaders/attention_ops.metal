@@ -1,4 +1,4 @@
-#include "bf16_compat.h"
+#include "tensa_bf16_compat.h"
 
 // ============================================================================
 // LongRoPE, KV-Cache Write, Causal GQA SDPA, and Full Bidirectional SDPA

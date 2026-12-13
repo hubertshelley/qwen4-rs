@@ -48,6 +48,31 @@ pub struct ShardTensorMeta {
     pub len_bytes: usize,
 }
 
+impl ShardTensorMeta {
+    /// Returns the canonical safetensors dtype tag (`"BF16"`, `"F32"`, `"F16"`, `"U32"`, etc.).
+    #[must_use]
+    pub fn dtype_str(&self) -> &'static str {
+        match self.dtype {
+            StDtype::BOOL => "BOOL",
+            StDtype::U8 => "U8",
+            StDtype::I8 => "I8",
+            StDtype::F8_E5M2 => "F8_E5M2",
+            StDtype::F8_E4M3 => "F8_E4M3",
+            StDtype::I16 => "I16",
+            StDtype::U16 => "U16",
+            StDtype::F16 => "F16",
+            StDtype::BF16 => "BF16",
+            StDtype::I32 => "I32",
+            StDtype::U32 => "U32",
+            StDtype::F32 => "F32",
+            StDtype::F64 => "F64",
+            StDtype::I64 => "I64",
+            StDtype::U64 => "U64",
+            _ => "UNKNOWN",
+        }
+    }
+}
+
 /// Direct-`pread` multi-shard safetensors repository for zero-`mmap` GPU checkpoint loading.
 #[derive(Debug)]
 pub struct SafetensorsRepo {
@@ -101,6 +126,23 @@ impl SafetensorsRepo {
         Self::open_shards(&[path.to_path_buf()], path)
     }
 
+    /// Opens an explicit list of `.safetensors` shard files for direct-`pread` loading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if `paths` is empty, any file cannot be opened, or a header is
+    /// corrupt.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
+        let Some(first) = paths.first() else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SafetensorsRepo::open_files",
+                reason: "no safetensors files supplied".to_owned(),
+            });
+        };
+        Self::open_shards(paths, first)
+    }
+
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn open_shards(shard_paths: &[PathBuf], label: &Path) -> Result<Self> {
         let mut shards = Vec::with_capacity(shard_paths.len());
@@ -108,6 +150,7 @@ impl SafetensorsRepo {
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let file = File::open(path)?;
+            let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
             let mut len_buf = [0_u8; 8];
             file.read_exact_at(&mut len_buf, 0)?;
             let header_len = usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| {
@@ -116,10 +159,26 @@ impl SafetensorsRepo {
                     reason: format!("corrupt header length in {}", path.display()),
                 }
             })?;
-            if header_len == 0 || header_len > 64 * 1024 * 1024 {
+            if header_len == 0 || header_len > 256 * 1024 * 1024 {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("invalid header length {header_len} in {}", path.display()),
+                });
+            }
+            let data_base =
+                8_usize
+                    .checked_add(header_len)
+                    .ok_or_else(|| BackendError::InvalidArgs {
+                        kernel: "SafetensorsRepo::open",
+                        reason: format!("header offset overflow in {}", path.display()),
+                    })?;
+            if data_base > file_len {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "SafetensorsRepo::open",
+                    reason: format!(
+                        "header end {data_base} exceeds file length {file_len} in {}",
+                        path.display()
+                    ),
                 });
             }
             let mut header_bytes = vec![0_u8; header_len];
@@ -129,7 +188,6 @@ impl SafetensorsRepo {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("failed to parse header JSON of {}: {e}", path.display()),
                 })?;
-            let data_base = 8 + header_len;
             for (name, val) in parsed {
                 if name == "__metadata__" {
                     continue;
@@ -146,14 +204,34 @@ impl SafetensorsRepo {
                         reason: format!("negative span for tensor `{name}`"),
                     });
                 }
+                let file_offset =
+                    data_base
+                        .checked_add(start)
+                        .ok_or_else(|| BackendError::InvalidArgs {
+                            kernel: "SafetensorsRepo::open",
+                            reason: format!("offset overflow for tensor `{name}`"),
+                        })?;
+                let len_bytes = end - start;
+                if file_offset
+                    .checked_add(len_bytes)
+                    .is_none_or(|abs_end| abs_end > file_len)
+                {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "SafetensorsRepo::open",
+                        reason: format!(
+                            "tensor `{name}` exceeds file length {file_len} in {}",
+                            path.display()
+                        ),
+                    });
+                }
                 tensors.insert(
                     name,
                     ShardTensorMeta {
                         shard_idx,
                         dtype: entry.dtype,
                         shape: entry.shape,
-                        file_offset: data_base + start,
-                        len_bytes: end - start,
+                        file_offset,
+                        len_bytes,
                     },
                 );
             }
@@ -167,6 +245,12 @@ impl SafetensorsRepo {
             "indexed safetensors checkpoint for direct-pread device upload"
         );
         Ok(Self { shards, tensors })
+    }
+
+    /// Returns `true` if tensor `name` is present in the repository.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
     }
 
     /// Returns metadata for tensor `name`, if present.

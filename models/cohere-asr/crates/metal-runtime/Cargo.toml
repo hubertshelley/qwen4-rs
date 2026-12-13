@@ -14,10 +14,9 @@ readme.workspace = true
 [dependencies]
 cohere-transcribe-core.workspace = true
 half.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tensa-core.workspace = true
 tensa-metal.workspace = true
+tensa-ops.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]

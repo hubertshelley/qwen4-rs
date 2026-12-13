@@ -4,6 +4,7 @@ members = [
     "models/qwen4/crates/*",
     "models/cohere-asr/crates/*",
     "models/voxcpm/crates/*",
+    "models/index-tts/crates/*",
     "apps/*",
 ]
 exclude = ["vendors", "apps/studio"]
@@ -21,12 +22,16 @@ readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+approx = "0.5"
 arc-swap = "1.9.5"
 axum = { version = "0.8.9", features = ["macros", "multipart"] }
 base64 = "0.22.1"
+blake3 = "1.8"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12060"] }
 config = { version = "0.15.27", default-features = false, features = ["yaml"] }
+criterion = "0.8.2"
+dashmap = "6.2"
 dirs = "6.0.0"
 dispatch2 = "0.3.1"
 flume = "0.12.0"
@@ -46,7 +51,11 @@ objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = 
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["CoreAudioBaseTypes"] }
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-metal = "0.3.2"
+pinyin = { version = "0.11.0", default-features = false, features = ["with_tone_num_end"] }
+proptest = "1.12"
 rand = "0.9"
+realfft = "3.5.1"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }
 rstest = "0.29.1"
 rubato = "5.1.0"
@@ -54,11 +63,13 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 rust-embed = "8.14.0"
 rustfft = "6.4"
 safetensors = "0.8.0"
+schemars = "1.2.3"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 subtle = "2.6.1"
 symphonia = { version = "0.5", features = ["aac", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+tempfile = "3"
 thiserror = "2.0.18"
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig", "fancy-regex"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util", "process"] }
@@ -72,9 +83,12 @@ typed-builder = "0.23.2"
 unicode-normalization = "0.1"
 url = "2.5"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+validator = { version = "0.21.0", features = ["derive"] }
+winnow = "1.0.4"
 
 # tensa foundation crates
 tensa = { version = "0.1.0", path = "crates/tensa" }
+tensa-ops = { version = "0.1.0", path = "crates/ops" }
 tensa-conformance = { version = "0.1.0", path = "crates/conformance" }
 tensa-core = { version = "0.1.0", path = "crates/core" }
 tensa-cuda = { version = "0.1.0", path = "crates/cuda" }
@@ -100,6 +114,11 @@ cohere-transcribe-metal-runtime = { version = "0.1.0", path = "models/cohere-asr
 voxcpm-au-timepitch = { version = "0.1.0", path = "models/voxcpm/crates/au-timepitch" }
 voxcpm-metal-runtime = { version = "0.1.0", path = "models/voxcpm/crates/metal-runtime" }
 voxcpm-rs-core = { version = "0.3.1", path = "models/voxcpm/crates/core" }
+
+# index-tts model crates (preserve crates.io package names & independent versions)
+index-tts-metal-runtime = { version = "0.7.0", path = "models/index-tts/crates/metal-runtime" }
+index-tts-rs-core = { version = "0.7.0", path = "models/index-tts/crates/core" }
+index-tts-rs-director = { version = "0.7.0", path = "models/index-tts/crates/director" }
 
 [profile.release]
 opt-level = 3

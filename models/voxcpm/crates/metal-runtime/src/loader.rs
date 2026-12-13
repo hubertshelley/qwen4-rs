@@ -1,58 +1,47 @@
-//! Direct-`pread` safetensors loader (single-file, sharded, and LoRA adapters) targeting
-//! unified-memory [`MetalBuffer`] allocations with zero intermediate full-tensor copies.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+//! Direct-`pread` safetensors loader (single-file, sharded, and LoRA adapters) backed by
+//! [`tensa_core::SafetensorsRepo`] targeting unified-memory [`MetalBuffer`] allocations with zero
+//! intermediate full-tensor copies.
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::Read as _,
-    os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
 };
 
 use half::{bf16, f16};
-use serde::Deserialize;
+use tensa_core::{SafetensorsRepo, ShardTensorMeta};
 
 use crate::{
     MetalError,
     context::{MetalBuffer, MetalContext, MetalResidencySet},
 };
 
-#[derive(Debug, Clone, Deserialize)]
-struct RawTensorEntry {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
-}
-
 /// Metadata for a tensor stored in one of the opened `.safetensors` files.
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
-    /// Index into `SafetensorsReader::files`.
-    file_idx: usize,
     /// Safetensors dtype tag (e.g. `"BF16"`, `"F32"`, `"F16"`, `"U32"`, `"I32"`).
     pub dtype: String,
     /// Tensor dimensions.
     pub shape: Vec<usize>,
-    /// Absolute byte offset within the shard file.
-    abs_offset: u64,
     /// Raw byte length of the tensor payload.
     pub byte_len: usize,
 }
 
-/// Direct-`pread` safetensors reader supporting single-file and multi-shard checkpoints.
-pub struct SafetensorsReader {
-    files: Vec<File>,
-    tensors: HashMap<String, TensorInfo>,
+impl From<&ShardTensorMeta> for TensorInfo {
+    fn from(meta: &ShardTensorMeta) -> Self {
+        Self {
+            dtype: meta.dtype_str().to_owned(),
+            shape: meta.shape.clone(),
+            byte_len: meta.len_bytes,
+        }
+    }
 }
 
-impl std::fmt::Debug for SafetensorsReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SafetensorsReader")
-            .field("num_files", &self.files.len())
-            .field("num_tensors", &self.tensors.len())
-            .finish()
-    }
+/// Direct-`pread` safetensors reader supporting single-file and multi-shard checkpoints via
+/// [`tensa_core::SafetensorsRepo`].
+#[derive(Debug)]
+pub struct SafetensorsReader {
+    repo: SafetensorsRepo,
+    infos: HashMap<String, TensorInfo>,
 }
 
 impl SafetensorsReader {
@@ -61,102 +50,15 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] if any file cannot be opened or has a malformed header.
     pub fn open_files(paths: &[PathBuf]) -> Result<Self, MetalError> {
-        if paths.is_empty() {
-            return Err(MetalError::Safetensors(
-                "no safetensors files supplied".to_owned(),
-            ));
+        let repo = SafetensorsRepo::open_files(paths)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        let mut infos = HashMap::with_capacity(repo.len());
+        for name in repo.tensor_names() {
+            if let Some(meta) = repo.meta(name) {
+                infos.insert(name.to_owned(), TensorInfo::from(meta));
+            }
         }
-
-        let mut files = Vec::with_capacity(paths.len());
-        let mut tensors = HashMap::new();
-
-        for (file_idx, path) in paths.iter().enumerate() {
-            let mut f = File::open(path)?;
-            let file_len = f.metadata()?.len();
-            let mut len_buf = [0u8; 8];
-            f.read_exact(&mut len_buf)?;
-            let hdr_len = usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| {
-                MetalError::Safetensors(format!("header length overflow in {}", path.display()))
-            })?;
-            // Guard against corrupt/hostile headers (> 256 MiB or exceeding file length).
-            if hdr_len == 0 || hdr_len > 256 * 1024 * 1024 {
-                return Err(MetalError::Safetensors(format!(
-                    "unreasonable safetensors header length {hdr_len} in {}",
-                    path.display()
-                )));
-            }
-            let data_start = 8u64
-                .checked_add(hdr_len as u64)
-                .ok_or_else(|| MetalError::Safetensors("header offset overflow".to_owned()))?;
-            if data_start > file_len {
-                return Err(MetalError::Safetensors(format!(
-                    "header end {data_start} exceeds file length {file_len} in {}",
-                    path.display()
-                )));
-            }
-            let mut hdr_bytes = vec![0u8; hdr_len];
-            f.read_exact(&mut hdr_bytes)?;
-            let raw_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&hdr_bytes)
-                .map_err(|e| {
-                    MetalError::Safetensors(format!(
-                        "invalid safetensors header in {}: {e}",
-                        path.display()
-                    ))
-                })?;
-
-            for (name, val) in raw_map {
-                if name == "__metadata__" {
-                    continue;
-                }
-                let entry: RawTensorEntry = serde_json::from_value(val).map_err(|e| {
-                    MetalError::Safetensors(format!("invalid tensor entry '{name}': {e}"))
-                })?;
-                if entry.data_offsets[1] < entry.data_offsets[0] {
-                    return Err(MetalError::Safetensors(format!(
-                        "inverted data_offsets for tensor '{name}'"
-                    )));
-                }
-                let byte_len = entry.data_offsets[1] - entry.data_offsets[0];
-                let abs_offset = data_start
-                    .checked_add(entry.data_offsets[0] as u64)
-                    .ok_or_else(|| {
-                        MetalError::Safetensors(format!("tensor offset overflow for '{name}'"))
-                    })?;
-                let abs_end = abs_offset.checked_add(byte_len as u64).ok_or_else(|| {
-                    MetalError::Safetensors(format!("tensor end offset overflow for '{name}'"))
-                })?;
-                if abs_end > file_len {
-                    return Err(MetalError::Safetensors(format!(
-                        "tensor '{name}' range [{abs_offset}..{abs_end}] exceeds file length \
-                         {file_len} in {}",
-                        path.display()
-                    )));
-                }
-                if let Some(elem_bytes) = dtype_byte_width(&entry.dtype) {
-                    let expected_bytes = checked_tensor_bytes(&name, &entry.shape, elem_bytes)?;
-                    if byte_len != expected_bytes {
-                        return Err(MetalError::Safetensors(format!(
-                            "tensor '{name}' byte_len {byte_len} != expected {expected_bytes} for \
-                             shape {:?} dtype {}",
-                            entry.shape, entry.dtype
-                        )));
-                    }
-                }
-                tensors.insert(
-                    name,
-                    TensorInfo {
-                        file_idx,
-                        dtype: entry.dtype,
-                        shape: entry.shape,
-                        abs_offset,
-                        byte_len,
-                    },
-                );
-            }
-            files.push(f);
-        }
-
-        Ok(Self { files, tensors })
+        Ok(Self { repo, infos })
     }
 
     /// Opens a single `.safetensors` file (e.g. a LoRA checkpoint).
@@ -170,30 +72,30 @@ impl SafetensorsReader {
     /// Total number of tensors indexed across all shard files.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tensors.len()
+        self.repo.len()
     }
 
     /// Whether no tensors are present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tensors.is_empty()
+        self.repo.is_empty()
     }
 
     /// Returns whether tensor `name` exists.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
+        self.repo.contains(name)
     }
 
     /// Returns metadata for tensor `name` if present.
     #[must_use]
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors.get(name)
+        self.infos.get(name)
     }
 
     /// Iterates over all tensor names.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.tensors.keys().map(String::as_str)
+        self.repo.tensor_names()
     }
 
     /// Reads raw bytes for tensor `name` into a newly allocated `Vec<u8>`.
@@ -202,16 +104,11 @@ impl SafetensorsReader {
     /// Returns [`MetalError::Safetensors`] if `name` is missing, or [`MetalError::Io`] on read
     /// failure.
     pub fn read_raw_bytes(&self, name: &str) -> Result<(Vec<u8>, TensorInfo), MetalError> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
-            .clone();
-        let mut buf = vec![0u8; info.byte_len];
-        if info.byte_len > 0 {
-            self.files[info.file_idx].read_exact_at(&mut buf, info.abs_offset)?;
-        }
-        Ok((buf, info))
+        let (meta, buf) = self
+            .repo
+            .read_vec(name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        Ok((buf, TensorInfo::from(meta)))
     }
 
     /// Directly `pread`s tensor `name` into a unified-memory [`MetalBuffer`] without any extra
@@ -225,15 +122,16 @@ impl SafetensorsReader {
         ctx: &MetalContext,
         residency: Option<&mut MetalResidencySet>,
     ) -> Result<(MetalBuffer, TensorInfo), MetalError> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
-            .clone();
+        let meta = self
+            .repo
+            .meta(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        let info = TensorInfo::from(meta);
         let mut buf = ctx.alloc_buffer(info.byte_len)?;
         if info.byte_len > 0 {
-            self.files[info.file_idx]
-                .read_exact_at(&mut buf.as_mut_bytes()?[..info.byte_len], info.abs_offset)?;
+            self.repo
+                .read_into(name, &mut buf.as_mut_bytes()?[..info.byte_len])
+                .map_err(|e| MetalError::Safetensors(e.to_string()))?;
         }
         if let Some(res) = residency {
             res.add_buffer(&buf);
@@ -252,7 +150,7 @@ impl SafetensorsReader {
         residency: Option<&mut MetalResidencySet>,
     ) -> Result<(MetalBuffer, Vec<usize>), MetalError> {
         let info = self
-            .tensors
+            .infos
             .get(name)
             .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
             .clone();
@@ -313,7 +211,7 @@ impl SafetensorsReader {
         residency: Option<&mut MetalResidencySet>,
     ) -> Result<(MetalBuffer, Vec<usize>), MetalError> {
         let info = self
-            .tensors
+            .infos
             .get(name)
             .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?
             .clone();
@@ -781,32 +679,4 @@ fn infer_quant_params(
         )));
     }
     Ok((group_size, bits))
-}
-
-fn dtype_byte_width(dtype: &str) -> Option<usize> {
-    match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" => Some(1),
-        "F16" | "BF16" | "I16" | "U16" => Some(2),
-        "F32" | "I32" | "U32" => Some(4),
-        "F64" | "I64" | "U64" => Some(8),
-        _ => None,
-    }
-}
-
-fn checked_tensor_bytes(
-    name: &str,
-    shape: &[usize],
-    elem_bytes: usize,
-) -> Result<usize, MetalError> {
-    let mut numel = 1usize;
-    for &dim in shape {
-        numel = numel.checked_mul(dim).ok_or_else(|| {
-            MetalError::Safetensors(format!("tensor '{name}' shape overflow: {shape:?}"))
-        })?;
-    }
-    numel.checked_mul(elem_bytes).ok_or_else(|| {
-        MetalError::Safetensors(format!(
-            "tensor '{name}' byte length overflow for shape {shape:?}"
-        ))
-    })
 }

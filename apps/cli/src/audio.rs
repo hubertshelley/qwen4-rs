@@ -40,9 +40,71 @@ pub struct TtsCliOptions {
     pub prompt_text: Option<String>,
     pub speed: f32,
     pub pitch: f32,
+    pub emo: Option<String>,
+    pub emo_alpha: Option<f32>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<u32>,
+    pub language: Option<String>,
     pub format: String,
     pub keep_alive: Option<String>,
     pub output: PathBuf,
+}
+
+/// Parses an 8-class emotion spec (`happy:0.6,calm:0.2` or 8 comma-separated floats in
+/// `[happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]` order).
+fn parse_emo_spec(raw: &str) -> Result<[f32; 8]> {
+    let trimmed = raw.trim();
+    let mut vec = [0.0f32; 8];
+    if trimmed.contains(':') {
+        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((key, val_str)) = part.split_once(':') else {
+                bail!("invalid emotion entry `{part}` (expected `name:weight`)");
+            };
+            let weight: f32 = val_str
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid emotion weight `{val_str}`"))?;
+            if !(0.0..=1.0).contains(&weight) {
+                bail!("emotion `{key}` weight {weight} must be in 0.0..=1.0");
+            }
+            let idx = match key.trim().to_ascii_lowercase().as_str() {
+                "happy" => 0,
+                "angry" => 1,
+                "sad" => 2,
+                "afraid" => 3,
+                "disgusted" => 4,
+                "melancholic" => 5,
+                "surprised" => 6,
+                "calm" => 7,
+                other => {
+                    bail!(
+                        "unknown emotion `{other}` (expected one of happy, angry, sad, afraid, \
+                         disgusted, melancholic, surprised, calm)"
+                    );
+                }
+            };
+            vec[idx] = weight;
+        }
+        return Ok(vec);
+    }
+    let nums: Vec<f32> = trimmed
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("invalid emotion vector `{raw}`"))?;
+    if nums.len() != 8 {
+        bail!(
+            "emotion vector must have 8 floats or `name:weight` pairs, got {} entries",
+            nums.len()
+        );
+    }
+    for (i, &w) in nums.iter().enumerate() {
+        if !(0.0..=1.0).contains(&w) {
+            bail!("emotion weight at index {i} ({w}) must be in 0.0..=1.0");
+        }
+        vec[i] = w;
+    }
+    Ok(vec)
 }
 
 fn trim_base(url: &str) -> &str {
@@ -162,11 +224,24 @@ pub async fn run_tts(opts: TtsCliOptions) -> Result<()> {
         if let Some(voices) = body.get("voices").and_then(|v| v.as_array())
             && !voices.is_empty()
         {
-            writeln!(out, "\nSaved cloned voices:")?;
+            writeln!(out, "\nSaved VoxCPM cloned voices:")?;
             for v in voices {
                 let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("-");
                 let desc = v.get("description").and_then(|x| x.as_str()).unwrap_or("");
                 writeln!(out, "  {name:<20} {desc}")?;
+            }
+        }
+        if let Some(itts) = body.get("indexttsVoices").and_then(|v| v.as_array())
+            && !itts.is_empty()
+        {
+            writeln!(out, "\nSaved IndexTTS (.itts_voice) profiles:")?;
+            for v in itts {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("-");
+                let size_kb = v
+                    .get("sizeBytes")
+                    .and_then(|x| x.as_u64())
+                    .map_or(0.0, |b| b as f64 / 1024.0);
+                writeln!(out, "  {id:<20} ({size_kb:.1} KiB)")?;
             }
         }
         return Ok(());
@@ -193,6 +268,11 @@ pub async fn run_tts(opts: TtsCliOptions) -> Result<()> {
         None
     };
 
+    let emo_vector = match opts.emo.as_deref() {
+        Some(spec) => Some(parse_emo_spec(spec)?),
+        None => None,
+    };
+
     let payload = serde_json::json!({
         "model": opts.model,
         "input": text,
@@ -200,6 +280,11 @@ pub async fn run_tts(opts: TtsCliOptions) -> Result<()> {
         "instruct": opts.instruct,
         "speed": opts.speed,
         "pitchSemitones": opts.pitch,
+        "emoVector": emo_vector,
+        "emoAlpha": opts.emo_alpha,
+        "temperature": opts.temperature,
+        "topK": opts.top_k,
+        "language": opts.language,
         "responseFormat": opts.format,
         "refAudioBase64": ref_audio_b64,
         "promptAudioBase64": prompt_audio_b64,

@@ -111,6 +111,13 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         approx_size: "~2.1 GB",
         description: "TTS full BF16 precision VoxCPM2 weights",
     },
+    ModelPreset {
+        name: "indextts",
+        repo_id: "yunfengwang/IndexTTS-2.5-mlx",
+        companion_tokenizer_repo: None,
+        approx_size: "~3.5 GB",
+        description: "TTS (IndexTTS-2.5 expressive 8-class emotion + [[emo=...]] director scripts)",
+    },
 ];
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in

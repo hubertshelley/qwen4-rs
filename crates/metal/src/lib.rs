@@ -15,6 +15,7 @@
 pub mod buffer;
 pub mod context;
 pub mod encoder;
+pub mod model_runtime;
 
 pub use buffer::{BufferView, MetalBuffer};
 pub use context::{
@@ -22,3 +23,6 @@ pub use context::{
     with_autoreleasepool,
 };
 pub use encoder::{CommandBatch, CommittedBatch};
+pub use model_runtime::{
+    AtomicScratchArena, BufferSlice, ModelMetalRuntime, ResidencyBuilder, ScopedBatch, SharedBuffer,
+};
