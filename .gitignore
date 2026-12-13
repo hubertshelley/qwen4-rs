@@ -5,3 +5,6 @@ apps/*/node_modules
 apps/*/dist
 *.tsbuildinfo
 apps/cli/web-dist
+
+__pycache__/
+*.py[cod]
