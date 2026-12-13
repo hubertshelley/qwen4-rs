@@ -22,17 +22,21 @@
         --surface-2: #ffffff;
         --border: #e5e2d9;
         --ink: #141413;
-        --muted: #6b685e;
+        --muted: #66635a;
         --subtle: #8c887d;
         --accent: #d97757;
         --accent-hover: #c66647;
         --accent-soft: rgba(217, 119, 87, 0.13);
+        --cuda: #2c7a56;
+        --cuda-soft: rgba(44, 122, 86, 0.13);
+        --metal: #2d5f9a;
+        --metal-soft: rgba(45, 95, 154, 0.13);
         --code-bg: #1c1b19;
         --code-ink: #f4f3ee;
         --bar-track: #e6e3d8;
         --bar-other: #b5b0a2;
-        --green: #2c7a56;
-        --green-soft: rgba(44, 122, 86, 0.12);
+        --bar-ref: #cfc9bc;
+        --grid-line: rgba(20, 20, 19, 0.08);
       }
 
       html.dark {
@@ -46,12 +50,16 @@
         --accent: #e08263;
         --accent-hover: #d97757;
         --accent-soft: rgba(217, 119, 87, 0.18);
+        --cuda: #4fb382;
+        --cuda-soft: rgba(79, 179, 130, 0.16);
+        --metal: #6fa3e0;
+        --metal-soft: rgba(111, 163, 224, 0.16);
         --code-bg: #171614;
         --code-ink: #f4f3ee;
         --bar-track: #353430;
         --bar-other: #68655c;
-        --green: #4fb382;
-        --green-soft: rgba(79, 179, 130, 0.16);
+        --bar-ref: #504e48;
+        --grid-line: rgba(244, 243, 238, 0.09);
       }
 
       * { box-sizing: border-box; }
@@ -70,7 +78,7 @@
       a { color: var(--accent); text-decoration: none; }
       a:hover { text-decoration: underline; }
 
-      .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+      .container { max-width: 1140px; margin: 0 auto; padding: 0 24px; }
 
       /* Navbar */
       header {
@@ -84,7 +92,7 @@
       .nav { display: flex; align-items: center; justify-content: space-between; height: 62px; gap: 16px; }
       .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 600; font-size: 18px; letter-spacing: -0.01em; }
       .brand:hover { text-decoration: none; }
-      .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; }
+      .nav-links { display: flex; align-items: center; gap: 20px; font-size: 14px; }
       .nav-links a { color: var(--muted); font-weight: 500; }
       .nav-links a:hover { color: var(--ink); text-decoration: none; }
       .nav-actions { display: flex; align-items: center; gap: 8px; }
@@ -117,13 +125,13 @@
       }
       .hero h1 {
         margin: 0 auto 18px;
-        max-width: 860px;
+        max-width: 880px;
         font-size: clamp(2.2rem, 5vw, 3.55rem);
         line-height: 1.12;
         font-weight: 500;
         letter-spacing: -0.025em;
       }
-      .hero p.lead { margin: 0 auto 30px; max-width: 720px; font-size: 17px; color: var(--muted); }
+      .hero p.lead { margin: 0 auto 30px; max-width: 740px; font-size: 17px; color: var(--muted); }
       .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 42px; }
       .btn-primary {
         display: inline-flex; align-items: center; gap: 8px;
@@ -148,8 +156,10 @@
         border-radius: 16px;
         padding: 20px;
       }
-      .kpi-val { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); line-height: 1.15; }
+      .kpi-val { font-size: 27px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); line-height: 1.15; }
       .kpi-val span { color: var(--accent); }
+      .kpi-val span.cuda { color: var(--cuda); }
+      .kpi-val span.metal { color: var(--metal); }
       .kpi-label { margin-top: 6px; font-size: 13px; font-weight: 600; color: var(--ink); }
       .kpi-sub { margin-top: 4px; font-size: 12px; color: var(--muted); }
 
@@ -163,9 +173,9 @@
         margin: 0 0 12px; font-size: clamp(1.6rem, 3vw, 2.3rem);
         font-weight: 500; letter-spacing: -0.02em; line-height: 1.2;
       }
-      section p.sec-desc { margin: 0 0 32px; max-width: 720px; color: var(--muted); font-size: 15.5px; }
+      section p.sec-desc { margin: 0 0 32px; max-width: 760px; color: var(--muted); font-size: 15.5px; }
 
-      /* Model Cards */
+      /* Cards */
       .model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(295px, 1fr)); gap: 16px; }
       .card {
         background: var(--surface-2);
@@ -179,40 +189,100 @@
         font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
         background: var(--accent-soft); color: var(--accent); white-space: nowrap;
       }
-      .tag-green { background: var(--green-soft); color: var(--green); }
+      .tag-green { background: var(--cuda-soft); color: var(--cuda); }
+      .tag-blue { background: var(--metal-soft); color: var(--metal); }
       .card p { margin: 0; font-size: 13.8px; color: var(--muted); }
       .card .metric-line {
         margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border);
-        font-size: 12.5px; color: var(--ink); font-weight: 500;
+        font-size: 12px; color: var(--ink); font-weight: 500; line-height: 1.55;
       }
+      .badge-metal { color: var(--metal); font-weight: 600; }
+      .badge-cuda { color: var(--cuda); font-weight: 600; }
 
-      /* Benchmark Bars & Tables */
-      .bench-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 24px; }
-      .bench-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 16px; padding: 22px; }
-      .bench-card h3 { margin: 0 0 4px; font-size: 15.5px; font-weight: 600; }
-      .bench-card .sub { margin: 0 0 18px; font-size: 12.5px; color: var(--muted); }
+      /* Charts & Benchmarks */
+      .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 22px; }
+      .chart-card {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 22px;
+        display: flex;
+        flex-direction: column;
+      }
+      .chart-card.full { grid-column: 1 / -1; }
+      .chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 6px; flex-wrap: wrap; }
+      .chart-card h3 { margin: 0; font-size: 15.5px; font-weight: 600; }
+      .chart-card .sub { margin: 0 0 16px; font-size: 12.5px; color: var(--muted); }
+      .legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+      .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+      .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+      .swatch.accent { background: var(--accent); }
+      .swatch.metal { background: var(--metal); }
+      .swatch.cuda { background: var(--cuda); }
+      .swatch.other { background: var(--bar-other); }
+      .swatch.ref { background: var(--bar-ref); border: 1px dashed var(--muted); }
+
+      /* Horizontal bar rows */
       .bar-row { margin-bottom: 12px; }
       .bar-meta { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 4px; gap: 8px; }
-      .bar-track { height: 9px; border-radius: 999px; background: var(--bar-track); overflow: hidden; }
+      .bar-track { height: 10px; border-radius: 999px; background: var(--bar-track); overflow: hidden; position: relative; }
       .bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+      .bar-fill.metal { background: var(--metal); }
+      .bar-fill.cuda { background: var(--cuda); }
       .bar-fill.muted { background: var(--bar-other); }
-      .bar-fill.green { background: var(--green); }
-      .bench-note { margin-top: 14px; font-size: 12px; color: var(--muted); }
+      .bar-fill.ref {
+        background: repeating-linear-gradient(
+          -45deg,
+          var(--bar-other),
+          var(--bar-other) 5px,
+          var(--bar-ref) 5px,
+          var(--bar-ref) 10px
+        );
+      }
+      .bar-range {
+        position: absolute; top: 0; bottom: 0; border-radius: 999px;
+        background: repeating-linear-gradient(
+          -45deg,
+          var(--bar-other),
+          var(--bar-other) 5px,
+          var(--bar-ref) 5px,
+          var(--bar-ref) 10px
+        );
+      }
+      .roofline-mark {
+        position: absolute; top: 0; bottom: 0; width: 2px;
+        background: var(--ink); opacity: 0.55;
+      }
+      .bench-note { margin-top: auto; padding-top: 12px; font-size: 11.8px; color: var(--muted); line-height: 1.5; }
 
+      /* SVG Charts */
+      .svg-wrap { width: 100%; overflow-x: auto; }
+      .chart-svg { width: 100%; height: auto; display: block; }
+      .svg-label { fill: var(--ink); font-size: 12px; font-weight: 600; }
+      .svg-sub { fill: var(--muted); font-size: 11px; }
+      .svg-val { fill: var(--ink); font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+      .svg-grid { stroke: var(--grid-line); stroke-width: 1; }
+      .svg-axis { stroke: var(--border); stroke-width: 1.2; }
+
+      /* Tables */
       .table-wrap {
         overflow-x: auto;
         background: var(--surface-2);
         border: 1px solid var(--border);
         border-radius: 16px;
-        margin-top: 18px;
+        margin-top: 20px;
       }
-      table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+      table { width: 100%; border-collapse: collapse; font-size: 13.4px; }
       th, td { padding: 12px 15px; text-align: left; border-bottom: 1px solid var(--border); }
-      th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--surface); }
+      th { font-size: 11.8px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--surface); }
       tr:last-child td { border-bottom: none; }
       td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+      td.center, th.center { text-align: center; }
       .hl { color: var(--accent); font-weight: 600; }
-      .hl-green { color: var(--green); font-weight: 600; }
+      .hl-green { color: var(--cuda); font-weight: 600; }
+      .hl-blue { color: var(--metal); font-weight: 600; }
+      .yes { color: var(--cuda); font-weight: 700; }
+      .no { color: var(--subtle); }
 
       /* Code Playground */
       .code-box {
@@ -251,12 +321,12 @@
       }
       .foot-inner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 
-      @media (max-width: 900px) {
-        .kpi-grid, .bench-grid, .arch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      @media (max-width: 920px) {
+        .kpi-grid, .chart-grid, .arch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .nav-links { display: none; }
       }
-      @media (max-width: 580px) {
-        .kpi-grid, .bench-grid, .arch-grid { grid-template-columns: 1fr; }
+      @media (max-width: 620px) {
+        .kpi-grid, .chart-grid, .arch-grid { grid-template-columns: 1fr; }
       }
     </style>
   </head>
@@ -269,7 +339,8 @@
         </a>
         <nav class="nav-links">
           <a href="#models" data-i18n="nav_models">Models</a>
-          <a href="#benchmarks" data-i18n="nav_benchmarks">Benchmarks</a>
+          <a href="#compare" data-i18n="nav_compare">Shootout</a>
+          <a href="#benchmarks" data-i18n="nav_benchmarks">Metal &amp; CUDA</a>
           <a href="#quickstart" data-i18n="nav_quickstart">Quick Start</a>
           <a href="#architecture" data-i18n="nav_arch">Architecture</a>
         </nav>
@@ -294,25 +365,25 @@
         </p>
         <div class="cta-row">
           <a class="btn-primary" href="#quickstart" data-i18n="cta_quickstart">Get Started</a>
-          <a class="btn-secondary" href="#benchmarks" data-i18n="cta_benchmarks">A100 &amp; M5 Pro Benchmarks</a>
-          <a class="btn-secondary" href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">View on GitHub</a>
+          <a class="btn-secondary" href="#compare" data-i18n="cta_compare">Compare vs Ollama / MLX / vLLM</a>
+          <a class="btn-secondary" href="#benchmarks" data-i18n="cta_benchmarks">Metal &amp; CUDA Charts</a>
         </div>
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-val"><span>251.8</span> tok/s</div>
-            <div class="kpi-label" data-i18n="kpi1_label">Qwen4-35B-A3B on A100 CUDA</div>
-            <div class="kpi-sub" data-i18n="kpi1_sub">MTP K=2 (132.2 tok/s HTTP/SSE on Apple M5 Pro)</div>
+            <div class="kpi-val"><span class="metal">132.2</span> / <span class="cuda">251.8</span></div>
+            <div class="kpi-label" data-i18n="kpi1_label">Qwen4-35B-A3B tok/s (M5 Pro / A100)</div>
+            <div class="kpi-sub" data-i18n="kpi1_sub">+33% vs MLX on M5 Pro · CUDA Graph + MTP K=2</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val"><span class="metal">31.7×</span> / <span class="cuda">39.8×</span></div>
+            <div class="kpi-label" data-i18n="kpi2_label">Cohere Dual ASR Realtime Factor</div>
+            <div class="kpi-sub" data-i18n="kpi2_sub">VoxCPM2 48 kHz TTS: 2.06× M5 Pro · 3.92× A100</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span>146.2</span> TFLOPS</div>
-            <div class="kpi-label" data-i18n="kpi2_label">Shared tensa-ops BF16 GEMM</div>
-            <div class="kpi-sub" data-i18n="kpi2_sub">4.80× speedup via SM80 cp.async + ldmatrix.x4</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-val"><span>39.8×</span> RT</div>
-            <div class="kpi-label" data-i18n="kpi3_label">Cohere ASR · 3.92× RT VoxCPM2</div>
-            <div class="kpi-sub" data-i18n="kpi3_sub">303.8 tok/s Unlimited-SVG live on A100</div>
+            <div class="kpi-label" data-i18n="kpi3_label">Shared tensa-ops BF16 GEMM</div>
+            <div class="kpi-sub" data-i18n="kpi3_sub">4.80× A100 speedup · 1,692 GB/s RMSNorm</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span>0.00</span> GiB</div>
@@ -338,7 +409,10 @@
                 <span class="tag">LLM · Reasoning</span>
               </div>
               <p data-i18n="m1_d">40-layer hybrid DeltaNet + QSA + PLE + 256-expert MoE. Single-command-list Lightning MTP (K=2), GPU llguidance JSON Schema, 6.51 ms GPU state forking, and load-time pruning.</p>
-              <div class="metric-line mono">A100: 236.9–251.8 tok/s · M5 Pro: 132.2 tok/s</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">M5 Pro:</span> 132.2 tok/s · 19.6 GiB compact<br />
+                <span class="badge-cuda">A100:</span> 236.9–251.8 tok/s (MTP K=2)
+              </div>
             </div>
 
             <div class="card">
@@ -347,7 +421,10 @@
                 <span class="tag">ASR · Alignment</span>
               </div>
               <p data-i18n="m2_d">Conformer encoder + autoregressive decoder with 10 ms forced alignment and single-encode dual-track verbatim vs clean filler diffing.</p>
-              <div class="metric-line mono">A100: 125.3 ms · 685.4 tok/s · 39.8× RT</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">M5 Pro:</span> 196.7 ms · 31.7× RT · 1.17 GiB<br />
+                <span class="badge-cuda">A100:</span> 125.3 ms · 685.4 tok/s · 39.8× RT
+              </div>
             </div>
 
             <div class="card">
@@ -356,7 +433,10 @@
                 <span class="tag">TTS · 48 kHz</span>
               </div>
               <p data-i18n="m3_d">Streaming 48 kHz neural speech synthesis with natural-language voice design (--instruct), zero-shot timbre cloning, and cross-platform WSOLA pitch/speed control.</p>
-              <div class="metric-line mono">A100: 1.27 s / 5.0 s audio · 3.91× RT</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">M5 Pro:</span> 3.04 s / 6.24 s · 2.06× RT · 3.06 GiB<br />
+                <span class="badge-cuda">A100:</span> 1.27 s / 4.96 s · 3.91× RT
+              </div>
             </div>
 
             <div class="card">
@@ -365,7 +445,10 @@
                 <span class="tag">Expressive TTS</span>
               </div>
               <p data-i18n="m4_d">8-class emotion control, [[emo=...]] director scripts, saved .itts_voice profiles, GPT + CFM DiT + BigVGANv2 vocoder with 64×64×16 implicit-GEMM tiled convolutions.</p>
-              <div class="metric-line mono">A100: 4.22 s zero-shot clone + BigVGANv2</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">M5 Pro:</span> 4.37 s clone (0.84× RT) · 2.15 GiB<br />
+                <span class="badge-cuda">A100:</span> 4.22 s clone (1.28× vs R1)
+              </div>
             </div>
 
             <div class="card">
@@ -374,7 +457,9 @@
                 <span class="tag">Music · Stereo</span>
               </div>
               <p data-i18n="m5_d">Full-song stereo music and lyrics generation with curated style presets, LM + DiT + Audio VAE, and 3-stage cp.async SM80 Tensor Core BF16 GEMM.</p>
-              <div class="metric-line mono">Metal 4 NAX + CUDA SM80 (31 kernels)</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">Metal 4 NAX</span> + <span class="badge-cuda">CUDA SM80</span> (31 kernels)
+              </div>
             </div>
 
             <div class="card">
@@ -383,7 +468,9 @@
                 <span class="tag">Audio + Video</span>
               </div>
               <p data-i18n="m6_d">Joint audio-video diffusion with Gemma text encoder, block FWHT + INT8-ConvRot Tensor Core MMA, FlashAttention-2, and 3D causal VAE.</p>
-              <div class="metric-line mono">Metal 4 NAX + CUDA SM80 (39 kernels)</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">Metal 4 NAX</span> + <span class="badge-cuda">CUDA SM80</span> (39 kernels)
+              </div>
             </div>
 
             <div class="card">
@@ -392,24 +479,341 @@
                 <span class="tag tag-green">Vision · SVG</span>
               </div>
               <p data-i18n="m7_d">DeepEncoder (SAM-ViT-B + CLIP-L-14) + 64-expert top-6 MoE LLM producing clean semantic multi-layer &lt;svg&gt; with SM80 Tensor Core QMM prefill.</p>
-              <div class="metric-line mono">A100: 303.8 tok/s · M5 Pro: 225.1 tok/s</div>
+              <div class="metric-line mono">
+                <span class="badge-metal">M5 Pro:</span> 225.1 tok/s · 7.25 s · 5.03 GiB<br />
+                <span class="badge-cuda">A100:</span> 303.8 tok/s · 3.02 s total (2.4×)
+              </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Benchmarks -->
+      <!-- Platform Shootout: Comparison vs Popular Solutions -->
+      <section id="compare">
+        <div class="container">
+          <div class="eyebrow" data-i18n="cmp_eyebrow">Platform Shootout · Apple Silicon &amp; NVIDIA CUDA</div>
+          <h2 class="serif" data-i18n="cmp_title">How tensa compares against popular inference stacks on both platforms.</h2>
+          <p class="sec-desc" data-i18n="cmp_desc">
+            Solid bars show direct hardware measurements on Apple M5 Pro 64 GB and NVIDIA A100-SXM4-40GB. Hatched bars show published community reference bands for comparable 30B–35B A3B 4-bit MoE and multimodal runtimes.
+          </p>
+
+          <div class="chart-grid">
+            <!-- Chart 1: Apple Silicon LLM Shootout -->
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3 data-i18n="c1_title">Apple Silicon LLM Decode (tok/s, higher is better)</h3>
+                <span class="tag tag-blue">Apple M5 Pro 64 GB</span>
+              </div>
+              <p class="sub" data-i18n="c1_sub">Qwen4-35B-A3B (4-bit MoE, ~3B active) · Direct HTTP/SSE vs popular macOS runtimes</p>
+
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa (Metal 4 NAX, MTP K=2)</strong></span><strong class="hl-blue">132.2 tok/s (+33%)</strong></div>
+                <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa (Anthropic &lt;think&gt; SSE)</strong></span><strong class="hl-blue">122.2 tok/s (+59%)</strong></div>
+                <div class="bar-track"><div class="bar-fill metal" style="width:92.4%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa (--profile compact, 19.6 GiB)</strong></span><strong class="hl-blue">119.4 tok/s</strong></div>
+                <div class="bar-track"><div class="bar-fill metal" style="width:90.3%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>Prior MLX Baseline (same M5 Pro, greedy)</span><span>99.4 tok/s</span></div>
+                <div class="bar-track"><div class="bar-fill muted" style="width:75.2%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>mlx-lm / oMLX (Python + MLX, ref. range)</span><span>70–95 tok/s</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:71.9%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>Ollama (llama.cpp Metal, ref. range)</span><span>58–77 tok/s</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:58.2%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>LM Studio / llama.cpp Metal (ref. range)</span><span>45–68 tok/s</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:51.4%"></div></div>
+              </div>
+              <p class="bench-note" data-i18n="c1_note">tensa &amp; Prior MLX measured side-by-side on the same M5 Pro 64 GB (307 GB/s). Anthropic &lt;think&gt; SSE rises from 77.0 to 122.2 tok/s (+58.7%).</p>
+            </div>
+
+            <!-- Chart 2: NVIDIA A100 LLM Shootout -->
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3 data-i18n="c2_title">NVIDIA A100 CUDA LLM Decode (tok/s, single-stream)</h3>
+                <span class="tag tag-green">A100-SXM4-40GB</span>
+              </div>
+              <p class="sub" data-i18n="c2_sub">Qwen4-35B-A3B (4-bit MoE, batch=1 latency) · Native NVRTC CUDA Graph DAG</p>
+
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa (CUDA MTP K=2 + Graph DAG)</strong></span><strong class="hl-green">251.8 tok/s (236.9–251.8)</strong></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa (CUDA Greedy + Graph DAG)</strong></span><strong class="hl-green">200.1 tok/s (195.4–200.1)</strong></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:79.5%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>SGLang / vLLM (Python, batch=1 ref.)</span><span>145–190 tok/s</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:75.5%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>llama.cpp CUDA / Ollama CUDA (ref.)</span><span>110–155 tok/s</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:61.6%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>PyTorch HuggingFace Transformers (ref.)</span><span>45–75 tok/s</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:29.8%"></div></div>
+              </div>
+              <p class="bench-note" data-i18n="c2_note">Note: vLLM &amp; SGLang excel at high-concurrency multi-tenant serving (batch &gt;&gt; 1). tensa targets zero-Python single-binary multimodal deployment with lowest batch=1 latency and 0.00 GiB idle footprint.</p>
+            </div>
+
+            <!-- Chart 3: Multimodal ASR & TTS Ecosystem Shootout -->
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3 data-i18n="c3_title">Multimodal ASR &amp; 48 kHz TTS vs Popular Stacks (× Realtime)</h3>
+                <span class="tag">Metal + CUDA</span>
+              </div>
+              <p class="sub" data-i18n="c3_sub">Higher ×RT means faster than real-time audio duration (measured end-to-end via HTTP/CLI)</p>
+
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa Cohere Dual ASR (A100 CUDA)</strong></span><strong class="hl-green">39.8× RT (125 ms)</strong></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa Cohere Dual ASR (M5 Pro Metal 4)</strong></span><strong class="hl-blue">31.7× RT (197 ms)</strong></div>
+                <div class="bar-track"><div class="bar-fill metal" style="width:79.6%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>faster-whisper (A100 Python/CTranslate2, ref.)</span><span>20–30× RT</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:75.4%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>whisper.cpp (Apple Silicon Metal, ref.)</span><span>12–22× RT</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:55.3%"></div></div>
+              </div>
+              <div style="height:1px;background:var(--border);margin:14px 0;"></div>
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa VoxCPM2 48 kHz TTS (A100 CUDA)</strong></span><strong class="hl-green">3.92× RT (1.27 s)</strong></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:98%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span><strong>tensa VoxCPM2 48 kHz TTS (M5 Pro Metal 4)</strong></span><strong class="hl-blue">2.06× RT (3.04 s)</strong></div>
+                <div class="bar-track"><div class="bar-fill metal" style="width:51.5%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span>mlx-audio / PyTorch Neural TTS (ref., excl. Python boot)</span><span>0.8–1.8× RT</span></div>
+                <div class="bar-track"><div class="bar-range" style="left:0;width:45%"></div></div>
+              </div>
+              <p class="bench-note" data-i18n="c3_note">tensa Dual ASR runs verbatim + clean + filler diff in a single encoder pass; VoxCPM2 outputs native 48 kHz studio audio with zero Python cold-start penalty.</p>
+            </div>
+
+            <!-- Chart 4: Apple Silicon Cold Load & Wired Memory SVG Chart -->
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3 data-i18n="c4_title">Apple Silicon Cold Load &amp; Wired RAM Pruning</h3>
+                <span class="tag tag-blue">M5 Pro 64 GB</span>
+              </div>
+              <p class="sub" data-i18n="c4_sub">Lower is better · Direct-pread safetensors + load-time zh-en pruning + 0.00 GiB idle unload</p>
+
+              <div class="svg-wrap">
+                <svg class="chart-svg" viewBox="0 0 520 260" role="img" aria-label="Apple Silicon Cold Load and Memory Comparison">
+                  <!-- Grid lines -->
+                  <line x1="150" y1="24" x2="150" y2="224" class="svg-axis" />
+                  <line x1="235" y1="24" x2="235" y2="224" class="svg-grid" />
+                  <line x1="320" y1="24" x2="320" y2="224" class="svg-grid" />
+                  <line x1="405" y1="24" x2="405" y2="224" class="svg-grid" />
+                  <line x1="490" y1="24" x2="490" y2="224" class="svg-grid" />
+
+                  <!-- Group 1: Cold Load (scale: 0..14s -> 340px => 24.3 px/s) -->
+                  <text x="4" y="20" class="svg-sub">COLD LOAD TIME (s)</text>
+                  <text x="4" y="47" class="svg-label">tensa fast (pread)</text>
+                  <rect x="150" y="34" width="131" height="18" rx="5" fill="var(--metal)" />
+                  <text x="288" y="47" class="svg-val">5.4 s</text>
+
+                  <text x="4" y="75" class="svg-label">tensa compact</text>
+                  <rect x="150" y="62" width="173" height="18" rx="5" fill="var(--accent)" />
+                  <text x="330" y="75" class="svg-val">7.14 s</text>
+
+                  <text x="4" y="103" class="svg-label">MLX / Ollama (ref.)</text>
+                  <rect x="150" y="90" width="304" height="18" rx="5" fill="var(--bar-other)" />
+                  <text x="460" y="103" class="svg-val">12.5 s+</text>
+
+                  <line x1="4" y1="126" x2="510" y2="126" class="svg-axis" stroke-dasharray="4 4" />
+
+                  <!-- Group 2: Wired GPU Memory (scale: 0..36 GiB -> 340px => 9.44 px/GiB) -->
+                  <text x="4" y="146" class="svg-sub">GPU WIRED MEMORY (GiB)</text>
+                  <text x="4" y="172" class="svg-label">tensa idle / unload</text>
+                  <rect x="150" y="159" width="4" height="18" rx="2" fill="var(--cuda)" />
+                  <text x="162" y="172" class="svg-val" fill="var(--cuda)">0.00 GiB</text>
+
+                  <text x="4" y="200" class="svg-label">tensa compact</text>
+                  <rect x="150" y="187" width="185" height="18" rx="5" fill="var(--metal)" />
+                  <text x="342" y="200" class="svg-val">19.6 GiB (-38.8%)</text>
+
+                  <text x="4" y="228" class="svg-label">Unpruned / MLX</text>
+                  <rect x="150" y="215" width="303" height="18" rx="5" fill="var(--bar-other)" />
+                  <text x="459" y="228" class="svg-val">32.1 GiB</text>
+                </svg>
+              </div>
+              <p class="bench-note" data-i18n="c4_note">Compact profile trims unused non-ZH/EN vocab, 4-bit lm_head, and 3-bit unwired PLE — cutting wired RAM by 12.5 GiB while keeping 119.4 tok/s decode.</p>
+            </div>
+          </div>
+
+          <!-- Platform Feature Matrix -->
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="mat_feat">Capability / Architecture</th>
+                  <th class="center">tensa</th>
+                  <th class="center">Ollama</th>
+                  <th class="center">llama.cpp</th>
+                  <th class="center">vLLM / SGLang</th>
+                  <th class="center">mlx-lm / audio</th>
+                  <th class="center">LM Studio</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td data-i18n="mat_r1"><strong>Zero Python / Single Native Binary</strong></td>
+                  <td class="center yes">Rust</td>
+                  <td class="center yes">Go/C++</td>
+                  <td class="center yes">C++</td>
+                  <td class="center no">Python</td>
+                  <td class="center no">Python</td>
+                  <td class="center no">Electron</td>
+                </tr>
+                <tr>
+                  <td data-i18n="mat_r2"><strong>Apple Metal 4 NAX + NVIDIA CUDA Native</strong></td>
+                  <td class="center yes">Both</td>
+                  <td class="center">Metal/CUDA</td>
+                  <td class="center">Metal/CUDA</td>
+                  <td class="center no">CUDA only</td>
+                  <td class="center no">Apple only</td>
+                  <td class="center">Metal/CUDA</td>
+                </tr>
+                <tr>
+                  <td data-i18n="mat_r3"><strong>7 Modalities in 1 Runtime (LLM+ASR+TTS+Music+Video+SVG)</strong></td>
+                  <td class="center yes">All 7</td>
+                  <td class="center no">LLM/VLM</td>
+                  <td class="center no">LLM/VLM</td>
+                  <td class="center no">LLM/VLM</td>
+                  <td class="center no">Split repos</td>
+                  <td class="center no">LLM/VLM</td>
+                </tr>
+                <tr>
+                  <td data-i18n="mat_r4"><strong>0.00 GiB Idle Start &amp; Instant Zero-Leak Unload</strong></td>
+                  <td class="center yes">Yes</td>
+                  <td class="center">TTL</td>
+                  <td class="center no">Manual</td>
+                  <td class="center no">Pre-alloc KV</td>
+                  <td class="center no">Process</td>
+                  <td class="center">Manual</td>
+                </tr>
+                <tr>
+                  <td data-i18n="mat_r5"><strong>Anthropic /v1/messages + OpenAI + Embedded 7-Tab Studio</strong></td>
+                  <td class="center yes">Built-in</td>
+                  <td class="center no">CLI/API</td>
+                  <td class="center no">Basic UI</td>
+                  <td class="center no">API only</td>
+                  <td class="center no">CLI/API</td>
+                  <td class="center">Desktop App</td>
+                </tr>
+                <tr>
+                  <td data-i18n="mat_r6"><strong>6.5 ms GPU State Fork + Memory-Safe Core</strong></td>
+                  <td class="center yes">forbid(unsafe)</td>
+                  <td class="center no">—</td>
+                  <td class="center no">—</td>
+                  <td class="center">Prefix cache</td>
+                  <td class="center no">—</td>
+                  <td class="center no">—</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Dual-Platform Metal & CUDA Benchmarks -->
       <section id="benchmarks">
         <div class="container">
           <div class="eyebrow" data-i18n="bench_eyebrow">Real-Hardware Verified Benchmarks</div>
-          <h2 class="serif" data-i18n="bench_title">Measured on NVIDIA A100-SXM4-40GB and Apple M5 Pro 64 GB.</h2>
+          <h2 class="serif" data-i18n="bench_title">Apple M5 Pro (Metal 4 NAX) vs NVIDIA A100-SXM4-40GB (CUDA).</h2>
           <p class="sec-desc" data-i18n="bench_desc">
-            Every figure below is measured directly on real hardware running tensa's native Metal 4 NAX and CUDA SM80+ kernels with zero Python and zero MLX.
+            Every figure below is measured directly on real hardware running tensa's native Metal 4 NAX and CUDA SM80+ kernels with identical workloads and zero Python or MLX.
           </p>
 
-          <div class="bench-grid">
-            <div class="bench-card">
-              <h3 data-i18n="chart1_title">A100 Shared tensa-ops CUDA Optimization (TFLOPS)</h3>
+          <div class="chart-grid">
+            <!-- Chart 5: Cross-Platform Dual-Bar SVG Chart (Metal vs CUDA across all 5 measured models) -->
+            <div class="chart-card full">
+              <div class="chart-head">
+                <h3 data-i18n="c5_title">Apple M5 Pro (Metal 4 NAX) vs NVIDIA A100 (CUDA) — All 5 Measured Multimodal Workloads</h3>
+                <div class="legend" style="margin:0;">
+                  <span class="legend-item"><span class="swatch metal"></span>Apple M5 Pro 64 GB (Metal 4 NAX)</span>
+                  <span class="legend-item"><span class="swatch cuda"></span>NVIDIA A100-SXM4-40GB (CUDA SM80)</span>
+                </div>
+              </div>
+              <p class="sub" data-i18n="c5_sub">Normalized per-workload visual bars with exact measured values printed above each bar</p>
+
+              <div class="svg-wrap">
+                <svg class="chart-svg" viewBox="0 0 980 270" role="img" aria-label="Apple M5 Pro Metal 4 vs NVIDIA A100 CUDA across 5 models">
+                  <!-- Baseline & grid -->
+                  <line x1="30" y1="210" x2="950" y2="210" class="svg-axis" />
+                  <line x1="30" y1="160" x2="950" y2="160" class="svg-grid" />
+                  <line x1="30" y1="110" x2="950" y2="110" class="svg-grid" />
+                  <line x1="30" y1="60" x2="950" y2="60" class="svg-grid" />
+
+                  <!-- 1. Qwen4 MTP K=2 (M5 132.2 vs A100 251.8 tok/s; max=260 => h=160) -->
+                  <rect x="64" y="129" width="52" height="81" rx="6" fill="var(--metal)" />
+                  <text x="90" y="122" text-anchor="middle" class="svg-val">132.2</text>
+                  <rect x="124" y="55" width="52" height="155" rx="6" fill="var(--cuda)" />
+                  <text x="150" y="48" text-anchor="middle" class="svg-val">251.8</text>
+                  <text x="120" y="232" text-anchor="middle" class="svg-label">Qwen4-35B-A3B</text>
+                  <text x="120" y="248" text-anchor="middle" class="svg-sub">Decode tok/s (MTP K=2)</text>
+
+                  <!-- 2. Unlimited-SVG Decode (M5 225.1 vs A100 303.8 tok/s; max=310 => h=160) -->
+                  <rect x="252" y="94" width="52" height="116" rx="6" fill="var(--metal)" />
+                  <text x="278" y="87" text-anchor="middle" class="svg-val">225.1</text>
+                  <rect x="312" y="53" width="52" height="157" rx="6" fill="var(--cuda)" />
+                  <text x="338" y="46" text-anchor="middle" class="svg-val">303.8</text>
+                  <text x="308" y="232" text-anchor="middle" class="svg-label">Unlimited-SVG Q8</text>
+                  <text x="308" y="248" text-anchor="middle" class="svg-sub">MoE Decode tok/s</text>
+
+                  <!-- 3. Cohere Dual ASR (M5 31.7x vs A100 39.8x RT; max=42 => h=160) -->
+                  <rect x="440" y="89" width="52" height="121" rx="6" fill="var(--metal)" />
+                  <text x="466" y="82" text-anchor="middle" class="svg-val">31.7× RT</text>
+                  <rect x="500" y="58" width="52" height="152" rx="6" fill="var(--cuda)" />
+                  <text x="526" y="51" text-anchor="middle" class="svg-val">39.8× RT</text>
+                  <text x="496" y="232" text-anchor="middle" class="svg-label">Cohere ASR Dual</text>
+                  <text x="496" y="248" text-anchor="middle" class="svg-sub">197 ms vs 125 ms</text>
+
+                  <!-- 4. VoxCPM2 48 kHz TTS (M5 2.06x vs A100 3.92x RT; max=4.2 => h=160) -->
+                  <rect x="628" y="131" width="52" height="79" rx="6" fill="var(--metal)" />
+                  <text x="654" y="124" text-anchor="middle" class="svg-val">2.06× RT</text>
+                  <rect x="688" y="61" width="52" height="149" rx="6" fill="var(--cuda)" />
+                  <text x="714" y="54" text-anchor="middle" class="svg-val">3.92× RT</text>
+                  <text x="684" y="232" text-anchor="middle" class="svg-label">VoxCPM2-8bit</text>
+                  <text x="684" y="248" text-anchor="middle" class="svg-sub">48 kHz TTS Realtime</text>
+
+                  <!-- 5. IndexTTS-2.5 Clone throughput (inv wall: M5 4.37s vs A100 4.22s; close parity!) -->
+                  <rect x="816" y="72" width="52" height="138" rx="6" fill="var(--metal)" />
+                  <text x="842" y="65" text-anchor="middle" class="svg-val">4.37 s</text>
+                  <rect x="876" y="67" width="52" height="143" rx="6" fill="var(--cuda)" />
+                  <text x="902" y="60" text-anchor="middle" class="svg-val">4.22 s</text>
+                  <text x="872" y="232" text-anchor="middle" class="svg-label">IndexTTS-2.5</text>
+                  <text x="872" y="248" text-anchor="middle" class="svg-sub">Zero-shot Clone Wall</text>
+                </svg>
+              </div>
+              <p class="bench-note" data-i18n="c5_note">All 5 workloads ran through the exact same `tensa serve` binary and CLI on both machines, unloading back to 0.00 GiB GPU memory after each model.</p>
+            </div>
+
+            <!-- Chart 6: A100 Shared tensa-ops CUDA Kernel Compute -->
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3 data-i18n="chart1_title">A100 Shared tensa-ops CUDA Optimization (TFLOPS)</h3>
+                <span class="tag tag-green">4-Round Opt</span>
+              </div>
               <p class="sub" data-i18n="chart1_sub">Round 1 baseline vs Round 4 (cp.async 3-stage + ldmatrix.x4 + CTA L2 swizzle)</p>
 
               <div class="bar-row">
@@ -426,38 +830,42 @@
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>qmm_4b (512×4096×4096) — Final</span><strong class="hl-green">60.55 TFLOPS (3.18×)</strong></div>
-                <div class="bar-track"><div class="bar-fill green" style="width:41.4%"></div></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:41.4%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>qmm_8b (512×4096×4096) — Final</span><strong class="hl-green">50.97 TFLOPS (4.41×)</strong></div>
-                <div class="bar-track"><div class="bar-fill green" style="width:34.9%"></div></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:34.9%"></div></div>
               </div>
               <p class="bench-note" data-i18n="chart1_note">Measured with cargo run --release -p tensa-ops --features cuda --example cuda_bench on NVIDIA A100-SXM4-40GB.</p>
             </div>
 
-            <div class="bench-card">
-              <h3 data-i18n="chart2_title">A100 Memory-Bandwidth Roofline (GB/s)</h3>
-              <p class="sub" data-i18n="chart2_sub">A100 HBM2e peak = 1,555 GB/s (L2-assisted kernels exceed HBM peak)</p>
+            <!-- Chart 7: A100 Memory Bandwidth Roofline -->
+            <div class="chart-card">
+              <div class="chart-head">
+                <h3 data-i18n="chart2_title">A100 Memory-Bandwidth Roofline (GB/s)</h3>
+                <span class="tag tag-green">HBM2e 1,555 GB/s</span>
+              </div>
+              <p class="sub" data-i18n="chart2_sub">Vertical marker = 1,555 GB/s A100 HBM2e peak (L2-assisted kernels exceed HBM peak)</p>
 
               <div class="bar-row">
                 <div class="bar-meta"><span>rmsnorm_bf16 (1024×4096) — Final (uint4)</span><strong class="hl">1,691.8 GB/s (2.11×)</strong></div>
-                <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:100%"></div><div class="roofline-mark" style="left:91.9%" title="A100 HBM2e Peak 1,555 GB/s"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>f32_gemv (1024×4096) — Saturated</span><strong>1,668.6 GB/s</strong></div>
-                <div class="bar-track"><div class="bar-fill" style="width:98.6%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:98.6%"></div><div class="roofline-mark" style="left:91.9%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>bf16_gemv (4096×4096) — Saturated</span><strong>1,575.4 GB/s</strong></div>
-                <div class="bar-track"><div class="bar-fill" style="width:93.1%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:93.1%"></div><div class="roofline-mark" style="left:91.9%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>qmv_8b (4096×4096) — Final (parallel-group)</span><strong class="hl-green">971.1 GB/s (2.71×)</strong></div>
-                <div class="bar-track"><div class="bar-fill green" style="width:57.4%"></div></div>
+                <div class="bar-track"><div class="bar-fill cuda" style="width:57.4%"></div><div class="roofline-mark" style="left:91.9%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>qmv_8b (4096×4096) — Round 1</span><span>357.9 GB/s</span></div>
-                <div class="bar-track"><div class="bar-fill muted" style="width:21.2%"></div></div>
+                <div class="bar-track"><div class="bar-fill muted" style="width:21.2%"></div><div class="roofline-mark" style="left:91.9%"></div></div>
               </div>
               <p class="bench-note" data-i18n="chart2_note">Parallel-across-groups QMV unlocks 100% warp lane utilization and doubles real-time VoxCPM2 throughput on A100.</p>
             </div>
@@ -468,41 +876,41 @@
               <thead>
                 <tr>
                   <th data-i18n="tbl_model">Model &amp; Workload</th>
-                  <th data-i18n="tbl_a100">NVIDIA A100-SXM4-40GB (CUDA)</th>
                   <th data-i18n="tbl_m5">Apple M5 Pro 64 GB (Metal 4 NAX)</th>
+                  <th data-i18n="tbl_a100">NVIDIA A100-SXM4-40GB (CUDA)</th>
                   <th data-i18n="tbl_notes">Highlights</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td><strong>Qwen4-35B-A3B</strong> (Greedy / MTP K=2)</td>
-                  <td class="hl">195.4–200.1 / 236.9–251.8 tok/s</td>
-                  <td><strong>89.5 / 117.8–132.2 tok/s</strong> (SSE)</td>
-                  <td>1,135 tok/s M5 NAX prefill · 19.6 GiB wired compact profile · 6.51 ms GPU state fork</td>
+                  <td class="hl-blue">89.5 / 132.2 tok/s (SSE)</td>
+                  <td class="hl-green">195.4–200.1 / 236.9–251.8 tok/s</td>
+                  <td>1,135 tok/s M5 NAX prefill · 19.6 GiB wired compact · 6.51 ms GPU state fork</td>
                 </tr>
                 <tr>
                   <td><strong>VoxCPM2-8bit</strong> (48 kHz TTS, warm)</td>
-                  <td class="hl">1.27 s / 4.96 s audio (3.91× RT)</td>
-                  <td>Native Metal 4 + streaming</td>
-                  <td>1.91× A100 speedup from Round 1 (2.05× RT → 3.91× RT)</td>
+                  <td class="hl-blue">3.04–3.28 s (2.05–2.06× RT · 3.06 GiB)</td>
+                  <td class="hl-green">1.27–1.35 s (3.91–3.92× RT)</td>
+                  <td>1.91× A100 speedup from R1 (2.05× → 3.91× RT); 1.19 s M5 cold+warm1</td>
                 </tr>
                 <tr>
                   <td><strong>Cohere Transcribe 2.0 Nano</strong> (Dual ASR)</td>
-                  <td class="hl">125.3 ms · 685.4 tok/s (39.8× RT)</td>
-                  <td>Native Metal 4 + 10 ms align</td>
-                  <td>13.2 ms encoder + 84.6 ms decoder; exact word-for-word transcript</td>
+                  <td class="hl-blue">196.7–199.7 ms (31.2–31.7× RT · 1.17 GiB)</td>
+                  <td class="hl-green">125.3–132.8 ms · 685.4 tok/s (39.8× RT)</td>
+                  <td>Single-encode verbatim + clean + filler diff; 412 ms M5 cold+warm1</td>
                 </tr>
                 <tr>
                   <td><strong>IndexTTS-2.5</strong> (Zero-shot clone + BigVGANv2)</td>
-                  <td class="hl">4.22 s (1.28× faster vs R1)</td>
-                  <td>Native Metal 4 + director DSL</td>
+                  <td class="hl-blue">4.37–4.40 s (0.84× RT · 2.15 GiB)</td>
+                  <td class="hl-green">4.22–4.41 s (1.28× faster vs R1)</td>
                   <td>64×64×16 exact IEEE FP32 implicit-GEMM Conv1d &amp; ConvTranspose1d</td>
                 </tr>
                 <tr>
                   <td><strong>Unlimited-SVG</strong> (Q8 DeepEncoder + 64-MoE)</td>
-                  <td class="hl">303.8 tok/s (3.02 s total)</td>
-                  <td><strong>225.1 tok/s</strong> (5.03 GiB → 0.00 GiB)</td>
-                  <td>SM80 Tensor Core QMM prefill + clean semantic multi-layer &lt;svg&gt;</td>
+                  <td class="hl-blue">225.1 tok/s · 7.25 s (5.03 GiB → 0.00 GiB)</td>
+                  <td class="hl-green">303.8 tok/s · 3.02–3.22 s total</td>
+                  <td>SM80 Tensor Core QMM visual prefill delivers 2.4× faster total wall time</td>
                 </tr>
               </tbody>
             </table>
@@ -516,7 +924,7 @@
           <div class="eyebrow" data-i18n="qs_eyebrow">Quick Start</div>
           <h2 class="serif" data-i18n="qs_title">Zero Python. One CLI. Both GPU worlds.</h2>
           <p class="sec-desc" data-i18n="qs_desc">
-            Build once for Apple Silicon Metal 4 NAX or Linux NVIDIA CUDA (--features cuda), start tensa serve at 0.00 GiB idle VRAM, and drive every modality from CLI, HTTP/SSE, or Tensa Studio.
+            Build once for Apple Silicon Metal 4 NAX or Linux NVIDIA CUDA (--features cuda), start tensa serve on 127.0.0.1:8420 at 0.00 GiB idle VRAM, and drive every modality from CLI, HTTP/SSE, or Tensa Studio. Every CLI command below is verified against clap in CI tests.
           </p>
 
           <div class="code-box">
@@ -565,7 +973,7 @@
                 <h3 class="mono">apps/cli · apps/studio</h3>
                 <span class="tag tag-green">Unified UX</span>
               </div>
-              <p data-i18n="a3_d">Single tensa binary (serve, ps, load, unload, chat, tts, asr, music, video, svg) with embedded 7-tab React 19 Tensa Studio via rust-embed.</p>
+              <p data-i18n="a3_d">Single tensa binary (serve --open, ps, load, unload, chat, tts, asr, music, video, svg) with quiet non-serve output and embedded 7-tab React 19 Tensa Studio via rust-embed.</p>
             </div>
           </div>
         </div>
@@ -588,12 +996,13 @@
         macos: `git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# Build embedded 7-tab Tensa Studio UI & install \`tensa\`
-make studio-build
-cargo install --path apps/cli
+# Build embedded 7-tab Tensa Studio UI & install \`tensa\` to ~/.cargo/bin
+make install
 
-# Verify Apple Silicon Metal 4 NAX hardware & start server (0.00 GiB idle)
+# Verify Apple Silicon Metal 4 NAX hardware (quiet output; pass --verbose for INFO logs)
 tensa hardware
+
+# Start unified server on 127.0.0.1:8420 (0.00 GiB idle) and open Studio UI
 tensa serve --open`,
         cuda: `git clone https://github.com/tyrchen/tensa.git
 cd tensa
@@ -604,7 +1013,7 @@ cargo build --release -p tensa-cli --features cuda
 # Check GPU SM capability, run tensa-ops kernel bench, and start server
 ./target/release/tensa hardware
 cargo run --release -p tensa-ops --features cuda --example cuda_bench
-./target/release/tensa serve --bind 0.0.0.0:8080`,
+./target/release/tensa serve --bind 0.0.0.0:8420`,
         cli: `# 1. Chat & Reasoning (Qwen4-35B-A3B)
 tensa chat --model qwen4-reasoner "Explain Rust's borrow checker in two sentences."
 
@@ -619,13 +1028,13 @@ tensa asr hello.wav --dual
 tensa music --preset lofi-chill --duration 30 -o track.wav
 tensa video "A golden retriever running through autumn leaves" --frames 97 -o clip.mp4
 tensa svg icon.png --max-tokens 1024 -o icon.svg`,
-        claude: `# Point Claude Code directly at local tensa serve
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \\
+        claude: `# Point Claude Code directly at local tensa serve (default port 8420)
+ANTHROPIC_BASE_URL=http://127.0.0.1:8420 \\
 ANTHROPIC_AUTH_TOKEN=local \\
 claude --model qwen4-35b-a3b
 
 # Or stream native Anthropic /v1/messages with extended thinking
-curl -N http://127.0.0.1:8080/v1/messages \\
+curl -N http://127.0.0.1:8420/v1/messages \\
   -H "Content-Type: application/json" \\
   -H "anthropic-version: 2023-06-01" \\
   -d '{
@@ -636,19 +1045,19 @@ curl -N http://127.0.0.1:8080/v1/messages \\
     "messages": [{ "role": "user", "content": "Prove sqrt(2) is irrational." }]
   }'`,
         media: `# OpenAI Audio Speech (VoxCPM2 / IndexTTS-2.5)
-curl http://127.0.0.1:8080/v1/audio/speech \\
+curl http://127.0.0.1:8420/v1/audio/speech \\
   -H "Content-Type: application/json" \\
   -d '{"model":"voxcpm2-8bit","input":"Hello from Tensa.","response_format":"wav"}' \\
   --output speech.wav
 
 # OpenAI Audio Transcriptions (Cohere Transcribe 2.0 Nano)
 curl -F "file=@speech.wav" -F "model=cohere-transcribe-nano" \\
-  http://127.0.0.1:8080/v1/audio/transcriptions
+  http://127.0.0.1:8420/v1/audio/transcriptions
 
-# Async SVG Vectorization with SSE progress stream
+# Async SVG Vectorization (/v1/svg/vectorize, /v1/music/generations, /v1/videos/generations)
 JOB_ID=$(curl -sf -X POST -F "image=@icon.png" -F "max_tokens=1024" \\
-  http://127.0.0.1:8080/v1/svg/vectorize | jq -r '.id')
-curl -N "http://127.0.0.1:8080/v1/jobs/\${JOB_ID}/events"`,
+  http://127.0.0.1:8420/v1/svg/vectorize | jq -r '.id')
+curl -N "http://127.0.0.1:8420/v1/jobs/\${JOB_ID}/events"`,
         lifecycle: `# Inspect registered models and live GPU memory residency
 tensa models
 tensa ps
@@ -656,13 +1065,19 @@ tensa ps
 # Preload a specific model or reclaim 100% of GPU memory instantly
 tensa load qwen4-35b-a3b
 tensa unload --all
-tensa ps   # Allocated: 0.00 GiB  Loaded: 0/7`,
+tensa ps   # Allocated: 0.00 GiB  Loaded: 0/5
+
+# Equivalent HTTP runtime control-plane endpoints
+curl -s http://127.0.0.1:8420/v1/runtime/status | jq
+curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
+  -H "Content-Type: application/json" -d '{"all":true}' | jq`,
       };
 
       const I18N = {
         zh: {
           nav_models: "7 大模型",
-          nav_benchmarks: "双端实测",
+          nav_compare: "竞品对比",
+          nav_benchmarks: "双端图表",
           nav_quickstart: "快速开始",
           nav_arch: "系统架构",
           hero_badge: "纯 Rust · 零 Python · Apple Metal 4 NAX + NVIDIA CUDA SM80+ Tensor Cores · 7 大多模态模型",
@@ -670,13 +1085,14 @@ tensa ps   # Allocated: 0.00 GiB  Loaded: 0/7`,
           hero_lead:
             "tensa 将大语言模型推理、语音识别、神经语音合成、音乐生成、音视频联合扩散与语义图像矢量化统一进单个零 Python Rust 二进制——0.00 GiB 空闲启动，在 Apple Silicon Metal 4 NAX 与 NVIDIA CUDA Tensor Cores 上按需加载卸载，并提供 OpenAI / Anthropic 协议与内嵌 7 标签页 Studio 工作台。",
           cta_quickstart: "快速开始",
-          cta_benchmarks: "查看 A100 & M5 Pro 实测",
-          kpi1_label: "Qwen4-35B-A3B A100 CUDA 解码",
-          kpi1_sub: "MTP K=2 实测（Apple M5 Pro 达 132.2 tok/s SSE）",
-          kpi2_label: "共享 tensa-ops BF16 GEMM",
-          kpi2_sub: "SM80 3 级 cp.async + ldmatrix.x4 实现 4.80× 加速",
-          kpi3_label: "Cohere ASR · VoxCPM2 3.92× 实时",
-          kpi3_sub: "Unlimited-SVG 在 A100 上达 303.8 tok/s 解码",
+          cta_compare: "与 Ollama / MLX / vLLM 对比",
+          cta_benchmarks: "Metal & CUDA 图表",
+          kpi1_label: "Qwen4-35B-A3B 解码（M5 Pro / A100）",
+          kpi1_sub: "M5 Pro 较 MLX +33% · A100 CUDA Graph + MTP K=2",
+          kpi2_label: "Cohere 双轨 ASR 实时倍率",
+          kpi2_sub: "VoxCPM2 48 kHz 语音：M5 Pro 2.06× · A100 3.92×",
+          kpi3_label: "共享 tensa-ops BF16 GEMM",
+          kpi3_sub: "A100 提速 4.80× · RMSNorm 达 1,692 GB/s",
           kpi4_label: "零显存冷启动与彻底回收",
           kpi4_sub: "按需加载、TTL/LRU 驱逐、内嵌 7 标签页 Studio",
           models_eyebrow: "7 大模型家族 · 单一二进制 · Metal + CUDA 双后端",
@@ -690,28 +1106,53 @@ tensa ps   # Allocated: 0.00 GiB  Loaded: 0/7`,
           m5_d: "全曲立体声音乐与歌词生成，内置精选风格预设、LM + DiT + Audio VAE 与 3 级 cp.async SM80 Tensor Core BF16 GEMM。",
           m6_d: "音视频同步扩散生成，集成 Gemma 文本编码器、分块 FWHT + INT8-ConvRot Tensor Core MMA、FlashAttention-2 与 3D VAE。",
           m7_d: "DeepEncoder（SAM-ViT-B + CLIP-L-14）+ 64 专家 Top-6 MoE 语言模型，配合 SM80 Tensor Core QMM 预填充生成语义分组矢量 SVG。",
+          cmp_eyebrow: "双平台主流方案横向对比",
+          cmp_title: "tensa 与 Apple Silicon / NVIDIA CUDA 生态主流工具全面对比。",
+          cmp_desc: "实心柱为 Apple M5 Pro 64 GB 与 NVIDIA A100-SXM4-40GB 真实硬件直接测得；斜纹柱为同类 30B–35B A3B 4-bit MoE 及多模态生态工具公开社区参考区间。",
+          c1_title: "Apple Silicon LLM 解码对比（tok/s，越高越好）",
+          c1_sub: "Qwen4-35B-A3B（4-bit MoE，约 3B 激活）· HTTP/SSE 对比主流 macOS 推理工具",
+          c1_note: "tensa 与原 MLX 在同一台 M5 Pro 64 GB（307 GB/s）同权重实测；Anthropic <think> 推理流由 77.0 提升至 122.2 tok/s（+58.7%）。",
+          c2_title: "NVIDIA A100 CUDA LLM 单路解码对比（tok/s）",
+          c2_sub: "Qwen4-35B-A3B（batch=1 低延迟场景）· 原生 NVRTC CUDA Graph DAG",
+          c2_note: "注：vLLM 与 SGLang 擅长高并发多租户批处理（batch >> 1）；tensa 专注零 Python 单二进制多模态、最低单路延迟与 0.00 GiB 空闲显存。",
+          c3_title: "多模态 ASR 与 48 kHz TTS 生态对比（实时倍率 ×RT）",
+          c3_sub: "实时倍率越高代表生成/转写越快（端到端 HTTP/CLI 含网络开销实测）",
+          c3_note: "tensa 双轨 ASR 单次编码同时产出逐字/净化与口癖 Diff；VoxCPM2 直出 48 kHz 录音棚级音频，零 Python 冷启动开销。",
+          c4_title: "Apple Silicon 冷加载时间与 Wired 显存裁剪对比",
+          c4_sub: "越低越好 · 直接 pread 加载 + 加载期中英裁剪 + 0.00 GiB 空闲卸载",
+          c4_note: "compact 裁剪移除非中英词表、4-bit lm_head 与 3-bit 非锁定 PLE，省下 12.5 GiB Wired 显存同时保持 119.4 tok/s 解码。",
+          mat_feat: "核心能力与架构特性",
+          mat_r1: "零 Python / 单一原生二进制",
+          mat_r2: "原生支持 Apple Metal 4 NAX + NVIDIA CUDA",
+          mat_r3: "单运行时覆盖 7 大模态（LLM+ASR+TTS+音乐+视频+SVG）",
+          mat_r4: "0.00 GiB 空闲冷启动与零泄漏按需卸载",
+          mat_r5: "内置 Anthropic /v1/messages + OpenAI + 7 标签页 Studio",
+          mat_r6: "6.5 ms GPU 状态分叉 + 内存安全内核",
           bench_eyebrow: "双平台真机实测数据",
-          bench_title: "NVIDIA A100-SXM4-40GB 与 Apple M5 Pro 64 GB 真实权重验证。",
-          bench_desc: "以下全部数据均在真实硬件上运行 tensa 原生 Metal 4 NAX 与 CUDA SM80+ 内核直接测得，零 Python、零 MLX。",
+          bench_title: "Apple M5 Pro（Metal 4 NAX）与 NVIDIA A100-SXM4-40GB（CUDA）全模态直测。",
+          bench_desc: "以下全部数据均在真实硬件上运行 tensa 原生 Metal 4 NAX 与 CUDA SM80+ 内核直接测得，同负载、零 Python、零 MLX。",
+          c5_title: "Apple M5 Pro（Metal 4 NAX）vs NVIDIA A100（CUDA）— 5 大多模态模型双端实测",
+          c5_sub: "按各负载归一化呈现双平台速度柱状对比，柱顶标注精确真机实测值",
+          c5_note: "5 组负载均在两台设备上通过同一套 tensa serve 与 CLI 串行实测，每次卸载后 GPU 显存均彻底回落至 0.00 GiB。",
           chart1_title: "A100 共享 tensa-ops CUDA 算子优化对比（TFLOPS）",
           chart1_sub: "第 1 轮基线 vs 第 4 轮（3 级 cp.async + ldmatrix.x4 双缓冲 + CTA L2 swizzle）",
           chart1_note: "使用 cargo run --release -p tensa-ops --features cuda --example cuda_bench 在 NVIDIA A100-SXM4-40GB 上实测。",
           chart2_title: "A100 显存带宽屋顶线实测（GB/s）",
-          chart2_sub: "A100 HBM2e 理论峰值 1,555 GB/s（L2 命中算子可超越 HBM 峰值）",
+          chart2_sub: "竖线标尺为 A100 HBM2e 理论峰值 1,555 GB/s（L2 命中算子可超越 HBM 峰值）",
           chart2_note: "跨分组并行 QMV 释放 100% Warp 通道利用率，使 VoxCPM2 在 A100 上实时倍率翻倍。",
           tbl_model: "模型与负载",
-          tbl_a100: "NVIDIA A100-SXM4-40GB (CUDA)",
           tbl_m5: "Apple M5 Pro 64 GB (Metal 4 NAX)",
+          tbl_a100: "NVIDIA A100-SXM4-40GB (CUDA)",
           tbl_notes: "亮点与优化",
           qs_eyebrow: "快速上手",
           qs_title: "零 Python，一个 CLI，覆盖 Apple 与 NVIDIA 双生态。",
-          qs_desc: "按需编译 Apple Silicon Metal 4 NAX 或 Linux NVIDIA CUDA（--features cuda），0.00 GiB 启动 tensa serve，通过 CLI、HTTP/SSE 或 Studio 驱动全部模态。",
+          qs_desc: "按需编译 Apple Silicon Metal 4 NAX 或 Linux NVIDIA CUDA（--features cuda），0.00 GiB 在 127.0.0.1:8420 启动 tensa serve。下方每一条 tensa 命令均由 Rust 单元测试自动校验解析，确保文档永不过期。",
           arch_eyebrow: "开闭原则 Rust Workspace 架构",
           arch_title: "共享 GPU 算子底座，可插拔多模态能力。",
           arch_desc: "每个模型家族通过 CapabilityPlugin 注册到 tensa-runtime 与 tensa-server，复用泛型 ModelRuntime<B>、tensa-ops 算子库、ScratchArena 与按需显存治理。",
           a1_d: "后端无关泛型 ModelRuntime<B>、ScratchArena、直接 pread SafetensorsRepo、AOT Metal 4 NAX + NVRTC CUDA SM80+ 内核（249+ CUDA 内核）与自动 CUDA Graph DAG 回放。",
           a2_d: "按需 ModelManager（singleflight 并发加载、TTL/LRU 驱逐、活跃租约）、JobManager（SSE 进度流与取消）、ArtifactStore 与 OCP CapabilityPlugin 注册表。",
-          a3_d: "单一 tensa 二进制（serve / ps / load / unload / chat / tts / asr / music / video / svg），通过 rust-embed 内嵌 7 标签页 React 19 Tensa Studio。",
+          a3_d: "单一 tensa 二进制（serve --open / ps / load / unload / chat / tts / asr / music / video / svg），默认安静输出并通过 rust-embed 内嵌 7 标签页 React 19 Tensa Studio。",
         },
       };
 

@@ -32,6 +32,8 @@ web-dev:
 web-build:
 	@cd apps/studio && pnpm build
 
+studio-build: web-build
+
 tensa-hardware:
 	@cargo run -p tensa-cli -- hardware
 
