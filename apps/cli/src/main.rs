@@ -30,7 +30,10 @@ use tensa_server::{TensaServerState, build_unified_router};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
-    audio::{AsrCliOptions, MusicCliOptions, TtsCliOptions, run_asr, run_music, run_tts},
+    audio::{
+        AsrCliOptions, MusicCliOptions, TtsCliOptions, VideoCliOptions, run_asr, run_music,
+        run_tts, run_video,
+    },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
     hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
@@ -118,6 +121,12 @@ enum Command {
         /// Model ID exposed in `/v1/runtime/models` for ACE-Music.
         #[arg(long, default_value = "ace-music-v1-flash")]
         music_model_id: String,
+        /// Optional LTX-2.5 local checkpoint directory (auto-detects `LTX_MODELS_DIR`).
+        #[arg(long, env = "LTX_MODELS_DIR")]
+        video_model_dir: Option<PathBuf>,
+        /// Model ID exposed in `/v1/runtime/models` for LTX-2.5 video generation.
+        #[arg(long, default_value = "ltx-2.5")]
+        video_model_id: String,
         /// Optional Studio static frontend directory (falls back to embedded Studio UI).
         #[arg(long)]
         studio_dir: Option<PathBuf>,
@@ -309,10 +318,34 @@ enum Command {
         #[arg(long, short, default_value = "song.wav")]
         output: PathBuf,
     },
-    /// Video generation capability (Phase P4: ltx).
+    /// Video + audio generation (LTX-2.5) backed by `tensa serve` (`/v1/videos/generations`).
     Video {
-        /// Video prompt.
+        /// Video scene description prompt.
         prompt: String,
+        /// Quality preset (`draft`, `balanced`, `cinema`).
+        #[arg(long, default_value = "balanced")]
+        quality: String,
+        /// Number of pixel video frames (`8 * k + 1`, e.g. 25, 49, 97, 121).
+        #[arg(long, default_value_t = 49)]
+        frames: usize,
+        /// Output frame rate in Hz.
+        #[arg(long, default_value_t = 24.0)]
+        fps: f32,
+        /// Random seed.
+        #[arg(long, default_value_t = 10)]
+        seed: u64,
+        /// Disable synchronized 48 kHz stereo audio generation.
+        #[arg(long)]
+        no_audio: bool,
+        /// Model ID override (defaults to the registered video model).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Output MP4 file path.
+        #[arg(long, short, default_value = "out.mp4")]
+        output: PathBuf,
     },
     /// Image-to-SVG vectorization capability (Phase P4: unlimited-svg).
     Svg {
@@ -353,6 +386,8 @@ async fn main() -> Result<()> {
             indextts_model_id,
             music_model_dir,
             music_model_id,
+            video_model_dir,
+            video_model_id,
             studio_dir,
         } => {
             cmd_serve(
@@ -375,6 +410,8 @@ async fn main() -> Result<()> {
                 indextts_model_id,
                 music_model_dir,
                 music_model_id,
+                video_model_dir,
+                video_model_id,
                 studio_dir,
             )
             .await
@@ -512,8 +549,30 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Video { .. } => {
-            bail!("Video models (ltx) will be migrated in Phase P4 (clade:RFC-109)")
+        Command::Video {
+            prompt,
+            quality,
+            frames,
+            fps,
+            seed,
+            no_audio,
+            model,
+            keep_alive,
+            output,
+        } => {
+            run_video(VideoCliOptions {
+                url: cli.url,
+                prompt,
+                quality,
+                frames,
+                fps,
+                seed,
+                no_audio,
+                model,
+                keep_alive,
+                output,
+            })
+            .await
         }
         Command::Svg { .. } => {
             bail!("SVG models (unlimited-svg) will be migrated in Phase P4 (clade:RFC-109)")
@@ -629,6 +688,8 @@ async fn cmd_serve(
     indextts_model_id: String,
     music_model_dir: Option<PathBuf>,
     music_model_id: String,
+    video_model_dir: Option<PathBuf>,
+    video_model_id: String,
     studio_dir: Option<PathBuf>,
 ) -> Result<()> {
     let backend =
@@ -946,6 +1007,44 @@ async fn cmd_serve(
     }
     #[cfg(not(all(feature = "music", target_os = "macos", not(feature = "cuda"))))]
     let _ = (music_model_dir, music_model_id);
+
+    #[cfg(all(feature = "video", target_os = "macos", not(feature = "cuda")))]
+    {
+        let resolved_video = video_model_dir.or_else(|| {
+            let dir = ltx_pipeline::default_models_dir();
+            if dir.join(ltx_pipeline::models::DIT_DISTILLED_REL).is_file() {
+                Some(dir)
+            } else {
+                None
+            }
+        });
+        if let Some(dir) = resolved_video {
+            let loader = Arc::new(tensa_server::video::LtxLoader::new(
+                Arc::clone(&backend),
+                dir.clone(),
+                ltx_pipeline::ResidencyPolicy::Auto,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: video_model_id.clone(),
+                    family: "ltx".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Video],
+                    estimated_bytes: 22 * GIB,
+                    source_path: Some(dir.clone()),
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+            advertised_caps.push("video".to_owned());
+            tracing::info!(
+                model = %video_model_id,
+                dir = %dir.display(),
+                "registered on-demand LTX-2.5 audio-video generation model"
+            );
+        }
+    }
+    #[cfg(not(all(feature = "video", target_os = "macos", not(feature = "cuda"))))]
+    let _ = (video_model_dir, video_model_id);
 
     let watchdog = models.spawn_watchdog();
 

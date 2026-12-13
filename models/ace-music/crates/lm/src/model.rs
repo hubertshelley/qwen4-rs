@@ -188,7 +188,10 @@ pub struct FullAttnLayerWeights {
 
 /// Physical decoder layer weights.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant, reason = "fixed 24-layer Vec kept inline for cache locality")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fixed 24-layer Vec kept inline for cache locality"
+)]
 pub enum PhysicalLayerWeights {
     /// Gated Delta Net (linear attention) layer.
     Gdn(GdnLayerWeights),

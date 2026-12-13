@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -45,6 +45,11 @@ music = [
     "dep:tensa-metal",
     "tensa-server/music",
 ]
+video = [
+    "dep:ltx-pipeline",
+    "dep:tensa-metal",
+    "tensa-server/video",
+]
 cuda = ["tensa/cuda"]
 
 [dependencies]
@@ -58,6 +63,7 @@ cohere-transcribe = { workspace = true, optional = true }
 futures-util.workspace = true
 index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
+ltx-pipeline = { workspace = true, optional = true }
 mime_guess.workspace = true
 qwen4-rs-core = { workspace = true, optional = true }
 qwen4-rs-tokenizer = { workspace = true, optional = true }

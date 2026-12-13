@@ -243,7 +243,10 @@ pub struct DitFullAttnLayer {
 
 /// Physical layer of the `DiT` tower.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant, reason = "fixed layer Vec kept inline for cache locality")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fixed layer Vec kept inline for cache locality"
+)]
 pub enum DitLayer {
     /// GDN layer.
     Gdn(DitGdnLayer),

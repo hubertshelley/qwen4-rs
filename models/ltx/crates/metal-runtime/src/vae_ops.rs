@@ -1,0 +1,609 @@
+//! Safe Metal compute dispatchers for FP32 Video VAE, Spatial Upscaler, Audio VAE,
+//! and BigVGAN v2 Vocoder (`clade:DES-419`).
+
+use std::sync::Arc;
+
+use tensa_metal::ComputePipeline;
+
+use crate::{
+    MetalError,
+    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+};
+
+type Pso = ComputePipeline;
+
+/// Pre-compiled FP32 Metal pipelines for 3D Video VAE, 2D Audio VAE, and 1D Vocoder.
+pub struct VaeMetalOps {
+    ctx: Arc<MetalContext>,
+    dummy_buf: MetalBuffer,
+    conv3d_f32: Pso,
+    conv2d_f32: Pso,
+    conv1d_f32: Pso,
+    transpose_conv1d_f32: Pso,
+    pixel_norm_f32: Pso,
+    group_norm_f32: Pso,
+    silu_f32: Pso,
+    add_f32: Pso,
+    snake_beta_f32: Pso,
+    depth_to_space_3d_f32: Pso,
+    im2col_3d_nhwc_bf16: Pso,
+    pixel_norm_silu_nhwc_bf16: Pso,
+    depth_to_space_3d_nhwc_bf16: Pso,
+}
+
+impl std::fmt::Debug for VaeMetalOps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaeMetalOps")
+            .field("device", &self.ctx.device_name())
+            .finish()
+    }
+}
+
+impl VaeMetalOps {
+    /// Compiles and caches all VAE/Vocoder FP32 compute pipelines.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if any shader pipeline fails to compile.
+    pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
+        let dummy_buf = ctx.alloc_buffer(64)?;
+        Ok(Self {
+            conv3d_f32: ctx.pipeline("conv3d_f32")?,
+            conv2d_f32: ctx.pipeline("conv2d_f32")?,
+            conv1d_f32: ctx.pipeline("conv1d_f32")?,
+            transpose_conv1d_f32: ctx.pipeline("transpose_conv1d_f32")?,
+            pixel_norm_f32: ctx.pipeline("pixel_norm_f32")?,
+            group_norm_f32: ctx.pipeline("group_norm_f32")?,
+            silu_f32: ctx.pipeline("silu_f32")?,
+            add_f32: ctx.pipeline("add_f32")?,
+            snake_beta_f32: ctx.pipeline("snake_beta_f32")?,
+            depth_to_space_3d_f32: ctx.pipeline("depth_to_space_3d_f32")?,
+            im2col_3d_nhwc_bf16: ctx.pipeline("im2col_3d_nhwc_bf16")?,
+            pixel_norm_silu_nhwc_bf16: ctx.pipeline("pixel_norm_silu_nhwc_bf16")?,
+            depth_to_space_3d_nhwc_bf16: ctx.pipeline("depth_to_space_3d_nhwc_bf16")?,
+            ctx,
+            dummy_buf,
+        })
+    }
+
+    /// Inserts a device-memory barrier inside `batch`.
+    pub fn barrier(&self, batch: &CommandBatch) {
+        batch.memory_barrier();
+    }
+
+    /// 3D FP32 convolution `[C_in, T, H, W] -> [C_out, T, H, W]` with zero temporal padding
+    /// (`causal_time == false`, e.g. `LatentUpsampler`) or causal replicate temporal padding
+    /// (`causal_time == true`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        c_in: usize,
+        c_out: usize,
+        t: usize,
+        h: usize,
+        width: usize,
+        kernel: (usize, usize, usize),
+        causal_time: bool,
+    ) -> Result<(), MetalError> {
+        self.conv3d_temporal_mode(
+            batch,
+            x,
+            w,
+            bias,
+            y,
+            c_in,
+            c_out,
+            t,
+            h,
+            width,
+            kernel,
+            if causal_time { 2 } else { 0 },
+        )
+    }
+
+    /// 3D FP32 convolution with explicit `temporal_pad_mode`:
+    /// - `0`: symmetric zero padding (standard `nn.Conv3d`)
+    /// - `1`: symmetric edge-frame replicate padding (`CausalConv3d(causal=False)`)
+    /// - `2`: causal edge-frame replicate padding (`CausalConv3d(causal=True)`)
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_temporal_mode(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        c_in: usize,
+        c_out: usize,
+        t: usize,
+        h: usize,
+        width: usize,
+        kernel: (usize, usize, usize),
+        temporal_pad_mode: u32,
+    ) -> Result<(), MetalError> {
+        let (b_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+        let c_in_u = u32::try_from(c_in).map_err(|_| MetalError::Shape("c_in".to_owned()))?;
+        let c_out_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("c_out".to_owned()))?;
+        let t_u = u32::try_from(t).map_err(|_| MetalError::Shape("t".to_owned()))?;
+        let h_u = u32::try_from(h).map_err(|_| MetalError::Shape("h".to_owned()))?;
+        let w_u = u32::try_from(width).map_err(|_| MetalError::Shape("w".to_owned()))?;
+        let kt_u = u32::try_from(kernel.0).map_err(|_| MetalError::Shape("kt".to_owned()))?;
+        let kh_u = u32::try_from(kernel.1).map_err(|_| MetalError::Shape("kh".to_owned()))?;
+        let kw_u = u32::try_from(kernel.2).map_err(|_| MetalError::Shape("kw".to_owned()))?;
+
+        batch.set_pipeline(&self.conv3d_f32);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, w, 0);
+        batch.set_buffer(2, b_buf, 0);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &c_in_u);
+        batch.set_bytes(5, &c_out_u);
+        batch.set_bytes(6, &t_u);
+        batch.set_bytes(7, &h_u);
+        batch.set_bytes(8, &w_u);
+        batch.set_bytes(9, &kt_u);
+        batch.set_bytes(10, &kh_u);
+        batch.set_bytes(11, &kw_u);
+        batch.set_bytes(12, &temporal_pad_mode);
+        batch.set_bytes(13, &has_bias);
+        batch.dispatch_threads((width, h, c_out * t), (width.min(16), h.min(16), 1));
+        Ok(())
+    }
+
+    /// 2D FP32 convolution `[B, C_in, H, W] -> [B, C_out, H, W]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        batch_size: usize,
+        c_in: usize,
+        c_out: usize,
+        h: usize,
+        width: usize,
+        kernel: (usize, usize),
+        causal_h: bool,
+    ) -> Result<(), MetalError> {
+        let (b_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+        let b_u = u32::try_from(batch_size).map_err(|_| MetalError::Shape("b".to_owned()))?;
+        let ci_u = u32::try_from(c_in).map_err(|_| MetalError::Shape("ci".to_owned()))?;
+        let co_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("co".to_owned()))?;
+        let h_u = u32::try_from(h).map_err(|_| MetalError::Shape("h".to_owned()))?;
+        let w_u = u32::try_from(width).map_err(|_| MetalError::Shape("w".to_owned()))?;
+        let kh_u = u32::try_from(kernel.0).map_err(|_| MetalError::Shape("kh".to_owned()))?;
+        let kw_u = u32::try_from(kernel.1).map_err(|_| MetalError::Shape("kw".to_owned()))?;
+        let ch_u = u32::from(causal_h);
+
+        batch.set_pipeline(&self.conv2d_f32);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, w, 0);
+        batch.set_buffer(2, b_buf, 0);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &b_u);
+        batch.set_bytes(5, &ci_u);
+        batch.set_bytes(6, &co_u);
+        batch.set_bytes(7, &h_u);
+        batch.set_bytes(8, &w_u);
+        batch.set_bytes(9, &kh_u);
+        batch.set_bytes(10, &kw_u);
+        batch.set_bytes(11, &ch_u);
+        batch.set_bytes(12, &has_bias);
+        batch.dispatch_threads(
+            (width, h, batch_size * c_out),
+            (width.min(16), h.min(16), 1),
+        );
+        Ok(())
+    }
+
+    /// Dilated 1D FP32 convolution `[C_in, L] -> [C_out, L]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        c_in: usize,
+        c_out: usize,
+        len: usize,
+        k_size: usize,
+        dilation: usize,
+    ) -> Result<(), MetalError> {
+        let (b_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+        let ci_u = u32::try_from(c_in).map_err(|_| MetalError::Shape("ci".to_owned()))?;
+        let co_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("co".to_owned()))?;
+        let l_u = u32::try_from(len).map_err(|_| MetalError::Shape("l".to_owned()))?;
+        let k_u = u32::try_from(k_size).map_err(|_| MetalError::Shape("k".to_owned()))?;
+        let d_u = u32::try_from(dilation).map_err(|_| MetalError::Shape("d".to_owned()))?;
+
+        batch.set_pipeline(&self.conv1d_f32);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, w, 0);
+        batch.set_buffer(2, b_buf, 0);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &ci_u);
+        batch.set_bytes(5, &co_u);
+        batch.set_bytes(6, &l_u);
+        batch.set_bytes(7, &k_u);
+        batch.set_bytes(8, &d_u);
+        batch.set_bytes(9, &has_bias);
+        batch.dispatch_threads((len, c_out, 1), (len.min(64), c_out.min(4), 1));
+        Ok(())
+    }
+
+    /// Strided 1D FP32 transposed convolution `[C_in, L_in] -> [C_out, L_out]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transpose_conv1d(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        c_in: usize,
+        c_out: usize,
+        l_in: usize,
+        l_out: usize,
+        k_size: usize,
+        stride: usize,
+        pad: usize,
+    ) -> Result<(), MetalError> {
+        let (b_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+        let ci_u = u32::try_from(c_in).map_err(|_| MetalError::Shape("ci".to_owned()))?;
+        let co_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("co".to_owned()))?;
+        let li_u = u32::try_from(l_in).map_err(|_| MetalError::Shape("li".to_owned()))?;
+        let lo_u = u32::try_from(l_out).map_err(|_| MetalError::Shape("lo".to_owned()))?;
+        let k_u = u32::try_from(k_size).map_err(|_| MetalError::Shape("k".to_owned()))?;
+        let s_u = u32::try_from(stride).map_err(|_| MetalError::Shape("s".to_owned()))?;
+        let p_u = u32::try_from(pad).map_err(|_| MetalError::Shape("p".to_owned()))?;
+
+        batch.set_pipeline(&self.transpose_conv1d_f32);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, w, 0);
+        batch.set_buffer(2, b_buf, 0);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &ci_u);
+        batch.set_bytes(5, &co_u);
+        batch.set_bytes(6, &li_u);
+        batch.set_bytes(7, &lo_u);
+        batch.set_bytes(8, &k_u);
+        batch.set_bytes(9, &s_u);
+        batch.set_bytes(10, &p_u);
+        batch.set_bytes(11, &has_bias);
+        batch.dispatch_threads((l_out, c_out, 1), (l_out.min(64), c_out.min(4), 1));
+        Ok(())
+    }
+
+    /// Channel-wise PixelNorm over `[channels, spatial]` FP32.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    pub fn pixel_norm(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        channels: usize,
+        spatial: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
+        let s_u = u32::try_from(spatial).map_err(|_| MetalError::Shape("s".to_owned()))?;
+        batch.set_pipeline(&self.pixel_norm_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &c_u);
+        batch.set_bytes(3, &s_u);
+        batch.set_bytes(4, &eps);
+        batch.dispatch_threads((spatial, 1, 1), (spatial.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// GroupNorm over `[channels, spatial]` FP32.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        weight: &MetalBuffer,
+        bias: &MetalBuffer,
+        y: BufferSlice<'_>,
+        channels: usize,
+        spatial: usize,
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
+        let s_u = u32::try_from(spatial).map_err(|_| MetalError::Shape("s".to_owned()))?;
+        let g_u = u32::try_from(num_groups).map_err(|_| MetalError::Shape("g".to_owned()))?;
+        batch.set_pipeline(&self.group_norm_f32);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, weight, 0);
+        batch.set_buffer(2, bias, 0);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &c_u);
+        batch.set_bytes(5, &s_u);
+        batch.set_bytes(6, &g_u);
+        batch.set_bytes(7, &eps);
+        batch.dispatch_threadgroups((num_groups, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// FP32 SiLU activation.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `n` overflows `u32`.
+    pub fn silu_f32(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
+        batch.set_pipeline(&self.silu_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// FP32 elementwise add `out = a + b`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `n` overflows `u32`.
+    pub fn add_f32(
+        &self,
+        batch: &CommandBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
+        batch.set_pipeline(&self.add_f32);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_slice(2, out);
+        batch.set_bytes(3, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// FP32 SnakeBeta periodic activation `[channels, len]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snake_beta(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        alpha: &MetalBuffer,
+        beta: &MetalBuffer,
+        y: BufferSlice<'_>,
+        channels: usize,
+        len: usize,
+    ) -> Result<(), MetalError> {
+        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
+        let l_u = u32::try_from(len).map_err(|_| MetalError::Shape("l".to_owned()))?;
+        batch.set_pipeline(&self.snake_beta_f32);
+        batch.set_slice(0, x);
+        batch.set_buffer(1, alpha, 0);
+        batch.set_buffer(2, beta, 0);
+        batch.set_slice(3, y);
+        batch.set_bytes(4, &c_u);
+        batch.set_bytes(5, &l_u);
+        batch.dispatch_threads((len, channels, 1), (len.min(64), channels.min(4), 1));
+        Ok(())
+    }
+
+    /// 3D Depth-to-Space upsampling `[c_out*st*sh*sw, T, H, W] -> [c_out, T_out, H*sh, W*sw]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn depth_to_space_3d(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        c_out: usize,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        stride: (usize, usize, usize),
+        trim_first_t: bool,
+    ) -> Result<(), MetalError> {
+        let (st, sh, sw) = stride;
+        let t_off = if trim_first_t && st > 1 { st - 1 } else { 0 };
+        let t_out = t_in * st - t_off;
+        let co_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("co".to_owned()))?;
+        let ti_u = u32::try_from(t_in).map_err(|_| MetalError::Shape("ti".to_owned()))?;
+        let hi_u = u32::try_from(h_in).map_err(|_| MetalError::Shape("hi".to_owned()))?;
+        let wi_u = u32::try_from(w_in).map_err(|_| MetalError::Shape("wi".to_owned()))?;
+        let st_u = u32::try_from(st).map_err(|_| MetalError::Shape("st".to_owned()))?;
+        let sh_u = u32::try_from(sh).map_err(|_| MetalError::Shape("sh".to_owned()))?;
+        let sw_u = u32::try_from(sw).map_err(|_| MetalError::Shape("sw".to_owned()))?;
+        let trim_u = u32::from(trim_first_t);
+
+        batch.set_pipeline(&self.depth_to_space_3d_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &co_u);
+        batch.set_bytes(3, &ti_u);
+        batch.set_bytes(4, &hi_u);
+        batch.set_bytes(5, &wi_u);
+        batch.set_bytes(6, &st_u);
+        batch.set_bytes(7, &sh_u);
+        batch.set_bytes(8, &sw_u);
+        batch.set_bytes(9, &trim_u);
+        batch.dispatch_threads(
+            (w_in * sw, h_in * sh, c_out * t_out),
+            ((w_in * sw).min(16), (h_in * sh).min(16), 1),
+        );
+        Ok(())
+    }
+
+    /// Channels-Last 3x3x3 `im2col` in BF16: extracts `col[m_count, 27 * c_in]` from
+    /// `x[t, h, w, c_in]` for flattened pixels `m_start..m_start + m_count`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `c_in` is not divisible by 4 or dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn im2col_3d_nhwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        col: BufferSlice<'_>,
+        t: usize,
+        h: usize,
+        w: usize,
+        c_in: usize,
+        m_start: usize,
+        m_count: usize,
+        temporal_pad_mode: u32,
+    ) -> Result<(), MetalError> {
+        if !c_in.is_multiple_of(4) {
+            return Err(MetalError::Shape(format!(
+                "im2col_3d_nhwc_bf16 requires c_in ({c_in}) % 4 == 0"
+            )));
+        }
+        if m_count == 0 || c_in == 0 {
+            return Ok(());
+        }
+        let t_u = u32::try_from(t).map_err(|_| MetalError::Shape("t".to_owned()))?;
+        let h_u = u32::try_from(h).map_err(|_| MetalError::Shape("h".to_owned()))?;
+        let w_u = u32::try_from(w).map_err(|_| MetalError::Shape("w".to_owned()))?;
+        let c_u = u32::try_from(c_in).map_err(|_| MetalError::Shape("c_in".to_owned()))?;
+        let ms_u = u32::try_from(m_start).map_err(|_| MetalError::Shape("m_start".to_owned()))?;
+        let mc_u = u32::try_from(m_count).map_err(|_| MetalError::Shape("m_count".to_owned()))?;
+        let c4 = c_in / 4;
+
+        batch.set_pipeline(&self.im2col_3d_nhwc_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, col);
+        batch.set_bytes(2, &t_u);
+        batch.set_bytes(3, &h_u);
+        batch.set_bytes(4, &w_u);
+        batch.set_bytes(5, &c_u);
+        batch.set_bytes(6, &ms_u);
+        batch.set_bytes(7, &mc_u);
+        batch.set_bytes(8, &temporal_pad_mode);
+        batch.dispatch_threads((c4, 27, m_count), (c4.min(32), 9, 1));
+        Ok(())
+    }
+
+    /// Fused `PixelNorm + SiLU` on Channels-Last `[num_pixels, channels]` BF16.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `channels` overflows `u32`.
+    pub fn pixel_norm_silu_nhwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        num_pixels: usize,
+        channels: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        if num_pixels == 0 || channels == 0 {
+            return Ok(());
+        }
+        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
+        batch.set_pipeline(&self.pixel_norm_silu_nhwc_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &c_u);
+        batch.set_bytes(3, &eps);
+        batch.dispatch_threadgroups((num_pixels, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Channels-Last 3D Depth-to-Space upsampling in BF16:
+    /// `[T_in, H_in, W_in, c_out*st*sh*sw] -> [T_out, H_in*sh, W_in*sw, c_out]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn depth_to_space_3d_nhwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        c_out: usize,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        stride: (usize, usize, usize),
+        trim_first_t: bool,
+    ) -> Result<(), MetalError> {
+        let (st, sh, sw) = stride;
+        let t_off = if trim_first_t && st > 1 { st - 1 } else { 0 };
+        let t_out = t_in * st - t_off;
+        let co_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("co".to_owned()))?;
+        let ti_u = u32::try_from(t_in).map_err(|_| MetalError::Shape("ti".to_owned()))?;
+        let hi_u = u32::try_from(h_in).map_err(|_| MetalError::Shape("hi".to_owned()))?;
+        let wi_u = u32::try_from(w_in).map_err(|_| MetalError::Shape("wi".to_owned()))?;
+        let st_u = u32::try_from(st).map_err(|_| MetalError::Shape("st".to_owned()))?;
+        let sh_u = u32::try_from(sh).map_err(|_| MetalError::Shape("sh".to_owned()))?;
+        let sw_u = u32::try_from(sw).map_err(|_| MetalError::Shape("sw".to_owned()))?;
+        let trim_u = u32::from(trim_first_t);
+
+        batch.set_pipeline(&self.depth_to_space_3d_nhwc_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &co_u);
+        batch.set_bytes(3, &ti_u);
+        batch.set_bytes(4, &hi_u);
+        batch.set_bytes(5, &wi_u);
+        batch.set_bytes(6, &st_u);
+        batch.set_bytes(7, &sh_u);
+        batch.set_bytes(8, &sw_u);
+        batch.set_bytes(9, &trim_u);
+        batch.dispatch_threads(
+            (c_out, w_in * sw, t_out * h_in * sh),
+            (c_out.min(32), (w_in * sw).min(8), 1),
+        );
+        Ok(())
+    }
+}

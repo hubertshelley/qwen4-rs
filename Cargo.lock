@@ -2338,6 +2338,93 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "ltx-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "ltx-dit"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "ltx-core",
+ "ltx-metal-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+]
+
+[[package]]
+name = "ltx-gemma"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "ltx-core",
+ "ltx-metal-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+ "tokenizers 0.23.2",
+]
+
+[[package]]
+name = "ltx-metal-runtime"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "ltx-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror",
+]
+
+[[package]]
+name = "ltx-pipeline"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "futures-util",
+ "ltx-core",
+ "ltx-dit",
+ "ltx-gemma",
+ "ltx-metal-runtime",
+ "ltx-vae",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "ltx-vae"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "ltx-core",
+ "ltx-metal-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+]
+
+[[package]]
 name = "lz4_flex"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4500,6 +4587,7 @@ dependencies = [
  "futures-util",
  "index-tts-rs-core",
  "indicatif",
+ "ltx-pipeline",
  "mime_guess",
  "qwen4-rs-core",
  "qwen4-rs-tokenizer",
@@ -4615,6 +4703,9 @@ dependencies = [
  "governor",
  "index-tts-rs-core",
  "index-tts-rs-director",
+ "ltx-core",
+ "ltx-metal-runtime",
+ "ltx-pipeline",
  "mime_guess",
  "qwen4-rs-core",
  "qwen4-rs-engine",

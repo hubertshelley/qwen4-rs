@@ -429,6 +429,69 @@ pub async fn run_music(opts: MusicCliOptions) -> Result<()> {
         .context("missing job `id` in response")?
         .to_owned();
 
+    poll_job_and_download(&client, base, &job_id, "music", &opts.output).await
+}
+
+/// Options for `tensa video`.
+#[derive(Debug)]
+pub struct VideoCliOptions {
+    pub url: String,
+    pub prompt: String,
+    pub quality: String,
+    pub frames: usize,
+    pub fps: f32,
+    pub seed: u64,
+    pub no_audio: bool,
+    pub model: Option<String>,
+    pub keep_alive: Option<String>,
+    pub output: PathBuf,
+}
+
+/// Runs `tensa video` against `/v1/videos/generations` + `/v1/jobs/{id}` + `/v1/artifacts/{id}`.
+pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
+    let client = reqwest::Client::new();
+    let base = trim_base(&opts.url);
+    let payload = serde_json::json!({
+        "model": opts.model,
+        "prompt": opts.prompt,
+        "quality": opts.quality,
+        "numFrames": opts.frames,
+        "frameRate": opts.fps,
+        "seed": opts.seed,
+        "enableAudio": !opts.no_audio,
+    });
+    let url = format!("{base}/v1/videos/generations");
+    let mut req = client.post(&url).json(&payload);
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("x-tensa-keep-alive", ka);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to {url}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.context("failed to parse job JSON")?;
+    if !status.is_success() {
+        bail!("video generation request failed ({status}): {body}");
+    }
+    let job_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .context("missing job `id` in response")?
+        .to_owned();
+
+    poll_job_and_download(&client, base, &job_id, "video", &opts.output).await
+}
+
+/// Polls `/v1/jobs/{job_id}` until terminal completion and downloads the generated artifact to
+/// `output`.
+pub async fn poll_job_and_download(
+    client: &reqwest::Client,
+    base: &str,
+    job_id: &str,
+    label: &str,
+    output: &std::path::Path,
+) -> Result<()> {
     let mut last_stage = String::new();
     let artifact_id = loop {
         let poll_url = format!("{base}/v1/jobs/{job_id}");
@@ -456,7 +519,7 @@ pub async fn run_music(opts: MusicCliOptions) -> Result<()> {
                 break job
                     .get("artifactId")
                     .and_then(|v| v.as_str())
-                    .context("completed music job missing `artifactId`")?
+                    .with_context(|| format!("completed {label} job missing `artifactId`"))?
                     .to_owned();
             }
             "failed" => {
@@ -464,32 +527,32 @@ pub async fn run_music(opts: MusicCliOptions) -> Result<()> {
                     .get("error")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown error");
-                bail!("music generation failed: {err}");
+                bail!("{label} generation failed: {err}");
             }
-            "cancelled" => bail!("music generation cancelled"),
+            "cancelled" => bail!("{label} generation cancelled"),
             _ => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
         }
     };
 
     let art_url = format!("{base}/v1/artifacts/{artifact_id}");
-    let wav_bytes = client
+    let bytes = client
         .get(&art_url)
         .send()
         .await
         .with_context(|| format!("failed to download {art_url}"))?
         .bytes()
         .await
-        .context("failed to read WAV artifact")?;
-    tokio::fs::write(&opts.output, &wav_bytes)
+        .with_context(|| format!("failed to read {label} artifact"))?;
+    tokio::fs::write(output, &bytes)
         .await
-        .with_context(|| format!("failed to write {}", opts.output.display()))?;
+        .with_context(|| format!("failed to write {}", output.display()))?;
 
     let mut out = io::stdout().lock();
     writeln!(
         out,
         "Saved {} ({:.1} KiB, artifact {artifact_id})",
-        opts.output.display(),
-        wav_bytes.len() as f64 / 1024.0
+        output.display(),
+        bytes.len() as f64 / 1024.0
     )?;
     Ok(())
 }

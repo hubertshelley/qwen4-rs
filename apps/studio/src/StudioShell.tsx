@@ -14,6 +14,7 @@ import { MusicPage } from "./pages/MusicPage";
 import { RuntimePage } from "./pages/RuntimePage";
 import { SpeechPage } from "./pages/SpeechPage";
 import { TranscribePage } from "./pages/TranscribePage";
+import { VideoPage } from "./pages/VideoPage";
 import {
   fetchJobs,
   fetchRuntimeModels,
@@ -39,7 +40,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "tts", label: "Speech", icon: AudioLines },
   { id: "asr", label: "Transcribe", icon: Mic },
   { id: "music", label: "Music", icon: Music },
-  { id: "video", label: "Video", icon: Film, phase: "P4" },
+  { id: "video", label: "Video", icon: Film },
   { id: "svg", label: "SVG", icon: Shapes, phase: "P4" },
   { id: "runtime", label: "Runtime", icon: Cpu },
 ];
@@ -162,6 +163,8 @@ export function StudioShell() {
             <TranscribePage onModelActivity={() => void refresh()} />
           ) : tab === "music" ? (
             <MusicPage onModelActivity={() => void refresh()} />
+          ) : tab === "video" ? (
+            <VideoPage onModelActivity={() => void refresh()} />
           ) : tab === "runtime" ? (
             <RuntimePage status={status} models={models} jobs={jobs} onRefresh={() => void refresh()} />
           ) : (
