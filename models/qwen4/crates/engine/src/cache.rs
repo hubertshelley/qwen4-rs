@@ -212,11 +212,7 @@ impl<B: Backend> Scratch<B> {
         let logits_rows_u32 = if all_logits_rows { max_s } else { 1 };
         let logits_bf16_bytes = logits_rows * vocab * 2;
         let logits_f32_bytes = logits_rows * vocab * 4;
-        let moe_grouped_out_bytes = if max_s >= 4 {
-            s * (cfg.num_experts_per_tok as usize) * d * 2
-        } else {
-            256
-        };
+        let moe_grouped_out_bytes = (s * (cfg.num_experts_per_tok as usize) * d * 2).max(256);
         let moe_offsets_bytes = ((cfg.num_experts as usize) * 2 + 2) * 4;
         let moe_slots_bytes = (s * (cfg.num_experts_per_tok as usize) * 4).max(256);
 
@@ -554,8 +550,8 @@ pub struct ModelCache<B: Backend> {
 }
 
 impl<B: Backend> ModelCache<B> {
-    /// Allocates a single QSA layer cache slot (shared by main QSA layers and the 1-layer MTP
-    /// head).
+    /// Allocates a single QSA layer cache slot packed into one aligned GPU allocation (shared by
+    /// main QSA layers and the 1-layer MTP head).
     ///
     /// # Errors
     ///
@@ -563,6 +559,7 @@ impl<B: Backend> ModelCache<B> {
     pub fn new_qsa_layer(ctx: &B, cfg: &TextConfig, max_ctx: u32) -> Result<LayerCache<B>> {
         let overflow =
             || EngineError::InvalidConfig("QSA layer cache buffer size overflow".to_owned());
+        let align256 = |n: usize| n.checked_add(255).map(|v| v & !255).ok_or_else(overflow);
         let kv_bytes = (cfg.num_key_value_heads as usize)
             .checked_mul(max_ctx as usize)
             .and_then(|v| v.checked_mul(cfg.head_dim as usize))
@@ -581,11 +578,23 @@ impl<B: Backend> ModelCache<B> {
             .checked_mul(idx_d)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(overflow)?;
+        let off_k = 0_usize;
+        let off_v = align256(kv_bytes)?;
+        let off_pk = off_v
+            .checked_add(align256(kv_bytes)?)
+            .ok_or_else(overflow)?;
+        let off_bk = off_pk
+            .checked_add(align256(pending_bytes)?)
+            .ok_or_else(overflow)?;
+        let total = off_bk
+            .checked_add(align256(block_keys_bytes)?)
+            .ok_or_else(overflow)?;
+        let arena = ctx.alloc_buffer(total, Placement::DeviceUntracked)?;
         Ok(LayerCache::Qsa {
-            k_cache: ctx.alloc_buffer(kv_bytes, Placement::DeviceUntracked)?,
-            v_cache: ctx.alloc_buffer(kv_bytes, Placement::DeviceUntracked)?,
-            pending_k: ctx.alloc_buffer(pending_bytes, Placement::DeviceUntracked)?,
-            block_keys: ctx.alloc_buffer(block_keys_bytes, Placement::DeviceUntracked)?,
+            k_cache: arena.slice_owned(off_k, kv_bytes)?,
+            v_cache: arena.slice_owned(off_v, kv_bytes)?,
+            pending_k: arena.slice_owned(off_pk, pending_bytes)?,
+            block_keys: arena.slice_owned(off_bk, block_keys_bytes)?,
             max_ctx,
             offset: 0,
         })

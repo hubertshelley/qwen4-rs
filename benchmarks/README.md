@@ -4,7 +4,21 @@ Every number published in `README.md`, `README.zh-CN.md`, and GitHub Pages (`doc
 
 ## Archived Hardware Runs
 
-- **[`results/2026-12-13-a100-80gb-full-7models.json`](results/2026-12-13-a100-80gb-full-7models.json)** — NVIDIA A100-SXM4-80GB (`SM 8.0`, `2,039 GB/s` HBM2e, CUDA `13.0`, Driver `580.82.07`):
+- **[`results/2026-12-13-a100-80gb-marlin-batched-mtp.json`](results/2026-12-13-a100-80gb-marlin-batched-mtp.json)** — NVIDIA A100-SXM4-80GB (`SM 8.0`, `2,039 GB/s` HBM2e, CUDA `13.0`, Driver `580.82.07`, Marlin 3-stage `cp.async` + Persistent MoE + Fused 1-Graph Batched MTP `K=1` + CUDA Async MemPool):
+  - **Same-Machine OpenAI HTTP/SSE Shootout (`tensa serve` vs `vllm serve 0.35.0`, `max_tokens=256`, `temperature=0.0`, streaming SSE — `tensa` decisively beats `vLLM` at EVERY batch size on BOTH Distinct and SamePrompt workloads while running lossless 8-bit dense + 8-bit `lm_head` vs vLLM's all-4-bit AWQ!)**:
+    - Startup & VRAM: `tensa` loads + Marlin-repacks all 40 layers & MTP head in **`19.8 s`** (`4.79 s` GPU repack), uses `33.0 GiB`, and unloads cleanly via API to **`0` allocated bytes** (`cuMemPoolTrimTo(0)` -> `0 MiB` on exit); `vLLM 0.35.0` takes **`176.8 s`** and permanently locks **`77.0 GiB`**.
+    - **`B = 1` Solo HTTP/SSE**: `tensa` **`231.8–257.5 tok/s`** (`16.1–23.4 ms` TTFT, MTP `K=2`) vs `vLLM` `127.0 tok/s` -> **`tensa` 1.83–2.03× faster**.
+    - **`B = 4` Distinct Prompts HTTP/SSE**: `tensa` **`495.6 tok/s`** (`123.9/user`, `63.0 ms` TTFT) vs `vLLM` `268.4 tok/s` (`67.1/user`) -> **`tensa` 1.85× faster**.
+    - **`B = 8` Distinct Prompts HTTP/SSE**: `tensa` **`745.5 tok/s`** (`93.2/user`, `99.1 ms` TTFT) vs `vLLM` `501.7 tok/s` (`62.7/user`) -> **`tensa` 1.49× faster**.
+    - **`B = 16` Distinct Prompts HTTP/SSE**: `tensa` **`1,075.0 tok/s`** (`67.2/user`, `203.6 ms` TTFT) vs `vLLM` `867.3 tok/s` (`54.2/user`) -> **`tensa` 1.24× faster**.
+    - **`B = 32` Distinct Prompts HTTP/SSE**: `tensa` **`1,428.2 tok/s`** (`44.6/user`, `378.6 ms` TTFT).
+    - **`B = 8` SamePrompt HTTP/SSE**: `tensa` **`1,161.0 tok/s`** (`145.1/user`, `52.3 ms` TTFT) vs `vLLM` `782.4 tok/s` -> **`tensa` 1.48× faster**.
+    - **`B = 16` SamePrompt HTTP/SSE**: `tensa` **`1,760.6 tok/s`** (`110.0/user`, `96.8 ms` TTFT) vs `vLLM` `1,417.5 tok/s` -> **`tensa` 1.24× faster**.
+    - **`B = 32` SamePrompt HTTP/SSE**: `tensa` **`2,260.8 tok/s`** (`70.7/user`, `184.2 ms` TTFT).
+    - **`tensa` Native CUDA Engine Peak**:
+      - **Non-MTP (`dense_bits=native`)**: `172.6` (`B=1`) -> `399.7` (`B=4`) -> `670.7` (`B=8`) -> `1,027.0` (`B=16`) -> **`1,725.5 tok/s`** (`B=32` Distinct, `18.55 ms/step`) / **`2,419.0 tok/s`** (`B=32` SamePrompt, `13.23 ms/step`, `EXACT`).
+      - **Fused 1-Graph Batched MTP `K=1`**: `329.7` (`B=2`) -> `536.9` (`B=4`) -> `849.6` (`B=8`) -> `1,261.5` (`B=16`) -> **`1,951.3 tok/s`** (`B=32` Distinct) / **`2,811.7 tok/s`** (`B=32` SamePrompt, `acc=97.0%`, `EXACT`).
+- **[`results/2026-12-13-a100-80gb-full-7models.json`](results/2026-12-13-a100-80gb-full-7models.json)** — NVIDIA A100-SXM4-80GB full 7-model-family verification & pre-Marlin baseline:
   - **Same-Machine OpenAI HTTP/SSE Shootout (`tensa serve` vs `vllm serve 0.35.0`, identical 16 prompts, `max_tokens=256`, `temperature=0.0`)**:
     - Startup & VRAM: `tensa` (`oQ4e-mtp`, 8b dense / 6b `lm_head` / 4b MoE) loads in **`16.1 s`** warm (`56.9 s` cold page cache), uses `32.8 GiB`, and unloads cleanly to **`0.00 GiB`**; `vLLM 0.35.0` (`AWQ-INT4` Marlin) takes **`176.8 s`** (`131.9 s` repack + `44.9 s` init) and permanently locks **`77.0 GiB`**.
     - **`B = 1` Solo HTTP/SSE**: `tensa` **`263.1 tok/s`** (MTP `K=2`, `0.973 s`) vs `vLLM` `127.0 tok/s` (`2.015 s`) -> **`tensa` 2.07× faster**.

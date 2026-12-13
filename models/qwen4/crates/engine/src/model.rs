@@ -20,9 +20,9 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView,
-    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PendingWork,
-    Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Backend, Qwen4Kernels,
-    Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MarlinWeight, MoeParams,
+    PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Backend,
+    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
@@ -72,34 +72,161 @@ impl GenReport {
     }
 }
 
+/// Linear projection weight stored either in MLX raw affine format (Metal / pre-SM80 CUDA) or
+/// GPU-repacked SM80+ Marlin Zero-SMEM MMA format (`marlin_ops.cu`).
+#[derive(Debug)]
+pub(crate) enum LinearWeight<B: Backend> {
+    Raw(QuantWeight<B>),
+    Marlin(MarlinWeight<B>),
+}
+
+impl<B: Backend> LinearWeight<B> {
+    #[inline]
+    pub(crate) const fn bits(&self) -> u32 {
+        match self {
+            Self::Raw(q) => q.bits,
+            Self::Marlin(m) => m.bits,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len_bytes(&self) -> usize {
+        match self {
+            Self::Raw(q) => q.w_q.len_bytes() + q.scales.len_bytes() + q.biases.len_bytes(),
+            Self::Marlin(m) => m.w_marlin.len_bytes() + m.sb_marlin.len_bytes(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn out_dim(&self) -> u32 {
+        match self {
+            Self::Raw(q) => q.out_dim,
+            Self::Marlin(m) => m.out_dim,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_raw_mut(&mut self) -> Option<&mut QuantWeight<B>> {
+        match self {
+            Self::Raw(q) => Some(q),
+            Self::Marlin(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_buffers<'a>(&'a self, v: &mut Vec<&'a B::Buffer>) {
+        match self {
+            Self::Raw(q) => {
+                v.push(&q.w_q);
+                v.push(&q.scales);
+                v.push(&q.biases);
+            }
+            Self::Marlin(m) => {
+                v.push(&m.w_marlin);
+                v.push(&m.sb_marlin);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn encode_matmul(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        m: u32,
+    ) -> Result<()> {
+        match self {
+            Self::Raw(q) => Ok(pipes.qmv_or_qmm(batch, x, q.as_view(), y, m)?),
+            Self::Marlin(mw) => Ok(pipes.qmm_marlin(batch, x, mw.as_view(), y, m)?),
+        }
+    }
+}
+
+/// Routed 256-expert MoE weights stored either as 3 separate MLX stacks (`gate`/`up`/`down`) or
+/// GPU-repacked SM80+ Marlin paired `gate_up` + `down` stacks (zero extra VRAM).
+#[derive(Debug)]
+pub(crate) enum MoeRoutedWeights<B: Backend> {
+    Raw {
+        switch_gate_w: B::Buffer,
+        switch_gate_s: B::Buffer,
+        switch_gate_b: B::Buffer,
+        switch_up_w: B::Buffer,
+        switch_up_s: B::Buffer,
+        switch_up_b: B::Buffer,
+        switch_down_w: B::Buffer,
+        switch_down_s: B::Buffer,
+        switch_down_b: B::Buffer,
+    },
+    Marlin {
+        gu: MarlinWeight<B>,
+        down: MarlinWeight<B>,
+    },
+}
+
+impl<B: Backend> MoeRoutedWeights<B> {
+    pub(crate) fn push_buffers<'a>(&'a self, v: &mut Vec<&'a B::Buffer>) {
+        match self {
+            Self::Raw {
+                switch_gate_w,
+                switch_gate_s,
+                switch_gate_b,
+                switch_up_w,
+                switch_up_s,
+                switch_up_b,
+                switch_down_w,
+                switch_down_s,
+                switch_down_b,
+            } => {
+                v.push(switch_gate_w);
+                v.push(switch_gate_s);
+                v.push(switch_gate_b);
+                v.push(switch_up_w);
+                v.push(switch_up_s);
+                v.push(switch_up_b);
+                v.push(switch_down_w);
+                v.push(switch_down_s);
+                v.push(switch_down_b);
+            }
+            Self::Marlin { gu, down } => {
+                v.push(&gu.w_marlin);
+                v.push(&gu.sb_marlin);
+                v.push(&down.w_marlin);
+                v.push(&down.sb_marlin);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct GatedResidual<B: Backend> {
     pub(crate) hc_norm: B::Buffer,
-    pub(crate) down: QuantWeight<B>,
-    pub(crate) up: QuantWeight<B>,
+    pub(crate) down: LinearWeight<B>,
+    pub(crate) up: LinearWeight<B>,
     pub(crate) emit_inject: bool,
 }
 
 #[derive(Debug)]
 pub(crate) struct Gdn<B: Backend> {
-    pub(crate) in_proj: QuantWeight<B>,
+    pub(crate) in_proj: LinearWeight<B>,
     pub(crate) splits: [u32; 3],
     pub(crate) conv_w: B::Buffer,
     pub(crate) a_log: B::Buffer,
     pub(crate) dt_bias: B::Buffer,
     pub(crate) norm_w: B::Buffer,
-    pub(crate) out_proj: QuantWeight<B>,
+    pub(crate) out_proj: LinearWeight<B>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Qsa<B: Backend> {
-    pub(crate) in_proj: QuantWeight<B>,
+    pub(crate) in_proj: LinearWeight<B>,
     pub(crate) splits: [u32; 3],
     pub(crate) q_norm: B::Buffer,
     pub(crate) k_norm: B::Buffer,
     pub(crate) idx_q_norm: B::Buffer,
     pub(crate) idx_k_norm: B::Buffer,
-    pub(crate) o_proj: QuantWeight<B>,
+    pub(crate) o_proj: LinearWeight<B>,
 }
 
 #[derive(Debug)]
@@ -131,17 +258,9 @@ pub(crate) struct Ple<B: Backend> {
 #[derive(Debug)]
 pub(crate) struct Moe<B: Backend> {
     pub(crate) gate_w: B::Buffer,
-    pub(crate) switch_gate_w: B::Buffer,
-    pub(crate) switch_gate_s: B::Buffer,
-    pub(crate) switch_gate_b: B::Buffer,
-    pub(crate) switch_up_w: B::Buffer,
-    pub(crate) switch_up_s: B::Buffer,
-    pub(crate) switch_up_b: B::Buffer,
-    pub(crate) switch_down_w: B::Buffer,
-    pub(crate) switch_down_s: B::Buffer,
-    pub(crate) switch_down_b: B::Buffer,
-    pub(crate) shared_gate_up: QuantWeight<B>,
-    pub(crate) shared_down: QuantWeight<B>,
+    pub(crate) routed: MoeRoutedWeights<B>,
+    pub(crate) shared_gate_up: LinearWeight<B>,
+    pub(crate) shared_down: LinearWeight<B>,
     pub(crate) shared_gate: QuantWeight<B>,
 }
 
@@ -197,11 +316,63 @@ impl<B: Backend> Default for BatchedSlotSampling<'_, B> {
 
 /// Byte size of one `GdnSlotDesc` entry (`prev_conv`, `new_conv`, `rec_state`).
 const GDN_SLOT_DESC_BYTES: usize = 24;
+/// Byte size of one `GdnVerify2SlotDesc` entry (`rec_state`, `spec_state`).
+const GDN_VERIFY2_SLOT_DESC_BYTES: usize = 16;
 /// Byte size of one `QsaSlotDesc` entry (`k_cache`, `v_cache`, `pending_k`, `block_keys`,
 /// `offset`, `max_ctx`, `n_blocks`, `_pad`).
 const QSA_SLOT_DESC_BYTES: usize = 48;
 /// Byte size of one `PleSlotDesc` entry (`prev_tail`, `new_tail`, `prev_conv`, `new_conv`).
 const PLE_SLOT_DESC_BYTES: usize = 32;
+
+/// Per-slot outcome of one K=1 Batched MTP speculative decode cycle (`1` or `2` emitted tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedMtpSlotOutcome {
+    /// Emitted tokens in order (`emitted[..count as usize]`).
+    pub emitted: [u32; 2],
+    /// Number of emitted tokens (`1` on draft reject / stop boundary, `2` on draft accept).
+    pub count: u8,
+    /// Whether the speculative draft token matched the main model's prediction.
+    pub accepted_draft: bool,
+}
+
+impl BatchedMtpSlotOutcome {
+    /// Slice of emitted tokens (`len == 1` or `2`).
+    #[must_use]
+    pub fn tokens(&self) -> &[u32] {
+        &self.emitted[..usize::from(self.count).min(2)]
+    }
+}
+
+/// Lazily allocated GPU workspace for zero-copy pointer-swap `K = 1` Batched MTP (`B >= 2`):
+/// owns speculative per-slot GDN/PLE state buffers (swapped in O(1) on accept, zero-cost no-op on
+/// reject), `2 * max_batch` verify scratch, and mapped host pointer tables for 100% CUDA Graph
+/// execution.
+struct BatchedMtpWorkspace<B: Backend> {
+    verify_scratch: Scratch<B>,
+    draft_h_in: B::Buffer,
+    prime_ids_buf: B::Buffer,
+    /// Shared `[2 * max_batch]` token-ID buffer: `[0..B]` holds current input tokens for Draft &
+    /// Verify, and Draft's `argmax_bf16_mapped` writes candidate draft tokens directly into
+    /// `[B..2B]` on GPU so Draft + 40-layer Verify execute as ONE fused CUDA Graph with zero
+    /// intermediate host-device synchronization!
+    verify_ids_buf: B::Buffer,
+    verify_out_buf: B::Buffer,
+    verify_h_out: B::Buffer,
+    spec_gdn_rec: Vec<Vec<B::Buffer>>,
+    spec_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec_ple_conv: Vec<Vec<B::Buffer>>,
+    spec_ple_tail: Vec<Vec<B::Buffer>>,
+    dummy_mtp_qsa: LayerCache<B>,
+    slot_table: B::Buffer,
+    mtp_prime_qsa_off: usize,
+    mtp_draft_qsa_off: usize,
+    gdn_pre0_offs: Vec<usize>,
+    gdn_pre1_offs: Vec<usize>,
+    gdn_ver2_offs: Vec<usize>,
+    qsa_ver2_offs: Vec<usize>,
+    ple_ver0_offs: Vec<usize>,
+    ple_ver1_offs: Vec<usize>,
+}
 
 /// Reusable GPU scratch and host-visible I/O buffers for iteration-level continuous-batching
 /// decode steps (`B` concurrent sequences stepped together in one GPU command list).
@@ -221,6 +392,8 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     layer_slot_offs: Vec<usize>,
     /// Per-layer byte offset inside `slot_table` for PLE (`PleSlotDesc`, `usize::MAX` if none).
     ple_slot_offs: Vec<usize>,
+    /// Optional lazily allocated K=1 Batched MTP workspace (`max_s = 2 * max_batch`).
+    mtp: Option<BatchedMtpWorkspace<B>>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -246,7 +419,7 @@ pub struct Qwen4Model<B: Backend> {
     pub(crate) embed: QuantWeight<B>,
     layers: Vec<Layer<B>>,
     final_hc: GatedResidual<B>,
-    lm_head: QuantWeight<B>,
+    lm_head: LinearWeight<B>,
     vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
     eos_token_id: i32,
@@ -426,29 +599,234 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             let mut to_compress: Vec<&mut QuantWeight<B>> =
                 Vec::with_capacity(layers.len() * 9 + 2);
             for l in &mut layers {
-                to_compress.push(&mut l.attn_hc.down);
-                to_compress.push(&mut l.attn_hc.up);
-                match &mut l.mixer {
-                    Mixer::Qsa(q) => {
-                        to_compress.push(&mut q.in_proj);
-                        to_compress.push(&mut q.o_proj);
-                    }
-                    Mixer::Gdn(g) => {
-                        to_compress.push(&mut g.in_proj);
-                        to_compress.push(&mut g.out_proj);
+                for lw in [&mut l.attn_hc.down, &mut l.attn_hc.up] {
+                    if let Some(raw) = lw.as_raw_mut() {
+                        to_compress.push(raw);
                     }
                 }
-                to_compress.push(&mut l.mlp_hc.down);
-                to_compress.push(&mut l.mlp_hc.up);
-                to_compress.push(&mut l.mlp.shared_gate_up);
-                to_compress.push(&mut l.mlp.shared_down);
+                match &mut l.mixer {
+                    Mixer::Qsa(q) => {
+                        if let Some(raw) = q.in_proj.as_raw_mut() {
+                            to_compress.push(raw);
+                        }
+                        if let Some(raw) = q.o_proj.as_raw_mut() {
+                            to_compress.push(raw);
+                        }
+                    }
+                    Mixer::Gdn(g) => {
+                        if let Some(raw) = g.in_proj.as_raw_mut() {
+                            to_compress.push(raw);
+                        }
+                        if let Some(raw) = g.out_proj.as_raw_mut() {
+                            to_compress.push(raw);
+                        }
+                    }
+                }
+                for lw in [
+                    &mut l.mlp_hc.down,
+                    &mut l.mlp_hc.up,
+                    &mut l.mlp.shared_gate_up,
+                    &mut l.mlp.shared_down,
+                ] {
+                    if let Some(raw) = lw.as_raw_mut() {
+                        to_compress.push(raw);
+                    }
+                }
                 to_compress.push(&mut l.mlp.shared_gate);
             }
-            to_compress.push(&mut final_hc.down);
-            to_compress.push(&mut final_hc.up);
+            for lw in [&mut final_hc.down, &mut final_hc.up] {
+                if let Some(raw) = lw.as_raw_mut() {
+                    to_compress.push(raw);
+                }
+            }
             QuantWeight::compress_batch_in_place(&*ctx, &pipes, &mut to_compress, dense_target)?
         } else {
             0
+        };
+
+        // SM80+ CUDA GPU-side Marlin weight repacking (layer-by-layer so raw weights drop
+        // immediately after each layer's GPU repack finishes -> ~50 ms total, 0 extra VRAM!).
+        let marlin_repack_ms = if pipes.has_marlin() {
+            let t_repack = Instant::now();
+            let can_marlin_linear = |q: &QuantWeight<B>| {
+                matches!(q.bits, 4 | 8)
+                    && matches!(q.group_size, 64 | 128)
+                    && q.in_dim.is_multiple_of(64)
+            };
+            let repack_hc_pair = |hc: &mut GatedResidual<B>| -> Result<()> {
+                let mut batch = ctx.begin_batch()?;
+                let new_down = match &hc.down {
+                    LinearWeight::Raw(q) if can_marlin_linear(q) => {
+                        Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                    }
+                    _ => None,
+                };
+                let new_up = match &hc.up {
+                    LinearWeight::Raw(q)
+                        if can_marlin_linear(q)
+                            && tc.hc_count == 4
+                            && tc.hidden_size.is_multiple_of(16)
+                            && tc.hc_lowrank_dim.is_multiple_of(64) =>
+                    {
+                        Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                    }
+                    _ => None,
+                };
+                batch.commit_and_wait()?;
+                if let Some(m) = new_down {
+                    hc.down = LinearWeight::Marlin(m);
+                }
+                if let Some(m) = new_up {
+                    hc.up = LinearWeight::Marlin(m);
+                }
+                Ok(())
+            };
+            for l in &mut layers {
+                repack_hc_pair(&mut l.attn_hc)?;
+                repack_hc_pair(&mut l.mlp_hc)?;
+                let mut batch = ctx.begin_batch()?;
+                let (new_in, new_out) = match &l.mixer {
+                    Mixer::Gdn(g) => (
+                        match &g.in_proj {
+                            LinearWeight::Raw(q) if can_marlin_linear(q) => {
+                                Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                            }
+                            _ => None,
+                        },
+                        match &g.out_proj {
+                            LinearWeight::Raw(q) if can_marlin_linear(q) => {
+                                Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                            }
+                            _ => None,
+                        },
+                    ),
+                    Mixer::Qsa(qsa) => (
+                        match &qsa.in_proj {
+                            LinearWeight::Raw(q) if can_marlin_linear(q) => {
+                                Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                            }
+                            _ => None,
+                        },
+                        match &qsa.o_proj {
+                            LinearWeight::Raw(q) if can_marlin_linear(q) => {
+                                Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                            }
+                            _ => None,
+                        },
+                    ),
+                };
+                let new_sh_gu = match &l.mlp.shared_gate_up {
+                    LinearWeight::Raw(q)
+                        if can_marlin_linear(q)
+                            && q.out_dim == tc.shared_expert_intermediate_size * 2
+                            && tc.shared_expert_intermediate_size.is_multiple_of(8) =>
+                    {
+                        let half_i = tc.shared_expert_intermediate_size;
+                        let w_half =
+                            (half_i as usize) * (q.in_dim as usize) * (q.bits as usize) / 8;
+                        let sb_half = (half_i as usize) * ((q.in_dim / q.group_size) as usize) * 2;
+                        Some(pipes.marlin_repack_gate_up(
+                            &*ctx,
+                            &mut batch,
+                            q.w_q.slice(0, w_half)?,
+                            q.scales.slice(0, sb_half)?,
+                            q.biases.slice(0, sb_half)?,
+                            q.w_q.slice(w_half, w_half)?,
+                            q.scales.slice(sb_half, sb_half)?,
+                            q.biases.slice(sb_half, sb_half)?,
+                            1,
+                            half_i,
+                            q.in_dim,
+                            q.bits,
+                            q.group_size,
+                        )?)
+                    }
+                    _ => None,
+                };
+                let new_sh_down = match &l.mlp.shared_down {
+                    LinearWeight::Raw(q) if can_marlin_linear(q) => {
+                        Some(pipes.marlin_repack_linear(&*ctx, &mut batch, q)?)
+                    }
+                    _ => None,
+                };
+                let new_routed = match &l.mlp.routed {
+                    MoeRoutedWeights::Raw {
+                        switch_gate_w,
+                        switch_gate_s,
+                        switch_gate_b,
+                        switch_up_w,
+                        switch_up_s,
+                        switch_up_b,
+                        switch_down_w,
+                        switch_down_s,
+                        switch_down_b,
+                    } if tc.hidden_size.is_multiple_of(64)
+                        && tc.moe_intermediate_size.is_multiple_of(64) =>
+                    {
+                        let gu = pipes.marlin_repack_gate_up(
+                            &*ctx,
+                            &mut batch,
+                            switch_gate_w.view(),
+                            switch_gate_s.view(),
+                            switch_gate_b.view(),
+                            switch_up_w.view(),
+                            switch_up_s.view(),
+                            switch_up_b.view(),
+                            tc.num_experts,
+                            tc.moe_intermediate_size,
+                            tc.hidden_size,
+                            4,
+                            64,
+                        )?;
+                        let down = pipes.marlin_repack_3d(
+                            &*ctx,
+                            &mut batch,
+                            switch_down_w.view(),
+                            switch_down_s.view(),
+                            switch_down_b.view(),
+                            tc.num_experts,
+                            tc.hidden_size,
+                            tc.moe_intermediate_size,
+                            4,
+                            64,
+                        )?;
+                        Some((gu, down))
+                    }
+                    _ => None,
+                };
+                batch.commit_and_wait()?;
+                match &mut l.mixer {
+                    Mixer::Gdn(g) => {
+                        if let Some(m) = new_in {
+                            g.in_proj = LinearWeight::Marlin(m);
+                        }
+                        if let Some(m) = new_out {
+                            g.out_proj = LinearWeight::Marlin(m);
+                        }
+                    }
+                    Mixer::Qsa(qsa) => {
+                        if let Some(m) = new_in {
+                            qsa.in_proj = LinearWeight::Marlin(m);
+                        }
+                        if let Some(m) = new_out {
+                            qsa.o_proj = LinearWeight::Marlin(m);
+                        }
+                    }
+                }
+                if let Some(m) = new_sh_gu {
+                    l.mlp.shared_gate_up = LinearWeight::Marlin(m);
+                }
+                if let Some(m) = new_sh_down {
+                    l.mlp.shared_down = LinearWeight::Marlin(m);
+                }
+                if let Some((gu, down)) = new_routed {
+                    l.mlp.routed = MoeRoutedWeights::Marlin { gu, down };
+                }
+            }
+            repack_hc_pair(&mut final_hc)?;
+            t_repack.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
         };
 
         // Detect and load embedded 1-layer Lightning MTP draft head + 3-bit shortlist
@@ -476,6 +854,21 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lm_head = lm_head.requantize(&*ctx, &pipes, target_bits)?;
         }
 
+        // Repack `lm_head` to SM80+ Marlin (lossless 6-bit -> 8-bit Marlin or 4-bit Marlin)
+        // when Marlin is enabled, dropping the raw `lm_head` buffers immediately.
+        let lm_head = if pipes.has_marlin()
+            && matches!(lm_head.bits, 4 | 6 | 8)
+            && matches!(lm_head.group_size, 64 | 128)
+            && lm_head.in_dim.is_multiple_of(64)
+        {
+            let mut batch = ctx.begin_batch()?;
+            let m = pipes.marlin_repack_linear(&*ctx, &mut batch, &lm_head)?;
+            batch.commit_and_wait()?;
+            LinearWeight::Marlin(m)
+        } else {
+            LinearWeight::Raw(lm_head)
+        };
+
         // Keep all active model weight buffers resident through the backend residency set (a
         // queue-attached `MTLResidencySet` on Metal, eliminating per-token IOAccelerator
         // wire/unwire overhead across ~1,800+ model buffers!).
@@ -488,11 +881,11 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             }
             fn push_hc<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, h: &'a GatedResidual<B>) {
                 v.push(&h.hc_norm);
-                push_qw(v, &h.down);
-                push_qw(v, &h.up);
+                h.down.push_buffers(v);
+                h.up.push_buffers(v);
             }
             push_qw(&mut bufs, &embed);
-            push_qw(&mut bufs, &lm_head);
+            lm_head.push_buffers(&mut bufs);
             if let Some(vm) = &vocab_map {
                 bufs.push(&vm.compact_to_orig);
                 bufs.push(&vm.orig_to_compact);
@@ -522,42 +915,32 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 push_hc(&mut bufs, &l.mlp_hc);
                 match &l.mixer {
                     Mixer::Gdn(g) => {
-                        push_qw(&mut bufs, &g.in_proj);
+                        g.in_proj.push_buffers(&mut bufs);
                         bufs.push(&g.conv_w);
                         bufs.push(&g.a_log);
                         bufs.push(&g.dt_bias);
                         bufs.push(&g.norm_w);
-                        push_qw(&mut bufs, &g.out_proj);
+                        g.out_proj.push_buffers(&mut bufs);
                     }
                     Mixer::Qsa(q) => {
-                        push_qw(&mut bufs, &q.in_proj);
+                        q.in_proj.push_buffers(&mut bufs);
                         bufs.push(&q.q_norm);
                         bufs.push(&q.k_norm);
                         bufs.push(&q.idx_q_norm);
                         bufs.push(&q.idx_k_norm);
-                        push_qw(&mut bufs, &q.o_proj);
+                        q.o_proj.push_buffers(&mut bufs);
                     }
                 }
                 bufs.push(&l.mlp.gate_w);
-                bufs.push(&l.mlp.switch_gate_w);
-                bufs.push(&l.mlp.switch_gate_s);
-                bufs.push(&l.mlp.switch_gate_b);
-                bufs.push(&l.mlp.switch_up_w);
-                bufs.push(&l.mlp.switch_up_s);
-                bufs.push(&l.mlp.switch_up_b);
-                bufs.push(&l.mlp.switch_down_w);
-                bufs.push(&l.mlp.switch_down_s);
-                bufs.push(&l.mlp.switch_down_b);
-                push_qw(&mut bufs, &l.mlp.shared_gate_up);
-                push_qw(&mut bufs, &l.mlp.shared_down);
+                l.mlp.routed.push_buffers(&mut bufs);
+                l.mlp.shared_gate_up.push_buffers(&mut bufs);
+                l.mlp.shared_down.push_buffers(&mut bufs);
                 push_qw(&mut bufs, &l.mlp.shared_gate);
             }
             ctx.wire_buffers(&bufs).ok()
         };
 
-        let lm_head_mib =
-            (lm_head.w_q.len_bytes() + lm_head.scales.len_bytes() + lm_head.biases.len_bytes())
-                / (1024 * 1024);
+        let lm_head_mib = lm_head.len_bytes() / (1024 * 1024);
         let (ple_bits_actual, ple_mib) =
             layers
                 .iter()
@@ -573,10 +956,11 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         tracing::info!(
             device = ctx.device_name(),
             load_secs = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
+            marlin_repack_ms = format_args!("{marlin_repack_ms:.1}"),
             dense_bits = %dense_bits,
             vocab_filter = %opts.vocab_filter,
-            active_vocab = lm_head.out_dim,
-            lm_head_bits = lm_head.bits,
+            active_vocab = lm_head.out_dim(),
+            lm_head_bits = lm_head.bits(),
             lm_head_mib,
             ple_bits = ple_bits_actual,
             ple_mib,
@@ -608,13 +992,13 @@ impl<B: Backend> Qwen4Model<B> {
     /// Returns the active output vocabulary size (`<= config.text_config.vocab_size`).
     #[must_use]
     pub const fn active_vocab(&self) -> u32 {
-        self.lm_head.out_dim
+        self.lm_head.out_dim()
     }
 
-    /// Returns the loaded `lm_head` quantization bit-width (`6` or `4`).
+    /// Returns the loaded `lm_head` quantization bit-width (`8`, `6`, or `4`).
     #[must_use]
     pub const fn lm_head_bits(&self) -> u32 {
-        self.lm_head.bits
+        self.lm_head.bits()
     }
 
     #[inline]
@@ -1025,6 +1409,7 @@ impl<B: Backend> Qwen4Model<B> {
             slot_table,
             layer_slot_offs,
             ple_slot_offs,
+            mtp: None,
             max_batch: cap,
             max_ctx,
         })
@@ -1123,6 +1508,1136 @@ impl<B: Backend> Qwen4Model<B> {
             sampled.push(ws.out_tok_buf.read_scalar::<u32>(i)?);
         }
         Ok(sampled)
+    }
+
+    /// Returns `true` when zero-copy pointer-swap `K = 1` Batched MTP speculative decoding can run
+    /// on all `caches` (requires embedded MTP head, SM80+ pointer-table batched kernels, `D ==
+    /// 128`, `B >= 2`, aligned `mtp_layer` + `last_h` on every cache, and dense QSA context `<=
+    /// indexer_budget`).
+    #[must_use]
+    pub fn can_batched_mtp(&self, caches: &[&mut ModelCache<B>]) -> bool {
+        let tc = &self.config.text_config;
+        if self.mtp.is_none()
+            || !self.pipes.has_batched_slot_tables()
+            || tc.linear_key_head_dim != 128
+            || caches.len() < 2
+        {
+            return false;
+        }
+        caches.iter().all(|c| {
+            let aligned_mtp = match c.mtp_layer.as_ref() {
+                Some(LayerCache::Qsa { offset, .. }) => {
+                    c.processed_tokens > 0 && *offset == c.processed_tokens - 1
+                }
+                _ => false,
+            };
+            aligned_mtp
+                && c.last_h.is_some()
+                && c.processed_tokens.saturating_add(2) <= tc.indexer_budget
+        })
+    }
+
+    /// Lazily allocates `ws.mtp` sized for `ws.max_batch` concurrent K=1 MTP slots.
+    fn ensure_batched_mtp_workspace(&self, ws: &mut BatchedDecodeWorkspace<B>) -> Result<()> {
+        if ws.mtp.is_some() {
+            return Ok(());
+        }
+        let tc = &self.config.text_config;
+        let cap = ws.max_batch;
+        let cap_usize = cap as usize;
+        let two_cap = cap.saturating_mul(2);
+        let two_cap_usize = two_cap as usize;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let hc_d_bytes = (hc_d as usize).saturating_mul(2);
+
+        let verify_scratch =
+            Scratch::for_batched_decode(&*self.ctx, tc, two_cap, ws.max_ctx, self.active_vocab())?;
+        let io_b = cap_usize.saturating_mul(4).max(16);
+        let io_2b = two_cap_usize.saturating_mul(4).max(16);
+        let draft_h_in = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let prime_ids_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
+        let verify_ids_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
+        let verify_out_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
+        let verify_h_out = self
+            .ctx
+            .alloc_buffer(two_cap_usize * hc_d_bytes, Placement::Device)?;
+
+        let conv_dim =
+            (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
+        let gdn_conv_bytes =
+            ((tc.linear_conv_kernel_dim.saturating_sub(1)) as usize) * (conv_dim as usize) * 2;
+        let gdn_rec_bytes = (tc.linear_num_value_heads as usize)
+            * (tc.linear_key_head_dim as usize)
+            * (tc.linear_value_head_dim as usize)
+            * 4;
+        let ple_conv_slots =
+            ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
+        let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
+        let ple_tail_bytes = tc.ngram_size.saturating_sub(1).saturating_mul(4).max(16);
+
+        let align64 = |n: usize| (n + 63) & !63;
+        let mut cursor = 0_usize;
+        let mtp_prime_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_draft_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+
+        let mut spec_gdn_rec = Vec::with_capacity(self.layers.len());
+        let mut spec_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre0_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre1_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_ver2_offs = Vec::with_capacity(self.layers.len());
+        let mut qsa_ver2_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver0_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver1_offs = Vec::with_capacity(self.layers.len());
+
+        for layer in &self.layers {
+            if layer.ple.is_some() {
+                let mut pc = Vec::with_capacity(cap_usize);
+                let mut pt = Vec::with_capacity(cap_usize);
+                for _ in 0..cap_usize {
+                    pc.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pt.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                }
+                spec_ple_conv.push(pc);
+                spec_ple_tail.push(pt);
+                ple_ver0_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver1_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+            } else {
+                spec_ple_conv.push(Vec::new());
+                spec_ple_tail.push(Vec::new());
+                ple_ver0_offs.push(usize::MAX);
+                ple_ver1_offs.push(usize::MAX);
+            }
+            match layer.mixer {
+                Mixer::Gdn(_) => {
+                    let mut recs = Vec::with_capacity(cap_usize);
+                    let mut convs = Vec::with_capacity(cap_usize);
+                    for _ in 0..cap_usize {
+                        recs.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
+                        );
+                        convs.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                    }
+                    spec_gdn_rec.push(recs);
+                    spec_gdn_conv.push(convs);
+                    gdn_pre0_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_pre1_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_ver2_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                    qsa_ver2_offs.push(usize::MAX);
+                }
+                Mixer::Qsa(_) => {
+                    spec_gdn_rec.push(Vec::new());
+                    spec_gdn_conv.push(Vec::new());
+                    gdn_pre0_offs.push(usize::MAX);
+                    gdn_pre1_offs.push(usize::MAX);
+                    gdn_ver2_offs.push(usize::MAX);
+                    qsa_ver2_offs.push(cursor);
+                    cursor += align64(two_cap_usize * QSA_SLOT_DESC_BYTES);
+                }
+            }
+        }
+
+        let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
+        let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+        ws.mtp = Some(BatchedMtpWorkspace {
+            verify_scratch,
+            draft_h_in,
+            prime_ids_buf,
+            verify_ids_buf,
+            verify_out_buf,
+            verify_h_out,
+            spec_gdn_rec,
+            spec_gdn_conv,
+            spec_ple_conv,
+            spec_ple_tail,
+            dummy_mtp_qsa,
+            slot_table,
+            mtp_prime_qsa_off,
+            mtp_draft_qsa_off,
+            gdn_pre0_offs,
+            gdn_pre1_offs,
+            gdn_ver2_offs,
+            qsa_ver2_offs,
+            ple_ver0_offs,
+            ple_ver1_offs,
+        });
+        Ok(())
+    }
+
+    /// Runs ONE lossless zero-copy pointer-swap `K = 1` Batched MTP speculative decode cycle
+    /// across `B` concurrent greedy sequences (`B >= 2`):
+    /// 1. **Batched 1-layer MTP Draft** (`S = B`, `~0.45 ms`): drafts 1 candidate token per slot.
+    /// 2. **Batched 40-layer Main Model Verify** (`S = 2 * B`, `[B accepted | B draft]` layout):
+    ///    reads each GDN `rec_state` ONCE, writes accepted state in-place and speculative state to
+    ///    `spec_gdn_rec` (100% CUDA Graph captured!).
+    /// 3. **Zero-Copy Commit**:
+    ///    - Accepted slots (`draft == pred_0`, not EOS, `max_accept >= 2`): O(1) pointer swap of
+    ///      `rec_state` / `conv_state` / `ple`, QSA `offset += 2`, emits `[draft, pred_1]`, primes
+    ///      `(h_0, draft)` into `cache.mtp_layer` (`< 0.08 ms`).
+    ///    - Rejected slots (or EOS / 1-token cap): zero rollback (accepted state already
+    ///      in-place!), QSA `offset += 1`, emits `[pred_0]`.
+    ///
+    /// Leaves every `cache` in exact aligned state (`mtp_layer.offset == processed_tokens - 1`,
+    /// `last_h` updated) so sessions can join, leave, or finish on any step with zero drift.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_batched_mtp_decode(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        let b = caches.len();
+        if b < 2 || cur_toks.len() != b || max_accept.len() != b {
+            return Err(EngineError::InvalidInput(format!(
+                "batched MTP decode length mismatch: b={b}, cur_toks={}, max_accept={}",
+                cur_toks.len(),
+                max_accept.len()
+            )));
+        }
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(EngineError::InvalidInput(
+                "batched MTP requested on model without MTP head".to_owned(),
+            ));
+        };
+        let b_u32 = u32::try_from(b)
+            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
+        let s2_u32 = b_u32.saturating_mul(2);
+        let tc = &self.config.text_config;
+        let hc = tc.hc_count;
+        let d = tc.hidden_size;
+        let hc_d = hc.checked_mul(d).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let d_bytes = (d as usize) * 2;
+        let hc_d_bytes = (hc_d as usize) * 2;
+        let r_idx = tc.indexer_compress_ratio.max(1);
+
+        let mut max_ctx_needed = ws.max_ctx;
+        for cache in caches.iter_mut() {
+            let need = cache.processed_tokens.saturating_add(4);
+            cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
+            max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
+        }
+        self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
+        self.ensure_batched_mtp_workspace(ws)?;
+
+        let Some(mtp_ws) = ws.mtp.as_mut() else {
+            return Err(EngineError::InvalidInput(
+                "failed to initialize batched MTP workspace".to_owned(),
+            ));
+        };
+
+        let write_u64 = |dst: &mut [u8], off: usize, v: u64| {
+            dst[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |dst: &mut [u8], off: usize, v: u32| {
+            dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+
+        // -------------------------------------------------------------------
+        // 1. Populate Unified Draft (`S = B`) + Verify (`S = 2 * B`) Slot Table & Input Tokens
+        //    Token layout in `verify_ids_buf`: `[cur_tok[0..B], draft_tok[0..B]]`. Draft's
+        //    `argmax_bf16_mapped` writes `draft_tok[0..B]` directly into `verify_ids_buf[B..2B]` on
+        //    GPU so Draft + 40-layer Verify execute as ONE fused CUDA Graph with ZERO intermediate
+        //    host-device synchronization!
+        // -------------------------------------------------------------------
+        mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        {
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    offset,
+                    max_ctx,
+                }) = cache.mtp_layer.as_ref()
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing mtp_layer QSA cache on batched MTP slot".to_owned(),
+                    ));
+                };
+                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                    k_cache.view().gpu_address(),
+                    v_cache.view().gpu_address(),
+                    pending_k.view().gpu_address(),
+                    block_keys.view().gpu_address(),
+                ) else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU addresses for batched MTP QSA cache".to_owned(),
+                    ));
+                };
+                let off = mtp_ws.mtp_draft_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
+                write_u64(bytes, off, kc);
+                write_u64(bytes, off + 8, vc);
+                write_u64(bytes, off + 16, pk);
+                write_u64(bytes, off + 24, bk);
+                write_u32(bytes, off + 32, *offset);
+                write_u32(bytes, off + 36, *max_ctx);
+                write_u32(bytes, off + 40, (*offset + 1) / r_idx);
+                write_u32(bytes, off + 44, 0);
+            }
+            for (li, layer) in self.layers.iter().enumerate() {
+                if layer.ple.is_some() && mtp_ws.ple_ver0_offs[li] != usize::MAX {
+                    for (slot_i, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            ple_ngram_tail: Some(ple_nt),
+                            ple_conv_state: Some(ple_cs),
+                            ple_active,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing PLE cache on batched MTP verify".to_owned(),
+                            ));
+                        };
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        let (
+                            Some(p_nt),
+                            Some(n_nt),
+                            Some(s_nt),
+                            Some(p_cs),
+                            Some(n_cs),
+                            Some(s_cs),
+                        ) = (
+                            ple_nt[cur_p].view().gpu_address(),
+                            ple_nt[nxt_p].view().gpu_address(),
+                            mtp_ws.spec_ple_tail[li][slot_i].view().gpu_address(),
+                            ple_cs[cur_p].view().gpu_address(),
+                            ple_cs[nxt_p].view().gpu_address(),
+                            mtp_ws.spec_ple_conv[li][slot_i].view().gpu_address(),
+                        )
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing GPU addresses for batched MTP PLE".to_owned(),
+                            ));
+                        };
+                        let off0 = mtp_ws.ple_ver0_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off0, p_nt);
+                        write_u64(bytes, off0 + 8, n_nt);
+                        write_u64(bytes, off0 + 16, p_cs);
+                        write_u64(bytes, off0 + 24, n_cs);
+                        let off1 = mtp_ws.ple_ver1_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off1, n_nt);
+                        write_u64(bytes, off1 + 8, s_nt);
+                        write_u64(bytes, off1 + 16, n_cs);
+                        write_u64(bytes, off1 + 24, s_cs);
+                    }
+                }
+                match &layer.mixer {
+                    Mixer::Gdn(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on batched MTP verify".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            let (Some(p_c), Some(n_c), Some(s_c), Some(rec), Some(spec_rec)) = (
+                                conv_state[cur_c].view().gpu_address(),
+                                conv_state[nxt_c].view().gpu_address(),
+                                mtp_ws.spec_gdn_conv[li][slot_i].view().gpu_address(),
+                                recurrent_state.view().gpu_address(),
+                                mtp_ws.spec_gdn_rec[li][slot_i].view().gpu_address(),
+                            ) else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP GDN".to_owned(),
+                                ));
+                            };
+                            let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off0, p_c);
+                            write_u64(bytes, off0 + 8, n_c);
+                            write_u64(bytes, off0 + 16, rec);
+                            let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off1, n_c);
+                            write_u64(bytes, off1 + 8, s_c);
+                            write_u64(bytes, off1 + 16, spec_rec);
+                            let off2 =
+                                mtp_ws.gdn_ver2_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                            write_u64(bytes, off2, rec);
+                            write_u64(bytes, off2 + 8, spec_rec);
+                        }
+                    }
+                    Mixer::Qsa(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::Qsa {
+                                k_cache,
+                                v_cache,
+                                pending_k,
+                                block_keys,
+                                offset,
+                                max_ctx,
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched QSA cache on batched MTP verify".to_owned(),
+                                ));
+                            };
+                            let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                                k_cache.view().gpu_address(),
+                                v_cache.view().gpu_address(),
+                                pending_k.view().gpu_address(),
+                                block_keys.view().gpu_address(),
+                            ) else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP QSA".to_owned(),
+                                ));
+                            };
+                            // Token 0 at `[slot_i]` (`offset`), Token 1 at `[b + slot_i]` (`offset
+                            // + 1`)
+                            for (tok_j, pos_off) in [(slot_i, *offset), (b + slot_i, *offset + 1)] {
+                                let off = mtp_ws.qsa_ver2_offs[li] + tok_j * QSA_SLOT_DESC_BYTES;
+                                write_u64(bytes, off, kc);
+                                write_u64(bytes, off + 8, vc);
+                                write_u64(bytes, off + 16, pk);
+                                write_u64(bytes, off + 24, bk);
+                                write_u32(bytes, off + 32, pos_off);
+                                write_u32(bytes, off + 36, *max_ctx);
+                                write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                                write_u32(bytes, off + 44, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // 2. Fused 1-Layer MTP Draft (`S = B`) + 40-Layer Verify (`S = 2 * B`) in ONE GPU Graph!
+        // -------------------------------------------------------------------
+        {
+            let scratch = &mtp_ws.verify_scratch;
+            let a = &scratch.arena;
+            let mut h_view = a.view(scratch.h_stream)?;
+            let mut h_alt_view = a.view(scratch.h_stream_alt)?;
+            let normed_v = a.view(scratch.normed)?;
+            let hc_down_v = a.view(scratch.hc_down)?;
+            let hc_w_v = a.view(scratch.hc_w)?;
+            let hc_up_v = a.view(scratch.hc_up)?;
+            let mixed_v = a.view(scratch.mixed_in)?;
+            let in_proj_v = a.view(scratch.in_proj_all)?;
+            let q_v = a.view(scratch.q_buf)?;
+            let k_v = a.view(scratch.k_buf)?;
+            let v_v = a.view(scratch.v_buf)?;
+            let g_v = a.view(scratch.g_buf)?;
+            let beta_v = a.view(scratch.beta_buf)?;
+            let attn_gated_v = a.view(scratch.attn_gated)?;
+            let block_out_v = a.view(scratch.block_out)?;
+            let inj_a_v = a.view(scratch.inject_a)?;
+            let inj_b_v = a.view(scratch.inject_b)?;
+            let logits_v = a.view(scratch.logits)?;
+            let ple_emb_v = a.view(scratch.ple_emb)?;
+            let ple_key_v = a.view(scratch.ple_key)?;
+            let ple_val_v = a.view(scratch.ple_val)?;
+            let ple_gated_v = a.view(scratch.ple_gated)?;
+            let ple_cin_v = a.view(scratch.ple_conv_in)?;
+
+            let lr = tc.hc_lowrank_dim;
+            let norm_p = HcNormParams {
+                s: s2_u32,
+                hc,
+                d,
+                eps: tc.rms_norm_eps,
+            };
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_scale = (tc.head_dim as f32).sqrt().recip();
+            let gdn_qk_row_bytes =
+                (tc.linear_num_key_heads as usize) * (tc.linear_key_head_dim as usize) * 2;
+            let gdn_v_row_bytes =
+                (tc.linear_num_value_heads as usize) * (tc.linear_value_head_dim as usize) * 2;
+            let gdn_hv_f32_bytes = (tc.linear_num_value_heads as usize) * 4;
+            let st_v = mtp_ws.slot_table.view();
+
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP slot".to_owned(),
+                    ));
+                };
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    last_h.view(),
+                    mtp_ws.draft_h_in.view(),
+                    0,
+                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
+                    hc_d,
+                )?;
+            }
+            batch.barrier()?;
+            let mtp_slots_v = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            let draft_in_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
+            let draft_out_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
+            mtp.encode_batched_step(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h_in.view(),
+                draft_in_v,
+                b_u32,
+                mtp_slots_v,
+                &ws.scratch,
+                Some(draft_out_v),
+            )?;
+            batch.barrier()?;
+            self.pipes.embedding_tile(
+                &mut batch,
+                mtp_ws.verify_ids_buf.view(),
+                self.embed.w_q.view(),
+                self.embed.scales.view(),
+                self.embed.biases.view(),
+                h_view,
+                EmbedParams {
+                    s: s2_u32,
+                    d,
+                    hc,
+                    bits: self.embed.bits,
+                    g: self.embed.group_size,
+                },
+            )?;
+            batch.barrier()?;
+
+            let mut pending_inj = inj_a_v;
+            let mut has_pending = false;
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                // Layer-1 PLE: flush pending layer-0 MLP residual into `h_view`, then run tok0
+                // (`0..B`) and tok1 (`B..2B`) sequentially on pointer tables.
+                if let Some(ple) = &layer.ple {
+                    if has_pending {
+                        self.pipes.hc_inject_add(
+                            &mut batch,
+                            h_view,
+                            block_out_v,
+                            pending_inj,
+                            HcMixParams {
+                                s: s2_u32,
+                                hc,
+                                d,
+                                lowrank: lr,
+                                down_dim: lr + hc,
+                                emit_inject: 0,
+                            },
+                        )?;
+                        batch.barrier()?;
+                        has_pending = false;
+                    }
+                    let ple_hash_p = PleHashParams {
+                        s: b_u32,
+                        ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                        num_heads: ple.num_heads,
+                        head_dim: ple.head_dim,
+                        bits: ple.bits,
+                        group_size: ple.group_size,
+                        _pad0: 0,
+                        eos_token_id: i64::from(self.eos_token_id),
+                        weight_scale: 1.0,
+                        _pad1: 0,
+                    };
+                    let ple0_v =
+                        st_v.subslice(mtp_ws.ple_ver0_offs[li], b * PLE_SLOT_DESC_BYTES)?;
+                    let ple1_v =
+                        st_v.subslice(mtp_ws.ple_ver1_offs[li], b * PLE_SLOT_DESC_BYTES)?;
+                    self.pipes.ple_hash_lookup_batched(
+                        &mut batch,
+                        ple0_v,
+                        mtp_ws.verify_ids_buf.slice(0, b * 4)?,
+                        ple.mults.view(),
+                        ple.head_sizes.view(),
+                        ple.head_row_offs.view(),
+                        ple.table_w.view(),
+                        ple.table_s.view(),
+                        ple.table_b.view(),
+                        ple_emb_v.subslice(0, b * d_bytes)?,
+                        ple_hash_p,
+                    )?;
+                    batch.barrier()?;
+                    self.pipes.ple_hash_lookup_batched(
+                        &mut batch,
+                        ple1_v,
+                        mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?,
+                        ple.mults.view(),
+                        ple.head_sizes.view(),
+                        ple.head_row_offs.view(),
+                        ple.table_w.view(),
+                        ple.table_s.view(),
+                        ple.table_b.view(),
+                        ple_emb_v.subslice(b * d_bytes, b * d_bytes)?,
+                        ple_hash_p,
+                    )?;
+                    batch.barrier()?;
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.key_proj.as_view(),
+                        ple_key_v,
+                        s2_u32,
+                    )?;
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.value_proj.as_view(),
+                        ple_val_v,
+                        s2_u32,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p2 = PleGateParams {
+                        s: s2_u32,
+                        hc,
+                        d,
+                        conv_k: tc.ple_conv_kernel_size,
+                        dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        eps: tc.rms_norm_eps,
+                    };
+                    self.pipes.ple_gate_norm(
+                        &mut batch,
+                        ple_key_v,
+                        ple_val_v,
+                        h_view,
+                        ple.norm_key.view(),
+                        ple.norm_query.view(),
+                        ple.norm_conv.view(),
+                        ple_gated_v,
+                        ple_cin_v,
+                        ple_gate_p2,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p1 = PleGateParams {
+                        s: b_u32,
+                        ..ple_gate_p2
+                    };
+                    self.pipes.ple_short_conv_add_batched(
+                        &mut batch,
+                        ple_cin_v.subslice(0, b * hc_d_bytes)?,
+                        ple_gated_v.subslice(0, b * hc_d_bytes)?,
+                        ple0_v,
+                        ple.conv_w.view(),
+                        h_view.subslice(0, b * hc_d_bytes)?,
+                        ple_gate_p1,
+                    )?;
+                    batch.barrier()?;
+                    self.pipes.ple_short_conv_add_batched(
+                        &mut batch,
+                        ple_cin_v.subslice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        ple_gated_v.subslice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        ple1_v,
+                        ple.conv_w.view(),
+                        h_view.subslice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        ple_gate_p1,
+                    )?;
+                    batch.barrier()?;
+                }
+
+                // Attention HC (`S = 2 * B`)
+                let next_inj = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.attn_hc,
+                    h_view,
+                    h_alt_view,
+                    if has_pending {
+                        Some((block_out_v, pending_inj))
+                    } else {
+                        None
+                    },
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj;
+
+                match &layer.mixer {
+                    Mixer::Gdn(gdn) => {
+                        let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
+                        gdn.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                        let gdn_p = GdnParams {
+                            s: b_u32,
+                            hk: tc.linear_num_key_heads,
+                            hv: tc.linear_num_value_heads,
+                            d: tc.linear_key_head_dim,
+                            conv_k: tc.linear_conv_kernel_dim,
+                            in_stride: gdn.in_proj.out_dim(),
+                            z_off: gdn.splits[0],
+                            b_off: gdn.splits[1],
+                            a_off: gdn.splits[2],
+                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                            eps: tc.rms_norm_eps,
+                        };
+                        let pre0_v =
+                            st_v.subslice(mtp_ws.gdn_pre0_offs[li], b * GDN_SLOT_DESC_BYTES)?;
+                        let pre1_v =
+                            st_v.subslice(mtp_ws.gdn_pre1_offs[li], b * GDN_SLOT_DESC_BYTES)?;
+                        let ver2_v = st_v
+                            .subslice(mtp_ws.gdn_ver2_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                        self.pipes.gdn_pre_gbeta_batched(
+                            &mut batch,
+                            in_proj_v.subslice(0, b * in_stride_bytes)?,
+                            pre0_v,
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_v.subslice(0, b * gdn_qk_row_bytes)?,
+                            k_v.subslice(0, b * gdn_qk_row_bytes)?,
+                            v_v.subslice(0, b * gdn_v_row_bytes)?,
+                            g_v.subslice(0, b * gdn_hv_f32_bytes)?,
+                            beta_v.subslice(0, b * gdn_hv_f32_bytes)?,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_pre_gbeta_batched(
+                            &mut batch,
+                            in_proj_v.subslice(b * in_stride_bytes, b * in_stride_bytes)?,
+                            pre1_v,
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                            k_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                            v_v.subslice(b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
+                            g_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                            beta_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_step_norm_gated_verify2_batched(
+                            &mut batch,
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            ver2_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        gdn.out_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    Mixer::Qsa(qsa) => {
+                        qsa.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                        let qsa_slots_v =
+                            st_v.subslice(mtp_ws.qsa_ver2_offs[li], 2 * b * QSA_SLOT_DESC_BYTES)?;
+                        let qsa_p = QsaParams {
+                            s: s2_u32,
+                            hq: tc.num_attention_heads,
+                            hk: tc.num_key_value_heads,
+                            d: tc.head_dim,
+                            in_stride: qsa.in_proj.out_dim(),
+                            k_off: qsa.splits[0],
+                            v_off: qsa.splits[1],
+                            rotary_dim,
+                            offset: 0,
+                            max_ctx: 0,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: qsa_scale,
+                        };
+                        self.pipes.qsa_qk_rope_kv_batched(
+                            &mut batch,
+                            in_proj_v,
+                            qsa.q_norm.view(),
+                            qsa.k_norm.view(),
+                            q_v,
+                            qsa_slots_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.qsa_dense_sdpa_gated_batched(
+                            &mut batch,
+                            q_v,
+                            in_proj_v,
+                            qsa_slots_v,
+                            attn_gated_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        qsa.o_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s2_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                }
+
+                // MLP HC + MoE (`S = 2 * B`)
+                let next_inj_mlp = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.mlp_hc,
+                    h_view,
+                    h_alt_view,
+                    Some((block_out_v, pending_inj)),
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj_mlp,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj_mlp;
+                has_pending = true;
+                encode_moe_block(&mut batch, &self.pipes, tc, &layer.mlp, scratch, s2_u32)?;
+            }
+
+            // Final HC + save `verify_h_out` + `lm_head` + `argmax` (`S = 2 * B`)
+            let final_h = encode_hc_block(
+                &mut batch,
+                &self.pipes,
+                &self.final_hc,
+                h_view,
+                h_alt_view,
+                Some((block_out_v, pending_inj)),
+                normed_v,
+                hc_down_v,
+                hc_w_v,
+                hc_up_v,
+                mixed_v,
+                inj_a_v,
+                norm_p,
+                lr,
+            )?;
+            if final_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
+            self.pipes.copy_bf16_slice(
+                &mut batch,
+                h_view,
+                mtp_ws.verify_h_out.view(),
+                0,
+                0,
+                s2_u32 * hc_d,
+            )?;
+            self.lm_head
+                .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s2_u32)?;
+            batch.barrier()?;
+            self.pipes.argmax_bf16_mapped(
+                &mut batch,
+                logits_v,
+                mtp_ws.verify_out_buf.view(),
+                self.vocab_c2o(),
+                s2_u32,
+                self.active_vocab(),
+            )?;
+            batch.barrier()?;
+            batch.commit_and_wait()?;
+        }
+
+        // Every slot's `mtp_layer` just consumed `(last_h, cur_tok)` during Draft inside the fused
+        // graph.
+        for cache in caches.iter_mut() {
+            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // 3. Zero-Copy O(1) Pointer-Swap Commit + Lightweight MTP Prime
+        // -------------------------------------------------------------------
+        let mut outcomes = Vec::with_capacity(b);
+        let mut accepted_indices: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut last_h_src_rows: Vec<u32> = Vec::with_capacity(b);
+
+        for slot_i in 0..b {
+            let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
+            let pred1 = mtp_ws.verify_out_buf.read_scalar::<u32>(b + slot_i)?;
+            let draft = mtp_ws.verify_ids_buf.read_scalar::<u32>(b + slot_i)?;
+            let can_emit_two = max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
+            let accepted = draft == pred0 && can_emit_two;
+
+            if accepted {
+                // O(1) zero-copy pointer swap of speculative states into `caches[slot_i]`!
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_state,
+                            conv_active,
+                            recurrent_state,
+                            ple_ngram_tail,
+                            ple_conv_state,
+                            ple_active,
+                        } => {
+                            let nxt_c = 1 - *conv_active;
+                            std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec_gdn_conv[li][slot_i],
+                            );
+                            *conv_active = nxt_c;
+                            std::mem::swap(recurrent_state, &mut mtp_ws.spec_gdn_rec[li][slot_i]);
+                            if layer.ple.is_some()
+                                && let (Some(ple_nt), Some(ple_cs)) =
+                                    (ple_ngram_tail.as_mut(), ple_conv_state.as_mut())
+                            {
+                                let nxt_p = 1 - *ple_active;
+                                std::mem::swap(
+                                    &mut ple_nt[nxt_p],
+                                    &mut mtp_ws.spec_ple_tail[li][slot_i],
+                                );
+                                std::mem::swap(
+                                    &mut ple_cs[nxt_p],
+                                    &mut mtp_ws.spec_ple_conv[li][slot_i],
+                                );
+                                *ple_active = nxt_p;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 2;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 2;
+                accepted_indices.push((slot_i, i32::try_from(draft).unwrap_or(0)));
+                last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [draft, pred1],
+                    count: 2,
+                    accepted_draft: true,
+                });
+            } else {
+                // Rejected (or EOS / 1-token cap): accepted post-tok0 state is ALREADY in-place!
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_active,
+                            ple_active,
+                            ..
+                        } => {
+                            *conv_active = 1 - *conv_active;
+                            if layer.ple.is_some() {
+                                *ple_active = 1 - *ple_active;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 1;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 1;
+                last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [pred0, 0],
+                    count: 1,
+                    accepted_draft: false,
+                });
+            }
+        }
+
+        // Update every slot's `cache.last_h` + prime `(h_0, draft)` into `mtp_layer` at FIXED
+        // `s = B` (routing rejected slots to `dummy_mtp_qsa` so the Prime batch stays 100%
+        // CUDA Graph captured instead of busting the graph cache on variable `n_acc`!).
+        let n_acc = accepted_indices.len();
+        if n_acc > 0 {
+            let mut prime_ids = vec![0_i32; b];
+            let mut is_accepted = vec![false; b];
+            for &(slot_i, id) in &accepted_indices {
+                prime_ids[slot_i] = id;
+                is_accepted[slot_i] = true;
+            }
+            mtp_ws.prime_ids_buf.write_slice(&prime_ids)?;
+            let LayerCache::Qsa {
+                k_cache: dk,
+                v_cache: dv,
+                pending_k: dpk,
+                block_keys: dbk,
+                max_ctx: dmax,
+                ..
+            } = &mtp_ws.dummy_mtp_qsa
+            else {
+                return Err(EngineError::InvalidInput(
+                    "invalid dummy_mtp_qsa cache".to_owned(),
+                ));
+            };
+            let (Some(dk_a), Some(dv_a), Some(dpk_a), Some(dbk_a)) = (
+                dk.view().gpu_address(),
+                dv.view().gpu_address(),
+                dpk.view().gpu_address(),
+                dbk.view().gpu_address(),
+            ) else {
+                return Err(EngineError::InvalidInput(
+                    "missing dummy_mtp_qsa GPU addresses".to_owned(),
+                ));
+            };
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for slot_i in 0..b {
+                let off = mtp_ws.mtp_prime_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
+                if is_accepted[slot_i] {
+                    let Some(LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        offset,
+                        max_ctx,
+                    }) = caches[slot_i].mtp_layer.as_ref()
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing mtp_layer QSA cache on prime".to_owned(),
+                        ));
+                    };
+                    let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                        k_cache.view().gpu_address(),
+                        v_cache.view().gpu_address(),
+                        pending_k.view().gpu_address(),
+                        block_keys.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses on prime".to_owned(),
+                        ));
+                    };
+                    write_u64(bytes, off, kc);
+                    write_u64(bytes, off + 8, vc);
+                    write_u64(bytes, off + 16, pk);
+                    write_u64(bytes, off + 24, bk);
+                    write_u32(bytes, off + 32, *offset);
+                    write_u32(bytes, off + 36, *max_ctx);
+                    write_u32(bytes, off + 40, (*offset + 1) / r_idx);
+                    write_u32(bytes, off + 44, 0);
+                } else {
+                    write_u64(bytes, off, dk_a);
+                    write_u64(bytes, off + 8, dv_a);
+                    write_u64(bytes, off + 16, dpk_a);
+                    write_u64(bytes, off + 24, dbk_a);
+                    write_u32(bytes, off + 32, 0);
+                    write_u32(bytes, off + 36, *dmax);
+                    write_u32(bytes, off + 40, 0);
+                    write_u32(bytes, off + 44, 0);
+                }
+            }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                if let Some(last_h) = cache.last_h.as_ref() {
+                    self.pipes.copy_bf16_slice(
+                        &mut batch,
+                        mtp_ws.verify_h_out.view(),
+                        last_h.view(),
+                        last_h_src_rows[slot_i] * hc_d,
+                        0,
+                        hc_d,
+                    )?;
+                }
+            }
+            if n_acc > 0 {
+                // `verify_h_out[0..B]` already holds `[h_0[0], h_0[1], ..., h_0[B-1]]`
+                // contiguously! Zero extra copies needed for `prime_h_in` — pass
+                // `verify_h_out[0..B]` directly!
+                let prime_slots_v = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_prime_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                mtp.encode_batched_step(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.verify_h_out.slice(0, b * hc_d_bytes)?,
+                    mtp_ws.prime_ids_buf.view(),
+                    b_u32,
+                    prime_slots_v,
+                    &ws.scratch,
+                    None,
+                )?;
+            }
+            batch.commit_and_wait()?;
+        }
+        for &(slot_i, _) in &accepted_indices {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        Ok(outcomes)
     }
 
     /// Populates `ws.slot_table` with every active slot's device pointers and QSA positions for
@@ -1595,14 +3110,14 @@ impl<B: Backend> Qwen4Model<B> {
             // per-slot stateful kernels (`s = 1` × `B`)!
             match &layer.mixer {
                 Mixer::Gdn(gdn) => {
-                    let in_stride_bytes = (gdn.in_proj.out_dim as usize) * 2;
+                    let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
                     let gdn_p_single = GdnParams {
                         s: 1,
                         hk: tc.linear_num_key_heads,
                         hv: tc.linear_num_value_heads,
                         d: tc.linear_key_head_dim,
                         conv_k: tc.linear_conv_kernel_dim,
-                        in_stride: gdn.in_proj.out_dim,
+                        in_stride: gdn.in_proj.out_dim(),
                         z_off: gdn.splits[0],
                         b_off: gdn.splits[1],
                         a_off: gdn.splits[2],
@@ -1610,12 +3125,14 @@ impl<B: Backend> Qwen4Model<B> {
                         eps: tc.rms_norm_eps,
                     };
                     // Batched `gdn.in_proj` (`s = B`)
-                    self.pipes
-                        .qmv_or_qmm(batch, mixed_v, gdn.in_proj.as_view(), in_proj_v, s)?;
+                    gdn.in_proj
+                        .encode_matmul(&self.pipes, batch, mixed_v, in_proj_v, s)?;
                     batch.barrier()?;
 
-                    // Stage 1 & 2: batched pointer-table GDN (`1 + 1` launches, 0 graph mutations)
-                    // or concurrent per-slot GDN (`B + B` launches on Metal).
+                    // Stage 1 & 2(+3): batched pointer-table GDN (`gdn_pre_gbeta_batched` + fused
+                    // `gdn_step_norm_gated_batched` when `D == 128`, eliminating 30 launches +
+                    // 30 barriers + `gdn_y` DRAM traffic!).
+                    let mut fused_norm = false;
                     if let Some((st_v, layer_offs, _)) = slot_table {
                         let gdn_slots_v =
                             st_v.subslice(layer_offs[li], b_usize * GDN_SLOT_DESC_BYTES)?;
@@ -1635,17 +3152,34 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_p_batched,
                         )?;
                         batch.barrier()?;
-                        self.pipes.gdn_step_batched(
-                            batch,
-                            q_v,
-                            k_v,
-                            v_v,
-                            g_v,
-                            beta_v,
-                            gdn_slots_v,
-                            gdn_y_v,
-                            gdn_p_batched,
-                        )?;
+                        if gdn_p_batched.d == 128 {
+                            self.pipes.gdn_step_norm_gated_batched(
+                                batch,
+                                q_v,
+                                k_v,
+                                v_v,
+                                g_v,
+                                beta_v,
+                                gdn_slots_v,
+                                in_proj_v,
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                gdn_p_batched,
+                            )?;
+                            fused_norm = true;
+                        } else {
+                            self.pipes.gdn_step_batched(
+                                batch,
+                                q_v,
+                                k_v,
+                                v_v,
+                                g_v,
+                                beta_v,
+                                gdn_slots_v,
+                                gdn_y_v,
+                                gdn_p_batched,
+                            )?;
+                        }
                         batch.barrier()?;
                         for cache in caches.iter_mut() {
                             if let LayerCache::DeltaNet { conv_active, .. } = &mut cache.layers[li]
@@ -1715,36 +3249,33 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.barrier()?;
                     }
 
-                    // Stage 3: batched stateless `gdn_norm_gated` (`s = B`)
-                    self.pipes.gdn_norm_gated(
-                        batch,
-                        gdn_y_v,
-                        in_proj_v,
-                        gdn.norm_w.view(),
-                        attn_gated_v,
-                        GdnParams { s, ..gdn_p_single },
-                    )?;
-                    batch.barrier()?;
+                    // Stage 3: batched stateless `gdn_norm_gated` (`s = B`) when not fused above.
+                    if !fused_norm {
+                        self.pipes.gdn_norm_gated(
+                            batch,
+                            gdn_y_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            GdnParams { s, ..gdn_p_single },
+                        )?;
+                        batch.barrier()?;
+                    }
 
                     // Batched `gdn.out_proj` (`s = B`)
-                    self.pipes.qmv_or_qmm(
-                        batch,
-                        attn_gated_v,
-                        gdn.out_proj.as_view(),
-                        block_out_v,
-                        s,
-                    )?;
+                    gdn.out_proj
+                        .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
                 Mixer::Qsa(qsa) => {
-                    let in_stride_bytes = (qsa.in_proj.out_dim as usize) * 2;
+                    let in_stride_bytes = (qsa.in_proj.out_dim() as usize) * 2;
                     let q_idx_v = a.view(scratch.k_buf)?;
                     let scores_v = a.view(scratch.idx_scores)?;
                     let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
                     // Batched `qsa.in_proj` (`s = B`)
-                    self.pipes
-                        .qmv_or_qmm(batch, mixed_v, qsa.in_proj.as_view(), in_proj_v, s)?;
+                    qsa.in_proj
+                        .encode_matmul(&self.pipes, batch, mixed_v, in_proj_v, s)?;
                     batch.barrier()?;
 
                     // Collect per-slot QSA params and determine which slots use sparse indexing.
@@ -1770,7 +3301,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hq: tc.num_attention_heads,
                             hk: tc.num_key_value_heads,
                             d: tc.head_dim,
-                            in_stride: qsa.in_proj.out_dim,
+                            in_stride: qsa.in_proj.out_dim(),
                             k_off: qsa.splits[0],
                             v_off: qsa.splits[1],
                             rotary_dim,
@@ -1782,7 +3313,7 @@ impl<B: Backend> Qwen4Model<B> {
                         };
                         let idx_p = IndexerParams {
                             s: 1,
-                            in_stride: qsa.in_proj.out_dim,
+                            in_stride: qsa.in_proj.out_dim(),
                             idx_off: qsa.splits[2],
                             n_heads: tc.indexer_n_heads,
                             head_dim: tc.indexer_head_dim,
@@ -1808,7 +3339,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hq: tc.num_attention_heads,
                             hk: tc.num_key_value_heads,
                             d: tc.head_dim,
-                            in_stride: qsa.in_proj.out_dim,
+                            in_stride: qsa.in_proj.out_dim(),
                             k_off: qsa.splits[0],
                             v_off: qsa.splits[1],
                             rotary_dim,
@@ -1820,7 +3351,7 @@ impl<B: Backend> Qwen4Model<B> {
                         };
                         let idx_p_batched = IndexerParams {
                             s,
-                            in_stride: qsa.in_proj.out_dim,
+                            in_stride: qsa.in_proj.out_dim(),
                             idx_off: qsa.splits[2],
                             n_heads: tc.indexer_n_heads,
                             head_dim: tc.indexer_head_dim,
@@ -1998,13 +3529,8 @@ impl<B: Backend> Qwen4Model<B> {
                     }
 
                     // Batched `qsa.o_proj` (`s = B`)
-                    self.pipes.qmv_or_qmm(
-                        batch,
-                        attn_gated_v,
-                        qsa.o_proj.as_view(),
-                        block_out_v,
-                        s,
-                    )?;
+                    qsa.o_proj
+                        .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
             }
@@ -2069,8 +3595,8 @@ impl<B: Backend> Qwen4Model<B> {
         )?;
         let _ = final_h;
 
-        self.pipes
-            .qmv_or_qmm(batch, mixed_v, self.lm_head.as_view(), logits_v, s)?;
+        self.lm_head
+            .encode_matmul(&self.pipes, batch, mixed_v, logits_v, s)?;
         batch.barrier()?;
 
         // 4. Batched GPU Sampling:
@@ -2529,8 +4055,8 @@ impl<B: Backend> Qwen4Model<B> {
                     let g_dst = gtr.map_or(g_v, |t| t.g.view());
                     let b_dst = gtr.map_or(beta_v, |t| t.beta.view());
 
-                    self.pipes
-                        .qmv_or_qmm(batch, mixed_v, gdn.in_proj.as_view(), ip_dst, s)?;
+                    gdn.in_proj
+                        .encode_matmul(&self.pipes, batch, mixed_v, ip_dst, s)?;
                     batch.barrier()?;
                     let cur_c = *conv_active;
                     let nxt_c = 1 - cur_c;
@@ -2561,7 +4087,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hv: tc.linear_num_value_heads,
                             d: tc.linear_key_head_dim,
                             conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim,
+                            in_stride: gdn.in_proj.out_dim(),
                             z_off: gdn.splits[0],
                             b_off: gdn.splits[1],
                             a_off: gdn.splits[2],
@@ -2571,13 +4097,8 @@ impl<B: Backend> Qwen4Model<B> {
                     )?;
                     batch.barrier()?;
                     *conv_active = nxt_c;
-                    self.pipes.qmv_or_qmm(
-                        batch,
-                        attn_gated_v,
-                        gdn.out_proj.as_view(),
-                        block_out_v,
-                        s,
-                    )?;
+                    gdn.out_proj
+                        .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
                 (Mixer::Qsa(qsa), qcache) => {
@@ -2730,8 +4251,8 @@ impl<B: Backend> Qwen4Model<B> {
                 .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
         }
 
-        self.pipes
-            .qmv_or_qmm(batch, mixed_v, self.lm_head.as_view(), logits_v, proj_s)?;
+        self.lm_head
+            .encode_matmul(&self.pipes, batch, mixed_v, logits_v, proj_s)?;
         batch.barrier()?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
@@ -4117,7 +5638,7 @@ impl<B: Backend> Qwen4Model<B> {
                         hv: tc.linear_num_value_heads,
                         d: tc.linear_key_head_dim,
                         conv_k: tc.linear_conv_kernel_dim,
-                        in_stride: gdn.in_proj.out_dim,
+                        in_stride: gdn.in_proj.out_dim(),
                         z_off: gdn.splits[0],
                         b_off: gdn.splits[1],
                         a_off: gdn.splits[2],
@@ -4134,7 +5655,7 @@ impl<B: Backend> Qwen4Model<B> {
                     gtr.in_proj.view(),
                     conv_state[cur_c].view(),
                     conv_dim,
-                    gdn.in_proj.out_dim,
+                    gdn.in_proj.out_dim(),
                     conv_keep,
                     committed_len,
                 )?;
@@ -4294,16 +5815,11 @@ impl<B: Backend> Qwen4Model<B> {
         let ms_gdn_proj = bench(&mut |b| {
             for layer in &self.layers {
                 if let Mixer::Gdn(gdn) = &layer.mixer {
-                    self.pipes
-                        .qmv_or_qmm(b, mixed_v, gdn.in_proj.as_view(), in_proj_v, 1)?;
+                    gdn.in_proj
+                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, 1)?;
                     b.barrier()?;
-                    self.pipes.qmv_or_qmm(
-                        b,
-                        attn_gated_v,
-                        gdn.out_proj.as_view(),
-                        block_out_v,
-                        1,
-                    )?;
+                    gdn.out_proj
+                        .encode_matmul(&self.pipes, b, attn_gated_v, block_out_v, 1)?;
                     b.barrier()?;
                 }
             }
@@ -4345,7 +5861,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hv: tc.linear_num_value_heads,
                             d: tc.linear_key_head_dim,
                             conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim,
+                            in_stride: gdn.in_proj.out_dim(),
                             z_off: gdn.splits[0],
                             b_off: gdn.splits[1],
                             a_off: gdn.splits[2],
@@ -4372,8 +5888,8 @@ impl<B: Backend> Qwen4Model<B> {
                     },
                 ) = (&layer.mixer, &cache.layers[li])
                 {
-                    self.pipes
-                        .qmv_or_qmm(b, mixed_v, qsa.in_proj.as_view(), in_proj_v, 1)?;
+                    qsa.in_proj
+                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, 1)?;
                     b.barrier()?;
                     let rotary_dim = tc.rotary_dim();
                     self.pipes.qsa_dense_gated(
@@ -4390,7 +5906,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hq: tc.num_attention_heads,
                             hk: tc.num_key_value_heads,
                             d: tc.head_dim,
-                            in_stride: qsa.in_proj.out_dim,
+                            in_stride: qsa.in_proj.out_dim(),
                             k_off: qsa.splits[0],
                             v_off: qsa.splits[1],
                             rotary_dim,
@@ -4403,8 +5919,8 @@ impl<B: Backend> Qwen4Model<B> {
                         },
                     )?;
                     b.barrier()?;
-                    self.pipes
-                        .qmv_or_qmm(b, attn_gated_v, qsa.o_proj.as_view(), block_out_v, 1)?;
+                    qsa.o_proj
+                        .encode_matmul(&self.pipes, b, attn_gated_v, block_out_v, 1)?;
                     b.barrier()?;
                 }
             }
@@ -4419,8 +5935,8 @@ impl<B: Backend> Qwen4Model<B> {
         })?;
 
         let ms_lm = bench(&mut |b| {
-            self.pipes
-                .qmv_or_qmm(b, mixed_v, self.lm_head.as_view(), logits_v, 1)?;
+            self.lm_head
+                .encode_matmul(&self.pipes, b, mixed_v, logits_v, 1)?;
             b.barrier()?;
             self.pipes.argmax_bf16_mapped(
                 b,
@@ -4610,11 +6126,11 @@ impl<B: Backend> Qwen4Model<B> {
         let ms_gdn_proj = bench(&mut |b| {
             for layer in &self.layers {
                 if let Mixer::Gdn(gdn) = &layer.mixer {
-                    self.pipes
-                        .qmv_or_qmm(b, mixed_v, gdn.in_proj.as_view(), in_proj_v, s)?;
+                    gdn.in_proj
+                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, s)?;
                     b.barrier()?;
-                    self.pipes
-                        .qmv_or_qmm(b, gdn_y_v, gdn.out_proj.as_view(), block_out_v, s)?;
+                    gdn.out_proj
+                        .encode_matmul(&self.pipes, b, gdn_y_v, block_out_v, s)?;
                     b.barrier()?;
                 }
             }
@@ -4634,7 +6150,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hv: tc.linear_num_value_heads,
                             d: tc.linear_key_head_dim,
                             conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim,
+                            in_stride: gdn.in_proj.out_dim(),
                             z_off: gdn.splits[0],
                             b_off: gdn.splits[1],
                             a_off: gdn.splits[2],
@@ -4656,27 +6172,44 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_p,
                         )?;
                         b.barrier()?;
-                        self.pipes.gdn_step_batched(
-                            b,
-                            q_v,
-                            k_v,
-                            v_v,
-                            g_v,
-                            beta_v,
-                            gdn_slots_v,
-                            gdn_y_v,
-                            gdn_p,
-                        )?;
-                        b.barrier()?;
-                        self.pipes.gdn_norm_gated(
-                            b,
-                            gdn_y_v,
-                            in_proj_v,
-                            gdn.norm_w.view(),
-                            attn_gated_v,
-                            gdn_p,
-                        )?;
-                        b.barrier()?;
+                        if gdn_p.d == 128 {
+                            self.pipes.gdn_step_norm_gated_batched(
+                                b,
+                                q_v,
+                                k_v,
+                                v_v,
+                                g_v,
+                                beta_v,
+                                gdn_slots_v,
+                                in_proj_v,
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                gdn_p,
+                            )?;
+                            b.barrier()?;
+                        } else {
+                            self.pipes.gdn_step_batched(
+                                b,
+                                q_v,
+                                k_v,
+                                v_v,
+                                g_v,
+                                beta_v,
+                                gdn_slots_v,
+                                gdn_y_v,
+                                gdn_p,
+                            )?;
+                            b.barrier()?;
+                            self.pipes.gdn_norm_gated(
+                                b,
+                                gdn_y_v,
+                                in_proj_v,
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                gdn_p,
+                            )?;
+                            b.barrier()?;
+                        }
                     }
                 }
             }
@@ -4690,8 +6223,8 @@ impl<B: Backend> Qwen4Model<B> {
             let qsa_scale = (tc.head_dim as f32).sqrt().recip();
             for (li, layer) in self.layers.iter().enumerate() {
                 if let Mixer::Qsa(qsa) = &layer.mixer {
-                    self.pipes
-                        .qmv_or_qmm(b, mixed_v, qsa.in_proj.as_view(), in_proj_v, s)?;
+                    qsa.in_proj
+                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, s)?;
                     b.barrier()?;
                     if let Some(st_v) = slot_table_v {
                         let qsa_slots_v =
@@ -4701,7 +6234,7 @@ impl<B: Backend> Qwen4Model<B> {
                             hq: tc.num_attention_heads,
                             hk: tc.num_key_value_heads,
                             d: tc.head_dim,
-                            in_stride: qsa.in_proj.out_dim,
+                            in_stride: qsa.in_proj.out_dim(),
                             k_off: qsa.splits[0],
                             v_off: qsa.splits[1],
                             rotary_dim,
@@ -4731,8 +6264,8 @@ impl<B: Backend> Qwen4Model<B> {
                         )?;
                         b.barrier()?;
                     }
-                    self.pipes
-                        .qmv_or_qmm(b, attn_gated_v, qsa.o_proj.as_view(), block_out_v, s)?;
+                    qsa.o_proj
+                        .encode_matmul(&self.pipes, b, attn_gated_v, block_out_v, s)?;
                     b.barrier()?;
                 }
             }
@@ -4765,33 +6298,47 @@ impl<B: Backend> Qwen4Model<B> {
             };
             for layer in &self.layers {
                 let mlp = &layer.mlp;
-                self.pipes
-                    .moe_router_mv(b, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
-                self.pipes
-                    .qmv_or_qmm(b, mixed_v, mlp.shared_gate_up.as_view(), sh_gu_v, s)?;
+                self.pipes.moe_router_topk(
+                    b,
+                    mixed_v,
+                    mlp.gate_w.view(),
+                    moe_logits_v,
+                    moe_idx_v,
+                    moe_w_v,
+                    moe_p,
+                )?;
+                match &mlp.shared_gate_up {
+                    LinearWeight::Marlin(mw) => {
+                        self.pipes
+                            .qmm_marlin_swiglu(b, mixed_v, mw.as_view(), sh_act_v, s)?;
+                    }
+                    LinearWeight::Raw(q) => {
+                        self.pipes.qmv_or_qmm(b, mixed_v, q.as_view(), sh_gu_v, s)?;
+                    }
+                }
                 self.pipes
                     .qmv_or_qmm(b, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
                 b.barrier()?;
-                self.pipes
-                    .moe_topk8(b, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
-                self.pipes.swiglu_split_last(
-                    b,
-                    sh_gu_v,
-                    sh_act_v,
-                    s,
-                    tc.shared_expert_intermediate_size,
-                )?;
-                b.barrier()?;
-                self.pipes
-                    .qmv_or_qmm(b, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
+                if matches!(mlp.shared_gate_up, LinearWeight::Raw(_)) {
+                    self.pipes.swiglu_split_last(
+                        b,
+                        sh_gu_v,
+                        sh_act_v,
+                        s,
+                        tc.shared_expert_intermediate_size,
+                    )?;
+                    b.barrier()?;
+                }
+                mlp.shared_down
+                    .encode_matmul(&self.pipes, b, sh_act_v, sh_out_v, s)?;
                 b.barrier()?;
             }
             Ok(())
         })?;
 
         let ms_lm = bench(&mut |b| {
-            self.pipes
-                .qmv_or_qmm(b, mixed_v, self.lm_head.as_view(), logits_v, s)?;
+            self.lm_head
+                .encode_matmul(&self.pipes, b, mixed_v, logits_v, s)?;
             b.barrier()?;
             self.pipes.argmax_bf16_mapped(
                 b,
@@ -4838,13 +6385,15 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     norm_p: HcNormParams,
     lowrank: u32,
 ) -> Result<B::View<'a>> {
-    if pipes.can_fuse_hc_inject_norm_down(
-        norm_p.s,
-        norm_p.hc,
-        norm_p.d,
-        hc.down.bits,
-        hc.down.group_size,
-    ) && matches!(hc.up.bits, 8 | 6 | 4)
+    if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
+        && pipes.can_fuse_hc_inject_norm_down(
+            norm_p.s,
+            norm_p.hc,
+            norm_p.d,
+            down_q.bits,
+            down_q.group_size,
+        )
+        && matches!(up_q.bits, 8 | 6 | 4)
         && hc_up_v.len_bytes() >= (norm_p.s as usize) * (lowrank as usize) * 4
     {
         let (has_inject, px, pinj, next_h) = match pending {
@@ -4866,7 +6415,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
             pinj,
             hc.hc_norm.view(),
             normed_v,
-            hc.down.as_view(),
+            down_q.as_view(),
             hc_up_v,
             B::reborrow(inject_out_v),
             norm_p,
@@ -4879,13 +6428,13 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
             batch,
             hc_up_v,
             normed_v,
-            hc.up.as_view(),
+            up_q.as_view(),
             mixed_v,
             norm_p.s,
             norm_p.hc,
             norm_p.d,
             lowrank,
-            hc.down.out_dim,
+            down_q.out_dim,
         )?;
         batch.barrier()?;
         return Ok(next_h);
@@ -4896,62 +6445,84 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         pipes.hc_norm(batch, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
     }
     batch.barrier()?;
-    pipes.qmv_or_qmm(batch, normed_v, hc.down.as_view(), hc_down_v, norm_p.s)?;
+    hc.down
+        .encode_matmul(pipes, batch, normed_v, hc_down_v, norm_p.s)?;
     batch.barrier()?;
-    if matches!(norm_p.s, 1..=4) && matches!(hc.up.bits, 8 | 6 | 4) {
-        pipes.hc_up_post_mix_fused_m(
+    if let LinearWeight::Marlin(up_m) = &hc.up {
+        pipes.hc_up_post_mix_marlin(
             batch,
             hc_down_v,
             normed_v,
-            hc.up.as_view(),
+            up_m.as_view(),
             mixed_v,
             inject_out_v,
             norm_p.s,
             norm_p.hc,
             norm_p.d,
             lowrank,
-            hc.down.out_dim,
+            hc.down.out_dim(),
             hc.emit_inject,
         )?;
         batch.barrier()?;
         return Ok(h_view);
     }
-    if pipes.can_fuse_hc_up_post_mix_tc(
-        norm_p.s,
-        norm_p.hc,
-        norm_p.d,
-        lowrank,
-        hc.up.bits,
-        hc.up.group_size,
-    ) {
-        pipes.hc_up_post_mix_tc(
-            batch,
-            hc_down_v,
-            normed_v,
-            hc.up.as_view(),
-            mixed_v,
-            inject_out_v,
+    if let LinearWeight::Raw(up_q) = &hc.up {
+        if matches!(norm_p.s, 1..=4) && matches!(up_q.bits, 8 | 6 | 4) {
+            pipes.hc_up_post_mix_fused_m(
+                batch,
+                hc_down_v,
+                normed_v,
+                up_q.as_view(),
+                mixed_v,
+                inject_out_v,
+                norm_p.s,
+                norm_p.hc,
+                norm_p.d,
+                lowrank,
+                hc.down.out_dim(),
+                hc.emit_inject,
+            )?;
+            batch.barrier()?;
+            return Ok(h_view);
+        }
+        if pipes.can_fuse_hc_up_post_mix_tc(
             norm_p.s,
             norm_p.hc,
             norm_p.d,
             lowrank,
-            hc.down.out_dim,
-            hc.emit_inject,
-        )?;
-        batch.barrier()?;
-        return Ok(h_view);
+            up_q.bits,
+            up_q.group_size,
+        ) {
+            pipes.hc_up_post_mix_tc(
+                batch,
+                hc_down_v,
+                normed_v,
+                up_q.as_view(),
+                mixed_v,
+                inject_out_v,
+                norm_p.s,
+                norm_p.hc,
+                norm_p.d,
+                lowrank,
+                hc.down.out_dim(),
+                hc.emit_inject,
+            )?;
+            batch.barrier()?;
+            return Ok(h_view);
+        }
     }
     let mix_p = HcMixParams {
         s: norm_p.s,
         hc: norm_p.hc,
         d: norm_p.d,
         lowrank,
-        down_dim: hc.down.out_dim,
+        down_dim: hc.down.out_dim(),
         emit_inject: u32::from(hc.emit_inject),
     };
     pipes.hc_scale_silu(batch, hc_down_v, hc_w_v, mix_p)?;
     batch.barrier()?;
-    pipes.qmv_or_qmm(batch, hc_w_v, hc.up.as_view(), hc_up_v, norm_p.s)?;
+    hc.up
+        .encode_matmul(pipes, batch, hc_w_v, hc_up_v, norm_p.s)?;
     batch.barrier()?;
     pipes.hc_post_mix(
         batch,
@@ -5005,7 +6576,8 @@ pub(crate) fn encode_qsa_block<B: Backend>(
     let attn_gated_v = a.view(scratch.attn_gated)?;
     let block_out_v = a.view(scratch.block_out)?;
 
-    pipes.qmv_or_qmm(batch, mixed_v, qsa.in_proj.as_view(), in_proj_v, s)?;
+    qsa.in_proj
+        .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
     batch.barrier()?;
 
     let rotary_dim = tc.rotary_dim();
@@ -5015,7 +6587,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
         hq: tc.num_attention_heads,
         hk: tc.num_key_value_heads,
         d: tc.head_dim,
-        in_stride: qsa.in_proj.out_dim,
+        in_stride: qsa.in_proj.out_dim(),
         k_off: qsa.splits[0],
         v_off: qsa.splits[1],
         rotary_dim,
@@ -5031,7 +6603,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
     let n_blocks = new_offset / r;
     let idx_p = IndexerParams {
         s,
-        in_stride: qsa.in_proj.out_dim,
+        in_stride: qsa.in_proj.out_dim(),
         idx_off: qsa.splits[2],
         n_heads: tc.indexer_n_heads,
         head_dim: tc.indexer_head_dim,
@@ -5093,7 +6665,8 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 
     *offset = new_offset;
     batch.barrier()?;
-    pipes.qmv_or_qmm(batch, attn_gated_v, qsa.o_proj.as_view(), block_out_v, s)?;
+    qsa.o_proj
+        .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
     batch.barrier()?;
     Ok(())
 }
@@ -5129,17 +6702,141 @@ pub(crate) fn encode_moe_block<B: Backend>(
         top_k: tc.num_experts_per_tok,
         g: 64,
     };
-    let use_fused_shared = matches!(s, 1..=4)
-        && mlp.shared_gate_up.bits == mlp.shared_gate.bits
-        && matches!(mlp.shared_gate_up.bits, 8 | 6 | 4);
+
+    // Fast SM80+ Marlin MoE path: fused TC router+topk || fused Marlin shared_gate_up+SwiGLU ||
+    // shared_gate -> concurrent (Marlin shared_down || dynamic BM=16 task queue) -> persistent
+    // 432-CTA Marlin MoE gate_up_swiglu -> down -> combine!
+    if let MoeRoutedWeights::Marlin { gu, down } = &mlp.routed {
+        let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
+        let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
+        let expert_out_v = a.view(scratch.moe_expert_out)?;
+        let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
+
+        // Stage 1 (concurrent): [router(+topk) || shared_gate_up(+SwiGLU) || shared_gate]
+        if fuse_router_topk {
+            pipes.moe_router_topk(
+                batch,
+                mixed_v,
+                mlp.gate_w.view(),
+                moe_logits_v,
+                moe_idx_v,
+                moe_w_v,
+                moe_p,
+            )?;
+        } else {
+            pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
+        }
+        let sh_swiglu_fused = match &mlp.shared_gate_up {
+            LinearWeight::Marlin(mw) => {
+                pipes.qmm_marlin_swiglu(batch, mixed_v, mw.as_view(), sh_act_v, s)?;
+                true
+            }
+            LinearWeight::Raw(q) => {
+                pipes.qmv_or_qmm(batch, mixed_v, q.as_view(), sh_gu_v, s)?;
+                false
+            }
+        };
+        pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
+        batch.barrier()?;
+
+        if !fuse_router_topk || !sh_swiglu_fused {
+            if !fuse_router_topk {
+                pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+            }
+            if !sh_swiglu_fused {
+                pipes.swiglu_split_last(
+                    batch,
+                    sh_gu_v,
+                    sh_act_v,
+                    s,
+                    tc.shared_expert_intermediate_size,
+                )?;
+            }
+            batch.barrier()?;
+        }
+
+        // Stage 2 (concurrent): for S <= 2, run `shared_down` + direct Marlin MoE GEMV
+        // (zero `moe_build_marlin_tasks`, zero `expert_out` DRAM round-trip, zero
+        // `combine_shared`); for S >= 3, overlap `shared_down` with `moe_build_marlin_tasks` and
+        // run persistent hybrid 2-warp Marlin MoE (`m_cnt <= 2` register fast-path + `m_cnt >= 3`
+        // TC MMA).
+        if s <= 2 {
+            mlp.shared_down
+                .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+            batch.barrier()?;
+            pipes.moe_marlin_gemv_exec_and_combine_4b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                moe_w_v,
+                gu.as_view(),
+                down.as_view(),
+                sh_out_v,
+                sh_gate_v,
+                moe_inter_v,
+                block_out_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            return Ok(());
+        }
+
+        mlp.shared_down
+            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        pipes.moe_build_marlin_tasks(batch, moe_idx_v, expert_offsets_v, sorted_slots_v, moe_p)?;
+        batch.barrier()?;
+
+        // Stages 3-5: persistent hybrid Marlin gate_up_swiglu -> down -> combine_shared
+        pipes.moe_marlin_exec_and_combine_4b(
+            batch,
+            mixed_v,
+            sorted_slots_v,
+            moe_w_v,
+            gu.as_view(),
+            down.as_view(),
+            sh_out_v,
+            sh_gate_v,
+            moe_inter_v,
+            expert_out_v,
+            block_out_v,
+            moe_p,
+        )?;
+        batch.barrier()?;
+        return Ok(());
+    }
+
+    let MoeRoutedWeights::Raw {
+        switch_gate_w,
+        switch_gate_s,
+        switch_gate_b,
+        switch_up_w,
+        switch_up_s,
+        switch_up_b,
+        switch_down_w,
+        switch_down_s,
+        switch_down_b,
+    } = &mlp.routed
+    else {
+        unreachable!("Marlin routed MoE returned above");
+    };
+
+    let use_fused_shared = match &mlp.shared_gate_up {
+        LinearWeight::Raw(q) => {
+            matches!(s, 1..=4) && q.bits == mlp.shared_gate.bits && matches!(q.bits, 8 | 6 | 4)
+        }
+        LinearWeight::Marlin(_) => false,
+    };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = use_fused_shared
-        && pipes.can_fuse_moe_shared_down(
-            moe_p,
-            tc.shared_expert_intermediate_size,
-            mlp.shared_down.bits,
-            mlp.shared_down.group_size,
-        );
+        && match &mlp.shared_down {
+            LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_down(
+                moe_p,
+                tc.shared_expert_intermediate_size,
+                q.bits,
+                q.group_size,
+            ),
+            LinearWeight::Marlin(_) => false,
+        };
 
     // Concurrent Stage 1: `[router(+topk) || shared_fused (or shared_gate_up || shared_gate)]`!
     if fuse_router_topk {
@@ -5155,11 +6852,11 @@ pub(crate) fn encode_moe_block<B: Backend>(
     } else {
         pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
     }
-    if use_fused_shared {
+    if use_fused_shared && let LinearWeight::Raw(q) = &mlp.shared_gate_up {
         pipes.moe_shared_fused_m(
             batch,
             mixed_v,
-            mlp.shared_gate_up.as_view(),
+            q.as_view(),
             mlp.shared_gate.as_view(),
             sh_act_v,
             sh_gate_v,
@@ -5168,7 +6865,8 @@ pub(crate) fn encode_moe_block<B: Backend>(
             tc.shared_expert_intermediate_size,
         )?;
     } else {
-        pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate_up.as_view(), sh_gu_v, s)?;
+        mlp.shared_gate_up
+            .encode_matmul(pipes, batch, mixed_v, sh_gu_v, s)?;
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
     }
     batch.barrier()?;
@@ -5181,7 +6879,8 @@ pub(crate) fn encode_moe_block<B: Backend>(
         }
         if use_fused_shared {
             if !fuse_shared_down {
-                pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
+                mlp.shared_down
+                    .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
             }
         } else {
             pipes.swiglu_split_last(
@@ -5198,7 +6897,8 @@ pub(crate) fn encode_moe_block<B: Backend>(
     // Stage 3: if `!use_fused_shared`, launch `shared_down` concurrently with routed experts
     // (`shared_out` is not read until the final `combine` step!).
     if !use_fused_shared {
-        pipes.qmv_or_qmm(batch, sh_act_v, mlp.shared_down.as_view(), sh_out_v, s)?;
+        mlp.shared_down
+            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
     }
     if pipes.prefer_grouped_moe(s) && scratch.max_s >= 4 {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
@@ -5209,15 +6909,15 @@ pub(crate) fn encode_moe_block<B: Backend>(
             mixed_v,
             moe_idx_v,
             moe_w_v,
-            mlp.switch_gate_w.view(),
-            mlp.switch_gate_s.view(),
-            mlp.switch_gate_b.view(),
-            mlp.switch_up_w.view(),
-            mlp.switch_up_s.view(),
-            mlp.switch_up_b.view(),
-            mlp.switch_down_w.view(),
-            mlp.switch_down_s.view(),
-            mlp.switch_down_b.view(),
+            switch_gate_w.view(),
+            switch_gate_s.view(),
+            switch_gate_b.view(),
+            switch_up_w.view(),
+            switch_up_s.view(),
+            switch_up_b.view(),
+            switch_down_w.view(),
+            switch_down_s.view(),
+            switch_down_b.view(),
             sh_out_v,
             sh_gate_v,
             expert_offsets_v,
@@ -5232,27 +6932,27 @@ pub(crate) fn encode_moe_block<B: Backend>(
             batch,
             mixed_v,
             moe_idx_v,
-            mlp.switch_gate_w.view(),
-            mlp.switch_gate_s.view(),
-            mlp.switch_gate_b.view(),
-            mlp.switch_up_w.view(),
-            mlp.switch_up_s.view(),
-            mlp.switch_up_b.view(),
+            switch_gate_w.view(),
+            switch_gate_s.view(),
+            switch_gate_b.view(),
+            switch_up_w.view(),
+            switch_up_s.view(),
+            switch_up_b.view(),
             moe_inter_v,
             moe_p,
         )?;
         batch.barrier()?;
-        if fuse_shared_down {
+        if fuse_shared_down && let LinearWeight::Raw(sh_down_q) = &mlp.shared_down {
             pipes.moe_down_shared_combine(
                 batch,
                 moe_inter_v,
                 moe_idx_v,
                 moe_w_v,
-                mlp.switch_down_w.view(),
-                mlp.switch_down_s.view(),
-                mlp.switch_down_b.view(),
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
                 sh_act_v,
-                mlp.shared_down.as_view(),
+                sh_down_q.as_view(),
                 sh_gate_v,
                 block_out_v,
                 moe_p,
@@ -5263,9 +6963,9 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 moe_inter_v,
                 moe_idx_v,
                 moe_w_v,
-                mlp.switch_down_w.view(),
-                mlp.switch_down_s.view(),
-                mlp.switch_down_b.view(),
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
                 sh_out_v,
                 sh_gate_v,
                 block_out_v,
@@ -5366,8 +7066,8 @@ pub(crate) fn load_hc<B: Backend>(
     )?;
     Ok(GatedResidual {
         hc_norm,
-        down,
-        up,
+        down: LinearWeight::Raw(down),
+        up: LinearWeight::Raw(up),
         emit_inject,
     })
 }
@@ -5407,13 +7107,13 @@ fn load_gdn<B: Backend>(
         })?;
     let out_proj = load_quant_linear(ctx, repo, &format!("{prefix}.out_proj"), out_in_dim)?;
     Ok(Gdn {
-        in_proj,
+        in_proj: LinearWeight::Raw(in_proj),
         splits,
         conv_w,
         a_log,
         dt_bias,
         norm_w,
-        out_proj,
+        out_proj: LinearWeight::Raw(out_proj),
     })
 }
 
@@ -5458,13 +7158,13 @@ pub(crate) fn load_qsa<B: Backend>(
         })?;
     let o_proj = load_quant_linear(ctx, repo, &format!("{prefix}.o_proj"), o_in_dim)?;
     Ok(Qsa {
-        in_proj,
+        in_proj: LinearWeight::Raw(in_proj),
         splits,
         q_norm,
         k_norm,
         idx_q_norm,
         idx_k_norm,
-        o_proj,
+        o_proj: LinearWeight::Raw(o_proj),
     })
 }
 
@@ -5505,17 +7205,19 @@ pub(crate) fn load_moe<B: Backend>(
 
     Ok(Moe {
         gate_w,
-        switch_gate_w,
-        switch_gate_s,
-        switch_gate_b,
-        switch_up_w,
-        switch_up_s,
-        switch_up_b,
-        switch_down_w,
-        switch_down_s,
-        switch_down_b,
-        shared_gate_up,
-        shared_down,
+        routed: MoeRoutedWeights::Raw {
+            switch_gate_w,
+            switch_gate_s,
+            switch_gate_b,
+            switch_up_w,
+            switch_up_s,
+            switch_up_b,
+            switch_down_w,
+            switch_down_s,
+            switch_down_b,
+        },
+        shared_gate_up: LinearWeight::Raw(shared_gate_up),
+        shared_down: LinearWeight::Raw(shared_down),
         shared_gate,
     })
 }

@@ -5,7 +5,7 @@
 //! PLE/GDN/QSA caches) together via `Qwen4Model::step_batched_decode` matches solo `B = 1` greedy
 //! output, and prints exact step latency, per-user tok/s, and aggregate tok/s for each batch size.
 
-use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
+use std::{ops::ControlFlow, path::PathBuf, sync::atomic::AtomicBool, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
@@ -54,8 +54,26 @@ fn prefill_and_first_token(
     model: &Qwen4Model<DefaultBackend>,
     prompt_ids: &[u32],
     max_ctx: u32,
+    prime_mtp: bool,
 ) -> Result<(ModelCache<DefaultBackend>, u32)> {
     let mut cache = model.new_cache(max_ctx)?;
+    if prime_mtp && model.has_mtp() {
+        let mut first_tok = 0_u32;
+        let _ = model.generate_streaming_with_cache(
+            &mut cache,
+            prompt_ids,
+            1,
+            &[],
+            1,
+            SamplingConfig::default(),
+            None,
+            |tok| {
+                first_tok = tok;
+                ControlFlow::Continue(())
+            },
+        )?;
+        return Ok((cache, first_tok));
+    }
     let cancel = AtomicBool::new(false);
     let n = prompt_ids.len();
     if n > 1 {
@@ -111,6 +129,7 @@ fn main() -> Result<()> {
     let steps: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(128);
     let same_prompt = args.iter().any(|a| a == "--same-prompt");
     let do_profile = args.iter().any(|a| a == "--profile");
+    let use_mtp = args.iter().any(|a| a == "--mtp");
 
     let tokenizer = Tokenizer::from_file(&tok_path)
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
@@ -140,7 +159,7 @@ fn main() -> Result<()> {
     let mut refs: Vec<Vec<u32>> = Vec::with_capacity(encoded_prompts.len());
     let mut ref_ws = model.new_batched_decode_workspace(1, max_ctx)?;
     for p in &encoded_prompts {
-        let (mut cache, mut cur) = prefill_and_first_token(&model, p, max_ctx)?;
+        let (mut cache, mut cur) = prefill_and_first_token(&model, p, max_ctx, false)?;
         let mut seq = Vec::with_capacity(parity_steps + 1);
         seq.push(cur);
         let slot = [BatchedSlotSampling {
@@ -180,7 +199,7 @@ fn main() -> Result<()> {
     let mut base_caches: Vec<(ModelCache<DefaultBackend>, u32)> =
         Vec::with_capacity(encoded_prompts.len());
     for p in &encoded_prompts {
-        base_caches.push(prefill_and_first_token(&model, p, max_ctx)?);
+        base_caches.push(prefill_and_first_token(&model, p, max_ctx, use_mtp)?);
     }
 
     for &b in &batch_sizes {
@@ -212,29 +231,85 @@ fn main() -> Result<()> {
             warmup_caches.push(model.clone_cache(&base_caches[pid].0)?);
         }
         let mut warmup_toks = cur_toks.clone();
+        let max_accept_all = vec![1024_usize; b];
         for _ in 0..2 {
             let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                 warmup_caches.iter_mut().collect();
-            let next = model.step_batched_decode(&warmup_toks, &mut refs_mut, &slots, &mut ws)?;
-            for (dst, &t) in warmup_toks.iter_mut().zip(next.iter()) {
-                *dst = i32::try_from(t).unwrap_or(0);
+            if use_mtp && b >= 2 && model.can_batched_mtp(&refs_mut) {
+                let outcomes = model.step_batched_mtp_decode(
+                    &warmup_toks,
+                    &[],
+                    &max_accept_all,
+                    &mut refs_mut,
+                    &mut ws,
+                )?;
+                for (dst, out) in warmup_toks.iter_mut().zip(outcomes.iter()) {
+                    if let Some(&last) = out.tokens().last() {
+                        *dst = i32::try_from(last).unwrap_or(0);
+                    }
+                }
+            } else {
+                let next =
+                    model.step_batched_decode(&warmup_toks, &mut refs_mut, &slots, &mut ws)?;
+                for (dst, &t) in warmup_toks.iter_mut().zip(next.iter()) {
+                    *dst = i32::try_from(t).unwrap_or(0);
+                }
             }
         }
         drop(warmup_caches);
 
         let t0 = Instant::now();
-        for _ in 0..steps {
-            let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> = caches.iter_mut().collect();
-            let next = model.step_batched_decode(&cur_toks, &mut refs_mut, &slots, &mut ws)?;
-            for ((dst, hist), &t) in cur_toks.iter_mut().zip(history.iter_mut()).zip(next.iter()) {
-                *dst = i32::try_from(t).unwrap_or(0);
-                hist.push(t);
+        let mut total_emitted = 0_usize;
+        let mut total_drafted = 0_usize;
+        let mut total_accepted = 0_usize;
+        let mut cycles = 0_usize;
+        if use_mtp && b >= 2 {
+            while history.iter().map(Vec::len).min().unwrap_or(0) <= steps {
+                let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
+                    caches.iter_mut().collect();
+                let outcomes = model.step_batched_mtp_decode(
+                    &cur_toks,
+                    &[],
+                    &max_accept_all,
+                    &mut refs_mut,
+                    &mut ws,
+                )?;
+                cycles += 1;
+                for ((dst, hist), out) in cur_toks
+                    .iter_mut()
+                    .zip(history.iter_mut())
+                    .zip(outcomes.iter())
+                {
+                    total_drafted += 1;
+                    if out.accepted_draft {
+                        total_accepted += 1;
+                    }
+                    for &t in out.tokens() {
+                        hist.push(t);
+                        total_emitted += 1;
+                        *dst = i32::try_from(t).unwrap_or(0);
+                    }
+                }
+            }
+        } else {
+            for _ in 0..steps {
+                let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
+                    caches.iter_mut().collect();
+                let next = model.step_batched_decode(&cur_toks, &mut refs_mut, &slots, &mut ws)?;
+                cycles += 1;
+                for ((dst, hist), &t) in
+                    cur_toks.iter_mut().zip(history.iter_mut()).zip(next.iter())
+                {
+                    *dst = i32::try_from(t).unwrap_or(0);
+                    hist.push(t);
+                    total_emitted += 1;
+                }
             }
         }
         let elapsed = t0.elapsed().as_secs_f64();
-        let ms_per_step = elapsed * 1e3 / (steps as f64);
-        let per_user_tps = (steps as f64) / elapsed;
-        let agg_tps = ((b * steps) as f64) / elapsed;
+        let ms_per_step = elapsed * 1e3 / (cycles.max(1) as f64);
+        let agg_tps = (total_emitted as f64) / elapsed;
+        let per_user_tps = agg_tps / (b as f64);
 
         // Check parity against solo B=1 reference across all B slots (step 1 + first
         // `parity_steps`)
@@ -255,20 +330,40 @@ fn main() -> Result<()> {
                 }
             }
         }
-        println!(
-            " batch={b:<2} | {ms_per_step:6.2} ms/step | per-user={per_user_tps:6.1} tok/s | \
-             aggregate={agg_tps:7.1} tok/s | step1={} | parity_16={}",
-            if step1_diffs == 0 {
-                "EXACT".to_owned()
-            } else {
-                format!("{step1_diffs}_DIFF")
-            },
-            if mismatches == 0 {
-                "EXACT".to_owned()
-            } else {
-                format!("{mismatches}_DIFF")
-            }
-        );
+        if use_mtp && total_drafted > 0 {
+            let acc_pct = 100.0 * (total_accepted as f64) / (total_drafted as f64);
+            let tok_per_cyc = (total_emitted as f64) / ((cycles * b) as f64);
+            println!(
+                " batch={b:<2} (MTP K=1) | {ms_per_step:6.2} ms/cyc | acc={acc_pct:5.1}% \
+                 ({tok_per_cyc:.2} t/c) | per-user={per_user_tps:6.1} tok/s | \
+                 aggregate={agg_tps:7.1} tok/s | step1={} | parity_16={}",
+                if step1_diffs == 0 {
+                    "EXACT".to_owned()
+                } else {
+                    format!("{step1_diffs}_DIFF")
+                },
+                if mismatches == 0 {
+                    "EXACT".to_owned()
+                } else {
+                    format!("{mismatches}_DIFF")
+                }
+            );
+        } else {
+            println!(
+                " batch={b:<2} | {ms_per_step:6.2} ms/step | per-user={per_user_tps:6.1} tok/s | \
+                 aggregate={agg_tps:7.1} tok/s | step1={} | parity_16={}",
+                if step1_diffs == 0 {
+                    "EXACT".to_owned()
+                } else {
+                    format!("{step1_diffs}_DIFF")
+                },
+                if mismatches == 0 {
+                    "EXACT".to_owned()
+                } else {
+                    format!("{mismatches}_DIFF")
+                }
+            );
+        }
         if do_profile && b == max_b && b >= 2 {
             let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> = caches.iter_mut().collect();
             let breakdown = model.profile_batched_decode_breakdown(&mut refs_mut, &mut ws)?;

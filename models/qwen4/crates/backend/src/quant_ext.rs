@@ -157,9 +157,9 @@ fn encode_requantize<B: Qwen4Backend>(
             ),
         })?;
     let dst: QuantWeight<B> = QuantWeight {
-        w_q: dev.alloc_buffer(dst_w_bytes, Placement::Host)?,
-        scales: dev.alloc_buffer(dst_sb_bytes, Placement::Host)?,
-        biases: dev.alloc_buffer(dst_sb_bytes, Placement::Host)?,
+        w_q: dev.alloc_buffer(dst_w_bytes, Placement::Device)?,
+        scales: dev.alloc_buffer(dst_sb_bytes, Placement::Device)?,
+        biases: dev.alloc_buffer(dst_sb_bytes, Placement::Device)?,
         out_dim: rows,
         in_dim: src.in_dim,
         bits: target_bits,

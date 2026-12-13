@@ -147,6 +147,7 @@ pub struct CudaContext {
     compute_capability: (i32, i32),
     sm_count: u32,
     total_mem: usize,
+    async_mem_pool: bool,
     allocated: Arc<AtomicUsize>,
 }
 
@@ -211,11 +212,34 @@ impl CudaContext {
             .map_err(creation("cuDeviceGetAttribute"))?;
         let total_mem = ctx.total_mem().map_err(creation("cuDeviceTotalMem"))?;
         let stream = ctx.new_stream().map_err(creation("cuStreamCreate"))?;
+        let async_mem_pool =
+            attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED)
+                .is_ok_and(|v| v != 0);
+        if async_mem_pool {
+            // Retain up to min(total_mem / 8, 8 GiB) in CUDA's stream-ordered pool across
+            // `cuStreamSynchronize` so per-request KV caches and prefill scratch allocate/free
+            // in sub-microseconds without OS/driver sync stalls. `with_autoreleasepool` trims
+            // the pool back to 0 on model unload.
+            let threshold: u64 = ((total_mem / 8) as u64).min(8_u64 * 1024 * 1024 * 1024);
+            // SAFETY: `ctx` is bound and its device supports default memory pools.
+            #[allow(unsafe_code)]
+            unsafe {
+                if let Ok(pool) = result::device::get_default_mem_pool(ctx.cu_device()) {
+                    let mut val = threshold;
+                    let _ = result::mem_pool::set_attribute(
+                        pool,
+                        sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                        std::ptr::addr_of_mut!(val).cast::<std::ffi::c_void>(),
+                    );
+                }
+            }
+        }
         tracing::info!(
             device = %device_name,
             compute_capability = ?compute_capability,
             sm_count,
             total_mem_mib = total_mem / (1024 * 1024),
+            async_mem_pool,
             "opened tensa CUDA device"
         );
         let graphs_enabled = std::env::var(GRAPHS_ENV)
@@ -233,6 +257,7 @@ impl CudaContext {
             compute_capability,
             sm_count,
             total_mem,
+            async_mem_pool,
             allocated: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -335,7 +360,14 @@ impl Backend for CudaContext {
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<CudaBuffer> {
-        let alloc = Allocation::new(&self.ctx, len_bytes, placement, &self.allocated)?;
+        let async_stream = self.async_mem_pool.then_some(&self.stream);
+        let alloc = Allocation::new(
+            &self.ctx,
+            async_stream,
+            len_bytes,
+            placement,
+            &self.allocated,
+        )?;
         Ok(CudaBuffer::new(Arc::new(alloc), len_bytes))
     }
 
@@ -431,6 +463,22 @@ impl Backend for CudaContext {
             allocated_bytes,
             buffer_count: seen.len(),
         })
+    }
+
+    fn with_autoreleasepool<R>(&self, f: impl FnOnce() -> R) -> R {
+        let out = f();
+        if self.async_mem_pool && self.ctx.bind_to_thread().is_ok() {
+            let _ = self.stream.synchronize();
+            // SAFETY: `ctx` is bound, `stream` is drained, and `cuMemPoolTrimTo(pool, 0)` safely
+            // releases cached unused pool memory back to the CUDA driver so unload reaches 0 GiB.
+            #[allow(unsafe_code)]
+            unsafe {
+                if let Ok(pool) = result::device::get_default_mem_pool(self.ctx.cu_device()) {
+                    let _ = result::mem_pool::trim_to(pool, 0);
+                }
+            }
+        }
+        out
     }
 
     fn reborrow<'short, 'long: 'short>(view: CudaView<'long>) -> CudaView<'short> {

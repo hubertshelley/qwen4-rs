@@ -513,6 +513,28 @@ __device__ __forceinline__ uint q4_smem_addr(const void* ptr) {
     return static_cast<uint>(__cvta_generic_to_shared(ptr));
 }
 
+__device__ __forceinline__ void q4_cp_async_16(void* smem_dst, const void* gmem_src, bool pred) {
+    const uint addr = q4_smem_addr(smem_dst);
+    const int src_bytes = pred ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :
+        : "r"(addr), "l"(gmem_src), "r"(src_bytes)
+    );
+}
+
+__device__ __forceinline__ void q4_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void q4_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void q4_cp_async_wait1() {
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+}
+
 __device__ __forceinline__ void q4_ldmatrix_x4(uint (&r)[4], const void* smem_ptr) {
     const uint addr = q4_smem_addr(smem_ptr);
     asm volatile(
