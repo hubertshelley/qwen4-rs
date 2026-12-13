@@ -47,6 +47,7 @@ struct ArgmaxParams {
 constexpr uint ARGMAX_THREADS = 256;
 // 16-byte logit loads each argmax thread keeps in flight.
 constexpr uint ARGMAX_UNROLL = 8;
+constexpr uint ARGMAX_MB_BLOCKS = 128;
 
 __device__ __forceinline__ float neg_inf() { return __uint_as_float(0xff800000u); }
 
@@ -411,6 +412,126 @@ __device__ __forceinline__ void argmax_bf16(const bfloat* __restrict__ logits,
     }
 }
 
+// Multi-block single-launch argmax over bf16 logits (lowest index wins ties, bit-identical to
+// argmax_bf16). Grid (threadgroups): (128, S, 1), block (256, 1, 1). Each block scans a contiguous
+// chunk of V, writes its (best_v, best_i) to scratch, and the last block (via atomicAdd on
+// done[s], immediately reset to 0 for CUDA Graph replay) reduces all 128 partial winners.
+__device__ __forceinline__ void argmax_bf16_multiblock(const bfloat* __restrict__ logits,
+                                                       uint* __restrict__ out_ids,
+                                                       const uint* __restrict__ vocab_map,
+                                                       float* __restrict__ partial_vals,
+                                                       uint* __restrict__ partial_idxs,
+                                                       uint* __restrict__ done,
+                                                       const ArgmaxParams& p, uint blk, uint s) {
+    __shared__ float tg_vals[ARGMAX_THREADS / 32];
+    __shared__ uint tg_idxs[ARGMAX_THREADS / 32];
+    __shared__ bool is_last;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_idx = simdgroup_index_in_threadgroup();
+    if (s >= p.S) {
+        return;  // block-uniform
+    }
+
+    const bfloat* row = logits + usize(s) * usize(p.V);
+    const uint chunk = ((p.V + ARGMAX_MB_BLOCKS - 1u) / ARGMAX_MB_BLOCKS + 7u) & ~7u;
+    const uint start = min(blk * chunk, p.V);
+    const uint end = min(start + chunk, p.V);
+
+    float best_v = neg_inf();
+    uint best_i = p.V;
+
+    const bool aligned = (reinterpret_cast<usize>(row) & 15u) == 0;
+    const uint vec_end = aligned ? (end & ~7u) : start;
+    if (aligned && start < vec_end) {
+        for (uint i = start + tid * 8u; i < vec_end; i += ARGMAX_THREADS * 8u) {
+            const uint4 q = __ldg(reinterpret_cast<const uint4*>(row + i));
+            const uint w[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+                const ushort bits =
+                    static_cast<ushort>((j & 1u) ? (w[j >> 1] >> 16) : (w[j >> 1] & 0xFFFFu));
+                const float f = q4_bf16_to_f32(bits);
+                if (f > best_v || (f == best_v && (i + j) < best_i)) {
+                    best_v = f;
+                    best_i = i + j;
+                }
+            }
+        }
+    }
+    for (uint i = vec_end + tid; i < end; i += ARGMAX_THREADS) {
+        const float f = row[i];
+        if (f > best_v || (f == best_v && i < best_i)) {
+            best_v = f;
+            best_i = i;
+        }
+    }
+
+    const float sg_max = simd_max(best_v);
+    const uint cand = (best_v == sg_max) ? best_i : p.V;
+    const uint sg_win = simd_min(cand);
+    if (lane == 0) {
+        tg_vals[sg_idx] = sg_max;
+        tg_idxs[sg_idx] = sg_win;
+    }
+    threadgroup_barrier_all();
+
+    if (sg_idx == 0) {
+        constexpr uint WARPS = ARGMAX_THREADS / 32;
+        const float v = (lane < WARPS) ? tg_vals[lane] : neg_inf();
+        const uint id = (lane < WARPS) ? tg_idxs[lane] : p.V;
+        const float b_max = simd_max(v);
+        const uint c2 = (v == b_max) ? id : p.V;
+        const uint b_win = simd_min(c2);
+        if (lane == 0) {
+            const usize slot = usize(s) * usize(ARGMAX_MB_BLOCKS) + usize(blk);
+            partial_vals[slot] = b_max;
+            partial_idxs[slot] = b_win;
+            __threadfence();
+            const uint prev = atomicAdd(&done[s], 1u);
+            is_last = (prev == ARGMAX_MB_BLOCKS - 1u);
+            if (is_last) {
+                atomicExch(&done[s], 0u);
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    if (!is_last) {
+        return;
+    }
+
+    // Last block reduces the 128 partial winners using coherent L2 loads (bypass L1).
+    float pv = neg_inf();
+    uint pi = p.V;
+    if (tid < ARGMAX_MB_BLOCKS) {
+        const usize slot = usize(s) * usize(ARGMAX_MB_BLOCKS) + usize(tid);
+        pv = q4q::q4_ldcg_f32(partial_vals + slot);
+        pi = q4q::q4_ldcg_u32(partial_idxs + slot);
+    }
+    const float w_max = simd_max(pv);
+    const uint w_cand = (pv == w_max) ? pi : p.V;
+    const uint w_win = simd_min(w_cand);
+    if (lane == 0) {
+        tg_vals[sg_idx] = w_max;
+        tg_idxs[sg_idx] = w_win;
+    }
+    threadgroup_barrier_all();
+
+    if (sg_idx == 0) {
+        constexpr uint WARPS = ARGMAX_THREADS / 32;
+        const float v = (lane < WARPS) ? tg_vals[lane] : neg_inf();
+        const uint id = (lane < WARPS) ? tg_idxs[lane] : p.V;
+        const float g_max = simd_max(v);
+        const uint c2 = (v == g_max) ? id : p.V;
+        const uint winner = simd_min(c2);
+        if (lane == 0) {
+            out_ids[s] = (p.use_vocab_map != 0u && winner < p.V) ? vocab_map[winner] : winner;
+        }
+    }
+}
+
 }  // namespace ple_and_sample_detail
 
 // Grid: (head_dim, num_heads, S) threads, block (min(head_dim, 128), 1, 1).
@@ -482,4 +603,18 @@ Q4_KERNEL gpu_argmax_bf16_native(Q4_GRID_PARAM, const bfloat* __restrict__ logit
     (void)q4_threads_per_grid;
     ple_and_sample_detail::argmax_bf16(logits, out_ids, vocab_map, p,
                                        threadgroup_position_in_grid().x);
+}
+
+// Grid (threadgroups): (128, S, 1), block (256, 1, 1).
+Q4_KERNEL gpu_argmax_bf16_multiblock_native(Q4_GRID_PARAM, const bfloat* __restrict__ logits,
+                                            uint* __restrict__ out_ids,
+                                            const uint* __restrict__ vocab_map,
+                                            float* __restrict__ partial_vals,
+                                            uint* __restrict__ partial_idxs,
+                                            uint* __restrict__ done,
+                                            const ple_and_sample_detail::ArgmaxParams p) {
+    (void)q4_threads_per_grid;
+    const uint3 tgid = threadgroup_position_in_grid();
+    ple_and_sample_detail::argmax_bf16_multiblock(logits, out_ids, vocab_map, partial_vals,
+                                                  partial_idxs, done, p, tgid.x, tgid.y);
 }

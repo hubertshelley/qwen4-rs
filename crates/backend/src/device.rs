@@ -59,6 +59,17 @@ pub struct LaunchTuning {
     pub qmv_split_k_warps: u32,
     /// Output rows per SIMD group of the warp-per-rows decode kernels.
     pub rows: SimdgroupRows,
+    /// Open decode and MTP batches with `concurrent: true` so backends with DAG graphs (CUDA)
+    /// overlap independent kernels between explicit barriers.
+    pub concurrent_decode: bool,
+    /// Fuse HC deferred inject + grouped RMSNorm + `hc.down` into one kernel (`S = 1..=4`).
+    pub fuse_hc_inject_norm_down: bool,
+    /// Fuse MoE router matvec + top-k softmax into one multi-block kernel (`S <= 16`).
+    pub fuse_moe_router_topk: bool,
+    /// Fuse `shared_expert.down_proj` into `moe_down_combine_4b` (`S = 1..=4`).
+    pub fuse_moe_shared_down: bool,
+    /// Use multi-block argmax over large vocabularies (`S <= 16`).
+    pub multiblock_argmax: bool,
 }
 
 /// Output rows each SIMD group computes in the warp-per-rows decode kernels. The launchers size
@@ -69,6 +80,8 @@ pub struct LaunchTuning {
 pub struct SimdgroupRows {
     /// `moe_router_matvec_bf16_native` router logits.
     pub moe_router: u32,
+    /// `moe_gate_up_swiglu_qmv_4b` intermediate rows (one gate and one up row each).
+    pub moe_gate_up: u32,
     /// `moe_down_combine_qmv_4b` output rows.
     pub moe_down: u32,
     /// `moe_shared_gate_up_swiglu_*` activation rows (one gate and one up row each).
@@ -132,6 +145,14 @@ pub trait Backend: fmt::Debug + Sized + 'static {
     ///
     /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer>;
+
+    /// Allocates a zero-initialized buffer of `len_bytes` with the given placement (e.g. for
+    /// recurrent/conv states and device atomic completion counters).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
+    fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<Self::Buffer>;
 
     /// Allocates a [`Placement::Host`] buffer initialized from `data`.
     ///

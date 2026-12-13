@@ -122,11 +122,58 @@ Q4_KERNEL gdn_conv_silu_qknorm_gbeta_native(Q4_GRID_PARAM, const bfloat* __restr
 
     float vals[8];
     float sum_sq = 0.0f;
-    for (uint i = 0; i < elems; ++i) {
-        const uint ch = head * p.D + d_base + i;
-        const float silu_v = conv_silu_channel(proj_all, prev_conv_state, conv_w, new_conv_state, p, conv_dim, keep, s, ch);
-        vals[i] = silu_v;
-        if (head < 2 * p.HK) sum_sq = fmaf(silu_v, silu_v, sum_sq);
+    if (elems == 4 && p.conv_k == 4) {
+        // Fast vectorized path: 4 contiguous channels loaded via 8-byte uint2 accesses (4x fewer
+        // transactions than per-channel scalar loads).
+        const uint ch0 = head * p.D + d_base;
+        const F4 w0 = load_bf4(conv_w + size_t(ch0 + 0) * 4u);
+        const F4 w1 = load_bf4(conv_w + size_t(ch0 + 1) * 4u);
+        const F4 w2 = load_bf4(conv_w + size_t(ch0 + 2) * 4u);
+        const F4 w3 = load_bf4(conv_w + size_t(ch0 + 3) * 4u);
+        const float cw[4][4] = {
+            {w0.x, w1.x, w2.x, w3.x},
+            {w0.y, w1.y, w2.y, w3.y},
+            {w0.z, w1.z, w2.z, w3.z},
+            {w0.w, w1.w, w2.w, w3.w},
+        };
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint k = 0; k < 4u; ++k) {
+            const int t_in = int(s) + int(k) - 3;
+            const bfloat* src = (t_in < 0)
+                                    ? (prev_conv_state + size_t(t_in + 3) * size_t(conv_dim) + ch0)
+                                    : (proj_all + size_t(t_in) * size_t(p.in_stride) + ch0);
+            const F4 tap = load_bf4(src);
+            acc[0] = fmaf(tap.x, cw[k][0], acc[0]);
+            acc[1] = fmaf(tap.y, cw[k][1], acc[1]);
+            acc[2] = fmaf(tap.z, cw[k][2], acc[2]);
+            acc[3] = fmaf(tap.w, cw[k][3], acc[3]);
+        }
+        if (s == p.S - 1) {
+#pragma unroll
+            for (uint k = 0; k < 3u; ++k) {
+                const int t_src = int(p.S) - 3 + int(k);
+                const bfloat* src = (t_src < 0)
+                                        ? (prev_conv_state + size_t(t_src + 3) * size_t(conv_dim) + ch0)
+                                        : (proj_all + size_t(t_src) * size_t(p.in_stride) + ch0);
+                *reinterpret_cast<uint2*>(new_conv_state + size_t(k) * size_t(conv_dim) + ch0) =
+                    *reinterpret_cast<const uint2*>(src);
+            }
+        }
+#pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            const float silu_v = acc[i] / (1.0f + expf(-acc[i]));
+            vals[i] = silu_v;
+            if (head < 2 * p.HK) sum_sq = fmaf(silu_v, silu_v, sum_sq);
+        }
+    } else {
+        for (uint i = 0; i < elems; ++i) {
+            const uint ch = head * p.D + d_base + i;
+            const float silu_v =
+                conv_silu_channel(proj_all, prev_conv_state, conv_w, new_conv_state, p, conv_dim, keep, s, ch);
+            vals[i] = silu_v;
+            if (head < 2 * p.HK) sum_sq = fmaf(silu_v, silu_v, sum_sq);
+        }
     }
 
     bfloat* dst;

@@ -27,6 +27,8 @@ typedef unsigned char uchar;
 
 #define Q4_GRID_PARAM const uint3 q4_threads_per_grid, const uint3 q4_block_offset
 #define Q4_KERNEL extern "C" __global__ void
+#define Q4_KERNEL_BOUNDS(MAX_THREADS, MIN_BLOCKS) \
+    extern "C" __global__ __launch_bounds__(MAX_THREADS, MIN_BLOCKS) void
 
 // NVRTC compiles without host headers, so <cmath>'s INFINITY is not available.
 #ifndef INFINITY
@@ -219,6 +221,20 @@ struct Raw {
 
 __device__ __forceinline__ uint ldg_u32(const uchar* p) { return __ldg(reinterpret_cast<const uint*>(p)); }
 
+// Cache-global loads (bypass L1, read coherent L2): used by last-block atomic reductions so
+// writes flushed by other blocks via __threadfence() are never shadowed by stale L1 lines.
+__device__ __forceinline__ float q4_ldcg_f32(const float* p) {
+    float v;
+    asm("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint q4_ldcg_u32(const uint* p) {
+    uint v;
+    asm("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
 // Loads one chunk. 16- and 8-byte chunks use one vector load when the address allows it and fall
 // back to 4-byte loads otherwise (rows are always 4-byte aligned: K is a multiple of 64).
 template <int BITS, uint CW> __device__ __forceinline__ Raw load_raw(const uchar* p) {
@@ -258,6 +274,45 @@ template <int BITS> __device__ __forceinline__ float weight_at(const Raw& r, uin
     }
 }
 
+// Partial dot of 8 weights starting at weight offset 8 * s8 inside r against xv[0..8], using four
+// independent accumulators so Ampere's 4-cycle FMA latency stays hidden.
+template <int BITS> __device__ __forceinline__ float dot8_raw(const Raw& r, uint s8, const float (&xv)[8]) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if constexpr (BITS == 4) {
+        const uint packed = r.w[s8];
+        a0 = fmaf(static_cast<float>((packed) & 0xFu), xv[0], a0);
+        a1 = fmaf(static_cast<float>((packed >> 4) & 0xFu), xv[1], a1);
+        a2 = fmaf(static_cast<float>((packed >> 8) & 0xFu), xv[2], a2);
+        a3 = fmaf(static_cast<float>((packed >> 12) & 0xFu), xv[3], a3);
+        a0 = fmaf(static_cast<float>((packed >> 16) & 0xFu), xv[4], a0);
+        a1 = fmaf(static_cast<float>((packed >> 20) & 0xFu), xv[5], a1);
+        a2 = fmaf(static_cast<float>((packed >> 24) & 0xFu), xv[6], a2);
+        a3 = fmaf(static_cast<float>((packed >> 28) & 0xFu), xv[7], a3);
+    } else if constexpr (BITS == 8) {
+        const uint w0 = r.w[2u * s8];
+        const uint w1 = r.w[2u * s8 + 1u];
+        a0 = fmaf(static_cast<float>((w0) & 0xFFu), xv[0], a0);
+        a1 = fmaf(static_cast<float>((w0 >> 8) & 0xFFu), xv[1], a1);
+        a2 = fmaf(static_cast<float>((w0 >> 16) & 0xFFu), xv[2], a2);
+        a3 = fmaf(static_cast<float>((w0 >> 24) & 0xFFu), xv[3], a3);
+        a0 = fmaf(static_cast<float>((w1) & 0xFFu), xv[4], a0);
+        a1 = fmaf(static_cast<float>((w1 >> 8) & 0xFFu), xv[5], a1);
+        a2 = fmaf(static_cast<float>((w1 >> 16) & 0xFFu), xv[6], a2);
+        a3 = fmaf(static_cast<float>((w1 >> 24) & 0xFFu), xv[7], a3);
+    } else {
+        const uint base = s8 * 8u;
+        a0 = fmaf(weight_at<BITS>(r, base + 0u), xv[0], a0);
+        a1 = fmaf(weight_at<BITS>(r, base + 1u), xv[1], a1);
+        a2 = fmaf(weight_at<BITS>(r, base + 2u), xv[2], a2);
+        a3 = fmaf(weight_at<BITS>(r, base + 3u), xv[3], a3);
+        a0 = fmaf(weight_at<BITS>(r, base + 4u), xv[4], a0);
+        a1 = fmaf(weight_at<BITS>(r, base + 5u), xv[5], a1);
+        a2 = fmaf(weight_at<BITS>(r, base + 6u), xv[6], a2);
+        a3 = fmaf(weight_at<BITS>(r, base + 7u), xv[7], a3);
+    }
+    return (a0 + a1) + (a2 + a3);
+}
+
 // sum_i q_i * x_i over the chunk's integer weights, with four independent accumulators.
 template <int BITS, uint CW> __device__ __forceinline__ float dot_raw(const Raw& r, const float (&x)[CW]) {
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -272,64 +327,55 @@ __device__ __forceinline__ float ldg_bf16(const bfloat* p) {
     return q4_bf16_to_f32(__ldg(reinterpret_cast<const ushort*>(p)));
 }
 
-// Activation source reading CW bf16 values and their sum: 16-byte loads when the address allows it
-// (chunk offsets are multiples of 16 elements, so only the base pointer decides), 8-byte loads
-// otherwise.
+// Activation source reading 8 bf16 values at a time (one 16-byte load when aligned, two 8-byte
+// loads otherwise), keeping only 8 floats live in registers instead of CW (saves 8..24 regs/thread).
 struct XBf16 {
     const bfloat* p;
-    template <uint CW> __device__ __forceinline__ float load(uint k, float (&x)[CW]) const {
-        static_assert(CW % 8 == 0, "chunk width must be a multiple of 8");
-        uint w[CW / 2];
+    __device__ __forceinline__ float load8(uint k, float (&x)[8]) const {
+        uint w[4];
         if ((reinterpret_cast<size_t>(p) & 15u) == 0) {
-            const uint4* q = reinterpret_cast<const uint4*>(p + k);
-#pragma unroll
-            for (uint j = 0; j < CW / 8; ++j) {
-                const uint4 v = q[j];
-                w[4 * j] = v.x;
-                w[4 * j + 1] = v.y;
-                w[4 * j + 2] = v.z;
-                w[4 * j + 3] = v.w;
-            }
+            const uint4 v = *reinterpret_cast<const uint4*>(p + k);
+            w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
         } else {
             const uint2* q = reinterpret_cast<const uint2*>(p + k);
-#pragma unroll
-            for (uint j = 0; j < CW / 4; ++j) {
-                const uint2 v = q[j];
-                w[2 * j] = v.x;
-                w[2 * j + 1] = v.y;
-            }
+            const uint2 a = q[0];
+            const uint2 b = q[1];
+            w[0] = a.x; w[1] = a.y; w[2] = b.x; w[3] = b.y;
         }
         float s = 0.0f;
 #pragma unroll
-        for (uint j = 0; j < CW / 2; ++j) {
+        for (uint j = 0; j < 4; ++j) {
             x[2 * j] = __uint_as_float(w[j] << 16);
             x[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+            s += x[2 * j] + x[2 * j + 1];
         }
-#pragma unroll
-        for (uint j = 0; j < CW; ++j) s += x[j];
         return s;
     }
 };
 
-// Activation source over a 16-byte aligned f32 array (typically a transformed activation staged in
-// shared memory), read as float4 vectors; chunk offsets are multiples of 4.
+// Activation source over a 16-byte aligned f32 array (shared memory), read as two float4 loads.
 struct XF32 {
     const float* p;
-    template <uint CW> __device__ __forceinline__ float load(uint k, float (&x)[CW]) const {
-        static_assert(CW % 4 == 0, "chunk width must be a multiple of 4");
+    __device__ __forceinline__ float load8(uint k, float (&x)[8]) const {
         const float4* q = reinterpret_cast<const float4*>(p + k);
-        float s = 0.0f;
-#pragma unroll
-        for (uint j = 0; j < CW / 4; ++j) {
-            const float4 v = q[j];
-            x[4 * j] = v.x;
-            x[4 * j + 1] = v.y;
-            x[4 * j + 2] = v.z;
-            x[4 * j + 3] = v.w;
-        }
-#pragma unroll
-        for (uint j = 0; j < CW; ++j) s += x[j];
-        return s;
+        const float4 a = q[0];
+        const float4 b = q[1];
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+        return ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w));
+    }
+};
+
+// Read-only global f32 activation source cached via __ldg (e.g. pre-SiLU HC weights in L1).
+struct XF32Ldg {
+    const float* p;
+    __device__ __forceinline__ float load8(uint k, float (&x)[8]) const {
+        const float4* q = reinterpret_cast<const float4*>(p + k);
+        const float4 a = __ldg(q);
+        const float4 b = __ldg(q + 1);
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+        return ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w));
     }
 };
 
@@ -382,11 +428,22 @@ __device__ __forceinline__ void rows_dot_multi(const Row (&rows)[NR], const X (&
         for (uint u = 0; u < U; ++u) {
 #pragma unroll
             for (uint m = 0; m < M; ++m) {
-                float xv[CW];
-                const float xs = x[m].template load<CW>(kk[u], xv);
+                float dot[NR];
+#pragma unroll
+                for (uint r = 0; r < NR; ++r) dot[r] = 0.0f;
+                float xs = 0.0f;
+#pragma unroll
+                for (uint s8 = 0; s8 < CW / 8u; ++s8) {
+                    float xv[8];
+                    xs += x[m].load8(kk[u] + s8 * 8u, xv);
+#pragma unroll
+                    for (uint r = 0; r < NR; ++r) {
+                        dot[r] += dot8_raw<BITS>(raw[u][r], s8, xv);
+                    }
+                }
 #pragma unroll
                 for (uint r = 0; r < NR; ++r) {
-                    const float c = fmaf(dot_raw<BITS, CW>(raw[u][r], xv), sc[u][r], xs * bi[u][r]);
+                    const float c = fmaf(dot[r], sc[u][r], xs * bi[u][r]);
                     acc[r][m] += valid[u] ? c : 0.0f;
                 }
             }
@@ -421,10 +478,12 @@ template <int BITS> struct DefaultCw {
 };
 
 // Chunks per row a full warp keeps in flight: enough to cover a 2048-wide row in one pass, capped
-// so a lane holds at most 8 outstanding chunk loads across its ROWS rows (register budget).
+// to stay at or below 64 registers/thread (50% occupancy on Ampere): 8-bit 16-byte chunks hold 4
+// words per chunk so cap at 4 chunks/lane across ROWS; narrower bit-widths cap at 8 chunks/lane.
 template <int BITS, uint ROWS> struct WarpUnroll {
     static constexpr uint cover = 2048u / (32u * DefaultCw<BITS>::value);
-    static constexpr uint cap = ROWS >= 8u ? 1u : 8u / ROWS;
+    static constexpr uint budget = (BITS == 8) ? 4u : 8u;
+    static constexpr uint cap = ROWS >= budget ? 1u : budget / ROWS;
     static constexpr uint value = cover < cap ? cover : cap;
 };
 
