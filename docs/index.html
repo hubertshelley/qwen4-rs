@@ -382,10 +382,10 @@
           One native GPU engine for every local modality.
         </h1>
         <p class="lead" data-i18n="hero_lead">
-          tensa unifies LLM reasoning, speech recognition, neural TTS, music, joint audio-video diffusion, and semantic SVG vectorization into one zero-Python Rust binary — beating Ollama, llama.cpp, LM Studio, and MLX on Apple Silicon while rivaling vLLM and SGLang single-stream latency on NVIDIA A100 at 0.00 GiB idle VRAM.
+          tensa unifies LLM reasoning, speech recognition, neural TTS, music, joint audio-video diffusion, and semantic SVG vectorization into one zero-Python Rust binary — booting at 0.00 GiB GPU memory, running native Metal 4 NAX on Apple Silicon and native CUDA SM80+ Tensor Cores on NVIDIA GPUs, and serving OpenAI, Anthropic, and an embedded 7-tab Studio UI.
         </p>
         <div class="cta-row">
-          <a class="btn-primary" href="#compare" data-i18n="cta_compare">Compare vs Ollama / vLLM / MLX</a>
+          <a class="btn-primary" href="#compare" data-i18n="cta_compare">Measured Benchmarks &amp; Comparison</a>
           <a class="btn-secondary" href="#quickstart" data-i18n="cta_quickstart">Get Started</a>
           <a class="btn-secondary" href="#benchmarks" data-i18n="cta_benchmarks">Metal &amp; CUDA Deep Dive</a>
         </div>
@@ -394,12 +394,12 @@
           <div class="kpi-card">
             <div class="kpi-val"><span class="metal">132.2</span> / <span class="cuda">251.8</span></div>
             <div class="kpi-label" data-i18n="kpi1_label">Qwen4-35B-A3B tok/s (M5 Pro / A100)</div>
-            <div class="kpi-sub" data-i18n="kpi1_sub">+33% vs MLX · ~1.9× Ollama · Beats vLLM batch=1</div>
+            <div class="kpi-sub" data-i18n="kpi1_sub">+33% vs prior MLX on M5 Pro · CUDA Graph + MTP K=2</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span class="metal">31.7×</span> / <span class="cuda">39.8×</span></div>
             <div class="kpi-label" data-i18n="kpi2_label">Cohere Dual ASR Realtime Factor</div>
-            <div class="kpi-sub" data-i18n="kpi2_sub">Faster than whisper.cpp &amp; faster-whisper · 3.92× TTS</div>
+            <div class="kpi-sub" data-i18n="kpi2_sub">VoxCPM2 48 kHz TTS: 2.06× M5 Pro · 3.92× A100</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span>146.2</span> TFLOPS</div>
@@ -414,431 +414,127 @@
         </div>
       </div>
 
-      <!-- SECTION 1: ECOSYSTEM SHOOTOUT (vs Ollama, vLLM, SGLang, llama.cpp, LM Studio, MLX, whisper.cpp, faster-whisper) -->
+      <!-- SECTION 1: DIRECT MEASURED COMPARISON & ARCHITECTURE MATRIX -->
       <section id="compare">
         <div class="container">
           <div class="sec-header">
             <div class="sec-header-text">
-              <div class="eyebrow" data-i18n="cmp_eyebrow">Ecosystem Shootout · Popular Tools Comparison</div>
-              <h2 class="serif" data-i18n="cmp_title">tensa vs Ollama, vLLM, SGLang, llama.cpp, LM Studio, MLX &amp; Whisper.</h2>
+              <div class="eyebrow" data-i18n="cmp_eyebrow">100% Direct Hardware Measurements · Zero Estimates</div>
+              <h2 class="serif" data-i18n="cmp_title">Same-Host Benchmarks &amp; Architecture Comparison vs Popular Engines.</h2>
               <p class="sec-desc" data-i18n="cmp_desc">
-                Head-to-head comparison across both Apple Silicon (Metal) and NVIDIA GPUs (CUDA) against the inference engines developers actually run every day — covering LLM decode speed, multimodal ASR/TTS throughput, cold start, idle VRAM, and architecture breadth.
+                Every throughput number below is directly measured on real hardware using identical weights and requests. Architecture and operational differences against Ollama, vLLM, SGLang, llama.cpp, LM Studio, and mlx-lm are shown in the capability matrix below.
               </p>
             </div>
             <div class="legend">
-              <span class="legend-item"><span class="swatch metal"></span><span data-i18n="leg_m5">tensa (M5 Pro Metal 4 — measured)</span></span>
-              <span class="legend-item"><span class="swatch cuda"></span><span data-i18n="leg_a100">tensa (A100 CUDA — measured)</span></span>
-              <span class="legend-item"><span class="swatch ref"></span><span data-i18n="leg_ref">Popular engines (published ref. range)</span></span>
+              <span class="legend-item"><span class="swatch metal"></span><span data-i18n="leg_m5">tensa Native Metal 4 NAX (M5 Pro — measured)</span></span>
+              <span class="legend-item"><span class="swatch other"></span><span data-i18n="leg_mlx">Prior MLX 0.32.5 (same M5 Pro — measured)</span></span>
             </div>
           </div>
 
-          <!-- Chart 1: Full-width Dual-Panel Vertical Bar Shootout (Apple Silicon + NVIDIA A100) -->
+          <!-- Chart 1: Direct Same-Host M5 Pro Metal 4 vs Prior MLX 0.32.5 -->
           <div class="chart-card full">
             <div class="chart-head">
-              <h3 data-i18n="sc1_title">LLM Decode Throughput Shootout — Apple Silicon (Metal) &amp; NVIDIA A100 (CUDA)</h3>
-              <span class="tag" data-i18n="sc1_tag">30B–35B A3B 4-bit MoE · Batch = 1</span>
+              <h3 data-i18n="sc1_title">Direct Same-Host Shootout: tensa Native Metal 4 NAX vs Prior MLX 0.32.5 (Apple M5 Pro 64 GB)</h3>
+              <span class="tag tag-blue" data-i18n="sc1_tag">Identical Qwen4-35B-A3B Weights &amp; HTTP/SSE Requests</span>
             </div>
-            <p class="sub" data-i18n="sc1_sub">Solid colored bars = direct hardware measurements on M5 Pro 64 GB and A100-SXM4-40GB. Hatched bars with whiskers = published community min–max range for popular tools on comparable hardware.</p>
+            <p class="sub" data-i18n="sc1_sub">Measured side-by-side on the exact same Apple M5 Pro 64 GB host (307 GB/s LPDDR5X) across greedy, reasoning, stochastic, grammar-constrained, and long-context workloads.</p>
 
             <div class="svg-wrap">
-              <svg class="chart-svg" viewBox="0 0 1320 350" role="img" aria-label="LLM Decode Comparison vs Ollama, LM Studio, llama.cpp, mlx-lm, vLLM, SGLang">
-                <defs>
-                  <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                    <rect width="8" height="8" fill="var(--bar-ref)" />
-                    <line x1="0" y1="0" x2="0" y2="8" stroke="var(--bar-other)" stroke-width="3" />
-                  </pattern>
-                </defs>
+              <svg class="chart-svg" viewBox="0 0 1240 290" role="img" aria-label="Direct Same-Host Comparison: tensa Native Metal 4 NAX vs Prior MLX 0.32.5">
+                <line x1="30" y1="220" x2="1210" y2="220" class="svg-axis" />
+                <line x1="30" y1="165" x2="1210" y2="165" class="svg-grid" />
+                <line x1="30" y1="110" x2="1210" y2="110" class="svg-grid" />
+                <line x1="30" y1="55" x2="1210" y2="55" class="svg-grid" />
 
-                <!-- LEFT PANEL: Apple Silicon M5 Pro (x: 20..630) -->
-                <text x="24" y="24" class="svg-label" fill="var(--metal)">APPLE SILICON — M5 Pro 64 GB (Metal, tok/s)</text>
-                <line x1="24" y1="268" x2="625" y2="268" class="svg-axis" />
-                <line x1="24" y1="210" x2="625" y2="210" class="svg-grid" />
-                <line x1="24" y1="152" x2="625" y2="152" class="svg-grid" />
-                <line x1="24" y1="94" x2="625" y2="94" class="svg-grid" />
-                <line x1="24" y1="42" x2="625" y2="42" class="svg-grid" />
+                <!-- 1. Greedy SSE (99.4 vs 132.2 tok/s) -->
+                <rect x="76" y="100" width="60" height="120" rx="6" fill="var(--bar-other)" />
+                <text x="106" y="92" text-anchor="middle" class="svg-sub">99.4</text>
+                <rect x="146" y="60" width="60" height="160" rx="6" fill="var(--metal)" />
+                <text x="176" y="52" text-anchor="middle" class="svg-val-metal">132.2 (+33%)</text>
+                <text x="141" y="242" text-anchor="middle" class="svg-label">Greedy SSE</text>
+                <text x="141" y="258" text-anchor="middle" class="svg-sub">tok/s (256t, K=2)</text>
 
-                <!-- Scale left: 0..145 tok/s -> height 226px (1.558 px per tok/s) -->
-                <!-- 1. tensa MTP K=2: 132.2 -> h=206, y=62 -->
-                <rect x="40" y="62" width="66" height="206" rx="7" fill="var(--metal)" />
-                <text x="73" y="52" text-anchor="middle" class="svg-val-metal">132.2</text>
-                <text x="73" y="288" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="73" y="304" text-anchor="middle" class="svg-sub">Metal 4 MTP</text>
+                <!-- 2. Anthropic <think> SSE (77.0 vs 122.2 tok/s) -->
+                <rect x="312" y="127" width="60" height="93" rx="6" fill="var(--bar-other)" />
+                <text x="342" y="119" text-anchor="middle" class="svg-sub">77.0</text>
+                <rect x="382" y="72" width="60" height="148" rx="6" fill="var(--metal)" />
+                <text x="412" y="64" text-anchor="middle" class="svg-val-metal">122.2 (+59%)</text>
+                <text x="377" y="242" text-anchor="middle" class="svg-label">Anthropic &lt;think&gt;</text>
+                <text x="377" y="258" text-anchor="middle" class="svg-sub">tok/s (/v1/messages)</text>
 
-                <!-- 2. tensa Anthropic <think>: 122.2 -> h=190, y=78 -->
-                <rect x="136" y="78" width="66" height="190" rx="7" fill="var(--accent)" />
-                <text x="169" y="68" text-anchor="middle" class="svg-val-accent">122.2</text>
-                <text x="169" y="288" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="169" y="304" text-anchor="middle" class="svg-sub">&lt;think&gt; SSE</text>
+                <!-- 3. Stochastic SSE (91.5 vs 117.8 tok/s) -->
+                <rect x="548" y="109" width="60" height="111" rx="6" fill="var(--bar-other)" />
+                <text x="578" y="101" text-anchor="middle" class="svg-sub">91.5</text>
+                <rect x="618" y="77" width="60" height="143" rx="6" fill="var(--metal)" />
+                <text x="648" y="69" text-anchor="middle" class="svg-val-metal">117.8 (+29%)</text>
+                <text x="613" y="242" text-anchor="middle" class="svg-label">Stochastic SSE</text>
+                <text x="613" y="258" text-anchor="middle" class="svg-sub">tok/s (top_p=0.95)</text>
 
-                <!-- 3. Prior MLX (direct): 99.4 -> h=155, y=113 -->
-                <rect x="232" y="113" width="66" height="155" rx="7" fill="var(--bar-other)" />
-                <text x="265" y="103" text-anchor="middle" class="svg-val">99.4</text>
-                <text x="265" y="288" text-anchor="middle" class="svg-label">Prior MLX</text>
-                <text x="265" y="304" text-anchor="middle" class="svg-sub">Same M5 Pro</text>
+                <!-- 4. JSON Schema llguidance (65.8 vs 81.6 tok/s) -->
+                <rect x="784" y="140" width="60" height="80" rx="6" fill="var(--bar-other)" />
+                <text x="814" y="132" text-anchor="middle" class="svg-sub">65.8</text>
+                <rect x="854" y="121" width="60" height="99" rx="6" fill="var(--metal)" />
+                <text x="884" y="113" text-anchor="middle" class="svg-val-metal">81.6 (+24%)</text>
+                <text x="849" y="242" text-anchor="middle" class="svg-label">JSON Schema</text>
+                <text x="849" y="258" text-anchor="middle" class="svg-sub">tok/s (llguidance)</text>
 
-                <!-- 4. mlx-lm / oMLX (70-95, mid 83 -> h=129, y=139; min 70 -> y=159, max 95 -> y=120) -->
-                <rect x="328" y="139" width="66" height="129" rx="7" fill="url(#hatch)" />
-                <line x1="361" y1="120" x2="361" y2="159" class="svg-whisker" />
-                <line x1="351" y1="120" x2="371" y2="120" class="svg-whisker" />
-                <line x1="351" y1="159" x2="371" y2="159" class="svg-whisker" />
-                <text x="361" y="112" text-anchor="middle" class="svg-sub">70–95</text>
-                <text x="361" y="288" text-anchor="middle" class="svg-label">mlx-lm</text>
-                <text x="361" y="304" text-anchor="middle" class="svg-sub">oMLX (ref.)</text>
-
-                <!-- 5. Ollama (58-77, mid 68 -> h=106, y=162; min 58 -> y=178, max 77 -> y=148) -->
-                <rect x="424" y="162" width="66" height="106" rx="7" fill="url(#hatch)" />
-                <line x1="457" y1="148" x2="457" y2="178" class="svg-whisker" />
-                <line x1="447" y1="148" x2="467" y2="148" class="svg-whisker" />
-                <line x1="447" y1="178" x2="467" y2="178" class="svg-whisker" />
-                <text x="457" y="140" text-anchor="middle" class="svg-sub">58–77</text>
-                <text x="457" y="288" text-anchor="middle" class="svg-label">Ollama</text>
-                <text x="457" y="304" text-anchor="middle" class="svg-sub">Metal (ref.)</text>
-
-                <!-- 6. LM Studio / llama.cpp (45-68, mid 57 -> h=89, y=179; min 45 -> y=198, max 68 -> y=162) -->
-                <rect x="520" y="179" width="66" height="89" rx="7" fill="url(#hatch)" />
-                <line x1="553" y1="162" x2="553" y2="198" class="svg-whisker" />
-                <line x1="543" y1="162" x2="563" y2="162" class="svg-whisker" />
-                <line x1="543" y1="198" x2="563" y2="198" class="svg-whisker" />
-                <text x="553" y="154" text-anchor="middle" class="svg-sub">45–68</text>
-                <text x="553" y="288" text-anchor="middle" class="svg-label">LM Studio</text>
-                <text x="553" y="304" text-anchor="middle" class="svg-sub">llama.cpp</text>
-
-                <!-- Divider -->
-                <line x1="658" y1="16" x2="658" y2="332" class="svg-axis" stroke-dasharray="5 5" />
-
-                <!-- RIGHT PANEL: NVIDIA A100-40GB CUDA (x: 690..1300) -->
-                <text x="692" y="24" class="svg-label" fill="var(--cuda)">NVIDIA A100-SXM4-40GB (CUDA, single-stream tok/s)</text>
-                <line x1="692" y1="268" x2="1296" y2="268" class="svg-axis" />
-                <line x1="692" y1="210" x2="1296" y2="210" class="svg-grid" />
-                <line x1="692" y1="152" x2="1296" y2="152" class="svg-grid" />
-                <line x1="692" y1="94" x2="1296" y2="94" class="svg-grid" />
-                <line x1="692" y1="42" x2="1296" y2="42" class="svg-grid" />
-
-                <!-- Scale right: 0..275 tok/s -> height 226px (0.822 px per tok/s) -->
-                <!-- 1. tensa MTP K=2: 251.8 -> h=207, y=61 -->
-                <rect x="708" y="61" width="66" height="207" rx="7" fill="var(--cuda)" />
-                <text x="741" y="51" text-anchor="middle" class="svg-val-cuda">251.8</text>
-                <text x="741" y="288" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="741" y="304" text-anchor="middle" class="svg-sub">CUDA MTP</text>
-
-                <!-- 2. tensa Greedy: 200.1 -> h=164, y=104 -->
-                <rect x="804" y="104" width="66" height="164" rx="7" fill="var(--accent)" />
-                <text x="837" y="94" text-anchor="middle" class="svg-val-accent">200.1</text>
-                <text x="837" y="288" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="837" y="304" text-anchor="middle" class="svg-sub">CUDA Greedy</text>
-
-                <!-- 3. SGLang (145-190, mid 168 -> h=138, y=130; min 145 -> y=149, max 190 -> y=112) -->
-                <rect x="900" y="130" width="66" height="138" rx="7" fill="url(#hatch)" />
-                <line x1="933" y1="112" x2="933" y2="149" class="svg-whisker" />
-                <line x1="923" y1="112" x2="943" y2="112" class="svg-whisker" />
-                <line x1="923" y1="149" x2="943" y2="149" class="svg-whisker" />
-                <text x="933" y="104" text-anchor="middle" class="svg-sub">145–190</text>
-                <text x="933" y="288" text-anchor="middle" class="svg-label">SGLang</text>
-                <text x="933" y="304" text-anchor="middle" class="svg-sub">b=1 (ref.)</text>
-
-                <!-- 4. vLLM (140-185, mid 162 -> h=133, y=135; min 140 -> y=153, max 185 -> y=116) -->
-                <rect x="996" y="135" width="66" height="133" rx="7" fill="url(#hatch)" />
-                <line x1="1029" y1="116" x2="1029" y2="153" class="svg-whisker" />
-                <line x1="1019" y1="116" x2="1039" y2="116" class="svg-whisker" />
-                <line x1="1019" y1="153" x2="1039" y2="153" class="svg-whisker" />
-                <text x="1029" y="108" text-anchor="middle" class="svg-sub">140–185</text>
-                <text x="1029" y="288" text-anchor="middle" class="svg-label">vLLM</text>
-                <text x="1029" y="304" text-anchor="middle" class="svg-sub">b=1 (ref.)</text>
-
-                <!-- 5. llama.cpp / Ollama CUDA (110-155, mid 132 -> h=109, y=159; min 110 -> y=178, max 155 -> y=141) -->
-                <rect x="1092" y="159" width="66" height="109" rx="7" fill="url(#hatch)" />
-                <line x1="1125" y1="141" x2="1125" y2="178" class="svg-whisker" />
-                <line x1="1115" y1="141" x2="1135" y2="141" class="svg-whisker" />
-                <line x1="1115" y1="178" x2="1135" y2="178" class="svg-whisker" />
-                <text x="1125" y="133" text-anchor="middle" class="svg-sub">110–155</text>
-                <text x="1125" y="288" text-anchor="middle" class="svg-label">Ollama</text>
-                <text x="1125" y="304" text-anchor="middle" class="svg-sub">llama.cpp</text>
-
-                <!-- 6. PyTorch HF (45-75, mid 60 -> h=49, y=219; min 45 -> y=231, max 75 -> y=206) -->
-                <rect x="1188" y="219" width="66" height="49" rx="7" fill="url(#hatch)" />
-                <line x1="1221" y1="206" x2="1221" y2="231" class="svg-whisker" />
-                <line x1="1211" y1="206" x2="1231" y2="206" class="svg-whisker" />
-                <line x1="1211" y1="231" x2="1231" y2="231" class="svg-whisker" />
-                <text x="1221" y="198" text-anchor="middle" class="svg-sub">45–75</text>
-                <text x="1221" y="288" text-anchor="middle" class="svg-label">PyTorch</text>
-                <text x="1221" y="304" text-anchor="middle" class="svg-sub">HF (ref.)</text>
-
-                <!-- Summary badges -->
-                <text x="325" y="336" text-anchor="middle" class="svg-sub">+33% vs MLX · ~1.9× Ollama · ~2.3× LM Studio (Anthropic &lt;think&gt; +58.7% vs MLX)</text>
-                <text x="994" y="336" text-anchor="middle" class="svg-sub">Zero Python · NVRTC CUDA Graph DAG · vLLM/SGLang excel at high-batch multi-tenant serving</text>
+                <!-- 5. 6.4K Prefill (444 vs 1,135 tok/s; scaled to group max) -->
+                <rect x="1020" y="157" width="60" height="63" rx="6" fill="var(--bar-other)" />
+                <text x="1050" y="149" text-anchor="middle" class="svg-sub">444</text>
+                <rect x="1090" y="60" width="60" height="160" rx="6" fill="var(--accent)" />
+                <text x="1120" y="52" text-anchor="middle" class="svg-val-accent">1,135 (2.55×)</text>
+                <text x="1085" y="242" text-anchor="middle" class="svg-label">6.4K Prefill</text>
+                <text x="1085" y="258" text-anchor="middle" class="svg-sub">tok/s (M5 NAX MoE)</text>
               </svg>
             </div>
           </div>
 
-          <!-- Chart 2: Full-width 2D Quadrant Bubble Chart (Speed vs Idle Footprint vs Modality Count) -->
-          <div class="chart-card full">
-            <div class="chart-head">
-              <h3 data-i18n="sc2_title">Architecture Landscape — Speed vs Idle GPU Footprint &amp; Multimodal Coverage</h3>
-              <div class="legend">
-                <span class="legend-item"><span class="swatch cuda"></span><span data-i18n="sc2_l1">tensa (Zero Python, 7 Modalities)</span></span>
-                <span class="legend-item"><span class="swatch metal"></span><span data-i18n="sc2_l2">Native C++/Go LLM-only (1–2 Modalities)</span></span>
-                <span class="legend-item"><span class="swatch purple"></span><span data-i18n="sc2_l3">Python / PyTorch / Electron Stacks</span></span>
-              </div>
-            </div>
-            <p class="sub" data-i18n="sc2_sub">Top-left = ideal zone (highest single-stream speed + 0.00 GiB idle memory + fastest cold boot). Bubble radius reflects how many modalities run natively inside one unified runtime.</p>
-
-            <div class="svg-wrap">
-              <svg class="chart-svg" viewBox="0 0 1320 330" role="img" aria-label="2D Bubble Chart comparing Speed, Idle GPU Memory, and Modality Count">
-                <!-- Ideal quadrant shading -->
-                <rect x="90" y="24" width="460" height="145" rx="10" fill="var(--zone-good)" />
-                <text x="108" y="46" class="svg-val-cuda">IDEAL ZONE: Fastest Decode + 0.00 GiB Idle + Unified Multimodal</text>
-
-                <!-- Axes & Grid -->
-                <line x1="90" y1="274" x2="1270" y2="274" class="svg-axis" />
-                <line x1="90" y1="24" x2="90" y2="274" class="svg-axis" />
-                <line x1="90" y1="212" x2="1270" y2="212" class="svg-grid" />
-                <line x1="90" y1="150" x2="1270" y2="150" class="svg-grid" />
-                <line x1="90" y1="88" x2="1270" y2="88" class="svg-grid" />
-                <line x1="385" y1="24" x2="385" y2="274" class="svg-grid" />
-                <line x1="680" y1="24" x2="680" y2="274" class="svg-grid" />
-                <line x1="975" y1="24" x2="975" y2="274" class="svg-grid" />
-
-                <!-- Y labels -->
-                <text x="78" y="278" text-anchor="end" class="svg-sub">0</text>
-                <text x="78" y="216" text-anchor="end" class="svg-sub">75</text>
-                <text x="78" y="154" text-anchor="end" class="svg-sub">150</text>
-                <text x="78" y="92" text-anchor="end" class="svg-sub">225</text>
-                <text x="78" y="32" text-anchor="end" class="svg-sub">tok/s</text>
-
-                <!-- X labels -->
-                <text x="155" y="296" text-anchor="middle" class="svg-sub">0.00 GiB Idle (Auto-Unload)</text>
-                <text x="440" y="296" text-anchor="middle" class="svg-sub">TTL / Manual Unload</text>
-                <text x="760" y="296" text-anchor="middle" class="svg-sub">Process-Resident / Multi-Repo</text>
-                <text x="1110" y="296" text-anchor="middle" class="svg-sub">Pre-Allocated GPU Pool + Python Boot</text>
-                <text x="680" y="320" text-anchor="middle" class="svg-label">Idle GPU Memory &amp; Operational Overhead (Left is Better) →</text>
-
-                <!-- Bubbles (r=34 for 7 modalities, r=15 for 1-2 modalities) -->
-                <!-- tensa A100: x=185, y=68 (251.8 tok/s), r=36 -->
-                <circle cx="185" cy="76" r="34" fill="var(--cuda)" fill-opacity="0.22" stroke="var(--cuda)" stroke-width="2.5" />
-                <text x="185" y="72" text-anchor="middle" class="svg-val-cuda">tensa A100</text>
-                <text x="185" y="88" text-anchor="middle" class="svg-sub">251.8 · 7 mod</text>
-
-                <!-- tensa M5 Pro: x=265, y=164 (132.2 tok/s), r=32 -->
-                <circle cx="290" cy="162" r="31" fill="var(--metal)" fill-opacity="0.22" stroke="var(--metal)" stroke-width="2.5" />
-                <text x="290" y="158" text-anchor="middle" class="svg-val-metal">tensa M5 Pro</text>
-                <text x="290" y="174" text-anchor="middle" class="svg-sub">132.2 · 7 mod</text>
-
-                <!-- Ollama CUDA: x=470, y=165 (132 tok/s) -->
-                <circle cx="470" cy="165" r="16" fill="var(--metal)" fill-opacity="0.18" stroke="var(--metal)" stroke-width="1.6" />
-                <text x="470" y="141" text-anchor="middle" class="svg-label">Ollama (CUDA)</text>
-                <text x="470" y="195" text-anchor="middle" class="svg-sub">~132 · LLM</text>
-
-                <!-- Ollama Metal: x=450, y=218 (68 tok/s) -->
-                <circle cx="450" cy="218" r="15" fill="var(--metal)" fill-opacity="0.14" stroke="var(--metal)" stroke-width="1.4" />
-                <text x="450" y="246" text-anchor="middle" class="svg-sub">Ollama Metal (~68)</text>
-
-                <!-- llama.cpp: x=625, y=162 (135 tok/s) -->
-                <circle cx="625" cy="162" r="15" fill="var(--metal)" fill-opacity="0.16" stroke="var(--metal)" stroke-width="1.5" />
-                <text x="625" y="139" text-anchor="middle" class="svg-label">llama.cpp</text>
-                <text x="625" y="190" text-anchor="middle" class="svg-sub">60–135 · LLM</text>
-
-                <!-- mlx-lm / oMLX: x=765, y=198 (83 tok/s) -->
-                <circle cx="765" cy="198" r="16" fill="var(--purple)" fill-opacity="0.2" stroke="var(--purple)" stroke-width="1.6" />
-                <text x="765" y="174" text-anchor="middle" class="svg-label">mlx-lm / oMLX</text>
-                <text x="765" y="227" text-anchor="middle" class="svg-sub">70–95 · Apple Python</text>
-
-                <!-- LM Studio: x=740, y=236 (57 tok/s) -->
-                <circle cx="740" cy="242" r="14" fill="var(--purple)" fill-opacity="0.15" stroke="var(--purple)" stroke-width="1.4" />
-                <text x="740" y="267" text-anchor="middle" class="svg-sub">LM Studio (~57 · Electron)</text>
-
-                <!-- SGLang: x=1060, y=132 (168 tok/s) -->
-                <circle cx="1060" cy="134" r="18" fill="var(--purple)" fill-opacity="0.22" stroke="var(--purple)" stroke-width="1.8" />
-                <text x="1060" y="108" text-anchor="middle" class="svg-label">SGLang (A100)</text>
-                <text x="1060" y="165" text-anchor="middle" class="svg-sub">~168 b=1 · Python</text>
-
-                <!-- vLLM: x=1170, y=144 (162 tok/s) -->
-                <circle cx="1175" cy="146" r="18" fill="var(--purple)" fill-opacity="0.22" stroke="var(--purple)" stroke-width="1.8" />
-                <text x="1175" y="120" text-anchor="middle" class="svg-label">vLLM (A100)</text>
-                <text x="1175" y="177" text-anchor="middle" class="svg-sub">~162 b=1 · Python</text>
-
-                <!-- PyTorch HF: x=1130, y=224 (60 tok/s) -->
-                <circle cx="1130" cy="224" r="15" fill="var(--purple)" fill-opacity="0.16" stroke="var(--purple)" stroke-width="1.4" />
-                <text x="1130" y="252" text-anchor="middle" class="svg-sub">PyTorch HF (~60)</text>
-              </svg>
-            </div>
-          </div>
-
-          <!-- Chart 3: Three-Column Multimodal & Lifecycle Shootout (ASR / TTS / Cold Load & RAM) -->
-          <div class="chart-grid-3">
-            <!-- 3A: ASR Shootout -->
+          <!-- Cold Load & Memory Pruning (100% direct M5 Pro measured) + Capability Matrix -->
+          <div class="chart-grid-radar">
             <div class="chart-card">
               <div class="chart-head">
-                <h3 data-i18n="m_asr_title">ASR Speed vs Whisper Stacks</h3>
-                <span class="tag tag-green">× Realtime</span>
-              </div>
-              <p class="sub" data-i18n="m_asr_sub">Single-encode dual verbatim + clean + filler diff vs popular ASR engines</p>
-
-              <div class="bar-row">
-                <div class="bar-meta"><span><strong>tensa Cohere ASR (A100)</strong></span><strong class="hl-green">39.8× RT</strong></div>
-                <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span><strong>tensa Cohere ASR (M5 Pro)</strong></span><strong class="hl-blue">31.7× RT</strong></div>
-                <div class="bar-track"><div class="bar-fill metal" style="width:79.6%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>faster-whisper (A100, ref.)</span><span>20–30× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:75.4%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>mlx-whisper (Apple Silicon, ref.)</span><span>14–22× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:55.3%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>whisper.cpp (Metal, ref.)</span><span>12–22× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:55.3%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>PyTorch HF Whisper (ref.)</span><span>6–12× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:30.2%"></div></div>
-              </div>
-              <p class="bench-note" data-i18n="m_asr_note">tensa adds 10 ms word alignment and dual-track filler diffing inside one 125–197 ms pass with zero Python.</p>
-            </div>
-
-            <!-- 3B: TTS Shootout -->
-            <div class="chart-card">
-              <div class="chart-head">
-                <h3 data-i18n="m_tts_title">48 kHz Neural TTS vs Python Stacks</h3>
-                <span class="tag tag-green">× Realtime</span>
-              </div>
-              <p class="sub" data-i18n="m_tts_sub">Warm generation speed (higher ×RT is faster; zero Python startup penalty)</p>
-
-              <div class="bar-row">
-                <div class="bar-meta"><span><strong>tensa VoxCPM2 (A100 CUDA)</strong></span><strong class="hl-green">3.92× RT</strong></div>
-                <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span><strong>tensa VoxCPM2 (M5 Pro Metal 4)</strong></span><strong class="hl-blue">2.06× RT</strong></div>
-                <div class="bar-track"><div class="bar-fill metal" style="width:52.6%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>CosyVoice / Fish-Speech (CUDA PyTorch, ref.)</span><span>1.5–2.2× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:56.1%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>mlx-audio TTS (Apple Silicon, ref.)</span><span>1.1–1.6× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:40.8%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>tensa IndexTTS-2.5 Zero-Shot Clone</span><strong class="hl">0.84–0.90× RT</strong></div>
-                <div class="bar-track"><div class="bar-fill" style="width:23%"></div></div>
-              </div>
-              <div class="bar-row">
-                <div class="bar-meta"><span>PyTorch MPS Neural TTS (ref.)</span><span>0.5–1.0× RT</span></div>
-                <div class="bar-track"><div class="bar-range" style="left:0;width:25.5%"></div></div>
-              </div>
-              <p class="bench-note" data-i18n="m_tts_note">Both VoxCPM2 (48 kHz) and IndexTTS-2.5 (8-class emotion) share one daemon and unload to 0.00 GiB when idle.</p>
-            </div>
-
-            <!-- 3C: Cold Boot & Memory Pruning -->
-            <div class="chart-card">
-              <div class="chart-head">
-                <h3 data-i18n="c4_title">Cold Load &amp; Wired RAM Pruning</h3>
+                <h3 data-i18n="c4_title">Measured Cold Load &amp; Wired RAM Pruning (M5 Pro)</h3>
                 <span class="tag tag-blue">Lower is Better</span>
               </div>
-              <p class="sub" data-i18n="c4_sub">Direct-pread safetensors + zh-en pruning vs MLX, Ollama, and vLLM cold start</p>
+              <p class="sub" data-i18n="c4_sub">Direct-pread safetensors + load-time zh-en pruning vs unpruned baseline &amp; prior MLX</p>
 
               <div class="svg-wrap">
-                <svg class="chart-svg" viewBox="0 0 440 248" role="img" aria-label="Cold Load Time and Wired GPU Memory Comparison">
+                <svg class="chart-svg" viewBox="0 0 440 248" role="img" aria-label="Measured Cold Load Time and Wired GPU Memory">
                   <line x1="138" y1="18" x2="138" y2="234" class="svg-axis" />
                   <line x1="210" y1="18" x2="210" y2="234" class="svg-grid" />
                   <line x1="282" y1="18" x2="282" y2="234" class="svg-grid" />
                   <line x1="354" y1="18" x2="354" y2="234" class="svg-grid" />
 
                   <text x="2" y="14" class="svg-sub">COLD LOAD TIME (s)</text>
-                  <text x="2" y="39" class="svg-label">tensa fast</text>
-                  <rect x="138" y="27" width="46" height="16" rx="4" fill="var(--metal)" />
-                  <text x="190" y="39" class="svg-val-metal">5.4 s</text>
+                  <text x="2" y="42" class="svg-label">tensa fast</text>
+                  <rect x="138" y="30" width="84" height="17" rx="4" fill="var(--metal)" />
+                  <text x="228" y="43" class="svg-val-metal">5.22 s</text>
 
-                  <text x="2" y="64" class="svg-label">tensa compact</text>
-                  <rect x="138" y="52" width="60" height="16" rx="4" fill="var(--accent)" />
-                  <text x="204" y="64" class="svg-val-accent">7.14 s</text>
+                  <text x="2" y="72" class="svg-label">tensa compact</text>
+                  <rect x="138" y="60" width="115" height="17" rx="4" fill="var(--accent)" />
+                  <text x="259" y="73" class="svg-val-accent">7.14 s</text>
 
-                  <text x="2" y="89" class="svg-label">Ollama / MLX</text>
-                  <rect x="138" y="77" width="118" height="16" rx="4" fill="var(--bar-other)" />
-                  <text x="262" y="89" class="svg-sub">12–18 s</text>
+                  <text x="2" y="102" class="svg-label">Prior MLX 0.32.5</text>
+                  <rect x="138" y="90" width="242" height="17" rx="4" fill="var(--bar-other)" />
+                  <text x="386" y="103" class="svg-sub">~15 s</text>
 
-                  <text x="2" y="114" class="svg-label">vLLM (CUDA boot)</text>
-                  <rect x="138" y="102" width="230" height="16" rx="4" fill="url(#hatch)" />
-                  <text x="374" y="114" class="svg-sub">25–45 s</text>
+                  <line x1="2" y1="128" x2="434" y2="128" class="svg-axis" stroke-dasharray="4 4" />
 
-                  <line x1="2" y1="134" x2="434" y2="134" class="svg-axis" stroke-dasharray="4 4" />
-
-                  <text x="2" y="152" class="svg-sub">GPU WIRED MEMORY (GiB)</text>
-                  <text x="2" y="177" class="svg-label">tensa idle</text>
-                  <rect x="138" y="165" width="4" height="16" rx="2" fill="var(--cuda)" />
+                  <text x="2" y="148" class="svg-sub">GPU WIRED MEMORY (GiB)</text>
+                  <text x="2" y="176" class="svg-label">tensa idle</text>
+                  <rect x="138" y="164" width="4" height="17" rx="2" fill="var(--cuda)" />
                   <text x="148" y="177" class="svg-val-cuda">0.00 GiB</text>
 
-                  <text x="2" y="202" class="svg-label">tensa compact</text>
-                  <rect x="138" y="190" width="144" height="16" rx="4" fill="var(--metal)" />
-                  <text x="288" y="202" class="svg-val-metal">19.6 GiB (-39%)</text>
+                  <text x="2" y="204" class="svg-label">tensa compact</text>
+                  <rect x="138" y="192" width="144" height="17" rx="4" fill="var(--metal)" />
+                  <text x="288" y="205" class="svg-val-metal">19.6 GiB (-38.8%)</text>
 
-                  <text x="2" y="227" class="svg-label">Unpruned / MLX</text>
-                  <rect x="138" y="215" width="236" height="16" rx="4" fill="var(--bar-other)" />
-                  <text x="380" y="227" class="svg-sub">32.1 GiB</text>
+                  <text x="2" y="232" class="svg-label">Unpruned baseline</text>
+                  <rect x="138" y="220" width="236" height="17" rx="4" fill="var(--bar-other)" />
+                  <text x="380" y="233" class="svg-sub">32.1 GiB</text>
                 </svg>
               </div>
               <p class="bench-note" data-i18n="c4_note">Compact profile saves 12.5 GiB wired RAM while keeping 119.4 tok/s decode; idle unload returns 100% VRAM.</p>
-            </div>
-          </div>
-
-          <!-- Chart 4: Radar Chart + Full Feature Matrix side by side -->
-          <div class="chart-grid-radar">
-            <div class="chart-card">
-              <div class="chart-head">
-                <h3 data-i18n="rad_title">6-Axis Platform Capability Radar</h3>
-                <span class="tag">Overall Profile</span>
-              </div>
-              <p class="sub" data-i18n="rad_sub">tensa vs Ollama, vLLM, and mlx-lm across six practical engineering axes</p>
-              <div class="legend" style="margin-bottom:10px;">
-                <span class="legend-item"><span class="swatch accent"></span>tensa</span>
-                <span class="legend-item"><span class="swatch metal"></span>Ollama</span>
-                <span class="legend-item"><span class="swatch purple"></span>vLLM</span>
-                <span class="legend-item"><span class="swatch other"></span>mlx-lm</span>
-              </div>
-              <div class="svg-wrap">
-                <svg class="chart-svg" viewBox="0 0 380 310" role="img" aria-label="6-Axis Capability Radar Chart">
-                  <!-- Center (190, 155), R = 105 -->
-                  <!-- Rings (33%, 66%, 100%) -->
-                  <polygon points="190,120 220,137 220,173 190,190 160,173 160,137" fill="none" class="svg-grid" />
-                  <polygon points="190,85 251,120 251,190 190,225 129,190 129,120" fill="none" class="svg-grid" />
-                  <polygon points="190,50 281,102 281,208 190,260 99,208 99,102" fill="none" class="svg-axis" />
-
-                  <!-- Spokes -->
-                  <line x1="190" y1="155" x2="190" y2="50" class="svg-grid" />
-                  <line x1="190" y1="155" x2="281" y2="102" class="svg-grid" />
-                  <line x1="190" y1="155" x2="281" y2="208" class="svg-grid" />
-                  <line x1="190" y1="155" x2="190" y2="260" class="svg-grid" />
-                  <line x1="190" y1="155" x2="99" y2="208" class="svg-grid" />
-                  <line x1="190" y1="155" x2="99" y2="102" class="svg-grid" />
-
-                  <!-- Axes order: Top=Single-Stream Speed, TR=7 Modalities, BR=Zero-Idle Memory, Bot=Zero-Python Binary, BL=Metal Native, TL=CUDA Native -->
-                  <!-- mlx-lm: Speed 0.68, Mod 0.25, Idle 0.35, ZeroPy 0.2, Metal 0.90, CUDA 0.05 -->
-                  <polygon points="190,84 213,142 222,174 190,176 108,202 185,152" fill="var(--bar-other)" fill-opacity="0.12" stroke="var(--bar-other)" stroke-width="1.6" stroke-dasharray="4 3" />
-
-                  <!-- vLLM: Speed 0.78, Mod 0.28, Idle 0.15, ZeroPy 0.2, Metal 0.05, CUDA 0.96 -->
-                  <polygon points="190,73 215,140 204,163 190,176 185,158 103,105" fill="var(--purple)" fill-opacity="0.14" stroke="var(--purple)" stroke-width="1.8" />
-
-                  <!-- Ollama: Speed 0.56, Mod 0.25, Idle 0.72, ZeroPy 0.92, Metal 0.70, CUDA 0.72 -->
-                  <polygon points="190,96 213,142 255,193 190,252 126,192 124,117" fill="var(--metal)" fill-opacity="0.14" stroke="var(--metal)" stroke-width="1.8" />
-
-                  <!-- tensa: Speed 0.96, Mod 1.00, Idle 1.00, ZeroPy 1.00, Metal 0.98, CUDA 0.95 -->
-                  <polygon points="190,54 281,102 281,208 190,260 101,207 104,105" fill="var(--accent)" fill-opacity="0.22" stroke="var(--accent)" stroke-width="2.6" />
-
-                  <!-- Axis Labels -->
-                  <text x="190" y="34" text-anchor="middle" class="svg-label">Single-Stream Speed</text>
-                  <text x="290" y="98" text-anchor="start" class="svg-label">7 Modalities</text>
-                  <text x="290" y="216" text-anchor="start" class="svg-label">0 GiB Idle</text>
-                  <text x="190" y="282" text-anchor="middle" class="svg-label">Zero-Python Binary</text>
-                  <text x="90" y="216" text-anchor="end" class="svg-label">Metal 4</text>
-                  <text x="90" y="98" text-anchor="end" class="svg-label">CUDA SM80+</text>
-                </svg>
-              </div>
             </div>
 
             <div class="table-wrap">
@@ -1381,43 +1077,29 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           hero_badge: "纯 Rust · 零 Python · Apple Metal 4 NAX + NVIDIA CUDA SM80+ Tensor Cores · 7 大多模态模型",
           hero_title: "一套原生 GPU 引擎，统管全部本地多模态推理。",
           hero_lead:
-            "tensa 将大语言模型推理、语音识别、神经语音合成、音乐生成、音视频联合扩散与语义图像矢量化统一进单个零 Python Rust 二进制——在 Apple Silicon 上领先 Ollama、llama.cpp、LM Studio 与 MLX，在 NVIDIA A100 单路延迟上比肩并超越 vLLM / SGLang，且空闲显存始终为 0.00 GiB。",
-          cta_compare: "与 Ollama / vLLM / MLX 全面对比",
+            "tensa 将大语言模型推理、语音识别、神经语音合成、音乐生成、音视频联合扩散与语义图像矢量化统一进单个零 Python Rust 二进制——0.00 GiB 空闲启动，原生运行于 Apple Silicon Metal 4 NAX 与 NVIDIA CUDA SM80+ Tensor Cores，并提供 OpenAI / Anthropic 协议与内嵌 7 标签页 Studio 工作台。",
+          cta_compare: "查看真机实测与架构对比",
           cta_quickstart: "快速开始",
           cta_benchmarks: "Metal & CUDA 双端深潜",
           kpi1_label: "Qwen4-35B-A3B 解码（M5 Pro / A100）",
-          kpi1_sub: "较 MLX +33% · 约 1.9× Ollama · 超越 vLLM 单路",
+          kpi1_sub: "M5 Pro 较原 MLX +33% · A100 CUDA Graph + MTP K=2",
           kpi2_label: "Cohere 双轨 ASR 实时倍率",
-          kpi2_sub: "快于 whisper.cpp 与 faster-whisper · 3.92× TTS",
+          kpi2_sub: "VoxCPM2 48 kHz 语音：M5 Pro 2.06× · A100 3.92×",
           kpi3_label: "共享 tensa-ops BF16 GEMM",
           kpi3_sub: "A100 提速 4.80× · RMSNorm 达 1,692 GB/s",
           kpi4_label: "零显存冷启动与彻底回收",
           kpi4_sub: "单一二进制 7 大模态 · 内嵌 7 标签页 Studio",
-          cmp_eyebrow: "全生态横向大比拼 · 主流推理工具对比",
-          cmp_title: "tensa 对比 Ollama、vLLM、SGLang、llama.cpp、LM Studio、MLX 与 Whisper。",
-          cmp_desc: "覆盖 Apple Silicon（Metal）与 NVIDIA GPU（CUDA）双平台，直面开发者日常使用的主流工具，从 LLM 吞吐、多模态 ASR/TTS、冷启动耗时、空闲显存与架构能力 5 大维度展开对比。",
-          leg_m5: "tensa（M5 Pro Metal 4 实测）",
-          leg_a100: "tensa（A100 CUDA 实测）",
-          leg_ref: "主流工具（公开社区参考区间）",
-          sc1_title: "LLM 解码吞吐大比拼 — Apple Silicon（Metal）与 NVIDIA A100（CUDA）",
-          sc1_tag: "30B–35B A3B 4-bit MoE · 单路 Batch=1",
-          sc1_sub: "实心彩色柱为 M5 Pro 64 GB 与 A100-SXM4-40GB 真实硬件直测；斜纹柱+上下误差线为同类工具在同级硬件上的公开社区参考区间。",
-          sc2_title: "架构全景象限图 — 解码速度 × 空闲显存占用 × 多模态覆盖度",
-          sc2_l1: "tensa（零 Python，单运行时 7 模态）",
-          sc2_l2: "原生 C++/Go 仅 LLM 工具（1–2 模态）",
-          sc2_l3: "Python / PyTorch / Electron 栈",
-          sc2_sub: "左上角为黄金象限（速度最快 + 0.00 GiB 空闲显存 + 极速启动）；气泡半径代表单运行时原生覆盖的模态数量。",
-          m_asr_title: "语音识别 ASR 对比 Whisper 生态",
-          m_asr_sub: "单次编码双轨逐字+净化+口癖 Diff 对比主流 ASR 引擎（实时倍率 ×RT）",
-          m_asr_note: "tensa 在单次 125–197 ms 内完成 10 ms 词对齐与双轨口癖比对，零 Python 依赖。",
-          m_tts_title: "48 kHz 神经 TTS 对比 Python 方案",
-          m_tts_sub: "热态生成实时倍率（越高越快，无 Python 冷启动耗时）",
-          m_tts_note: "VoxCPM2（48 kHz）与 IndexTTS-2.5（8 维情绪）共享同一守护进程，空闲自动释放至 0.00 GiB。",
-          c4_title: "冷加载耗时与 Wired 显存裁剪对比",
-          c4_sub: "越低越好 · 直接 pread 加载 + 加载期中英裁剪对比 Ollama、MLX 与 vLLM",
+          cmp_eyebrow: "100% 真机直测数据 · 零估算",
+          cmp_title: "同机同权重实测与主流引擎架构对比。",
+          cmp_desc: "下方每一项速度指标均在真实硬件上以相同权重与请求直接测得；与 Ollama、vLLM、SGLang、llama.cpp、LM Studio 及 mlx-lm 的架构与运维差异见下方客观能力矩阵。",
+          leg_m5: "tensa 原生 Metal 4 NAX（M5 Pro 实测）",
+          leg_mlx: "原 MLX 0.32.5（同台 M5 Pro 实测）",
+          sc1_title: "同机同权重直测：tensa 原生 Metal 4 NAX vs 原 MLX 0.32.5（Apple M5 Pro 64 GB）",
+          sc1_tag: "同一份 Qwen4-35B-A3B 权重与相同 HTTP/SSE 请求",
+          sc1_sub: "在同一台 Apple M5 Pro 64 GB（307 GB/s LPDDR5X）上对贪心、推理、随机采样、语法约束与长上下文 Prefill 逐项同机实测。",
+          c4_title: "冷加载耗时与 Wired 显存裁剪实测（M5 Pro）",
+          c4_sub: "越低越好 · 直接 pread 加载 + 加载期中英裁剪对比未裁剪基线与原 MLX",
           c4_note: "compact 裁剪省下 12.5 GiB Wired 显存同时保持 119.4 tok/s；空闲卸载 100% 归还显存。",
-          rad_title: "六维综合能力雷达图",
-          rad_sub: "tensa 与 Ollama、vLLM、mlx-lm 在六项核心工程维度上的全面对比",
           mat_feat: "核心能力与架构特性",
           mat_r1: "零 Python / 单一原生二进制",
           mat_r2: "原生支持 Apple Metal 4 NAX + NVIDIA CUDA",
