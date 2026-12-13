@@ -115,46 +115,6 @@ impl MetalBuffer {
     pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.raw
     }
-
-    /// Zero-copy typed read view into a [`Placement::Host`] unified-memory buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::InvalidArgs`] if the buffer is private, misaligned for `T`, or
-    /// smaller than `count * size_of::<T>()` bytes.
-    pub fn as_typed_slice<T: PodElement>(&self, count: usize) -> Result<&[T]> {
-        let bytes = self.as_bytes()?;
-        let elem_sz = std::mem::size_of::<T>();
-        let needed = count
-            .checked_mul(elem_sz)
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "MetalBuffer::as_typed_slice",
-                reason: format!("count overflow for {count} elements"),
-            })?;
-        if needed > bytes.len() {
-            return Err(BackendError::InvalidArgs {
-                kernel: "MetalBuffer::as_typed_slice",
-                reason: format!(
-                    "typed read of {needed} bytes exceeds buffer capacity {} bytes",
-                    bytes.len()
-                ),
-            });
-        }
-        if count == 0 {
-            return Ok(&[]);
-        }
-        let align = std::mem::align_of::<T>();
-        if !(bytes.as_ptr() as usize).is_multiple_of(align) {
-            return Err(BackendError::InvalidArgs {
-                kernel: "MetalBuffer::as_typed_slice",
-                reason: format!("buffer pointer is not aligned to {align} bytes"),
-            });
-        }
-        // SAFETY: `bytes` is a live shared Metal buffer slice of at least `needed` bytes,
-        // pointer alignment was verified above, and `T: PodElement` accepts any bit pattern.
-        #[allow(unsafe_code)]
-        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), count) })
-    }
 }
 
 impl DeviceBuffer<MetalContext> for MetalBuffer {
@@ -412,6 +372,41 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             }
         }
         Ok(out)
+    }
+
+    /// Zero-copy typed read view into a [`Placement::Host`] unified-memory buffer.
+    fn as_typed_slice<T: PodElement>(&self, count: usize) -> Result<&[T]> {
+        let bytes = self.as_bytes()?;
+        let elem_sz = std::mem::size_of::<T>();
+        let needed = count
+            .checked_mul(elem_sz)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "MetalBuffer::as_typed_slice",
+                reason: format!("count overflow for {count} elements"),
+            })?;
+        if needed > bytes.len() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::as_typed_slice",
+                reason: format!(
+                    "typed read of {needed} bytes exceeds buffer capacity {} bytes",
+                    bytes.len()
+                ),
+            });
+        }
+        if count == 0 {
+            return Ok(&[]);
+        }
+        let align = std::mem::align_of::<T>();
+        if !(bytes.as_ptr() as usize).is_multiple_of(align) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalBuffer::as_typed_slice",
+                reason: format!("buffer pointer is not aligned to {align} bytes"),
+            });
+        }
+        // SAFETY: `bytes` is a live shared Metal buffer slice of at least `needed` bytes,
+        // pointer alignment was verified above, and `T: PodElement` accepts any bit pattern.
+        #[allow(unsafe_code)]
+        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), count) })
     }
 
     /// Copies the first `dst.len()` elements from a [`Placement::Host`] buffer into `dst`

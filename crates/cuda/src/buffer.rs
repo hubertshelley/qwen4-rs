@@ -17,7 +17,7 @@ use std::{
 };
 
 use cudarc::driver::{CudaContext as DriverContext, result, sys};
-use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, Result};
+use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, PodElement, Result};
 
 use crate::context::CudaContext;
 
@@ -360,6 +360,40 @@ impl DeviceBuffer<CudaContext> for CudaBuffer {
             );
         }
         Ok(out)
+    }
+
+    fn as_typed_slice<T: PodElement>(&self, count: usize) -> Result<&[T]> {
+        let bytes = self.as_bytes()?;
+        let elem_sz = size_of::<T>();
+        let needed = count
+            .checked_mul(elem_sz)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "CudaBuffer::as_typed_slice",
+                reason: format!("count overflow for {count} elements"),
+            })?;
+        if needed > bytes.len() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaBuffer::as_typed_slice",
+                reason: format!(
+                    "typed read of {needed} bytes exceeds buffer capacity {} bytes",
+                    bytes.len()
+                ),
+            });
+        }
+        if count == 0 {
+            return Ok(&[]);
+        }
+        let align = align_of::<T>();
+        if !(bytes.as_ptr() as usize).is_multiple_of(align) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaBuffer::as_typed_slice",
+                reason: format!("buffer pointer is not aligned to {align} bytes"),
+            });
+        }
+        // SAFETY: `bytes` is a live CUDA managed buffer slice of at least `needed` bytes,
+        // pointer alignment was verified above, and `T: PodElement` accepts any bit pattern.
+        #[allow(unsafe_code)]
+        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), count) })
     }
 
     fn read_into<T: Copy>(&self, dst: &mut [T]) -> Result<()> {

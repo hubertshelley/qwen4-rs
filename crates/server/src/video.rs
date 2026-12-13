@@ -209,26 +209,14 @@ fn resolve_video_model_id(
     state: &TensaServerState,
     requested: Option<&str>,
 ) -> Result<String, Response> {
-    let snapshots = state.models.list_models();
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && snapshots.iter().any(|m| {
-            m.descriptor.id == req && m.descriptor.capabilities.contains(&ModelCapability::Video)
-        })
-    {
-        return Ok(req.to_owned());
-    }
-    snapshots
-        .into_iter()
-        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Video))
-        .map(|m| m.descriptor.id)
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "video_model_unavailable",
-                "no LTX video model is registered on this tensa daemon; pass `--video-model-dir` \
-                 or set `LTX_MODELS_DIR`",
-            )
-        })
+    crate::routes::resolve_model_for_capability(
+        state,
+        requested,
+        ModelCapability::Video,
+        "video_model_unavailable",
+        "no LTX video model is registered on this tensa daemon; pass `--video-model-dir` or set \
+         `LTX_MODELS_DIR`",
+    )
 }
 
 /// `POST /v1/videos/generations` — submit an async LTX-2.5 joint audio-video generation job.

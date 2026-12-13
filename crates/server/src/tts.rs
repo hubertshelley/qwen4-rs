@@ -325,26 +325,14 @@ fn resolve_tts_model_id(
     state: &TensaServerState,
     requested: Option<&str>,
 ) -> Result<String, Response> {
-    let snapshots = state.models.list_models();
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && snapshots.iter().any(|m| {
-            m.descriptor.id == req && m.descriptor.capabilities.contains(&ModelCapability::Tts)
-        })
-    {
-        return Ok(req.to_owned());
-    }
-    snapshots
-        .into_iter()
-        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Tts))
-        .map(|m| m.descriptor.id)
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "tts_model_unavailable",
-                "no TTS model is registered on this tensa daemon; run `tensa pull voxcpm` and \
-                 restart `tensa serve`",
-            )
-        })
+    crate::routes::resolve_model_for_capability(
+        state,
+        requested,
+        ModelCapability::Tts,
+        "tts_model_unavailable",
+        "no TTS model is registered on this tensa daemon; run `tensa pull voxcpm` and restart \
+         `tensa serve`",
+    )
 }
 
 async fn acquire_tts_lease(

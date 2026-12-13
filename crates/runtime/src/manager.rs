@@ -1063,7 +1063,8 @@ mod tests {
         let lease_b = manager.acquire("b", AcquireOptions::default()).await?;
 
         // `b` is actively leased (2_500B), `a` is idle (2_500B). Loading `c` (3_000B) exceeds
-        // 5_000B even after evicting `a` -> must fail with MemoryBudgetExceeded without touching `b`.
+        // 5_000B even after evicting `a` -> must fail with MemoryBudgetExceeded without touching
+        // `b`.
         let err = manager
             .acquire("c", AcquireOptions::default())
             .await

@@ -15,6 +15,7 @@ pub mod asr;
 pub mod indextts;
 #[cfg(feature = "music")]
 pub mod music;
+pub mod plugin;
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
 pub mod registry;
@@ -32,6 +33,10 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     routing::{get, post},
+};
+pub use plugin::{
+    AppliedPlugins, CapabilityPlugin, PluginContext, PluginRegistration, PluginRegistry,
+    RouterExtensions,
 };
 pub use registry::{EndpointRecord, EndpointRegistryGuard};
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager};
@@ -95,17 +100,16 @@ pub fn build_platform_router(state: TensaServerState) -> Router {
 /// model capability routes (such as Qwen4 OpenAI/Anthropic/State APIs), and the optional Studio
 /// SPA fallback router.
 pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Router>) -> Router {
-    #[cfg_attr(
-        not(any(
-            feature = "qwen4",
-            feature = "asr",
-            feature = "tts",
-            feature = "music",
-            feature = "video",
-            feature = "svg"
-        )),
-        allow(unused_mut)
-    )]
+    build_unified_router_with_extensions(state, RouterExtensions::default(), studio_fallback)
+}
+
+/// Builds the unified `tensa` Axum router with additional [`RouterExtensions`] contributed by
+/// [`CapabilityPlugin`]s (Open-Closed extension point for new model families).
+pub fn build_unified_router_with_extensions(
+    state: TensaServerState,
+    extensions: RouterExtensions,
+    studio_fallback: Option<Router>,
+) -> Router {
     let mut v1 = Router::new()
         .route("/models", get(routes::list_models))
         .route("/models/{id}", get(routes::get_model))
@@ -125,10 +129,12 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
         .route("/history", get(routes::list_history))
         .with_state(state.clone());
 
-    #[cfg(feature = "qwen4")]
-    let mut max_body_bytes = DEFAULT_MAX_BODY_BYTES;
-    #[cfg(not(feature = "qwen4"))]
-    let max_body_bytes = DEFAULT_MAX_BODY_BYTES;
+    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    let mut max_body_bytes = extensions
+        .max_body_bytes
+        .map_or(DEFAULT_MAX_BODY_BYTES, |limit| {
+            DEFAULT_MAX_BODY_BYTES.max(limit)
+        });
 
     #[cfg(feature = "qwen4")]
     let chat_for_metrics = state.chat.clone();
@@ -164,6 +170,10 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
         v1 = v1.merge(svg::build_svg_v1_router(state.clone()));
     }
 
+    for extra_v1 in extensions.v1_routers {
+        v1 = v1.merge(extra_v1);
+    }
+
     let mut router = Router::new()
         .route("/health", get(routes::health))
         .with_state(state)
@@ -175,6 +185,10 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
             .route("/metrics", get(qwen4::routes::metrics))
             .with_state(chat_state);
         router = router.merge(metrics_router);
+    }
+
+    for extra_root in extensions.root_routers {
+        router = router.merge(extra_root);
     }
 
     if let Some(studio) = studio_fallback {

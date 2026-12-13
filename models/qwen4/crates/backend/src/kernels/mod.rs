@@ -12,7 +12,6 @@
 mod quant;
 
 use quant::QuantKernels;
-
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
     QuantView, Result,

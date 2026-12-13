@@ -17,7 +17,12 @@ mod buffer;
 mod context;
 mod graph;
 mod library;
+pub mod model_runtime;
 
 pub use batch::{CommandBatch, CommittedBatch};
 pub use buffer::{CudaBuffer, CudaView};
 pub use context::{CudaContext, CudaKernel, CudaLibrary, CudaResidencySet};
+pub use model_runtime::{
+    AtomicScratchArena, BufferSlice, ModelCudaRuntime, ResidencyBuilder, ScopedBatch,
+    ScopedInflightBatch, SharedBuffer,
+};
