@@ -11,6 +11,8 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { App as ChatPage } from "./App";
 import { RuntimePage } from "./pages/RuntimePage";
+import { SpeechPage } from "./pages/SpeechPage";
+import { TranscribePage } from "./pages/TranscribePage";
 import {
   fetchJobs,
   fetchRuntimeModels,
@@ -33,8 +35,8 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "tts", label: "Speech", icon: AudioLines, phase: "P2/P3" },
-  { id: "asr", label: "Transcribe", icon: Mic, phase: "P2" },
+  { id: "tts", label: "Speech", icon: AudioLines },
+  { id: "asr", label: "Transcribe", icon: Mic },
   { id: "music", label: "Music", icon: Music, phase: "P4" },
   { id: "video", label: "Video", icon: Film, phase: "P4" },
   { id: "svg", label: "SVG", icon: Shapes, phase: "P4" },
@@ -153,6 +155,10 @@ export function StudioShell() {
         <main className="min-h-0 flex-1">
           {tab === "chat" ? (
             <ChatPage />
+          ) : tab === "tts" ? (
+            <SpeechPage onModelActivity={() => void refresh()} />
+          ) : tab === "asr" ? (
+            <TranscribePage onModelActivity={() => void refresh()} />
           ) : tab === "runtime" ? (
             <RuntimePage status={status} models={models} jobs={jobs} onRefresh={() => void refresh()} />
           ) : (

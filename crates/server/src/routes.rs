@@ -25,7 +25,46 @@ struct ErrorBody {
     code: &'static str,
 }
 
-fn error_response(err: RuntimeError) -> Response {
+/// HTTP header allowing callers to override per-request model keep-alive TTL in seconds
+/// (`0` unloads immediately on completion, `-1` pins until explicit unload, `60`/`60s`/`5m`).
+pub const KEEP_ALIVE_HEADER: &str = "x-tensa-keep-alive";
+
+/// Parses an optional `X-Tensa-Keep-Alive` header into a [`Duration`].
+#[must_use]
+pub fn parse_keep_alive_header(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(KEEP_ALIVE_HEADER)?.to_str().ok()?.trim();
+    if raw == "-1" {
+        return Some(Duration::MAX);
+    }
+    if let Some(mins) = raw.strip_suffix('m') {
+        return mins
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)));
+    }
+    let secs_str = raw.strip_suffix('s').unwrap_or(raw).trim();
+    secs_str.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// Builds a structured JSON API error response.
+#[cfg(any(feature = "asr", feature = "tts"))]
+pub(crate) fn api_error(
+    status: StatusCode,
+    code: &'static str,
+    msg: impl Into<String>,
+) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: msg.into(),
+            code,
+        }),
+    )
+        .into_response()
+}
+
+pub(crate) fn error_response(err: RuntimeError) -> Response {
     match err {
         RuntimeError::ModelNotFound(_)
         | RuntimeError::JobNotFound(_)

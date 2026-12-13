@@ -1,0 +1,29 @@
+[package]
+name = "cohere-transcribe"
+description = "Zero-MLX native Apple Metal 4 speech-to-text, dual verbatim/clean filler detection, and word-level forced alignment engine for CohereLabs/cohere-transcribe-2.0"
+categories = ["multimedia::audio", "science", "text-processing"]
+keywords = ["asr", "speech-to-text", "metal", "apple-silicon", "cohere"]
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[dependencies]
+cohere-transcribe-core.workspace = true
+cohere-transcribe-metal-runtime.workspace = true
+futures-util.workspace = true
+indicatif.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-metal.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "voxcpm-metal-runtime"
+description = "Zero-MLX native Apple Metal 2/3/4 AOT runtime, unified-memory arena, direct-pread safetensors loader, and compute kernels for VoxCPM2 (backed by tensa-metal)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories = ["multimedia::audio", "hardware-support", "science"]
+keywords = ["metal", "apple-silicon", "tts", "voxcpm", "inference"]
+
+[dependencies]
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-metal.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+tensa-metal-build.workspace = true
+
+[lints]
+workspace = true

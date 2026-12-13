@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/*", "models/qwen4/crates/*", "apps/*"]
+members = [
+    "crates/*",
+    "models/qwen4/crates/*",
+    "models/cohere-asr/crates/*",
+    "models/voxcpm/crates/*",
+    "apps/*",
+]
 exclude = ["vendors", "apps/studio"]
 resolver = "3"
 
@@ -16,40 +22,54 @@ readme = "README.md"
 [workspace.dependencies]
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
-axum = { version = "0.8.9", features = ["macros"] }
+axum = { version = "0.8.9", features = ["macros", "multipart"] }
+base64 = "0.22.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12060"] }
 config = { version = "0.15.27", default-features = false, features = ["yaml"] }
+dirs = "6.0.0"
 dispatch2 = "0.3.1"
 flume = "0.12.0"
 futures-util = "0.3.32"
+getrandom = "0.4.3"
 governor = "0.10.4"
 half = "2.7.1"
+hf-hub = { version = "1.0.0", default-features = false, features = ["rustls-tls", "blocking"] }
+hound = "3.5.1"
 indicatif = "0.18.6"
 llguidance = "1.9.1"
 mime_guess = "2.0.5"
 minijinja = { version = "3.1.0", features = ["builtins", "json", "loop_controls", "serde", "urlencode"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 objc2 = "0.6.5"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitParameters", "AudioUnitProperties", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["CoreAudioBaseTypes"] }
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-metal = "0.3.2"
+rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }
+rstest = "0.29.1"
+rubato = "5.1.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rust-embed = "8.14.0"
+rustfft = "6.4"
 safetensors = "0.8.0"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 subtle = "2.6.1"
+symphonia = { version = "0.5", features = ["aac", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 thiserror = "2.0.18"
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig", "fancy-regex"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util", "process"] }
 toktrie = "1.9.1"
 toktrie_hf_tokenizers = "1.9.1"
 tower = { version = "0.5.3", features = ["limit", "timeout"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs", "limit", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+typed-builder = "0.23.2"
+unicode-normalization = "0.1"
 url = "2.5"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
@@ -70,6 +90,16 @@ qwen4-rs-core = { version = "0.5.5", path = "models/qwen4/crates/core" }
 qwen4-rs-engine = { version = "0.5.5", path = "models/qwen4/crates/engine" }
 qwen4-rs-reference = { version = "0.5.5", path = "models/qwen4/crates/reference" }
 qwen4-rs-tokenizer = { version = "0.5.5", path = "models/qwen4/crates/tokenizer" }
+
+# cohere-asr model crates (preserve crates.io package names & independent versions)
+cohere-transcribe = { version = "0.1.0", path = "models/cohere-asr/crates/engine" }
+cohere-transcribe-core = { version = "0.1.0", path = "models/cohere-asr/crates/core" }
+cohere-transcribe-metal-runtime = { version = "0.1.0", path = "models/cohere-asr/crates/metal-runtime" }
+
+# voxcpm model crates (preserve crates.io package names & independent versions)
+voxcpm-au-timepitch = { version = "0.1.0", path = "models/voxcpm/crates/au-timepitch" }
+voxcpm-metal-runtime = { version = "0.1.0", path = "models/voxcpm/crates/metal-runtime" }
+voxcpm-rs-core = { version = "0.3.1", path = "models/voxcpm/crates/core" }
 
 [profile.release]
 opt-level = 3

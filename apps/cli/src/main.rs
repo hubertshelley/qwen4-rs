@@ -7,6 +7,7 @@
 //! - Capability commands (`chat`, plus `tts`, `asr`, `music`, `video`, `svg` wired for P2–P4).
 #![forbid(unsafe_code)]
 
+mod audio;
 mod chat;
 mod client;
 mod hub;
@@ -29,6 +30,7 @@ use tensa_server::{TensaServerState, build_unified_router};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
+    audio::{AsrCliOptions, TtsCliOptions, run_asr, run_tts},
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
     hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
@@ -89,6 +91,21 @@ enum Command {
         /// Model ID exposed in `/v1/runtime/models` for Qwen4.
         #[arg(long, default_value = "qwen4-35b-a3b")]
         qwen4_model_id: String,
+        /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
+        #[arg(long)]
+        asr_model_dir: Option<PathBuf>,
+        /// Model ID exposed in `/v1/runtime/models` for Cohere ASR.
+        #[arg(long, default_value = "cohere-transcribe-nano")]
+        asr_model_id: String,
+        /// Optional VoxCPM2 TTS local directory or HF repo ID (auto-detects HF cache).
+        #[arg(long)]
+        tts_model: Option<String>,
+        /// Model ID exposed in `/v1/runtime/models` for VoxCPM2 TTS.
+        #[arg(long, default_value = "voxcpm2-8bit")]
+        tts_model_id: String,
+        /// Optional VoxCPM2 LoRA adapter checkpoint directory or `.safetensors` file.
+        #[arg(long)]
+        tts_lora: Option<PathBuf>,
         /// Optional Studio static frontend directory (falls back to embedded Studio UI).
         #[arg(long)]
         studio_dir: Option<PathBuf>,
@@ -160,15 +177,78 @@ enum Command {
         /// Optional one-shot prompt (enters interactive REPL when omitted).
         prompt: Option<String>,
     },
-    /// Text-to-speech synthesis capability (Phase P2/P3: voxcpm & index-tts).
+    /// Text-to-speech synthesis and voice cloning backed by `tensa serve` (`/v1/audio/speech`).
     Tts {
-        /// Text to synthesize.
-        text: String,
+        /// Text to synthesize (omit when using `--list-voices`).
+        text: Option<String>,
+        /// List available built-in presets and saved cloned voices.
+        #[arg(long)]
+        list_voices: bool,
+        /// Model ID override (defaults to the registered TTS model).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Built-in preset ID or saved voice library name.
+        #[arg(long, short = 'v')]
+        voice: Option<String>,
+        /// Natural-language style / voice-design instruction.
+        #[arg(long)]
+        instruct: Option<String>,
+        /// Reference WAV file for zero-shot timbre cloning.
+        #[arg(long)]
+        ref_audio: Option<PathBuf>,
+        /// Prompt WAV file for continuation ("Ultimate Cloning", pair with `--prompt-text`).
+        #[arg(long)]
+        prompt_audio: Option<PathBuf>,
+        /// Verbatim transcript corresponding to `--prompt-audio`.
+        #[arg(long)]
+        prompt_text: Option<String>,
+        /// Playback speed multiplier (`0.5..=2.0`).
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        /// Pitch fine-tuning in semitones (`-6.0..=+6.0`).
+        #[arg(long, default_value_t = 0.0)]
+        pitch: f32,
+        /// Output audio format (`wav` or `pcm`).
+        #[arg(long, default_value = "wav")]
+        format: String,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Output file path.
+        #[arg(long, short, default_value = "out.wav")]
+        output: PathBuf,
     },
-    /// Automatic speech recognition capability (Phase P2: cohere-transcribe).
+    /// Automatic speech recognition, dual filler diff, and 10 ms alignment backed by `tensa serve`.
     Asr {
-        /// Audio file path.
+        /// Audio file path (WAV, MP3, FLAC, M4A/AAC, OGG, etc.).
         audio: PathBuf,
+        /// Model ID override (defaults to the registered ASR model).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Spoken language code (`auto`, `en`, `zh`, `ja`, `ko`, `de`, `fr`, `es`, ...).
+        #[arg(long, short)]
+        language: Option<String>,
+        /// Response format (`text`, `json`, `verbose_json`, `srt`, `vtt`).
+        #[arg(long, short, default_value = "text")]
+        format: String,
+        /// Use verbatim transcription mode (keeps fillers and hesitations).
+        #[arg(long)]
+        verbatim: bool,
+        /// Include 10 ms word-level timestamps.
+        #[arg(long)]
+        timestamps: bool,
+        /// Run single-encode dual-track (`verbatim` + `clean` + filler diff) transcription.
+        #[arg(long)]
+        dual: bool,
+        /// Run decoder-free forced alignment against this reference transcript.
+        #[arg(long)]
+        align_text: Option<String>,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Optional file path to save the output (prints to stdout when omitted).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
     },
     /// Music generation capability (Phase P4: ace-music).
     Music {
@@ -210,6 +290,11 @@ async fn main() -> Result<()> {
             qwen4_model_dir,
             tokenizer,
             qwen4_model_id,
+            asr_model_dir,
+            asr_model_id,
+            tts_model,
+            tts_model_id,
+            tts_lora,
             studio_dir,
         } => {
             cmd_serve(
@@ -223,6 +308,11 @@ async fn main() -> Result<()> {
                 qwen4_model_dir,
                 tokenizer,
                 qwen4_model_id,
+                asr_model_dir,
+                asr_model_id,
+                tts_model,
+                tts_model_id,
+                tts_lora,
                 studio_dir,
             )
             .await
@@ -263,11 +353,65 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Tts { .. } => {
-            bail!("TTS models (voxcpm / index-tts) will be migrated in Phase P2/P3 (clade:RFC-109)")
+        Command::Tts {
+            text,
+            list_voices,
+            model,
+            voice,
+            instruct,
+            ref_audio,
+            prompt_audio,
+            prompt_text,
+            speed,
+            pitch,
+            format,
+            keep_alive,
+            output,
+        } => {
+            run_tts(TtsCliOptions {
+                url: cli.url,
+                text,
+                list_voices,
+                model,
+                voice,
+                instruct,
+                ref_audio,
+                prompt_audio,
+                prompt_text,
+                speed,
+                pitch,
+                format,
+                keep_alive,
+                output,
+            })
+            .await
         }
-        Command::Asr { .. } => {
-            bail!("ASR models (cohere-transcribe) will be migrated in Phase P2 (clade:RFC-109)")
+        Command::Asr {
+            audio,
+            model,
+            language,
+            format,
+            verbatim,
+            timestamps,
+            dual,
+            align_text,
+            keep_alive,
+            output,
+        } => {
+            run_asr(AsrCliOptions {
+                url: cli.url,
+                audio,
+                model,
+                language,
+                format,
+                verbatim,
+                timestamps,
+                dual,
+                align_text,
+                keep_alive,
+                output,
+            })
+            .await
         }
         Command::Music { .. } => {
             bail!("Music models (ace-music) will be migrated in Phase P4 (clade:RFC-109)")
@@ -380,6 +524,11 @@ async fn cmd_serve(
     qwen4_model_dir: Option<PathBuf>,
     tokenizer_override: Option<PathBuf>,
     qwen4_model_id: String,
+    asr_model_dir: Option<PathBuf>,
+    asr_model_id: String,
+    tts_model: Option<String>,
+    tts_model_id: String,
+    tts_lora: Option<PathBuf>,
     studio_dir: Option<PathBuf>,
 ) -> Result<()> {
     let backend =
@@ -403,7 +552,10 @@ async fn cmd_serve(
         )
     })?;
 
-    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "qwen4", feature = "asr", feature = "tts")),
+        allow(unused_mut)
+    )]
     let mut advertised_caps = Vec::new();
     #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
     let mut server_state = TensaServerState::new(models.clone(), jobs, artifacts, VERSION);
@@ -508,6 +660,111 @@ async fn cmd_serve(
         qwen4_model_id,
         preload,
     );
+
+    #[cfg(all(feature = "asr", target_os = "macos", not(feature = "cuda")))]
+    {
+        let resolved_asr = asr_model_dir
+            .or_else(|| hub::find_cached_hf_snapshot(cohere_transcribe::NANO_MODEL))
+            .or_else(|| hub::find_cached_hf_snapshot(cohere_transcribe::FULL_MODEL));
+        if let Some(dir) = resolved_asr {
+            let estimated_bytes = if dir.to_string_lossy().contains("cohere-transcribe-2.0-nano") {
+                1_200 * 1024 * 1024
+            } else {
+                4_200 * 1024 * 1024
+            };
+            let loader = Arc::new(tensa_server::asr::CohereAsrLoader::new(
+                Arc::clone(&backend),
+                cohere_transcribe::Precision::Bf16,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: asr_model_id.clone(),
+                    family: "cohere-asr".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Asr],
+                    estimated_bytes,
+                    source_path: Some(dir.clone()),
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+            advertised_caps.push("asr".to_owned());
+            tracing::info!(
+                model = %asr_model_id,
+                dir = %dir.display(),
+                "registered on-demand Cohere Transcribe 2 ASR model"
+            );
+        }
+    }
+    #[cfg(not(all(feature = "asr", target_os = "macos", not(feature = "cuda"))))]
+    let _ = (asr_model_dir, asr_model_id);
+
+    #[cfg(all(feature = "tts", target_os = "macos", not(feature = "cuda")))]
+    {
+        let resolved_tts: Option<(String, Option<PathBuf>, u64)> = if let Some(spec) = tts_model {
+            let expanded = voxcpm_rs_core::expand_model_shorthand(&spec);
+            let p = PathBuf::from(&expanded);
+            let src_path = if p.is_dir() {
+                Some(p)
+            } else {
+                hub::find_cached_hf_snapshot(&expanded)
+            };
+            let est = if expanded.contains("4bit") {
+                900 * 1024 * 1024
+            } else if expanded.contains("bf16") {
+                2_400 * 1024 * 1024
+            } else {
+                1_400 * 1024 * 1024
+            };
+            Some((expanded, src_path, est))
+        } else if let Some(dir) = hub::find_cached_hf_snapshot("mlx-community/VoxCPM2-8bit") {
+            Some((
+                "mlx-community/VoxCPM2-8bit".to_owned(),
+                Some(dir),
+                1_400 * 1024 * 1024,
+            ))
+        } else if let Some(dir) = hub::find_cached_hf_snapshot("mlx-community/VoxCPM2-4bit") {
+            Some((
+                "mlx-community/VoxCPM2-4bit".to_owned(),
+                Some(dir),
+                900 * 1024 * 1024,
+            ))
+        } else {
+            hub::find_cached_hf_snapshot("mlx-community/VoxCPM2-bf16").map(|dir| {
+                (
+                    "mlx-community/VoxCPM2-bf16".to_owned(),
+                    Some(dir),
+                    2_400 * 1024 * 1024,
+                )
+            })
+        };
+
+        if let Some((spec, src_path, estimated_bytes)) = resolved_tts {
+            let loader = Arc::new(tensa_server::tts::VoxCpmLoader::new(
+                Arc::clone(&backend),
+                spec.clone(),
+                tts_lora,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: tts_model_id.clone(),
+                    family: "voxcpm".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Tts],
+                    estimated_bytes,
+                    source_path: src_path,
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+            advertised_caps.push("tts".to_owned());
+            tracing::info!(
+                model = %tts_model_id,
+                spec = %spec,
+                "registered on-demand VoxCPM2 TTS model"
+            );
+        }
+    }
+    #[cfg(not(all(feature = "tts", target_os = "macos", not(feature = "cuda"))))]
+    let _ = (tts_model, tts_model_id, tts_lora);
 
     let watchdog = models.spawn_watchdog();
 
