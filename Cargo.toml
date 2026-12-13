@@ -6,6 +6,7 @@ members = [
     "models/voxcpm/crates/*",
     "models/index-tts/crates/*",
     "models/ace-music/crates/*",
+    "models/ltx/crates/*",
     "apps/*",
 ]
 exclude = ["vendors", "apps/studio"]
@@ -128,6 +129,14 @@ ace-music-lm = { version = "0.1.0", path = "models/ace-music/crates/lm" }
 ace-music-metal-runtime = { version = "0.1.0", path = "models/ace-music/crates/metal-runtime" }
 ace-music-pipeline = { version = "0.1.0", path = "models/ace-music/crates/pipeline" }
 ace-music-rs-core = { version = "0.1.0", path = "models/ace-music/crates/core" }
+
+# ltx video model crates
+ltx-core = { version = "0.1.0", path = "models/ltx/crates/core" }
+ltx-dit = { version = "0.1.0", path = "models/ltx/crates/dit" }
+ltx-gemma = { version = "0.1.0", path = "models/ltx/crates/gemma" }
+ltx-metal-runtime = { version = "0.1.0", path = "models/ltx/crates/metal-runtime" }
+ltx-pipeline = { version = "0.1.0", path = "models/ltx/crates/pipeline" }
+ltx-vae = { version = "0.1.0", path = "models/ltx/crates/vae" }
 
 [profile.release]
 opt-level = 3

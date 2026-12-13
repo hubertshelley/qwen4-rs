@@ -1,0 +1,385 @@
+//! On-demand LTX-2.5 Audio-Video generation loader and async `/v1/videos/generations` endpoint
+//! backed by [`tensa_runtime::ModelManager`], [`tensa_runtime::JobManager`], and
+//! [`tensa_runtime::ArtifactStore`] (`clade:RFC-109`).
+#![forbid(unsafe_code)]
+
+use std::{any::Any, path::PathBuf, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use ltx_core::QualityPreset;
+use ltx_metal_runtime::MetalContext as LtxMetalContext;
+use ltx_pipeline::{LtxPipeline, ModelRegistry, ResidencyPolicy};
+use serde::Deserialize;
+use tensa_core::Backend;
+use tensa_runtime::{
+    AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
+    Result as RuntimeResult, RuntimeError,
+};
+
+use crate::{
+    TensaServerState,
+    routes::{api_error, parse_keep_alive_header},
+};
+
+/// Resident LTX-2.5 Audio-Video pipeline registered inside [`tensa_runtime::ModelManager`].
+///
+/// Dropping this handle evicts all cached Gemma/DiT/VAE weights inside `with_autoreleasepool`
+/// so unified GPU memory is reclaimed immediately.
+#[derive(Debug)]
+pub struct LoadedLtx {
+    pipeline: Option<Arc<LtxPipeline>>,
+    backend: Arc<tensa_metal::MetalContext>,
+    model_id: String,
+    memory_bytes: u64,
+    capabilities: Vec<ModelCapability>,
+}
+
+impl LoadedLtx {
+    /// Initializes an [`LtxPipeline`] sharing the daemon's [`tensa_metal::MetalContext`].
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::LoadFailed`] if Metal shader compilation fails.
+    pub fn load_on(
+        backend: Arc<tensa_metal::MetalContext>,
+        model_id: String,
+        model_dir: PathBuf,
+        policy: ResidencyPolicy,
+        estimated_floor_bytes: u64,
+    ) -> RuntimeResult<Self> {
+        let ctx = Arc::new(
+            LtxMetalContext::from_shared(Arc::clone(&backend)).map_err(|err| {
+                RuntimeError::LoadFailed {
+                    id: model_id.clone(),
+                    reason: format!("failed to bind shared MetalContext for LTX-2.5: {err}"),
+                }
+            })?,
+        );
+        let registry = ModelRegistry::new(model_dir);
+        let pipeline =
+            LtxPipeline::with_residency_policy(ctx, registry, policy).map_err(|err| {
+                RuntimeError::LoadFailed {
+                    id: model_id.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+        Ok(Self {
+            pipeline: Some(Arc::new(pipeline)),
+            backend,
+            model_id,
+            memory_bytes: estimated_floor_bytes,
+            capabilities: vec![ModelCapability::Video],
+        })
+    }
+
+    /// Clones the thread-safe [`LtxPipeline`] handle.
+    #[must_use]
+    pub fn pipeline(&self) -> Option<Arc<LtxPipeline>> {
+        self.pipeline.as_ref().map(Arc::clone)
+    }
+}
+
+impl Drop for LoadedLtx {
+    fn drop(&mut self) {
+        if let Some(pipeline) = self.pipeline.take() {
+            self.backend.with_autoreleasepool(|| {
+                let _ = pipeline.evict_cache();
+                drop(pipeline);
+            });
+            tracing::info!(
+                model_id = %self.model_id,
+                allocated_mib = self.backend.current_allocated_bytes() / (1024 * 1024),
+                "LTX-2.5 pipeline evicted and reclaimed Metal GPU memory"
+            );
+        }
+    }
+}
+
+impl LoadedModel for LoadedLtx {
+    fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    fn capabilities(&self) -> &[ModelCapability] {
+        &self.capabilities
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// On-demand [`ModelLoader`] for LTX-2.5 sharing a single [`tensa_metal::MetalContext`].
+#[derive(Debug)]
+pub struct LtxLoader {
+    backend: Arc<tensa_metal::MetalContext>,
+    model_dir: PathBuf,
+    policy: ResidencyPolicy,
+}
+
+impl LtxLoader {
+    /// Creates a new on-demand LTX-2.5 loader sharing `backend`.
+    #[must_use]
+    pub const fn new(
+        backend: Arc<tensa_metal::MetalContext>,
+        model_dir: PathBuf,
+        policy: ResidencyPolicy,
+    ) -> Self {
+        Self {
+            backend,
+            model_dir,
+            policy,
+        }
+    }
+}
+
+impl ModelLoader for LtxLoader {
+    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+        let dir = desc
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.model_dir.clone());
+        let loaded = LoadedLtx::load_on(
+            Arc::clone(&self.backend),
+            desc.id.clone(),
+            dir,
+            self.policy,
+            desc.estimated_bytes,
+        )?;
+        Ok(Box::new(loaded))
+    }
+}
+
+/// Builds the `/v1` video generation sub-router (`/videos/generations`).
+pub fn build_video_v1_router(state: TensaServerState) -> Router {
+    Router::new()
+        .route("/videos/generations", post(handle_create_video_job))
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoGenerationApiRequest {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: String,
+    /// Quality preset: `draft`, `balanced` (default), or `cinema`.
+    #[serde(default = "default_balanced")]
+    quality: String,
+    /// Number of pixel video frames (`8*k + 1`, default `49` -> ~2s at 24 fps).
+    #[serde(default = "default_frames", alias = "num_frames")]
+    num_frames: usize,
+    /// Output frame rate in Hz (default `24.0`).
+    #[serde(default = "default_fps", alias = "frame_rate")]
+    frame_rate: f32,
+    /// Random seed (default `10`).
+    #[serde(default = "default_seed")]
+    seed: u64,
+    /// Generate synchronized 48 kHz stereo audio (default `true`).
+    #[serde(default = "default_true", alias = "enable_audio")]
+    enable_audio: bool,
+}
+
+fn default_balanced() -> String {
+    "balanced".to_owned()
+}
+
+const fn default_frames() -> usize {
+    49
+}
+
+const fn default_fps() -> f32 {
+    24.0
+}
+
+const fn default_seed() -> u64 {
+    10
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn resolve_video_model_id(
+    state: &TensaServerState,
+    requested: Option<&str>,
+) -> Result<String, Response> {
+    let snapshots = state.models.list_models();
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
+        && snapshots.iter().any(|m| {
+            m.descriptor.id == req && m.descriptor.capabilities.contains(&ModelCapability::Video)
+        })
+    {
+        return Ok(req.to_owned());
+    }
+    snapshots
+        .into_iter()
+        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Video))
+        .map(|m| m.descriptor.id)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "video_model_unavailable",
+                "no LTX video model is registered on this tensa daemon; pass `--video-model-dir` \
+                 or set `LTX_MODELS_DIR`",
+            )
+        })
+}
+
+/// `POST /v1/videos/generations` — submit an async LTX-2.5 joint audio-video generation job.
+async fn handle_create_video_job(
+    State(state): State<TensaServerState>,
+    headers: HeaderMap,
+    Json(req): Json<VideoGenerationApiRequest>,
+) -> Response {
+    let prompt = req.prompt.trim().to_owned();
+    if prompt.is_empty() || prompt.len() > 8192 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "`prompt` must be non-empty and <= 8192 bytes",
+        );
+    }
+    if req.num_frames < 9 || !(req.num_frames - 1).is_multiple_of(8) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_num_frames",
+            "`num_frames` must satisfy `8 * k + 1` (e.g. 9, 25, 49, 97, 121)",
+        );
+    }
+    if !(1.0..=60.0).contains(&req.frame_rate) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_frame_rate",
+            "`frame_rate` must be within 1.0..=60.0",
+        );
+    }
+
+    let preset = match req.quality.trim().to_ascii_lowercase().as_str() {
+        "draft" => QualityPreset::Draft,
+        "cinema" | "high" => QualityPreset::Cinema,
+        _ => QualityPreset::Balanced,
+    };
+    let gen_cfg = preset.to_config(req.seed, req.num_frames, req.frame_rate, req.enable_audio);
+
+    let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let keep_alive = parse_keep_alive_header(&headers);
+    let (record, _cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
+    let job_id = record.id.clone();
+    let title: String = prompt.chars().take(120).collect();
+
+    let bg_state = state.clone();
+    let bg_job_id = job_id.clone();
+    let bg_model_id = model_id.clone();
+
+    tokio::spawn(async move {
+        let _ = bg_state.jobs.update_progress(
+            &bg_job_id,
+            JobState::LoadingModel,
+            0.02,
+            format!("loading {bg_model_id}"),
+        );
+        let opts = AcquireOptions {
+            keep_alive,
+            ..AcquireOptions::default()
+        };
+        let lease = match bg_state.models.acquire(&bg_model_id, opts).await {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
+                return;
+            }
+        };
+        let Some(pipeline) = lease
+            .downcast_ref::<LoadedLtx>()
+            .and_then(LoadedLtx::pipeline)
+        else {
+            let _ = bg_state.jobs.fail(
+                &bg_job_id,
+                format!("model `{bg_model_id}` is not an LTX-2.5 video pipeline"),
+            );
+            return;
+        };
+
+        let tmp_dir = match tempfile::Builder::new().prefix("tensa-ltx-").tempdir() {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = bg_state
+                    .jobs
+                    .fail(&bg_job_id, format!("tempdir creation failed: {err}"));
+                return;
+            }
+        };
+        let out_mp4 = tmp_dir.path().join("output.mp4");
+        let out_mp4_bg = out_mp4.clone();
+        let jobs_handle = bg_state.jobs.clone();
+        let progress_job_id = bg_job_id.clone();
+
+        let run_res = tokio::task::spawn_blocking(move || {
+            pipeline.generate(&prompt, &gen_cfg, &out_mp4_bg, |ev| {
+                let frac = (ev.progress_pct / 100.0).clamp(0.03, 0.99);
+                let _ = jobs_handle.update_progress(
+                    &progress_job_id,
+                    JobState::Running,
+                    frac,
+                    format!("{}: {}", ev.stage, ev.message),
+                );
+            })
+        })
+        .await;
+
+        drop(lease);
+
+        match run_res {
+            Ok(Ok(_meta)) => match tokio::fs::read(&out_mp4).await {
+                Ok(mp4_bytes) => {
+                    match bg_state
+                        .artifacts
+                        .put_bytes(
+                            ModelCapability::Video,
+                            &bg_model_id,
+                            "video/mp4",
+                            "mp4",
+                            &title,
+                            &mp4_bytes,
+                        )
+                        .await
+                    {
+                        Ok(meta) => {
+                            let _ = bg_state.jobs.complete(&bg_job_id, Some(meta.id));
+                        }
+                        Err(err) => {
+                            let _ = bg_state
+                                .jobs
+                                .fail(&bg_job_id, format!("failed to persist MP4 artifact: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = bg_state
+                        .jobs
+                        .fail(&bg_job_id, format!("failed reading output MP4: {err}"));
+                }
+            },
+            Ok(Err(err)) => {
+                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
+            }
+            Err(join_err) => {
+                let _ = bg_state
+                    .jobs
+                    .fail(&bg_job_id, format!("video worker panicked: {join_err}"));
+            }
+        }
+    });
+
+    (StatusCode::ACCEPTED, Json(record)).into_response()
+}

@@ -79,6 +79,7 @@ pub struct SafetensorsRepo {
     #[allow(clippy::disallowed_types)]
     shards: Vec<File>,
     tensors: HashMap<String, ShardTensorMeta>,
+    metadata: HashMap<String, serde_json::Value>,
 }
 
 impl SafetensorsRepo {
@@ -147,6 +148,7 @@ impl SafetensorsRepo {
     fn open_shards(shard_paths: &[PathBuf], label: &Path) -> Result<Self> {
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut tensors = HashMap::new();
+        let mut metadata = HashMap::new();
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let file = File::open(path)?;
@@ -190,6 +192,11 @@ impl SafetensorsRepo {
                 })?;
             for (name, val) in parsed {
                 if name == "__metadata__" {
+                    if let Some(obj) = val.as_object() {
+                        for (mk, mv) in obj {
+                            metadata.insert(mk.clone(), mv.clone());
+                        }
+                    }
                     continue;
                 }
                 let entry: RawTensorHeader =
@@ -244,7 +251,17 @@ impl SafetensorsRepo {
             tensors = tensors.len(),
             "indexed safetensors checkpoint for direct-pread device upload"
         );
-        Ok(Self { shards, tensors })
+        Ok(Self {
+            shards,
+            tensors,
+            metadata,
+        })
+    }
+
+    /// Returns merged `__metadata__` key-value entries from all opened shards.
+    #[must_use]
+    pub const fn metadata(&self) -> &HashMap<String, serde_json::Value> {
+        &self.metadata
     }
 
     /// Returns `true` if tensor `name` is present in the repository.

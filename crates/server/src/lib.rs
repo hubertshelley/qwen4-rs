@@ -21,6 +21,8 @@ pub mod registry;
 pub mod routes;
 #[cfg(feature = "tts")]
 pub mod tts;
+#[cfg(feature = "video")]
+pub mod video;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -92,7 +94,13 @@ pub fn build_platform_router(state: TensaServerState) -> Router {
 /// SPA fallback router.
 pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Router>) -> Router {
     #[cfg_attr(
-        not(any(feature = "qwen4", feature = "asr", feature = "tts", feature = "music")),
+        not(any(
+            feature = "qwen4",
+            feature = "asr",
+            feature = "tts",
+            feature = "music",
+            feature = "video"
+        )),
         allow(unused_mut)
     )]
     let mut v1 = Router::new()
@@ -141,6 +149,11 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
     #[cfg(feature = "music")]
     {
         v1 = v1.merge(music::build_music_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "video")]
+    {
+        v1 = v1.merge(video::build_video_v1_router(state.clone()));
     }
 
     let mut router = Router::new()

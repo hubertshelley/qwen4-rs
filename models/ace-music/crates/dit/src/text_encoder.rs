@@ -122,7 +122,10 @@ pub struct TextAttnWeights {
 
 /// Mixer variant for one text-encoder layer.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant, reason = "fixed layer Vec kept inline for cache locality")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fixed layer Vec kept inline for cache locality"
+)]
 pub enum TextLayerMixer {
     /// Causal Gated `DeltaNet` layer.
     Gdn(TextGdnWeights),
