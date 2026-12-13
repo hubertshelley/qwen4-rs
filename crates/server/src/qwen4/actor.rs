@@ -1067,9 +1067,26 @@ fn run_gpu_thread(
             break;
         }
 
+        // Determine whether we are in a cold burst (no active session has entered steady-state
+        // decode past its initial prefill token yet). During a cold burst:
+        // 1. Admit queued requests lazily one at a time while a peer is prefilling so shared
+        //    system/prompt prefixes cached by request #0 are immediately hit by requests #1..N.
+        // 2. Coalesce consecutive short prefills (<= 1 chunk / 512 tokens) before starting the
+        //    first batched decode step so all burst peers launch together at full `B` (avoiding
+        //    intermediate `B=2..N-1` CUDA Graph captures and ramp-down tail stagger).
+        let burst_cold_start = active_sessions
+            .iter()
+            .all(|s| s.session.generated_len() <= 1);
+        let has_active_prefill = active_sessions.iter().any(|s| s.session.is_prefill());
+
         // Admit queued requests up to `max_active_sessions`, skipping already-cancelled entries
         // immediately so disconnected clients never allocate GPU caches.
         while active_sessions.len() < max_active_sessions {
+            if burst_cold_start
+                && (has_active_prefill || active_sessions.iter().any(|s| s.session.is_prefill()))
+            {
+                break;
+            }
             let Some(req) = pending_gens.pop_front() else {
                 break;
             };
@@ -1104,6 +1121,7 @@ fn run_gpu_thread(
         };
         if let Some(idx) = prefill_idx {
             prefill_cursor = idx.wrapping_add(1);
+            let was_short_prefill = active_sessions[idx].session.is_short_prefill();
             let mut active = active_sessions.remove(idx);
             let outcome = step_solo_session(
                 &model,
@@ -1122,8 +1140,19 @@ fn run_gpu_thread(
                 active,
                 outcome,
             );
-            // If there are already >=2 decode-ready sessions, fall through to step them once
-            // this turn too so prefill arrivals never starve active decoders!
+            // During a cold burst of short prompts, keep draining waiting short prefills (and
+            // newly arrived peers from `rx`) before launching batched decode so the full wave
+            // enters `step_batched_decode` at target `B` in unison.
+            let more_burst_prefill = burst_cold_start
+                && was_short_prefill
+                && ((active_sessions.len() < max_active_sessions
+                    && (!pending_gens.is_empty() || !rx.is_empty()))
+                    || active_sessions.iter().any(|s| s.session.is_prefill()));
+            if more_burst_prefill {
+                continue;
+            }
+            // Otherwise fall through to step active decode sessions this turn too so prefill
+            // arrivals never starve steady-state decoders!
         }
 
         // 2. Iteration-Level Continuous Batching Decode:

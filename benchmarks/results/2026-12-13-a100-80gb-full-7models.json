@@ -1,0 +1,182 @@
+{
+  "date": "2026-12-13",
+  "host": {
+    "device": "NVIDIA A100-SXM4-80GB",
+    "compute_capability": "SM 8.0",
+    "sm_count": 108,
+    "vram_gib": 80,
+    "hbm2e_bandwidth_gb_s": 2039,
+    "driver": "580.82.07",
+    "cuda_runtime": "13.0"
+  },
+  "methodology": {
+    "llm_http_shootout": "Same host (NVIDIA A100-SXM4-80GB), identical 16 distinct prompts and identical single prompt, identical OpenAI streaming HTTP/SSE client (max_tokens=256, temperature=0.0). Both servers warmed with one 32-token request before timing.",
+    "multimodal_7models": "All 7 modalities executed end-to-end through the single unified Rust/CUDA `tensa serve` binary (`cargo build --release -p tensa-cli --features cuda`), measuring cold run, 2 warm steady-state runs, peak GPU VRAM, and `tensa unload --all` zero-leak verification."
+  },
+  "llm_same_machine_http_sse": {
+    "tensa_serve": {
+      "version": "0.1.0",
+      "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp (8-bit dense, 6-bit lm_head, 4-bit 256-expert MoE)",
+      "cold_disk_first_load_s": 56.93,
+      "warm_disk_load_s": 16.09,
+      "resident_vram_mib": 33566,
+      "unload_after_bytes": 0,
+      "solo_b1_mtp_k2": [
+        {"tokens": 256, "wall_s": 0.978, "wall_tok_s": 261.88},
+        {"tokens": 256, "wall_s": 0.973, "wall_tok_s": 263.07}
+      ],
+      "concurrent_distinct_prompts": [
+        {"batch_size": 4, "total_tokens": 990, "wall_s": 2.894, "aggregate_tok_s": 342.08, "per_req_tok_s": 85.52},
+        {"batch_size": 8, "total_tokens": 2019, "wall_s": 4.574, "aggregate_tok_s": 441.39, "per_req_tok_s": 55.17},
+        {"batch_size": 16, "total_tokens": 4042, "wall_s": 6.537, "aggregate_tok_s": 618.28, "per_req_tok_s": 38.64}
+      ],
+      "concurrent_same_prompt": [
+        {"batch_size": 8, "total_tokens": 2048, "wall_s": 3.540, "aggregate_tok_s": 578.47, "per_req_tok_s": 72.31},
+        {"batch_size": 16, "total_tokens": 4096, "wall_s": 4.101, "aggregate_tok_s": 998.68, "per_req_tok_s": 62.42}
+      ]
+    },
+    "vllm_serve": {
+      "version": "0.35.0 (torch 2.14.0+cu130)",
+      "checkpoint": "Brian6145/Qwen4-35B-A3B-AWQ-INT4 (all 4-bit AWQ + Marlin W4A16 Tensor Core MoE)",
+      "weight_load_repack_s": 131.92,
+      "engine_init_graph_capture_s": 44.85,
+      "total_startup_s": 176.77,
+      "resident_vram_mib": 78795,
+      "solo_b1": [
+        {"tokens": 256, "wall_s": 2.021, "ttft_ms": 68.3, "decode_tok_s": 130.58, "wall_tok_s": 126.67},
+        {"tokens": 256, "wall_s": 2.015, "ttft_ms": 62.5, "decode_tok_s": 130.58, "wall_tok_s": 127.02}
+      ],
+      "concurrent_distinct_prompts": [
+        {"batch_size": 4, "total_tokens": 965, "wall_s": 3.595, "aggregate_tok_s": 268.40, "per_req_tok_s": 67.10, "avg_ttft_ms": 1335.0},
+        {"batch_size": 8, "total_tokens": 2007, "wall_s": 4.001, "aggregate_tok_s": 501.67, "per_req_tok_s": 62.71, "avg_ttft_ms": 1298.4},
+        {"batch_size": 16, "total_tokens": 4051, "wall_s": 4.671, "aggregate_tok_s": 867.31, "per_req_tok_s": 54.21, "avg_ttft_ms": 1392.7}
+      ],
+      "concurrent_same_prompt": [
+        {"batch_size": 8, "total_tokens": 2048, "wall_s": 2.618, "aggregate_tok_s": 782.36, "per_req_tok_s": 97.80, "avg_ttft_ms": 151.3},
+        {"batch_size": 16, "total_tokens": 4096, "wall_s": 2.890, "aggregate_tok_s": 1417.54, "per_req_tok_s": 88.60, "avg_ttft_ms": 165.5}
+      ]
+    }
+  },
+  "qwen4_engine_native_cuda": {
+    "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp (248k unpruned vocab, no MTP, SM80 TC QMM + TC grouped MoE + HC TC fusion)",
+    "steps": 128,
+    "distinct_prompts": [
+      {"batch_size": 1, "ms_per_step": 5.17, "per_user_tok_s": 193.4, "aggregate_tok_s": 193.4, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 2, "ms_per_step": 6.82, "per_user_tok_s": 146.6, "aggregate_tok_s": 293.2, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 4, "ms_per_step": 10.29, "per_user_tok_s": 97.2, "aggregate_tok_s": 388.8, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 8, "ms_per_step": 16.13, "per_user_tok_s": 62.0, "aggregate_tok_s": 496.1, "step1_parity": "EXACT"},
+      {"batch_size": 16, "ms_per_step": 21.50, "per_user_tok_s": 46.5, "aggregate_tok_s": 744.1, "step1_parity": "EXACT"},
+      {"batch_size": 32, "ms_per_step": 30.31, "per_user_tok_s": 33.0, "aggregate_tok_s": 1055.6, "step1_parity": "EXACT"}
+    ],
+    "same_prompt": [
+      {"batch_size": 8, "ms_per_step": 12.71, "per_user_tok_s": 78.7, "aggregate_tok_s": 629.2, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 16, "ms_per_step": 14.35, "per_user_tok_s": 69.7, "aggregate_tok_s": 1115.3, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 32, "ms_per_step": 20.13, "per_user_tok_s": 49.7, "aggregate_tok_s": 1589.3, "step1_parity": "EXACT", "parity_16": "EXACT"}
+    ],
+    "stage_breakdown_b32_ms": {
+      "distinct": {
+        "hc_81x": 3.14,
+        "gdn_proj_30x": 4.25,
+        "gdn_core_30x": 3.37,
+        "qsa_10x": 1.88,
+        "moe_router_shared_40x": 2.94,
+        "moe_routed_40x": 14.21,
+        "lm_head_argmax": 0.91
+      },
+      "same_prompt": {
+        "hc_81x": 3.16,
+        "gdn_proj_30x": 4.25,
+        "gdn_core_30x": 3.35,
+        "qsa_10x": 1.89,
+        "moe_router_shared_40x": 3.00,
+        "moe_routed_40x": 4.21,
+        "lm_head_argmax": 0.91
+      }
+    }
+  },
+  "all_7_models_verified": [
+    {
+      "id": "qwen4-35b-a3b",
+      "modality": "LLM / Reasoning",
+      "repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "warm_metric": "263.1 tok/s (HTTP B=1 MTP K=2) · 618.3 tok/s (HTTP B=16 Distinct) · 998.7 tok/s (HTTP B=16 Same) · 1,589.3 tok/s (Engine B=32)",
+      "resident_vram_mib": 33566,
+      "unload_tracked_bytes": 0
+    },
+    {
+      "id": "voxcpm2-8bit",
+      "modality": "48 kHz Neural TTS",
+      "repo": "mlx-community/VoxCPM2-8bit",
+      "cold_s": 8.547,
+      "warm_runs": [
+        {"wall_s": 1.341, "audio_s": 5.28, "rtf": 3.94},
+        {"wall_s": 1.618, "audio_s": 6.40, "rtf": 3.96}
+      ],
+      "best_rtf": 3.96,
+      "resident_vram_mib": 3670,
+      "unload_tracked_bytes": 0
+    },
+    {
+      "id": "cohere-transcribe-nano",
+      "modality": "Dual-Track ASR + Filler Diff",
+      "repo": "CohereLabs/cohere-transcribe-2.0-nano",
+      "audio_s": 5.28,
+      "cold_ms": 4863.6,
+      "warm_cli_e2e_runs_ms": [399.8, 390.0],
+      "best_cli_e2e_rtf": 13.5,
+      "engine_direct_a100_40gb_ms": 125.3,
+      "engine_direct_a100_40gb_rtf": 39.8,
+      "resident_vram_mib": 1612,
+      "unload_tracked_bytes": 0,
+      "note": "Exact word-for-word transcript match; CLI e2e includes process startup + HTTP multipart upload + SQLite artifact write"
+    },
+    {
+      "id": "indextts-2.5",
+      "modality": "Zero-Shot Voice Cloning",
+      "repo": "yunfengwang/IndexTTS-2.5-mlx",
+      "cold_s": 10.580,
+      "warm_runs": [
+        {"wall_s": 5.339, "audio_s": 5.50, "rtf": 1.03},
+        {"wall_s": 5.194, "audio_s": 5.50, "rtf": 1.06}
+      ],
+      "best_rtf": 1.06,
+      "resident_vram_mib": 2122,
+      "unload_tracked_bytes": 0
+    },
+    {
+      "id": "unlimited-svg",
+      "modality": "Image -> Semantic SVG (Q8)",
+      "repo": "baidu/Unlimited-SVG",
+      "cold_s": 11.660,
+      "warm_runs_s": [3.224, 3.222],
+      "best_wall_s": 3.222,
+      "output_bytes": 364,
+      "resident_vram_mib": 5916,
+      "unload_tracked_bytes": 0
+    },
+    {
+      "id": "ace-music-v1-flash",
+      "modality": "48 kHz Stereo Music Generation",
+      "repo": "ACE-Music/ACE-Music-V1-Flash",
+      "cold_15s_wall_s": 83.967,
+      "warm_runs": [
+        {"requested_s": 15, "audio_s": 15.0, "wall_s": 49.024, "rtf": 0.31, "wav_bytes": 4320044},
+        {"requested_s": 30, "audio_s": 30.0, "wall_s": 79.564, "rtf": 0.38, "wav_bytes": 8640044}
+      ],
+      "resident_vram_mib": 7530,
+      "unload_tracked_bytes": 0
+    },
+    {
+      "id": "ltx-2.5",
+      "modality": "Joint Audio-Video Diffusion (22B Distilled INT8)",
+      "repo": "Lightricks/LTX-2.5",
+      "cold_draft_25f_wall_s": 114.89,
+      "warm_runs": [
+        {"preset": "draft", "resolution": "384x256", "frames": 25, "fps": 24, "audio": "48kHz stereo AAC", "wall_s": 14.88, "mp4_bytes": 54298, "vram_mib": 35984},
+        {"preset": "balanced", "resolution": "768x512", "frames": 49, "fps": 24, "audio": "48kHz stereo AAC", "wall_s": 29.74, "mp4_bytes": 201553, "vram_mib": 37950}
+      ],
+      "resident_vram_mib": 37950,
+      "unload_tracked_bytes": 0
+    }
+  ]
+}

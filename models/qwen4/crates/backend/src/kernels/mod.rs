@@ -27,7 +27,7 @@ use crate::{
 
 /// Maximum sequence length supported by the atomic-counter fused kernels (`moe_router_topk_fused`
 /// and `argmax_bf16_multiblock`), covering decode (`S=1`) and MTP verification (`S=2..=4`).
-const FUSED_ATOMIC_MAX_S: u32 = 16;
+const FUSED_ATOMIC_MAX_S: u32 = 32;
 /// Number of blocks per token launched by `argmax_bf16_multiblock`.
 const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
 
@@ -148,6 +148,9 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional pre-SiLU HC `up_proj + post_mix` (`[s-1][8b/6b/4b]`), paired with
     /// [`Self::hc_inject_norm_down`].
     pub hc_up_post_mix_presilu: Option<[[B::Kernel; 3]; 4]>,
+    /// Optional SM80+ BF16 Tensor Core fused `hc_scale_silu + hc.up + hc_post_mix + inject`
+    /// (`[8b/6b/4b]`) for `S >= 5`, loaded when `LaunchTuning::tc_cb_qmm` is set.
+    pub hc_up_post_mix_tc: Option<[B::Kernel; 3]>,
     /// Optional fused MoE `router + top-k softmax` (`S <= 16`), loaded when
     /// `LaunchTuning::fuse_moe_router_topk` is set.
     pub moe_router_topk_fused: Option<B::Kernel>,
@@ -215,6 +218,15 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             )
         } else {
             (None, None)
+        };
+        let hc_up_post_mix_tc = if tuning.tc_cb_qmm {
+            Some([
+                lib.kernel("hc_up_post_mix_tc_8b")?,
+                lib.kernel("hc_up_post_mix_tc_6b")?,
+                lib.kernel("hc_up_post_mix_tc_4b")?,
+            ])
+        } else {
+            None
         };
         let (moe_router_topk_fused, moe_router_done) = if tuning.fuse_moe_router_topk {
             (
@@ -354,6 +366,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             requantize: lib.kernel("requantize_affine_g64")?,
             hc_inject_norm_down,
             hc_up_post_mix_presilu,
+            hc_up_post_mix_tc,
             moe_router_topk_fused,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
@@ -928,6 +941,106 @@ impl<B: Backend> Qwen4Kernels<B> {
         let num_sgs = (d as usize).div_ceil(nr);
         let grid_y = num_sgs.div_ceil(4) * 4;
         batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))
+    }
+
+    /// Returns `true` when the SM80+ Tensor Core fused `scale_silu + hc.up + post_mix + inject`
+    /// kernel is loaded and supports the given shape (`s >= 5`, `hc == 4`, `lowrank <= 256`,
+    /// `lowrank % 32 == 0`, `d % 16 == 0`, `bits in {8, 6, 4}`, `group_size >= 16`).
+    #[must_use]
+    pub const fn can_fuse_hc_up_post_mix_tc(
+        &self,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        bits: u32,
+        group_size: u32,
+    ) -> bool {
+        self.hc_up_post_mix_tc.is_some()
+            && s >= 5
+            && hc == 4
+            && lowrank > 0
+            && lowrank <= 256
+            && lowrank.is_multiple_of(32)
+            && d > 0
+            && d.is_multiple_of(16)
+            && matches!(bits, 8 | 6 | 4)
+            && group_size >= 16
+    }
+
+    /// Encodes SM80+ BF16 Tensor Core fused `hc_scale_silu + hc.up + hc_post_mix + inject` for
+    /// `s >= 5`, eliminating 2 kernel launches, 2 barriers, and the `hc_up[S, HC*D]` DRAM
+    /// round-trip on every HC block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the kernel is unavailable or `up.bits` is invalid.
+    pub fn hc_up_post_mix_tc(
+        &self,
+        batch: &mut B::Batch,
+        down: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcUpTcParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+            lowrank: u32,
+            down_dim: u32,
+            g: u32,
+            emit_inject: u32,
+        }
+        let Some(kernels) = &self.hc_up_post_mix_tc else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_tc",
+                reason: "Tensor Core HC up+post_mix kernel not loaded on this backend".to_owned(),
+            });
+        };
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_post_mix_tc",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, down)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_buffer(6, inject_out)?;
+        batch.set_bytes(
+            7,
+            &HcUpTcParams {
+                s,
+                hc,
+                d,
+                lowrank,
+                down_dim,
+                g: up.group_size,
+                emit_inject: u32::from(emit_inject),
+            },
+        )?;
+        let tg_x = (d as usize).div_ceil(16);
+        let tg_y = (s as usize).div_ceil(16);
+        batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))
     }
 
     /// Encodes mega-fused `S = 1` MoE shared expert `gate_proj + up_proj + SwiGLU +

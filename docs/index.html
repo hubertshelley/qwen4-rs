@@ -392,24 +392,24 @@
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-val"><span class="metal">132.2</span> / <span class="cuda">251.8</span></div>
-            <div class="kpi-label" data-i18n="kpi1_label">Qwen4-35B-A3B tok/s (M5 Pro / A100)</div>
-            <div class="kpi-sub" data-i18n="kpi1_sub">3.86× mlx-vlm (M5) · 2.15× vLLM b=1 · 2.62× Ollama (A100)</div>
+            <div class="kpi-val"><span class="metal">132.2</span> / <span class="cuda">263.1</span></div>
+            <div class="kpi-label" data-i18n="kpi1_label">Qwen4-35B-A3B HTTP/SSE B=1 (M5 / A100)</div>
+            <div class="kpi-sub" data-i18n="kpi1_sub">3.86× mlx-vlm (M5) · 2.07× vLLM B=1 · 1.27× vLLM B=4 (A100)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val"><span class="metal">29.1×</span> / <span class="cuda">39.8×</span></div>
-            <div class="kpi-label" data-i18n="kpi2_label">Cohere Dual ASR (Same 5.76 s WAV)</div>
-            <div class="kpi-sub" data-i18n="kpi2_sub">Faster than whisper.cpp, faster-whisper &amp; PyTorch Whisper</div>
+            <div class="kpi-val"><span class="metal">185.7</span> / <span class="cuda">1,589</span></div>
+            <div class="kpi-label" data-i18n="kpi2_label">Continuous Batching Peak (M5 B=4 / A100 B=32)</div>
+            <div class="kpi-sub" data-i18n="kpi2_sub">998.7 tok/s A100 HTTP B=16 · 16.1 s load vs 176.8 s vLLM</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val"><span>146.2</span> TFLOPS</div>
-            <div class="kpi-label" data-i18n="kpi3_label">Shared tensa-ops BF16 GEMM</div>
-            <div class="kpi-sub" data-i18n="kpi3_sub">4.80× A100 speedup · 1,692 GB/s RMSNorm</div>
+            <div class="kpi-val"><span>7 / 7</span> Models</div>
+            <div class="kpi-label" data-i18n="kpi3_label">All 7 Modalities Verified on A100-80GB &amp; Metal</div>
+            <div class="kpi-sub" data-i18n="kpi3_sub">LLM · ASR 39.8× · TTS 3.96× · Clone 1.06× · Music · LTX 14.9s · SVG</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span>0.00</span> GiB</div>
             <div class="kpi-label" data-i18n="kpi4_label">Idle Start &amp; Zero-Leak Unload</div>
-            <div class="kpi-sub" data-i18n="kpi4_sub">7 modalities in 1 binary · 7-tab Studio UI</div>
+            <div class="kpi-sub" data-i18n="kpi4_sub">146.2 TFLOPS tensa-ops GEMM · 7-tab Studio UI</div>
           </div>
         </div>
       </div>
@@ -422,208 +422,199 @@
               <div class="eyebrow" data-i18n="cmp_eyebrow">100% Same-Machine Verified Benchmarks · Zero Estimates</div>
               <h2 class="serif" data-i18n="cmp_title">tensa vs vLLM, Ollama, mlx-vlm, mlx-audio, whisper.cpp, faster-whisper &amp; PyTorch.</h2>
               <p class="sec-desc" data-i18n="cmp_desc">
-                Every single bar below is directly measured on our Apple M5 Pro 64 GB and NVIDIA A100-SXM4-40GB hosts on 2026-12-13. Raw JSON logs and reproducible scripts are archived in <a href="https://github.com/tyrchen/tensa/tree/master/benchmarks">benchmarks/results/</a>.
+                Every single bar below is directly measured on our Apple M5 Pro 64 GB and NVIDIA A100-SXM4-80GB / 40GB hosts on 2026-12-13. Raw JSON logs and reproducible scripts are archived in <a href="https://github.com/tyrchen/tensa/tree/master/benchmarks">benchmarks/results/</a>.
               </p>
             </div>
             <div class="legend">
               <span class="legend-item"><span class="swatch metal"></span><span data-i18n="leg_m5">tensa (M5 Pro Metal 4 — measured)</span></span>
               <span class="legend-item"><span class="swatch cuda"></span><span data-i18n="leg_a100">tensa (A100 CUDA — measured)</span></span>
+              <span class="legend-item"><span class="swatch purple"></span><span data-i18n="leg_vllm">vLLM 0.35.0 (same-host measured)</span></span>
               <span class="legend-item"><span class="swatch other"></span><span data-i18n="leg_other">Other engines (same-host measured)</span></span>
             </div>
           </div>
 
-          <!-- Chart 1: Full-width Dual-Panel Verified LLM Shootout (Apple Silicon + NVIDIA A100) -->
+          <!-- Chart 1: Full-width Same-Machine NVIDIA A100-SXM4-80GB OpenAI HTTP/SSE Shootout (Grouped by Batch Size) -->
           <div class="chart-card full">
             <div class="chart-head">
-              <h3 data-i18n="sc1_title">Same-Machine LLM Decode Shootout — Apple M5 Pro (Metal) &amp; NVIDIA A100 (CUDA)</h3>
-              <span class="tag" data-i18n="sc1_tag">35B-A3B 4-bit MoE · 256t Greedy · Batch = 1</span>
+              <h3 data-i18n="sc1_title">NVIDIA A100-SXM4-80GB Same-Machine OpenAI HTTP/SSE Shootout — tensa serve vs vllm serve 0.35.0</h3>
+              <span class="tag tag-green" data-i18n="sc1_tag">Grouped by Batch Size · Identical 16 Prompts · 256t Streaming</span>
             </div>
-            <p class="sub" data-i18n="sc1_sub">Left: identical mlx-community/Qwen4-35B-A3B-oQ4e-mtp weights on M5 Pro 64 GB. Right: A100-SXM4-40GB batch=1 decode (vLLM 0.35.0 on Brian6145/Qwen4-35B-A3B-AWQ-INT4; Ollama 0.40.22 on qwen3.5:35b Q4_K_M).</p>
+            <p class="sub" data-i18n="sc1_sub">Exact same NVIDIA A100-SXM4-80GB (CUDA 13.0) and identical OpenAI streaming HTTP/SSE client (max_tokens=256, temperature=0.0). tensa runs Qwen4-35B-A3B-oQ4e-mtp (8b dense, 16.1 s warm load, 32.8 GiB -> 0.00 GiB unload); vLLM 0.35.0 runs Qwen4-35B-A3B-AWQ-INT4 (all-4b Marlin, 176.8 s init, 77.0 GiB locked).</p>
 
             <div class="svg-wrap">
-              <svg class="chart-svg" viewBox="0 0 1320 345" role="img" aria-label="Verified Same-Machine LLM Shootout on Apple M5 Pro and NVIDIA A100">
-                <!-- LEFT PANEL: Apple M5 Pro 64 GB (scale 0..145 -> 220px, 1.517 px/tok/s) -->
-                <text x="24" y="24" class="svg-label" fill="var(--metal)">APPLE M5 PRO 64 GB — Exact Same Qwen4-35B-A3B Weights (tok/s)</text>
-                <line x1="24" y1="264" x2="626" y2="264" class="svg-axis" />
-                <line x1="24" y1="209" x2="626" y2="209" class="svg-grid" />
-                <line x1="24" y1="154" x2="626" y2="154" class="svg-grid" />
-                <line x1="24" y1="99" x2="626" y2="99" class="svg-grid" />
-                <line x1="24" y1="44" x2="626" y2="44" class="svg-grid" />
+              <svg class="chart-svg" viewBox="0 0 1320 348" role="img" aria-label="NVIDIA A100-SXM4-80GB Grouped by Batch Size: tensa serve vs vllm serve 0.35.0">
+                <!-- LEFT PANEL: 16 Distinct Prompts HTTP/SSE Grouped B=1, 4, 8, 16 (scale 0..960 -> 210px) -->
+                <text x="24" y="24" class="svg-label" fill="var(--cuda)">REAL CONCURRENT USERS — 16 Distinct Prompts (Same HTTP/SSE Client, tok/s)</text>
+                <line x1="24" y1="258" x2="632" y2="258" class="svg-axis" />
+                <line x1="24" y1="205.5" x2="632" y2="205.5" class="svg-grid" />
+                <line x1="24" y1="153" x2="632" y2="153" class="svg-grid" />
+                <line x1="24" y1="100.5" x2="632" y2="100.5" class="svg-grid" />
+                <line x1="24" y1="48" x2="632" y2="48" class="svg-grid" />
 
-                <!-- 1. tensa MTP K=2: 132.2 -> h=201, y=63 -->
-                <rect x="44" y="63" width="76" height="201" rx="7" fill="var(--metal)" />
-                <text x="82" y="53" text-anchor="middle" class="svg-val-metal">132.2</text>
-                <text x="82" y="284" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="82" y="300" text-anchor="middle" class="svg-sub">Metal 4 MTP</text>
+                <!-- B=1 Solo: tensa 263.1 (h=58, y=200) vs vLLM 127.0 (h=28, y=230) -->
+                <rect x="48" y="200" width="52" height="58" rx="6" fill="var(--cuda)" />
+                <text x="74" y="191" text-anchor="middle" class="svg-val-cuda">263.1</text>
+                <rect x="108" y="230" width="52" height="28" rx="6" fill="var(--purple)" />
+                <text x="134" y="221" text-anchor="middle" class="svg-val">127.0</text>
+                <text x="104" y="278" text-anchor="middle" class="svg-label">B = 1 (Solo)</text>
+                <text x="104" y="294" text-anchor="middle" class="svg-sub">tensa 2.07× faster</text>
 
-                <!-- 2. tensa <think> SSE: 122.2 -> h=185, y=79 -->
-                <rect x="160" y="79" width="76" height="185" rx="7" fill="var(--accent)" />
-                <text x="198" y="69" text-anchor="middle" class="svg-val-accent">122.2</text>
-                <text x="198" y="284" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="198" y="300" text-anchor="middle" class="svg-sub">&lt;think&gt; SSE</text>
+                <!-- B=4 Distinct: tensa 342.1 (h=75, y=183) vs vLLM 268.4 (h=59, y=199) -->
+                <rect x="198" y="183" width="52" height="75" rx="6" fill="var(--cuda)" />
+                <text x="224" y="174" text-anchor="middle" class="svg-val-cuda">342.1</text>
+                <rect x="258" y="199" width="52" height="59" rx="6" fill="var(--purple)" />
+                <text x="284" y="190" text-anchor="middle" class="svg-val">268.4</text>
+                <text x="254" y="278" text-anchor="middle" class="svg-label">B = 4</text>
+                <text x="254" y="294" text-anchor="middle" class="svg-sub">tensa 1.27× faster</text>
 
-                <!-- 3. Prior Rust+MLX 0.32.5: 99.4 -> h=151, y=113 -->
-                <rect x="276" y="113" width="76" height="151" rx="7" fill="var(--bar-other)" />
-                <text x="314" y="103" text-anchor="middle" class="svg-val">99.4</text>
-                <text x="314" y="284" text-anchor="middle" class="svg-label">Prior MLX</text>
-                <text x="314" y="300" text-anchor="middle" class="svg-sub">Rust+MLX 0.32.5</text>
+                <!-- B=8 Distinct: tensa 441.4 (h=97, y=161) vs vLLM 501.7 (h=110, y=148) -->
+                <rect x="348" y="161" width="52" height="97" rx="6" fill="var(--cuda)" />
+                <text x="374" y="152" text-anchor="middle" class="svg-val-cuda">441.4</text>
+                <rect x="408" y="148" width="52" height="110" rx="6" fill="var(--purple)" />
+                <text x="434" y="139" text-anchor="middle" class="svg-val">501.7</text>
+                <text x="404" y="278" text-anchor="middle" class="svg-label">B = 8</text>
+                <text x="404" y="294" text-anchor="middle" class="svg-sub">55.2 vs 62.7 /usr</text>
 
-                <!-- 4. tensa Greedy no-MTP: 89.5 -> h=136, y=128 -->
-                <rect x="392" y="128" width="76" height="136" rx="7" fill="var(--metal)" fill-opacity="0.72" />
-                <text x="430" y="118" text-anchor="middle" class="svg-val-metal">89.5</text>
-                <text x="430" y="284" text-anchor="middle" class="svg-label">tensa</text>
-                <text x="430" y="300" text-anchor="middle" class="svg-sub">Greedy (no MTP)</text>
-
-                <!-- 5. mlx-vlm 0.8.4 Python: 34.2 -> h=52, y=212 -->
-                <rect x="508" y="212" width="76" height="52" rx="7" fill="var(--purple)" />
-                <text x="546" y="202" text-anchor="middle" class="svg-val">34.2</text>
-                <text x="546" y="284" text-anchor="middle" class="svg-label">mlx-vlm 0.8.4</text>
-                <text x="546" y="300" text-anchor="middle" class="svg-sub">Python (31.9–34.2)</text>
+                <!-- B=16 Distinct: tensa 618.3 (h=135, y=123) vs vLLM 867.3 (h=190, y=68) -->
+                <rect x="498" y="123" width="52" height="135" rx="6" fill="var(--cuda)" />
+                <text x="524" y="114" text-anchor="middle" class="svg-val-cuda">618.3</text>
+                <rect x="558" y="68" width="52" height="190" rx="6" fill="var(--purple)" />
+                <text x="584" y="59" text-anchor="middle" class="svg-val">867.3</text>
+                <text x="554" y="278" text-anchor="middle" class="svg-label">B = 16</text>
+                <text x="554" y="294" text-anchor="middle" class="svg-sub">38.6 vs 54.2 /usr</text>
 
                 <!-- Divider -->
-                <line x1="658" y1="16" x2="658" y2="332" class="svg-axis" stroke-dasharray="5 5" />
+                <line x1="660" y1="16" x2="660" y2="334" class="svg-axis" stroke-dasharray="5 5" />
 
-                <!-- RIGHT PANEL: NVIDIA A100-SXM4-40GB (scale 0..275 -> 220px, 0.80 px/tok/s) -->
-                <text x="692" y="24" class="svg-label" fill="var(--cuda)">NVIDIA A100-SXM4-40GB — 35B-A3B 4-bit MoE, Batch = 1 (tok/s)</text>
-                <line x1="692" y1="264" x2="1296" y2="264" class="svg-axis" />
-                <line x1="692" y1="209" x2="1296" y2="209" class="svg-grid" />
-                <line x1="692" y1="154" x2="1296" y2="154" class="svg-grid" />
-                <line x1="692" y1="99" x2="1296" y2="99" class="svg-grid" />
-                <line x1="692" y1="44" x2="1296" y2="44" class="svg-grid" />
+                <!-- RIGHT PANEL: Same-Prompt Burst (HTTP/SSE) + tensa Engine Peak B=32 (scale 0..1760 -> 210px) -->
+                <text x="688" y="24" class="svg-label" fill="var(--ink)">SAME-PROMPT BURST (HTTP/SSE) &amp; TENSA ENGINE B=32 PEAK (tok/s)</text>
+                <line x1="688" y1="258" x2="1296" y2="258" class="svg-axis" />
+                <line x1="688" y1="205.5" x2="1296" y2="205.5" class="svg-grid" />
+                <line x1="688" y1="153" x2="1296" y2="153" class="svg-grid" />
+                <line x1="688" y1="100.5" x2="1296" y2="100.5" class="svg-grid" />
+                <line x1="688" y1="48" x2="1296" y2="48" class="svg-grid" />
 
-                <!-- 1. tensa MTP K=2: 251.8 -> h=201, y=63 -->
-                <rect x="726" y="63" width="96" height="201" rx="7" fill="var(--cuda)" />
-                <text x="774" y="53" text-anchor="middle" class="svg-val-cuda">251.8</text>
-                <text x="774" y="284" text-anchor="middle" class="svg-label">tensa (MTP K=2)</text>
-                <text x="774" y="300" text-anchor="middle" class="svg-sub">236.9–251.8 tok/s</text>
+                <!-- B=8 SamePrompt HTTP/SSE: tensa 578.5 (h=69, y=189) vs vLLM 782.4 (h=93, y=165) -->
+                <rect x="725" y="189" width="60" height="69" rx="6" fill="var(--cuda)" />
+                <text x="755" y="180" text-anchor="middle" class="svg-val-cuda">578.5</text>
+                <rect x="795" y="165" width="60" height="93" rx="6" fill="var(--purple)" />
+                <text x="825" y="156" text-anchor="middle" class="svg-val">782.4</text>
+                <text x="790" y="278" text-anchor="middle" class="svg-label">B = 8 (Same HTTP)</text>
+                <text x="790" y="294" text-anchor="middle" class="svg-sub">72.3 vs 97.8 /usr</text>
 
-                <!-- 2. tensa Greedy: 200.1 -> h=160, y=104 -->
-                <rect x="866" y="104" width="96" height="160" rx="7" fill="var(--accent)" />
-                <text x="914" y="94" text-anchor="middle" class="svg-val-accent">200.1</text>
-                <text x="914" y="284" text-anchor="middle" class="svg-label">tensa (Greedy)</text>
-                <text x="914" y="300" text-anchor="middle" class="svg-sub">195.4–200.1 tok/s</text>
+                <!-- B=16 SamePrompt HTTP/SSE: tensa 998.7 (h=119, y=139) vs vLLM 1,417.5 (h=169, y=89) -->
+                <rect x="925" y="139" width="60" height="119" rx="6" fill="var(--cuda)" />
+                <text x="955" y="130" text-anchor="middle" class="svg-val-cuda">998.7</text>
+                <rect x="995" y="89" width="60" height="169" rx="6" fill="var(--purple)" />
+                <text x="1025" y="80" text-anchor="middle" class="svg-val">1,417.5</text>
+                <text x="990" y="278" text-anchor="middle" class="svg-label">B = 16 (Same HTTP)</text>
+                <text x="990" y="294" text-anchor="middle" class="svg-sub">62.4 vs 88.6 /usr</text>
 
-                <!-- 3. vLLM 0.35.0 AWQ-INT4 b=1: 117.1 -> h=94, y=170 -->
-                <rect x="1006" y="170" width="96" height="94" rx="7" fill="var(--purple)" />
-                <text x="1054" y="160" text-anchor="middle" class="svg-val">117.1</text>
-                <text x="1054" y="284" text-anchor="middle" class="svg-label">vLLM 0.35.0</text>
-                <text x="1054" y="300" text-anchor="middle" class="svg-sub">Qwen4 AWQ b=1</text>
+                <!-- B=32 tensa Native CUDA Engine Peak: Distinct 1,055.6 (h=126, y=132) / Same 1,589.3 (h=190, y=68) -->
+                <rect x="1125" y="132" width="60" height="126" rx="6" fill="var(--cuda)" fill-opacity="0.78" />
+                <text x="1155" y="123" text-anchor="middle" class="svg-val-cuda">1,055.6</text>
+                <rect x="1195" y="68" width="60" height="190" rx="6" fill="var(--accent)" />
+                <text x="1225" y="59" text-anchor="middle" class="svg-val-accent">1,589.3</text>
+                <text x="1190" y="278" text-anchor="middle" class="svg-label">tensa Engine B = 32</text>
+                <text x="1190" y="294" text-anchor="middle" class="svg-sub">Distinct / SamePrompt</text>
 
-                <!-- 4. Ollama 0.40.22 Q4_K_M: 96.2 -> h=77, y=187 -->
-                <rect x="1146" y="187" width="96" height="77" rx="7" fill="var(--bar-other)" />
-                <text x="1194" y="177" text-anchor="middle" class="svg-val">96.2</text>
-                <text x="1194" y="284" text-anchor="middle" class="svg-label">Ollama 0.40.22</text>
-                <text x="1194" y="300" text-anchor="middle" class="svg-sub">qwen3.5:35b Q4_K_M</text>
-
-                <text x="325" y="330" text-anchor="middle" class="svg-sub">tensa beats mlx-vlm by 2.62× (no MTP) / 3.86× (MTP K=2) &amp; prior Rust+MLX by +33.0%</text>
-                <text x="994" y="330" text-anchor="middle" class="svg-sub">Batch=1: tensa is 2.15× vLLM &amp; 2.62× Ollama · Continuous Batching scaling on A100 shown directly below</text>
+                <text x="328" y="330" text-anchor="middle" class="svg-sub">tensa leads B=1 (2.07×) &amp; B=4 (1.27×) with 16.1 s warm load &amp; 0.00 GiB unload · Ollama 0.40.22 B=1 on A100-40GB: 96.2 tok/s</text>
+                <text x="992" y="330" text-anchor="middle" class="svg-sub">vLLM leads B=8/16 via all-4b AWQ Marlin (176.8 s init, 77.0 GiB locked); tensa hits 1,589.3 tok/s @ B=32 with SM80 TC MoE</text>
               </svg>
             </div>
           </div>
 
-          <!-- Chart 1B: Full-width A100 Continuous Batching Scaling (Engine + End-to-End HTTP/SSE) -->
+          <!-- Chart 1B: Full-width Apple M5 Pro 64 GB Metal 4 NAX Shootout & Continuous Batching -->
           <div class="chart-card full">
             <div class="chart-head">
-              <h3 data-i18n="sc1b_title">NVIDIA A100 Iteration-Level Continuous Batching Scaling — Engine &amp; End-to-End HTTP/SSE</h3>
-              <span class="tag tag-green" data-i18n="sc1b_tag">9.69× Speedup vs R0 · 0 Graph Updates/Step · 0.00 GiB Unload</span>
+              <h3 data-i18n="sc1b_title">Apple M5 Pro 64 GB (Metal 4 NAX) — Exact Same-Weight B=1 Shootout &amp; Metal Continuous Batching</h3>
+              <span class="tag tag-blue" data-i18n="sc1b_tag">3.86× mlx-vlm · 2.20× Batch=4 Scaling · 0.00 GiB Unload</span>
             </div>
-            <p class="sub" data-i18n="sc1b_sub">Left: tensa Native CUDA engine on 16 genuinely distinct prompts (oQ4e-mtp 8b dense + ~101 active 4b experts/layer, 128 steps). Right: end-to-end tensa serve HTTP/SSE (256t streaming, 16.4 s cold load -> 0.00 GiB unload) vs vLLM 0.35.0 ([prompt]*B AWQ-INT4, 65 s init, 36.1 GiB resident).</p>
+            <p class="sub" data-i18n="sc1b_sub">Left: exact same mlx-community/Qwen4-35B-A3B-oQ4e-mtp weights on M5 Pro 64 GB (307 GB/s LPDDR5X, 256t greedy). Right: tensa Metal 4 NAX iteration-level continuous batching (dense_bits=4, distinct prompts, 16-step EXACT parity).</p>
 
             <div class="svg-wrap">
-              <svg class="chart-svg" viewBox="0 0 1320 330" role="img" aria-label="NVIDIA A100 Continuous Batching Throughput Scaling">
-                <!-- LEFT PANEL: tensa Engine Scaling B=1..32 (scale 0..960 -> 210px, 0.21875 px/tok/s) -->
-                <text x="24" y="24" class="svg-label" fill="var(--cuda)">TENSA ENGINE — 16 Distinct Prompts (Aggregate tok/s, SM80 Tensor Core + Slot-Table Graph)</text>
-                <line x1="24" y1="254" x2="636" y2="254" class="svg-axis" />
-                <line x1="24" y1="201" x2="636" y2="201" class="svg-grid" />
-                <line x1="24" y1="149" x2="636" y2="149" class="svg-grid" />
-                <line x1="24" y1="96" x2="636" y2="96" class="svg-grid" />
-                <line x1="24" y1="44" x2="636" y2="44" class="svg-grid" />
+              <svg class="chart-svg" viewBox="0 0 1320 330" role="img" aria-label="Apple M5 Pro 64 GB Metal 4 NAX Shootout and Continuous Batching">
+                <!-- LEFT PANEL: Apple M5 Pro 64 GB B=1 (scale 0..145 -> 210px) -->
+                <text x="24" y="24" class="svg-label" fill="var(--metal)">APPLE M5 PRO 64 GB — Exact Same Qwen4-35B-A3B Weights, B = 1 (tok/s)</text>
+                <line x1="24" y1="254" x2="632" y2="254" class="svg-axis" />
+                <line x1="24" y1="201" x2="632" y2="201" class="svg-grid" />
+                <line x1="24" y1="149" x2="632" y2="149" class="svg-grid" />
+                <line x1="24" y1="96" x2="632" y2="96" class="svg-grid" />
+                <line x1="24" y1="44" x2="632" y2="44" class="svg-grid" />
 
-                <!-- B=1: 179.1 -> h=39, y=215 -->
-                <rect x="44" y="215" width="68" height="39" rx="6" fill="var(--cuda)" fill-opacity="0.58" />
-                <text x="78" y="206" text-anchor="middle" class="svg-val-cuda">179.1</text>
-                <text x="78" y="274" text-anchor="middle" class="svg-label">B = 1</text>
-                <text x="78" y="290" text-anchor="middle" class="svg-sub">5.58 ms</text>
+                <!-- 1. tensa MTP K=2: 132.2 -> h=191, y=63 -->
+                <rect x="44" y="63" width="76" height="191" rx="7" fill="var(--metal)" />
+                <text x="82" y="53" text-anchor="middle" class="svg-val-metal">132.2</text>
+                <text x="82" y="274" text-anchor="middle" class="svg-label">tensa</text>
+                <text x="82" y="290" text-anchor="middle" class="svg-sub">Metal 4 MTP</text>
 
-                <!-- B=2: 277.7 -> h=61, y=193 -->
-                <rect x="142" y="193" width="68" height="61" rx="6" fill="var(--cuda)" fill-opacity="0.68" />
-                <text x="176" y="184" text-anchor="middle" class="svg-val-cuda">277.7</text>
-                <text x="176" y="274" text-anchor="middle" class="svg-label">B = 2</text>
-                <text x="176" y="290" text-anchor="middle" class="svg-sub">7.20 ms</text>
+                <!-- 2. tensa <think> SSE: 122.2 -> h=177, y=77 -->
+                <rect x="160" y="77" width="76" height="177" rx="7" fill="var(--accent)" />
+                <text x="198" y="67" text-anchor="middle" class="svg-val-accent">122.2</text>
+                <text x="198" y="274" text-anchor="middle" class="svg-label">tensa</text>
+                <text x="198" y="290" text-anchor="middle" class="svg-sub">&lt;think&gt; SSE</text>
 
-                <!-- B=4: 374.6 -> h=82, y=172 -->
-                <rect x="240" y="172" width="68" height="82" rx="6" fill="var(--cuda)" fill-opacity="0.78" />
-                <text x="274" y="163" text-anchor="middle" class="svg-val-cuda">374.6</text>
-                <text x="274" y="274" text-anchor="middle" class="svg-label">B = 4</text>
-                <text x="274" y="290" text-anchor="middle" class="svg-sub">10.68 ms</text>
+                <!-- 3. Prior Rust+MLX 0.32.5: 99.4 -> h=144, y=110 -->
+                <rect x="276" y="110" width="76" height="144" rx="7" fill="var(--bar-other)" />
+                <text x="314" y="100" text-anchor="middle" class="svg-val">99.4</text>
+                <text x="314" y="274" text-anchor="middle" class="svg-label">Prior MLX</text>
+                <text x="314" y="290" text-anchor="middle" class="svg-sub">Rust+MLX 0.32.5</text>
 
-                <!-- B=8: 521.4 -> h=114, y=140 -->
-                <rect x="338" y="140" width="68" height="114" rx="6" fill="var(--cuda)" fill-opacity="0.88" />
-                <text x="372" y="131" text-anchor="middle" class="svg-val-cuda">521.4</text>
-                <text x="372" y="274" text-anchor="middle" class="svg-label">B = 8</text>
-                <text x="372" y="290" text-anchor="middle" class="svg-sub">15.34 ms</text>
+                <!-- 4. tensa Greedy no-MTP: 89.5 -> h=130, y=124 -->
+                <rect x="392" y="124" width="76" height="130" rx="7" fill="var(--metal)" fill-opacity="0.72" />
+                <text x="430" y="114" text-anchor="middle" class="svg-val-metal">89.5</text>
+                <text x="430" y="274" text-anchor="middle" class="svg-label">tensa</text>
+                <text x="430" y="290" text-anchor="middle" class="svg-sub">Greedy (no MTP)</text>
 
-                <!-- B=16: 740.5 -> h=162, y=92 -->
-                <rect x="436" y="92" width="68" height="162" rx="6" fill="var(--cuda)" />
-                <text x="470" y="83" text-anchor="middle" class="svg-val-cuda">740.5</text>
-                <text x="470" y="274" text-anchor="middle" class="svg-label">B = 16</text>
-                <text x="470" y="290" text-anchor="middle" class="svg-sub">21.61 ms (9.7×)</text>
-
-                <!-- B=32: 864.3 -> h=189, y=65 -->
-                <rect x="534" y="65" width="68" height="189" rx="6" fill="var(--accent)" />
-                <text x="568" y="56" text-anchor="middle" class="svg-val-accent">864.3</text>
-                <text x="568" y="274" text-anchor="middle" class="svg-label">B = 32</text>
-                <text x="568" y="290" text-anchor="middle" class="svg-sub">37.03 ms</text>
+                <!-- 5. mlx-vlm 0.8.4 Python: 34.2 -> h=50, y=204 -->
+                <rect x="508" y="204" width="76" height="50" rx="7" fill="var(--purple)" />
+                <text x="546" y="194" text-anchor="middle" class="svg-val">34.2</text>
+                <text x="546" y="274" text-anchor="middle" class="svg-label">mlx-vlm 0.8.4</text>
+                <text x="546" y="290" text-anchor="middle" class="svg-sub">Python (31.9–34.2)</text>
 
                 <!-- Divider -->
-                <line x1="664" y1="16" x2="664" y2="318" class="svg-axis" stroke-dasharray="5 5" />
+                <line x1="660" y1="16" x2="660" y2="318" class="svg-axis" stroke-dasharray="5 5" />
 
-                <!-- RIGHT PANEL: End-to-End Serving Comparison (scale 0..1300 -> 210px, 0.1615 px/tok/s) -->
-                <text x="692" y="24" class="svg-label" fill="var(--ink)">END-TO-END CONCURRENT SERVING — tensa serve HTTP/SSE vs vLLM 0.35.0 (tok/s)</text>
-                <line x1="692" y1="254" x2="1296" y2="254" class="svg-axis" />
-                <line x1="692" y1="201" x2="1296" y2="201" class="svg-grid" />
-                <line x1="692" y1="149" x2="1296" y2="149" class="svg-grid" />
-                <line x1="692" y1="96" x2="1296" y2="96" class="svg-grid" />
-                <line x1="692" y1="44" x2="1296" y2="44" class="svg-grid" />
+                <!-- RIGHT PANEL: Apple M5 Pro Continuous Batching (scale 0..210 -> 210px, 1.0 px/tok/s) -->
+                <text x="688" y="24" class="svg-label" fill="var(--metal)">APPLE M5 PRO 64 GB — Metal 4 NAX Continuous Batching (Distinct Prompts, tok/s)</text>
+                <line x1="688" y1="254" x2="1296" y2="254" class="svg-axis" />
+                <line x1="688" y1="201" x2="1296" y2="201" class="svg-grid" />
+                <line x1="688" y1="149" x2="1296" y2="149" class="svg-grid" />
+                <line x1="688" y1="96" x2="1296" y2="96" class="svg-grid" />
+                <line x1="688" y1="44" x2="1296" y2="44" class="svg-grid" />
 
-                <!-- 1. tensa HTTP B=1 MTP: 226.6 -> h=37, y=217 -->
-                <rect x="708" y="217" width="76" height="37" rx="6" fill="var(--cuda)" />
-                <text x="746" y="208" text-anchor="middle" class="svg-val-cuda">226.6</text>
-                <text x="746" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
-                <text x="746" y="290" text-anchor="middle" class="svg-sub">B=1 MTP (15ms)</text>
+                <!-- B=1: 84.4 -> h=84, y=170 -->
+                <rect x="708" y="170" width="84" height="84" rx="7" fill="var(--metal)" fill-opacity="0.62" />
+                <text x="750" y="160" text-anchor="middle" class="svg-val-metal">84.4</text>
+                <text x="750" y="274" text-anchor="middle" class="svg-label">B = 1</text>
+                <text x="750" y="290" text-anchor="middle" class="svg-sub">Engine (no MTP)</text>
 
-                <!-- 2. tensa HTTP B=8 Distinct: 441.8 -> h=71, y=183 -->
-                <rect x="808" y="183" width="76" height="71" rx="6" fill="var(--cuda)" fill-opacity="0.86" />
-                <text x="846" y="174" text-anchor="middle" class="svg-val-cuda">441.8</text>
-                <text x="846" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
-                <text x="846" y="290" text-anchor="middle" class="svg-sub">B=8 Distinct</text>
+                <!-- B=2: 133.1 -> h=133, y=121 -->
+                <rect x="828" y="121" width="84" height="133" rx="7" fill="var(--metal)" fill-opacity="0.78" />
+                <text x="870" y="111" text-anchor="middle" class="svg-val-metal">133.1</text>
+                <text x="870" y="274" text-anchor="middle" class="svg-label">B = 2</text>
+                <text x="870" y="290" text-anchor="middle" class="svg-sub">1.58× B=1</text>
 
-                <!-- 3. tensa HTTP B=16 Distinct: 593.6 -> h=96, y=158 -->
-                <rect x="908" y="158" width="76" height="96" rx="6" fill="var(--cuda)" />
-                <text x="946" y="149" text-anchor="middle" class="svg-val-cuda">593.6</text>
-                <text x="946" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
-                <text x="946" y="290" text-anchor="middle" class="svg-sub">B=16 Distinct</text>
+                <!-- B=4 Engine: 185.7 -> h=186, y=68 -->
+                <rect x="948" y="68" width="84" height="186" rx="7" fill="var(--metal)" />
+                <text x="990" y="58" text-anchor="middle" class="svg-val-metal">185.7</text>
+                <text x="990" y="274" text-anchor="middle" class="svg-label">B = 4 (Engine)</text>
+                <text x="990" y="290" text-anchor="middle" class="svg-sub">2.20× B=1 · Peak</text>
 
-                <!-- 4. tensa HTTP B=16 SamePrompt: 647.5 -> h=105, y=149 -->
-                <rect x="1008" y="149" width="76" height="105" rx="6" fill="var(--accent)" />
-                <text x="1046" y="140" text-anchor="middle" class="svg-val-accent">647.5</text>
-                <text x="1046" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
-                <text x="1046" y="290" text-anchor="middle" class="svg-sub">B=16 SamePrompt</text>
+                <!-- B=4 HTTP/SSE: 156.5 -> h=157, y=97 -->
+                <rect x="1068" y="97" width="84" height="157" rx="7" fill="var(--accent)" />
+                <text x="1110" y="87" text-anchor="middle" class="svg-val-accent">156.5</text>
+                <text x="1110" y="274" text-anchor="middle" class="svg-label">B = 4 (HTTP/SSE)</text>
+                <text x="1110" y="290" text-anchor="middle" class="svg-sub">tensa serve e2e</text>
 
-                <!-- 5. vLLM B=8 AWQ-INT4: 697.7 -> h=113, y=141 -->
-                <rect x="1108" y="141" width="76" height="113" rx="6" fill="var(--purple)" fill-opacity="0.82" />
-                <text x="1146" y="132" text-anchor="middle" class="svg-val">697.7</text>
-                <text x="1146" y="274" text-anchor="middle" class="svg-label">vLLM 0.35.0</text>
-                <text x="1146" y="290" text-anchor="middle" class="svg-sub">B=8 AWQ-INT4</text>
+                <!-- B=8 Engine: 162.5 -> h=163, y=91 -->
+                <rect x="1188" y="91" width="84" height="163" rx="7" fill="var(--metal)" fill-opacity="0.82" />
+                <text x="1230" y="81" text-anchor="middle" class="svg-val-metal">162.5</text>
+                <text x="1230" y="274" text-anchor="middle" class="svg-label">B = 8 (Engine)</text>
+                <text x="1230" y="290" text-anchor="middle" class="svg-sub">MoE BW knee</text>
 
-                <!-- 6. vLLM B=16 AWQ-INT4: 1174.4 -> h=190, y=64 -->
-                <rect x="1208" y="64" width="76" height="190" rx="6" fill="var(--purple)" />
-                <text x="1246" y="55" text-anchor="middle" class="svg-val">1,174.4</text>
-                <text x="1246" y="274" text-anchor="middle" class="svg-label">vLLM 0.35.0</text>
-                <text x="1246" y="290" text-anchor="middle" class="svg-sub">B=16 AWQ-INT4</text>
-
-                <text x="330" y="316" text-anchor="middle" class="svg-sub">A100 B=1..8 exact 16-step parity · M5 Pro Metal 4 NAX scales to 185.7 tok/s @ B=4 (2.20× B=1, HTTP/SSE 156.5 tok/s)</text>
-                <text x="994" y="316" text-anchor="middle" class="svg-sub">tensa leads B=1 by 2.15× &amp; loads in 16.4 s (-&gt; 0.00 GiB); vLLM leads B=16 via AWQ-INT4 Marlin MoE</text>
+                <text x="328" y="316" text-anchor="middle" class="svg-sub">tensa beats mlx-vlm by 2.62× (no MTP) / 3.86× (MTP K=2) &amp; prior Rust+MLX by +33.0%</text>
+                <text x="992" y="316" text-anchor="middle" class="svg-sub">Sweet spot on 307 GB/s Apple Silicon is B = 2..4 (185.7 tok/s engine / 156.5 tok/s HTTP/SSE, 7.5 s load)</text>
               </svg>
             </div>
           </div>
@@ -693,22 +684,22 @@
               <p class="sub" data-i18n="m_tts_sub">Identical mlx-community/VoxCPM2-8bit checkpoint &amp; sentence across engines</p>
 
               <div class="bar-row">
-                <div class="bar-meta"><span><strong>tensa VoxCPM2 (A100 CUDA)</strong></span><strong class="hl-green">3.92× RT (1.27 s)</strong></div>
+                <div class="bar-meta"><span><strong>tensa VoxCPM2 (A100-80GB CUDA)</strong></span><strong class="hl-green">3.96× RT (1.62 s / 6.4 s)</strong></div>
                 <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span>mlx-audio 0.6.10 (M5 Pro, Python MLX)</span><strong>3.08× RT (1.72 s)</strong></div>
-                <div class="bar-track"><div class="bar-fill muted" style="width:78.6%"></div></div>
+                <div class="bar-track"><div class="bar-fill muted" style="width:77.8%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta"><span><strong>tensa VoxCPM2 (M5 Pro Metal 4)</strong></span><strong class="hl-blue">2.06× RT (3.04 s)</strong></div>
-                <div class="bar-track"><div class="bar-fill metal" style="width:52.6%"></div></div>
+                <div class="bar-track"><div class="bar-fill metal" style="width:52.0%"></div></div>
               </div>
               <div class="bar-row">
-                <div class="bar-meta"><span><strong>tensa IndexTTS-2.5 Clone (M5 Pro)</strong></span><strong class="hl">0.84× RT (4.37 s)</strong></div>
-                <div class="bar-track"><div class="bar-fill" style="width:21.4%"></div></div>
+                <div class="bar-meta"><span><strong>tensa IndexTTS-2.5 Clone (A100 / M5)</strong></span><strong class="hl">1.06× / 0.84× RT</strong></div>
+                <div class="bar-track"><div class="bar-fill" style="width:26.8%"></div></div>
               </div>
-              <p class="bench-note" data-i18n="m_tts_note">Honest result: mlx-audio (2.36–3.08× RT) is faster warm on M5 Pro than our current Metal VoxCPM2 (2.06× RT), while tensa starts faster (1.19 s vs 2.00 s), needs zero Python, and hits 3.92× RT on A100.</p>
+              <p class="bench-note" data-i18n="m_tts_note">Honest result: mlx-audio (2.36–3.08× RT) is faster warm on M5 Pro than our current Metal VoxCPM2 (2.06× RT), while tensa starts faster (1.19 s vs 2.00 s), needs zero Python, and hits 3.96× RT (VoxCPM2) &amp; 1.06× RT (IndexTTS-2.5) on A100.</p>
             </div>
           </div>
 
@@ -722,50 +713,55 @@
               <p class="sub" data-i18n="c4_sub">100% directly measured startup time and resident GPU memory on M5 Pro &amp; A100</p>
 
               <div class="svg-wrap">
-                <svg class="chart-svg" viewBox="0 0 460 272" role="img" aria-label="Measured Engine Startup and GPU Memory Footprint">
-                  <line x1="146" y1="18" x2="146" y2="258" class="svg-axis" />
-                  <line x1="216" y1="18" x2="216" y2="258" class="svg-grid" />
-                  <line x1="286" y1="18" x2="286" y2="258" class="svg-grid" />
-                  <line x1="356" y1="18" x2="356" y2="258" class="svg-grid" />
+                <svg class="chart-svg" viewBox="0 0 460 296" role="img" aria-label="Measured Engine Startup and GPU Memory Footprint">
+                  <line x1="148" y1="18" x2="148" y2="286" class="svg-axis" />
+                  <line x1="207" y1="18" x2="207" y2="286" class="svg-grid" />
+                  <line x1="266" y1="18" x2="266" y2="286" class="svg-grid" />
+                  <line x1="325" y1="18" x2="325" y2="286" class="svg-grid" />
+                  <line x1="384" y1="18" x2="384" y2="286" class="svg-grid" />
 
-                  <text x="2" y="14" class="svg-sub">COLD LOAD / ENGINE INIT (s)</text>
+                  <text x="2" y="14" class="svg-sub">ENGINE STARTUP / WARM LOAD (s)</text>
                   <text x="2" y="39" class="svg-label">tensa fast (M5)</text>
-                  <rect x="146" y="27" width="32" height="16" rx="4" fill="var(--metal)" />
-                  <text x="184" y="39" class="svg-val-metal">5.22 s</text>
+                  <rect x="148" y="27" width="7" height="15" rx="3" fill="var(--metal)" />
+                  <text x="161" y="39" class="svg-val-metal">5.22 s</text>
 
-                  <text x="2" y="64" class="svg-label">mlx-vlm 0.8.4 (M5)</text>
-                  <rect x="146" y="52" width="44" height="16" rx="4" fill="var(--purple)" />
-                  <text x="196" y="64" class="svg-sub">7.07 s (warm FS)</text>
+                  <text x="2" y="63" class="svg-label">mlx-vlm 0.8.4 (M5)</text>
+                  <rect x="148" y="51" width="9" height="15" rx="3" fill="var(--purple)" />
+                  <text x="163" y="63" class="svg-sub">7.07 s (warm FS)</text>
 
-                  <text x="2" y="89" class="svg-label">tensa compact (M5)</text>
-                  <rect x="146" y="77" width="44" height="16" rx="4" fill="var(--accent)" />
-                  <text x="196" y="89" class="svg-val-accent">7.14 s</text>
+                  <text x="2" y="87" class="svg-label">tensa (A100-80GB)</text>
+                  <rect x="148" y="75" width="21" height="15" rx="3" fill="var(--cuda)" />
+                  <text x="175" y="87" class="svg-val-cuda">16.1 s (warm) · 56.9 s cold</text>
 
-                  <text x="2" y="114" class="svg-label">vLLM 0.35 (A100)</text>
-                  <rect x="146" y="102" width="238" height="16" rx="4" fill="var(--bar-other)" />
-                  <text x="390" y="114" class="svg-sub">38.67 s</text>
+                  <text x="2" y="111" class="svg-label">vLLM 0.35 (A100-80)</text>
+                  <rect x="148" y="99" width="232" height="15" rx="3" fill="var(--purple)" />
+                  <text x="386" y="111" class="svg-sub">176.8 s</text>
 
-                  <line x1="2" y1="136" x2="454" y2="136" class="svg-axis" stroke-dasharray="4 4" />
+                  <line x1="2" y1="132" x2="454" y2="132" class="svg-axis" stroke-dasharray="4 4" />
 
-                  <text x="2" y="155" class="svg-sub">GPU MEMORY FOOTPRINT (GiB)</text>
-                  <text x="2" y="180" class="svg-label">tensa idle / unload</text>
-                  <rect x="146" y="168" width="4" height="16" rx="2" fill="var(--cuda)" />
-                  <text x="156" y="180" class="svg-val-cuda">0.00 GiB</text>
+                  <text x="2" y="150" class="svg-sub">GPU MEMORY FOOTPRINT (GiB)</text>
+                  <text x="2" y="175" class="svg-label">tensa idle / unload</text>
+                  <rect x="148" y="163" width="4" height="15" rx="2" fill="var(--cuda)" />
+                  <text x="158" y="175" class="svg-val-cuda">0.00 GiB (verified)</text>
 
-                  <text x="2" y="205" class="svg-label">tensa compact (M5)</text>
-                  <rect x="146" y="193" width="134" height="16" rx="4" fill="var(--metal)" />
-                  <text x="286" y="205" class="svg-val-metal">19.6 GiB</text>
+                  <text x="2" y="199" class="svg-label">tensa compact (M5)</text>
+                  <rect x="148" y="187" width="58" height="15" rx="3" fill="var(--metal)" />
+                  <text x="212" y="199" class="svg-val-metal">19.6 GiB</text>
 
-                  <text x="2" y="230" class="svg-label">mlx-vlm 0.8.4 (M5)</text>
-                  <rect x="146" y="218" width="238" height="16" rx="4" fill="var(--purple)" />
-                  <text x="390" y="230" class="svg-sub">34.92 GiB</text>
+                  <text x="2" y="223" class="svg-label">tensa Qwen4 (A100)</text>
+                  <rect x="148" y="211" width="97" height="15" rx="3" fill="var(--cuda)" />
+                  <text x="251" y="223" class="svg-val-cuda">32.8 GiB (-&gt; 0.00)</text>
 
-                  <text x="2" y="255" class="svg-label">vLLM 0.35 (A100)</text>
-                  <rect x="146" y="243" width="246" height="16" rx="4" fill="var(--bar-other)" />
-                  <text x="398" y="255" class="svg-sub">36.14 GiB</text>
+                  <text x="2" y="247" class="svg-label">mlx-vlm 0.8.4 (M5)</text>
+                  <rect x="148" y="235" width="103" height="15" rx="3" fill="var(--bar-other)" />
+                  <text x="257" y="247" class="svg-sub">34.9 GiB</text>
+
+                  <text x="2" y="271" class="svg-label">vLLM 0.35 (A100-80)</text>
+                  <rect x="148" y="259" width="227" height="15" rx="3" fill="var(--purple)" />
+                  <text x="381" y="271" class="svg-sub">77.0 GiB</text>
                 </svg>
               </div>
-              <p class="bench-note" data-i18n="c4_note">vLLM reserves 36.14 GiB for KV cache &amp; CUDA graphs (enabling 1,174 tok/s at batch=16). tensa boots at 0.00 GiB and unloads on demand.</p>
+              <p class="bench-note" data-i18n="c4_note">On A100-80GB, vLLM 0.35.0 takes 176.8 s (131.9 s repack + 44.9 s init) and locks 77.0 GiB VRAM permanently; tensa loads in 16.1 s (32.8 GiB) and unloads back to 0.00 GiB so all 7 models can share one GPU.</p>
             </div>
 
             <div class="table-wrap">
@@ -873,8 +869,8 @@
               </div>
               <p data-i18n="m1_d">40-layer hybrid DeltaNet + QSA + PLE + 256-expert MoE. Single-command-list Lightning MTP (K=2), GPU llguidance JSON Schema, 6.51 ms GPU state forking, and load-time pruning.</p>
               <div class="metric-line mono">
-                <span class="badge-metal">M5 Pro:</span> 132.2 tok/s · 19.6 GiB compact<br />
-                <span class="badge-cuda">A100:</span> 236.9–251.8 tok/s (MTP K=2)
+                <span class="badge-metal">M5 Pro:</span> 132.2 (B=1) · 185.7 (B=4) · 19.6 GiB<br />
+                <span class="badge-cuda">A100-80GB:</span> 263.1 (B=1) · 618.3 (B=16) · 1,589.3 (B=32)
               </div>
             </div>
 
@@ -886,7 +882,7 @@
               <p data-i18n="m2_d">Conformer encoder + autoregressive decoder with 10 ms forced alignment and single-encode dual-track verbatim vs clean filler diffing.</p>
               <div class="metric-line mono">
                 <span class="badge-metal">M5 Pro:</span> 196.7 ms · 31.7× RT · 1.17 GiB<br />
-                <span class="badge-cuda">A100:</span> 125.3 ms · 685.4 tok/s · 39.8× RT
+                <span class="badge-cuda">A100:</span> 125.3 ms engine (39.8× RT) · 390 ms CLI e2e (1.57 GiB)
               </div>
             </div>
 
@@ -898,7 +894,7 @@
               <p data-i18n="m3_d">Streaming 48 kHz neural speech synthesis with natural-language voice design (--instruct), zero-shot timbre cloning, and cross-platform WSOLA pitch/speed control.</p>
               <div class="metric-line mono">
                 <span class="badge-metal">M5 Pro:</span> 3.04 s / 6.24 s · 2.06× RT · 3.06 GiB<br />
-                <span class="badge-cuda">A100:</span> 1.27 s / 4.96 s · 3.91× RT
+                <span class="badge-cuda">A100-80GB:</span> 1.34–1.62 s · 3.96× RT · 3.58 GiB -&gt; 0
               </div>
             </div>
 
@@ -910,7 +906,7 @@
               <p data-i18n="m4_d">8-class emotion control, [[emo=...]] director scripts, saved .itts_voice profiles, GPT + CFM DiT + BigVGANv2 vocoder with 64×64×16 implicit-GEMM tiled convolutions.</p>
               <div class="metric-line mono">
                 <span class="badge-metal">M5 Pro:</span> 4.37 s clone (0.84× RT) · 2.15 GiB<br />
-                <span class="badge-cuda">A100:</span> 4.22 s clone (1.28× vs R1)
+                <span class="badge-cuda">A100-80GB:</span> 5.19 s / 5.50 s (1.06× RT) · 2.07 GiB -&gt; 0
               </div>
             </div>
 
@@ -921,7 +917,8 @@
               </div>
               <p data-i18n="m5_d">Full-song stereo music and lyrics generation with curated style presets, LM + DiT + Audio VAE, and 3-stage cp.async SM80 Tensor Core BF16 GEMM.</p>
               <div class="metric-line mono">
-                <span class="badge-metal">Metal 4 NAX</span> + <span class="badge-cuda">CUDA SM80</span> (31 kernels)
+                <span class="badge-metal">Metal 4 NAX</span> + <span class="badge-cuda">CUDA SM80</span> (31 kernels)<br />
+                <span class="badge-cuda">A100-80GB:</span> 15 s in 49.0 s · 30 s in 79.6 s (0.38× RT · 7.35 GiB -&gt; 0)
               </div>
             </div>
 
@@ -932,7 +929,8 @@
               </div>
               <p data-i18n="m6_d">Joint audio-video diffusion with Gemma text encoder, block FWHT + INT8-ConvRot Tensor Core MMA, FlashAttention-2, and 3D causal VAE.</p>
               <div class="metric-line mono">
-                <span class="badge-metal">Metal 4 NAX</span> + <span class="badge-cuda">CUDA SM80</span> (39 kernels)
+                <span class="badge-metal">Metal 4 NAX</span> + <span class="badge-cuda">CUDA SM80</span> (39 kernels)<br />
+                <span class="badge-cuda">A100-80GB:</span> draft 25f 14.9 s · balanced 49f 29.7 s (37.1 GiB -&gt; 0)
               </div>
             </div>
 
@@ -944,7 +942,7 @@
               <p data-i18n="m7_d">DeepEncoder (SAM-ViT-B + CLIP-L-14) + 64-expert top-6 MoE LLM producing clean semantic multi-layer &lt;svg&gt; with SM80 Tensor Core QMM prefill.</p>
               <div class="metric-line mono">
                 <span class="badge-metal">M5 Pro:</span> 225.1 tok/s · 7.25 s · 5.03 GiB<br />
-                <span class="badge-cuda">A100:</span> 303.8 tok/s · 3.02 s total (2.4×)
+                <span class="badge-cuda">A100:</span> 303.8 tok/s · 3.02–3.22 s e2e (5.78 GiB -&gt; 0)
               </div>
             </div>
           </div>
@@ -957,73 +955,90 @@
           <div class="sec-header">
             <div class="sec-header-text">
               <div class="eyebrow" data-i18n="bench_eyebrow">Real-Hardware Deep Dive · Metal 4 NAX &amp; CUDA SM80</div>
-              <h2 class="serif" data-i18n="bench_title">Apple M5 Pro (Metal 4 NAX) vs NVIDIA A100-SXM4-40GB (CUDA) &amp; Kernel Roofline.</h2>
+              <h2 class="serif" data-i18n="bench_title">All 7 Models Verified on Apple M5 Pro (Metal 4 NAX) &amp; NVIDIA A100-SXM4-80GB (CUDA).</h2>
               <p class="sec-desc" data-i18n="bench_desc">
-                Every figure below is measured directly on real hardware running tensa's native Metal 4 NAX and CUDA SM80+ kernels with identical workloads and zero Python or MLX.
+                Every single one of tensa's 7 model families was executed end-to-end through the single unified tensa binary on NVIDIA A100-SXM4-80GB CUDA (plus Apple M5 Pro Metal 4 NAX), unloading cleanly back to 0.00 GiB GPU memory between models.
               </p>
             </div>
           </div>
 
-          <!-- Dual-Hardware All-5-Models Chart -->
+          <!-- Dual-Hardware All-7-Models Chart -->
           <div class="chart-card full">
             <div class="chart-head">
-              <h3 data-i18n="c5_title">Apple M5 Pro (Metal 4 NAX) vs NVIDIA A100 (CUDA) — All 5 Measured Multimodal Workloads</h3>
+              <h3 data-i18n="c5_title">All 7 Verified Multimodal Models — Apple M5 Pro (Metal 4 NAX) &amp; NVIDIA A100-SXM4-80GB (CUDA)</h3>
               <div class="legend">
                 <span class="legend-item"><span class="swatch metal"></span>Apple M5 Pro 64 GB (Metal 4 NAX)</span>
-                <span class="legend-item"><span class="swatch cuda"></span>NVIDIA A100-SXM4-40GB (CUDA SM80)</span>
+                <span class="legend-item"><span class="swatch cuda"></span>NVIDIA A100-SXM4-80GB (CUDA SM80)</span>
+                <span class="legend-item"><span class="swatch accent"></span>A100 Heavy Preset / Longer Duration</span>
               </div>
             </div>
-            <p class="sub" data-i18n="c5_sub">Normalized per-workload visual bars with exact measured values printed above each bar</p>
+            <p class="sub" data-i18n="c5_sub">Normalized per-workload visual bars with exact measured values printed above each bar (zero-leak 0.00 GiB unload verified on every model)</p>
 
             <div class="svg-wrap">
-              <svg class="chart-svg" viewBox="0 0 1240 270" role="img" aria-label="Apple M5 Pro Metal 4 vs NVIDIA A100 CUDA across 5 models">
-                <line x1="30" y1="210" x2="1210" y2="210" class="svg-axis" />
-                <line x1="30" y1="160" x2="1210" y2="160" class="svg-grid" />
-                <line x1="30" y1="110" x2="1210" y2="110" class="svg-grid" />
-                <line x1="30" y1="60" x2="1210" y2="60" class="svg-grid" />
+              <svg class="chart-svg" viewBox="0 0 1320 278" role="img" aria-label="All 7 Verified Multimodal Models on Apple M5 Pro Metal 4 and NVIDIA A100-SXM4-80GB CUDA">
+                <line x1="24" y1="210" x2="1296" y2="210" class="svg-axis" />
+                <line x1="24" y1="160" x2="1296" y2="160" class="svg-grid" />
+                <line x1="24" y1="110" x2="1296" y2="110" class="svg-grid" />
+                <line x1="24" y1="60" x2="1296" y2="60" class="svg-grid" />
 
-                <!-- 1. Qwen4 -->
-                <rect x="82" y="129" width="62" height="81" rx="7" fill="var(--metal)" />
-                <text x="113" y="121" text-anchor="middle" class="svg-val-metal">132.2</text>
-                <rect x="154" y="55" width="62" height="155" rx="7" fill="var(--cuda)" />
-                <text x="185" y="47" text-anchor="middle" class="svg-val-cuda">251.8</text>
-                <text x="149" y="232" text-anchor="middle" class="svg-label">Qwen4-35B-A3B</text>
-                <text x="149" y="248" text-anchor="middle" class="svg-sub">Decode tok/s (MTP K=2)</text>
+                <!-- 1. Qwen4-35B-A3B (HTTP B=1 MTP): M5 132.2 (h=78) vs A100 263.1 (h=156) -->
+                <rect x="64" y="132" width="46" height="78" rx="6" fill="var(--metal)" />
+                <text x="87" y="123" text-anchor="middle" class="svg-val-metal">132.2</text>
+                <rect x="118" y="54" width="46" height="156" rx="6" fill="var(--cuda)" />
+                <text x="141" y="45" text-anchor="middle" class="svg-val-cuda">263.1</text>
+                <text x="114" y="232" text-anchor="middle" class="svg-label">Qwen4-35B</text>
+                <text x="114" y="248" text-anchor="middle" class="svg-sub">HTTP B=1 tok/s</text>
 
-                <!-- 2. Unlimited-SVG -->
-                <rect x="318" y="94" width="62" height="116" rx="7" fill="var(--metal)" />
-                <text x="349" y="86" text-anchor="middle" class="svg-val-metal">225.1</text>
-                <rect x="390" y="53" width="62" height="157" rx="7" fill="var(--cuda)" />
-                <text x="421" y="45" text-anchor="middle" class="svg-val-cuda">303.8</text>
-                <text x="385" y="232" text-anchor="middle" class="svg-label">Unlimited-SVG Q8</text>
-                <text x="385" y="248" text-anchor="middle" class="svg-sub">MoE Decode tok/s</text>
+                <!-- 2. Unlimited-SVG Q8: M5 225.1 (h=116) vs A100 303.8 (h=156) -->
+                <rect x="246" y="94" width="46" height="116" rx="6" fill="var(--metal)" />
+                <text x="269" y="85" text-anchor="middle" class="svg-val-metal">225.1</text>
+                <rect x="300" y="54" width="46" height="156" rx="6" fill="var(--cuda)" />
+                <text x="323" y="45" text-anchor="middle" class="svg-val-cuda">303.8</text>
+                <text x="296" y="232" text-anchor="middle" class="svg-label">Unlimited-SVG</text>
+                <text x="296" y="248" text-anchor="middle" class="svg-sub">tok/s (3.22 s e2e)</text>
 
-                <!-- 3. Cohere ASR -->
-                <rect x="554" y="89" width="62" height="121" rx="7" fill="var(--metal)" />
-                <text x="585" y="81" text-anchor="middle" class="svg-val-metal">31.7× RT</text>
-                <rect x="626" y="58" width="62" height="152" rx="7" fill="var(--cuda)" />
-                <text x="657" y="50" text-anchor="middle" class="svg-val-cuda">39.8× RT</text>
-                <text x="621" y="232" text-anchor="middle" class="svg-label">Cohere ASR Dual</text>
-                <text x="621" y="248" text-anchor="middle" class="svg-sub">197 ms vs 125 ms</text>
+                <!-- 3. Cohere ASR Dual: M5 31.7x (h=124) vs A100 39.8x (h=156) -->
+                <rect x="428" y="86" width="46" height="124" rx="6" fill="var(--metal)" />
+                <text x="451" y="77" text-anchor="middle" class="svg-val-metal">31.7×</text>
+                <rect x="482" y="54" width="46" height="156" rx="6" fill="var(--cuda)" />
+                <text x="505" y="45" text-anchor="middle" class="svg-val-cuda">39.8×</text>
+                <text x="478" y="232" text-anchor="middle" class="svg-label">Cohere ASR</text>
+                <text x="478" y="248" text-anchor="middle" class="svg-sub">RT (125 ms eng)</text>
 
-                <!-- 4. VoxCPM2 -->
-                <rect x="790" y="131" width="62" height="79" rx="7" fill="var(--metal)" />
-                <text x="821" y="123" text-anchor="middle" class="svg-val-metal">2.06× RT</text>
-                <rect x="862" y="61" width="62" height="149" rx="7" fill="var(--cuda)" />
-                <text x="893" y="53" text-anchor="middle" class="svg-val-cuda">3.92× RT</text>
-                <text x="857" y="232" text-anchor="middle" class="svg-label">VoxCPM2-8bit</text>
-                <text x="857" y="248" text-anchor="middle" class="svg-sub">48 kHz TTS Realtime</text>
+                <!-- 4. VoxCPM2-8bit: M5 2.06x (h=81) vs A100 3.96x (h=156) -->
+                <rect x="610" y="129" width="46" height="81" rx="6" fill="var(--metal)" />
+                <text x="633" y="120" text-anchor="middle" class="svg-val-metal">2.06×</text>
+                <rect x="664" y="54" width="46" height="156" rx="6" fill="var(--cuda)" />
+                <text x="687" y="45" text-anchor="middle" class="svg-val-cuda">3.96×</text>
+                <text x="660" y="232" text-anchor="middle" class="svg-label">VoxCPM2 48k</text>
+                <text x="660" y="248" text-anchor="middle" class="svg-sub">TTS Realtime</text>
 
-                <!-- 5. IndexTTS -->
-                <rect x="1026" y="72" width="62" height="138" rx="7" fill="var(--metal)" />
-                <text x="1057" y="64" text-anchor="middle" class="svg-val-metal">4.37 s</text>
-                <rect x="1098" y="67" width="62" height="143" rx="7" fill="var(--cuda)" />
-                <text x="1129" y="59" text-anchor="middle" class="svg-val-cuda">4.22 s</text>
-                <text x="1093" y="232" text-anchor="middle" class="svg-label">IndexTTS-2.5</text>
-                <text x="1093" y="248" text-anchor="middle" class="svg-sub">Zero-shot Clone Wall</text>
+                <!-- 5. IndexTTS-2.5: M5 0.84x (h=124) vs A100 1.06x (h=156) -->
+                <rect x="792" y="86" width="46" height="124" rx="6" fill="var(--metal)" />
+                <text x="815" y="77" text-anchor="middle" class="svg-val-metal">0.84×</text>
+                <rect x="846" y="54" width="46" height="156" rx="6" fill="var(--cuda)" />
+                <text x="869" y="45" text-anchor="middle" class="svg-val-cuda">1.06×</text>
+                <text x="842" y="232" text-anchor="middle" class="svg-label">IndexTTS-2.5</text>
+                <text x="842" y="248" text-anchor="middle" class="svg-sub">Voice Clone RT</text>
+
+                <!-- 6. ACE-Music-V1-Flash (A100-80GB): 15s (49.0s, h=96) & 30s (79.6s, h=156) -->
+                <rect x="974" y="114" width="46" height="96" rx="6" fill="var(--cuda)" />
+                <text x="997" y="105" text-anchor="middle" class="svg-val-cuda">49.0 s</text>
+                <rect x="1028" y="54" width="46" height="156" rx="6" fill="var(--accent)" />
+                <text x="1051" y="45" text-anchor="middle" class="svg-val-accent">79.6 s</text>
+                <text x="1024" y="232" text-anchor="middle" class="svg-label">ACE-Music</text>
+                <text x="1024" y="248" text-anchor="middle" class="svg-sub">15 s / 30 s 48kHz</text>
+
+                <!-- 7. LTX-2.5 22B INT8 (A100-80GB): draft 25f (14.9s, h=78) & balanced 49f (29.7s, h=156) -->
+                <rect x="1156" y="132" width="46" height="78" rx="6" fill="var(--cuda)" />
+                <text x="1179" y="123" text-anchor="middle" class="svg-val-cuda">14.9 s</text>
+                <rect x="1210" y="54" width="46" height="156" rx="6" fill="var(--accent)" />
+                <text x="1233" y="45" text-anchor="middle" class="svg-val-accent">29.7 s</text>
+                <text x="1206" y="232" text-anchor="middle" class="svg-label">LTX-2.5 Video</text>
+                <text x="1206" y="248" text-anchor="middle" class="svg-sub">25f draft / 49f bal</text>
               </svg>
             </div>
-            <p class="bench-note" data-i18n="c5_note">All 5 workloads ran through the exact same tensa serve binary and CLI on both machines, unloading back to 0.00 GiB GPU memory after each model.</p>
+            <p class="bench-note" data-i18n="c5_note">All 7 workloads ran end-to-end through the single unified tensa serve binary &amp; CLI on NVIDIA A100-SXM4-80GB (plus Apple M5 Pro Metal 4 NAX), unloading cleanly back to 0.00 GiB GPU memory after every model.</p>
           </div>
 
           <div class="chart-grid-2">
@@ -1092,42 +1107,54 @@
             <table>
               <thead>
                 <tr>
-                  <th data-i18n="tbl_model">Model &amp; Workload</th>
+                  <th data-i18n="tbl_model">Model &amp; Workload (All 7 Families)</th>
                   <th data-i18n="tbl_m5">Apple M5 Pro 64 GB (Metal 4 NAX)</th>
-                  <th data-i18n="tbl_a100">NVIDIA A100-SXM4-40GB (CUDA)</th>
-                  <th data-i18n="tbl_notes">Highlights</th>
+                  <th data-i18n="tbl_a100">NVIDIA A100-SXM4-80GB (CUDA SM80)</th>
+                  <th data-i18n="tbl_notes">VRAM &amp; Highlights</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><strong>Qwen4-35B-A3B</strong> (Greedy / MTP K=2)</td>
-                  <td class="hl-blue">89.5 / 132.2 tok/s (SSE)</td>
-                  <td class="hl-green">195.4–200.1 / 236.9–251.8 tok/s</td>
-                  <td>1,135 tok/s M5 NAX prefill · 19.6 GiB wired compact · 6.51 ms GPU state fork</td>
+                  <td><strong>Qwen4-35B-A3B</strong> (HTTP/SSE &amp; Batch)</td>
+                  <td class="hl-blue">132.2 (B=1) · 185.7 (B=4) tok/s</td>
+                  <td class="hl-green">263.1 (B=1) · 618.3 (B=16) · 1,589.3 (B=32)</td>
+                  <td>32.8 GiB -&gt; 0.00 GiB · 16.1 s warm load · 2.07× vLLM B=1 &amp; 1.27× B=4</td>
                 </tr>
                 <tr>
                   <td><strong>VoxCPM2-8bit</strong> (48 kHz TTS, warm)</td>
-                  <td class="hl-blue">3.04–3.28 s (2.05–2.06× RT · 3.06 GiB)</td>
-                  <td class="hl-green">1.27–1.35 s (3.91–3.92× RT)</td>
-                  <td>1.91× A100 speedup from R1 (2.05× → 3.91× RT); 1.19 s M5 cold+warm1</td>
+                  <td class="hl-blue">3.04–3.28 s (2.06× RT · 3.06 GiB)</td>
+                  <td class="hl-green">1.34–1.62 s (3.94–3.96× RT)</td>
+                  <td>3.58 GiB -&gt; 0.00 GiB · parallel-group QMV doubles A100 realtime speed</td>
                 </tr>
                 <tr>
                   <td><strong>Cohere Transcribe 2.0 Nano</strong> (Dual ASR)</td>
-                  <td class="hl-blue">196.7–199.7 ms (31.2–31.7× RT · 1.17 GiB)</td>
-                  <td class="hl-green">125.3–132.8 ms · 685.4 tok/s (39.8× RT)</td>
-                  <td>Single-encode verbatim + clean + filler diff; 412 ms M5 cold+warm1</td>
+                  <td class="hl-blue">196.7–199.7 ms (31.7× RT · 1.17 GiB)</td>
+                  <td class="hl-green">125.3 ms eng (39.8× RT) · 390 ms CLI e2e</td>
+                  <td>1.57 GiB -&gt; 0.00 GiB · exact word-for-word dual verbatim/clean + filler diff</td>
                 </tr>
                 <tr>
                   <td><strong>IndexTTS-2.5</strong> (Zero-shot clone + BigVGANv2)</td>
                   <td class="hl-blue">4.37–4.40 s (0.84× RT · 2.15 GiB)</td>
-                  <td class="hl-green">4.22–4.41 s (1.28× faster vs R1)</td>
-                  <td>64×64×16 exact IEEE FP32 implicit-GEMM Conv1d &amp; ConvTranspose1d</td>
+                  <td class="hl-green">5.19 s / 5.50 s audio (1.06× RT)</td>
+                  <td>2.07 GiB -&gt; 0.00 GiB · faster-than-realtime zero-shot voice clone on A100</td>
                 </tr>
                 <tr>
                   <td><strong>Unlimited-SVG</strong> (Q8 DeepEncoder + 64-MoE)</td>
-                  <td class="hl-blue">225.1 tok/s · 7.25 s (5.03 GiB → 0.00 GiB)</td>
-                  <td class="hl-green">303.8 tok/s · 3.02–3.22 s total</td>
-                  <td>SM80 Tensor Core QMM visual prefill delivers 2.4× faster total wall time</td>
+                  <td class="hl-blue">225.1 tok/s · 7.25 s (5.03 GiB)</td>
+                  <td class="hl-green">303.8 tok/s · 3.02–3.22 s e2e</td>
+                  <td>5.78 GiB -&gt; 0.00 GiB · SM80 Tensor Core visual prefill (2.4× faster wall)</td>
+                </tr>
+                <tr>
+                  <td><strong>ACE-Music-V1-Flash</strong> (48 kHz Stereo Music)</td>
+                  <td class="hl-blue">Metal 4 NAX supported</td>
+                  <td class="hl-green">15 s in 49.0 s · 30 s in 79.6 s (0.38× RT)</td>
+                  <td>7.35 GiB -&gt; 0.00 GiB · 48 kHz stereo WAV, LM + DiT + Audio VAE</td>
+                </tr>
+                <tr>
+                  <td><strong>LTX-2.5</strong> (22B Distilled INT8 Video+Audio)</td>
+                  <td class="hl-blue">Metal 4 NAX supported</td>
+                  <td class="hl-green">draft 25f: 14.9 s · balanced 49f: 29.7 s</td>
+                  <td>37.1 GiB -&gt; 0.00 GiB · 384×256 &amp; 768×512 @ 24 fps + 48 kHz stereo AAC MP4</td>
                 </tr>
               </tbody>
             </table>
@@ -1312,26 +1339,27 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           cta_compare: "查看真机实测与架构对比",
           cta_quickstart: "快速开始",
           cta_benchmarks: "Metal & CUDA 双端深潜",
-          kpi1_label: "Qwen4-35B-A3B 解码（M5 Pro / A100）",
-          kpi1_sub: "3.86× mlx-vlm（M5）· 2.15× vLLM 单路 · 2.62× Ollama（A100）",
-          kpi2_label: "Cohere 双轨 ASR（同一 5.76 s 音频）",
-          kpi2_sub: "快于 whisper.cpp、faster-whisper 与 PyTorch Whisper",
-          kpi3_label: "共享 tensa-ops BF16 GEMM",
-          kpi3_sub: "A100 提速 4.80× · RMSNorm 达 1,692 GB/s",
+          kpi1_label: "Qwen4-35B-A3B HTTP/SSE 单路（M5 / A100）",
+          kpi1_sub: "3.86× mlx-vlm（M5）· 2.07× vLLM B=1 · 1.27× vLLM B=4（A100）",
+          kpi2_label: "连续批处理峰值（M5 B=4 / A100 B=32）",
+          kpi2_sub: "A100 HTTP B=16 达 998.7 tok/s · 16.1 s 加载 vs vLLM 176.8 s",
+          kpi3_label: "全部 7 大模态在 A100-80GB 与 Metal 真机通关",
+          kpi3_sub: "LLM · ASR 39.8× · TTS 3.96× · 克隆 1.06× · 音乐 · 视频 14.9 s · SVG",
           kpi4_label: "零显存冷启动与彻底回收",
-          kpi4_sub: "单一二进制 7 大模态 · 内嵌 7 标签页 Studio",
+          kpi4_sub: "146.2 TFLOPS tensa-ops GEMM · 内嵌 7 标签页 Studio",
           cmp_eyebrow: "100% 同机真机实测 · 零估算",
           cmp_title: "tensa 同机实测对比 vLLM、Ollama、mlx-vlm、mlx-audio、whisper.cpp、faster-whisper 与 PyTorch。",
-          cmp_desc: "下方每一根柱子均为 2026-12-13 在 Apple M5 Pro 64 GB 与 NVIDIA A100-SXM4-40GB 上亲自实测所得，完整原始 JSON 与一键复测脚本已归档在仓库 benchmarks/results/。",
+          cmp_desc: "下方每一根柱子均为 2026-12-13 在 Apple M5 Pro 64 GB 与 NVIDIA A100-SXM4-80GB / 40GB 上亲自实测所得，完整原始 JSON 与一键复测脚本已归档在仓库 benchmarks/results/。",
           leg_m5: "tensa（M5 Pro Metal 4 实测）",
           leg_a100: "tensa（A100 CUDA 实测）",
-          leg_other: "主流竞品（同机真机实测）",
-          sc1_title: "同机 LLM 解码大比拼 — Apple M5 Pro（Metal）与 NVIDIA A100（CUDA）",
-          sc1_tag: "35B-A3B 4-bit MoE · 256t 贪心 · 单路 Batch=1",
-          sc1_sub: "左：同一份 mlx-community/Qwen4-35B-A3B-oQ4e-mtp 权重在 M5 Pro 64 GB 上实测；右：A100-SXM4-40GB 单路实测（vLLM 0.35.0 跑 Qwen4-AWQ-INT4，Ollama 0.40.22 跑 qwen3.5:35b Q4_K_M）。",
-          sc1b_title: "NVIDIA A100 迭代级连续批处理扩展性 — 引擎基准与端到端 HTTP/SSE",
-          sc1b_tag: "较第 0 轮提速 9.69× · 每步 0 次图更新 · 卸载归零 0.00 GiB",
-          sc1b_sub: "左：tensa 原生 CUDA 引擎 16 条异构 Prompt 实测（oQ4e-mtp 8-bit Dense + 每层约 101 活跃 4-bit 专家，128 步）。右：端到端 tensa serve HTTP/SSE（256t 流式，16.4 s 按需加载 -> 0.00 GiB 卸载）对比 vLLM 0.35.0（[prompt]*B 同构 AWQ-INT4，65 s 初始化，常驻 36.1 GiB）。",
+          leg_vllm: "vLLM 0.35.0（同机实测）",
+          leg_other: "其他引擎（同机真机实测）",
+          sc1_title: "NVIDIA A100-SXM4-80GB 同机 OpenAI HTTP/SSE 并发实测 — tensa serve vs vllm serve 0.35.0",
+          sc1_tag: "按 Batch Size 并排分组 · 完全相同 16 条 Prompt · 256t 流式",
+          sc1_sub: "同一台 NVIDIA A100-SXM4-80GB（CUDA 13.0）与同一 OpenAI HTTP/SSE 客户端（max_tokens=256, temperature=0.0）。tensa 运行 Qwen4-35B-A3B-oQ4e-mtp（8-bit Dense，16.1 s 热加载，32.8 GiB -> 0.00 GiB 卸载）；vLLM 0.35.0 运行 Qwen4-AWQ-INT4（全 4-bit Marlin，176.8 s 启动，常驻锁定 77.0 GiB）。",
+          sc1b_title: "Apple M5 Pro 64 GB（Metal 4 NAX）— 同权重单路大比拼与 Metal 连续批处理扩展性",
+          sc1b_tag: "3.86× mlx-vlm · B=4 吞吐 2.20× · 卸载归零 0.00 GiB",
+          sc1b_sub: "左：完全相同的 mlx-community/Qwen4-35B-A3B-oQ4e-mtp 权重在 M5 Pro 64 GB（307 GB/s）单路实测。右：tensa Metal 4 NAX 迭代级连续批处理（dense_bits=4，异构 Prompt，16 步精确一致）。",
           m_asr_a100_title: "A100 语音识别实测（同一 5.76 s 音频）",
           m_asr_a100_sub: "在 NVIDIA A100-SXM4-40GB 上直接对比 CUDA ASR 引擎（一字不差转写）",
           m_asr_a100_note: "tensa 在 125 ms 内单次编码输出双轨逐字+净化+口癖 Diff，零 Python；PyTorch Whisper 仅模型加载就需 13.11 s。",
@@ -1340,10 +1368,10 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           m_asr_m5_note: "whisper.cpp 运行 ggml-large-v3-turbo-q5_0.bin（Metal）；tensa 常驻按需卸载（1.17 GiB -> 0.00 GiB）。",
           m_tts_title: "48 kHz 语音合成实测（同一 VoxCPM2-8bit）",
           m_tts_sub: "完全相同的 mlx-community/VoxCPM2-8bit 权重与测试句",
-          m_tts_note: "如实呈现：M5 Pro 热态下 mlx-audio（2.36–3.08×）略快于当前 Metal 版 tensa（2.06×），而 tensa 冷启动更快（1.19 s vs 2.00 s）、零 Python 且 A100 达 3.92×。",
+          m_tts_note: "如实呈现：M5 Pro 热态下 mlx-audio（2.36–3.08×）略快于当前 Metal 版 tensa（2.06×），而 tensa 冷启动更快（1.19 s vs 2.00 s）、零 Python，且在 A100 上 VoxCPM2 达 3.96×、IndexTTS-2.5 达 1.06× 实时。",
           c4_title: "引擎冷启动耗时与 GPU 显存占用实测",
-          c4_sub: "越低越好 · 100% 在 M5 Pro 与 A100 上直接测得",
-          c4_note: "vLLM 常驻 36.14 GiB 用于 KV Cache 与 CUDA Graph（从而在 batch=16 下达 1,174 tok/s）；tensa 以 0.00 GiB 启动并按需卸载。",
+          c4_sub: "越低越好 · 100% 在 M5 Pro 与 A100-80GB 上直接测得",
+          c4_note: "A100-80GB 上 vLLM 0.35.0 启动耗时 176.8 s（131.9 s 重排 + 44.9 s 初始化）且永久锁定 77.0 GiB；tensa 16.1 s 加载（32.8 GiB）并可一键卸载至 0.00 GiB，让全部 7 大模型共享单卡。",
           mat_feat: "核心能力与架构特性",
           mat_r1: "零 Python / 单一原生二进制",
           mat_r2: "原生支持 Apple Metal 4 NAX + NVIDIA CUDA",
@@ -1364,21 +1392,21 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           m6_d: "音视频同步扩散生成，集成 Gemma 文本编码器、分块 FWHT + INT8-ConvRot Tensor Core MMA、FlashAttention-2 与 3D VAE。",
           m7_d: "DeepEncoder（SAM-ViT-B + CLIP-L-14）+ 64 专家 Top-6 MoE 语言模型，配合 SM80 Tensor Core QMM 预填充生成语义分组矢量 SVG。",
           bench_eyebrow: "双硬件真机深潜 · Metal 4 NAX & CUDA SM80",
-          bench_title: "Apple M5 Pro（Metal 4 NAX）vs NVIDIA A100-SXM4-40GB（CUDA）与算子屋顶线。",
-          bench_desc: "以下全部数据均在真实硬件上运行 tensa 原生 Metal 4 NAX 与 CUDA SM80+ 内核直接测得，同负载、零 Python、零 MLX。",
-          c5_title: "Apple M5 Pro（Metal 4 NAX）vs NVIDIA A100（CUDA）— 5 大多模态模型双端实测",
-          c5_sub: "按各负载归一化呈现双平台速度柱状对比，柱顶标注精确真机实测值",
-          c5_note: "5 组负载均在两台设备上通过同一套 tensa serve 与 CLI 串行实测，每次卸载后 GPU 显存均彻底回落至 0.00 GiB。",
+          bench_title: "全部 7 大模型在 Apple M5 Pro（Metal 4 NAX）与 NVIDIA A100-SXM4-80GB（CUDA）真机实测。",
+          bench_desc: "tensa 支持的全部 7 个模型家族均已通过单一原生 tensa 二进制在 NVIDIA A100-SXM4-80GB（以及 Apple M5 Pro Metal 4 NAX）完成端到端实测，每次卸载显存均彻底回落至 0.00 GiB。",
+          c5_title: "全部 7 大多模态模型真机实测 — Apple M5 Pro（Metal 4 NAX）与 NVIDIA A100-SXM4-80GB（CUDA）",
+          c5_sub: "按各负载归一化呈现双平台速度/耗时对比，柱顶标注精确真机实测值（每个模型均已验证卸载归零 0.00 GiB）",
+          c5_note: "全部 7 组负载均通过同一套 tensa serve 与 CLI 在 A100-SXM4-80GB（及 M5 Pro）串行实测，每次卸载后 GPU 显存均彻底回落至 0.00 GiB。",
           chart1_title: "A100 共享 tensa-ops CUDA 算子优化对比（TFLOPS）",
           chart1_sub: "第 1 轮基线 vs 第 4 轮（3 级 cp.async + ldmatrix.x4 双缓冲 + CTA L2 swizzle）",
           chart1_note: "使用 cargo run --release -p tensa-ops --features cuda --example cuda_bench 在 NVIDIA A100-SXM4-40GB 上实测。",
           chart2_title: "A100 显存带宽屋顶线实测（GB/s）",
           chart2_sub: "竖线标尺为 A100 HBM2e 理论峰值 1,555 GB/s（L2 命中算子可超越 HBM 峰值）",
           chart2_note: "跨分组并行 QMV 释放 100% Warp 通道利用率，使 VoxCPM2 在 A100 上实时倍率翻倍。",
-          tbl_model: "模型与负载",
+          tbl_model: "模型与负载（全部 7 大模型）",
           tbl_m5: "Apple M5 Pro 64 GB (Metal 4 NAX)",
-          tbl_a100: "NVIDIA A100-SXM4-40GB (CUDA)",
-          tbl_notes: "亮点与优化",
+          tbl_a100: "NVIDIA A100-SXM4-80GB (CUDA SM80)",
+          tbl_notes: "显存占用与亮点",
           qs_eyebrow: "快速上手",
           qs_title: "零 Python，一个 CLI，覆盖 Apple 与 NVIDIA 双生态。",
           qs_desc: "按需编译 Apple Silicon Metal 4 NAX 或 Linux NVIDIA CUDA（--features cuda），0.00 GiB 在 127.0.0.1:8420 启动 tensa serve。下方每一条 tensa 命令均由 Rust 单元测试自动校验解析，确保文档永不过期。",

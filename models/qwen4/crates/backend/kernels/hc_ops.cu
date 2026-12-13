@@ -56,6 +56,16 @@ struct HcInjectNormDownParams {
     float eps;
 };
 
+struct HcUpTcParams {
+    uint S;
+    uint HC;
+    uint D;
+    uint lowrank;
+    uint down_dim;
+    uint G;
+    uint emit_inject;
+};
+
 struct F4 {
     float x, y, z, w;
 };
@@ -494,6 +504,237 @@ __device__ __forceinline__ void hc_inject_norm_down_impl(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint hc_swizzle_c4(uint r, uint c4) {
+    return (r << 2) | (c4 ^ ((r >> 1) & 3u));
+}
+
+template <int BITS>
+__device__ __forceinline__ void hc_dequant_16_bf16_u4x2(
+    const uchar* w_row,
+    uint k_idx,
+    float sc,
+    float bi,
+    uint4& out0,
+    uint4& out1
+) {
+    if constexpr (BITS == 8) {
+        const uint4 pk = __ldg(reinterpret_cast<const uint4*>(w_row + k_idx));
+        out0 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(pk.x & 0xffu), sc, bi), fmaf(float((pk.x >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.x >> 16) & 0xffu), sc, bi), fmaf(float(pk.x >> 24), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float(pk.y & 0xffu), sc, bi), fmaf(float((pk.y >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.y >> 16) & 0xffu), sc, bi), fmaf(float(pk.y >> 24), sc, bi))
+        );
+        out1 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(pk.z & 0xffu), sc, bi), fmaf(float((pk.z >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.z >> 16) & 0xffu), sc, bi), fmaf(float(pk.z >> 24), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float(pk.w & 0xffu), sc, bi), fmaf(float((pk.w >> 8) & 0xffu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.w >> 16) & 0xffu), sc, bi), fmaf(float(pk.w >> 24), sc, bi))
+        );
+    } else if constexpr (BITS == 4) {
+        const uint2 pk = __ldg(reinterpret_cast<const uint2*>(w_row + (k_idx >> 1)));
+        out0 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(pk.x & 0xfu), sc, bi), fmaf(float((pk.x >> 4) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.x >> 8) & 0xfu), sc, bi), fmaf(float((pk.x >> 12) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.x >> 16) & 0xfu), sc, bi), fmaf(float((pk.x >> 20) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.x >> 24) & 0xfu), sc, bi), fmaf(float(pk.x >> 28), sc, bi))
+        );
+        out1 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(pk.y & 0xfu), sc, bi), fmaf(float((pk.y >> 4) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.y >> 8) & 0xfu), sc, bi), fmaf(float((pk.y >> 12) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.y >> 16) & 0xfu), sc, bi), fmaf(float((pk.y >> 20) & 0xfu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((pk.y >> 24) & 0xfu), sc, bi), fmaf(float(pk.y >> 28), sc, bi))
+        );
+    } else {
+        const uint* pk = reinterpret_cast<const uint*>(w_row + (k_idx >> 2) * 3u);
+        const uint w0 = __ldg(pk);
+        const uint w1 = __ldg(pk + 1);
+        const uint w2 = __ldg(pk + 2);
+        out0 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float(w0 & 0x3fu), sc, bi), fmaf(float((w0 >> 6) & 0x3fu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((w0 >> 12) & 0x3fu), sc, bi), fmaf(float((w0 >> 18) & 0x3fu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((w0 >> 24) & 0x3fu), sc, bi),
+                               fmaf(float(((w0 >> 30) | (w1 << 2)) & 0x3fu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((w1 >> 4) & 0x3fu), sc, bi), fmaf(float((w1 >> 10) & 0x3fu), sc, bi))
+        );
+        out1 = make_uint4(
+            q4_f32x2_to_bf16x2(fmaf(float((w1 >> 16) & 0x3fu), sc, bi), fmaf(float((w1 >> 22) & 0x3fu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float(((w1 >> 28) | (w2 << 4)) & 0x3fu), sc, bi),
+                               fmaf(float((w2 >> 2) & 0x3fu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((w2 >> 8) & 0x3fu), sc, bi), fmaf(float((w2 >> 14) & 0x3fu), sc, bi)),
+            q4_f32x2_to_bf16x2(fmaf(float((w2 >> 20) & 0x3fu), sc, bi), fmaf(float((w2 >> 26) & 0x3fu), sc, bi))
+        );
+    }
+}
+
+// Fused SM80+ BF16 Tensor Core `hc_scale_silu + hc.up + hc_post_mix + inject` for `S >= 5`,
+// `HC == 4`, `lowrank <= 256` (`lowrank % 32 == 0`), `D % 16 == 0`.
+// Eliminates 162 kernel launches, 162 GPU barriers, and 42 MB of `hc_up` DRAM traffic per step!
+// Grid: (D / 16, ceil(S / 16), 1), Block: (32, 4, 1).
+template <int BITS>
+__device__ __forceinline__ void hc_up_post_mix_tc_impl(
+    const bfloat* __restrict__ down,
+    const bfloat* __restrict__ normed,
+    const uchar* __restrict__ up_w,
+    const bfloat* __restrict__ up_s,
+    const bfloat* __restrict__ up_b,
+    bfloat* __restrict__ mixed_out,
+    bfloat* __restrict__ inject_out,
+    const HcUpTcParams& p,
+    uint3 tgid
+) {
+    __shared__ uint4 sA[8][16 * 4];  // 8 KiB: up to 8 k32-slices x 16 rows x 32 bf16
+    __shared__ uint4 sB[4][16 * 4];  // 4 KiB: 4 warps (HC streams) x 16 cols x 32 bf16
+
+    const uint d_block = tgid.x * 16u;
+    const uint m_block = tgid.y * 16u;
+    if (d_block >= p.D || m_block >= p.S) {
+        return;
+    }
+    const uint m_rem = min(16u, p.S - m_block);
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_idx = simdgroup_index_in_threadgroup();  // 0..3 == HC stream c
+    const uint tid = sg_idx * 32u + lane;
+    const uint K = p.lowrank;
+    const uint k_slices = K >> 5;  // 8 for lowrank=256
+    const float inv_hc = 0.25f;    // HC == 4
+    const uint g_shift = ctz(p.G);
+    const uint n_groups = K >> g_shift;
+    const size_t row_stride_bytes = (static_cast<size_t>(K) * static_cast<size_t>(BITS)) >> 3;
+
+    // Emit inject_out[m, c] = 2 * sigmoid(down[m, lowrank + c] / 4) on block x == 0.
+    if (tgid.x == 0u && p.emit_inject != 0u && tid < 64u) {
+        const uint r = tid >> 2;
+        const uint c = tid & 3u;
+        if (r < m_rem) {
+            const float dv = float(down[static_cast<size_t>(m_block + r) * p.down_dim + K + c]) * inv_hc;
+            inject_out[static_cast<size_t>(m_block + r) * 4u + c] = bfloat(2.0f / (1.0f + expf(-dv)));
+        }
+    }
+
+    // Cooperatively load + scale_silu `down[m_block..+16, 0..K)` into `sA`.
+    // Note: `p.down_dim` can be 260 (8B aligned per row, not 16B), so read 2 x `uint2` (8B each).
+    const uint a_row = tid >> 3;  // 0..15
+    const uint a_c8 = tid & 7u;   // 0..7
+    const uint a_ks_off = a_c8 >> 2;
+    const uint a_c4 = a_c8 & 3u;
+    for (uint ks0 = 0u; ks0 < k_slices; ks0 += 2u) {
+        const uint ks = ks0 + a_ks_off;
+        if (ks < k_slices) {
+            const uint gk = ks * 32u + (a_c4 << 3);
+            if (a_row < m_rem && gk < K) {
+                const uint2* dp =
+                    reinterpret_cast<const uint2*>(down + static_cast<size_t>(m_block + a_row) * p.down_dim + gk);
+                const uint2 u0 = __ldg(dp);
+                const uint2 u1 = __ldg(dp + 1);
+                auto silu_pair = [&](uint w) -> uint {
+                    const float x0 = q4_bf16_to_f32(static_cast<ushort>(w & 0xffffu)) * inv_hc;
+                    const float x1 = q4_bf16_to_f32(static_cast<ushort>(w >> 16)) * inv_hc;
+                    return q4_f32x2_to_bf16x2(x0 / (1.0f + expf(-x0)), x1 / (1.0f + expf(-x1)));
+                };
+                sA[ks][hc_swizzle_c4(a_row, a_c4)] =
+                    make_uint4(silu_pair(u0.x), silu_pair(u0.y), silu_pair(u1.x), silu_pair(u1.y));
+            } else {
+                sA[ks][hc_swizzle_c4(a_row, a_c4)] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    // Warp `c = sg_idx` owns HC stream `c` and `16` output columns `d_block..d_block+15`.
+    // Zero CTA barriers inside the K-loop (each warp uses its own `sB[c]`).
+    const uint b_row = lane >> 1;      // 0..15
+    const uint b_half = lane & 1u;     // 0 or 1
+    const uint b_c4_0 = b_half << 1;   // 0 or 2
+    const uint b_c4_1 = b_c4_0 + 1u;   // 1 or 3
+    const size_t w_row_idx = static_cast<size_t>(sg_idx) * static_cast<size_t>(p.D) + static_cast<size_t>(d_block + b_row);
+    const uchar* b_wr = up_w + w_row_idx * row_stride_bytes;
+    const bfloat* b_sr = up_s + w_row_idx * static_cast<size_t>(n_groups);
+    const bfloat* b_br = up_b + w_row_idx * static_cast<size_t>(n_groups);
+
+    const uint mat = lane >> 3;
+    const uint lane8 = lane & 7u;
+    const uint a_row_off = lane8 + ((mat & 1u) << 3);
+    const uint a_c4_off = mat >> 1;
+    const uint b_row_off = lane8 + ((mat >> 1) << 3);
+    const uint b_c4_off = mat & 1u;
+
+    float u[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    for (uint ks = 0u; ks < k_slices; ++ks) {
+        const uint gk = ks * 32u + (b_half << 4);
+        const uint g_idx = gk >> g_shift;
+        const float sc = q4q::ldg_bf16(b_sr + g_idx);
+        const float bi = q4q::ldg_bf16(b_br + g_idx);
+        uint4 q0, q1;
+        hc_dequant_16_bf16_u4x2<BITS>(b_wr, gk, sc, bi, q0, q1);
+        sB[sg_idx][hc_swizzle_c4(b_row, b_c4_0)] = q0;
+        sB[sg_idx][hc_swizzle_c4(b_row, b_c4_1)] = q1;
+        __syncwarp();
+
+        uint a0[4], a1[4], b0[4], b1[4];
+        q4_ldmatrix_x4(a0, sA[ks] + hc_swizzle_c4(a_row_off, a_c4_off));
+        q4_ldmatrix_x4(a1, sA[ks] + hc_swizzle_c4(a_row_off, 2u + a_c4_off));
+        q4_ldmatrix_x4(b0, sB[sg_idx] + hc_swizzle_c4(b_row_off, b_c4_off));
+        q4_ldmatrix_x4(b1, sB[sg_idx] + hc_swizzle_c4(b_row_off, 2u + b_c4_off));
+        const uint b0_lo[2] = {b0[0], b0[1]};
+        const uint b0_hi[2] = {b0[2], b0[3]};
+        const uint b1_lo[2] = {b1[0], b1[1]};
+        const uint b1_hi[2] = {b1[2], b1[3]};
+
+        q4_mma_m16n8k16_bf16(u[0], a0, b0_lo, u[0]);
+        q4_mma_m16n8k16_bf16(u[1], a0, b0_hi, u[1]);
+        q4_mma_m16n8k16_bf16(u[0], a1, b1_lo, u[0]);
+        q4_mma_m16n8k16_bf16(u[1], a1, b1_hi, u[1]);
+        __syncwarp();
+    }
+
+    // All 4 warps done reading `sA`: reuse `sA` (8 KiB) as `float smem_mix[4][16 * 16]` (4 KiB).
+    threadgroup_barrier_all();
+    float* smem_mix = reinterpret_cast<float*>(sA);
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint r0 = gid;
+    const uint r1 = gid + 8u;
+    const uint warp_base = sg_idx * 256u;
+    const size_t hc_d = 4u * static_cast<size_t>(p.D);
+#pragma unroll
+    for (uint ni = 0u; ni < 2u; ++ni) {
+        const uint col = ni * 8u + tid4 * 2u;
+        if (r0 < m_rem) {
+            const uint np = __ldg(reinterpret_cast<const uint*>(
+                normed + static_cast<size_t>(m_block + r0) * hc_d + static_cast<size_t>(sg_idx) * p.D + d_block + col));
+            const float n0 = q4_bf16_to_f32(static_cast<ushort>(np & 0xffffu));
+            const float n1 = q4_bf16_to_f32(static_cast<ushort>(np >> 16));
+            smem_mix[warp_base + r0 * 16u + col] = q4_sigmoid(u[ni][0]) * n0;
+            smem_mix[warp_base + r0 * 16u + col + 1u] = q4_sigmoid(u[ni][1]) * n1;
+        }
+        if (r1 < m_rem) {
+            const uint np = __ldg(reinterpret_cast<const uint*>(
+                normed + static_cast<size_t>(m_block + r1) * hc_d + static_cast<size_t>(sg_idx) * p.D + d_block + col));
+            const float n0 = q4_bf16_to_f32(static_cast<ushort>(np & 0xffffu));
+            const float n1 = q4_bf16_to_f32(static_cast<ushort>(np >> 16));
+            smem_mix[warp_base + r1 * 16u + col] = q4_sigmoid(u[ni][2]) * n0;
+            smem_mix[warp_base + r1 * 16u + col + 1u] = q4_sigmoid(u[ni][3]) * n1;
+        }
+    }
+    threadgroup_barrier_all();
+
+    // 128 threads reduce 16 rows x 16 cols (2 elements per thread -> 1 coalesced bf16x2 store).
+    const uint idx = tid * 2u;
+    const uint r = idx >> 4;
+    const uint col = idx & 15u;
+    if (r < m_rem) {
+        const float v0 = ((smem_mix[idx] + smem_mix[256u + idx]) + (smem_mix[512u + idx] + smem_mix[768u + idx])) * inv_hc;
+        const float v1 = ((smem_mix[idx + 1u] + smem_mix[256u + idx + 1u]) +
+                          (smem_mix[512u + idx + 1u] + smem_mix[768u + idx + 1u])) *
+                         inv_hc;
+        *reinterpret_cast<uint*>(mixed_out + static_cast<size_t>(m_block + r) * p.D + d_block + col) =
+            q4_f32x2_to_bf16x2(v0, v1);
+    }
+}
+#endif
+
 }  // namespace hc_detail
 
 // 1. Quantized embedding lookup + HC tile ([S] -> [S, HC * D]).
@@ -788,6 +1029,41 @@ HC_DEFINE_UP_PRESILU(8)
 HC_DEFINE_UP_PRESILU(6)
 HC_DEFINE_UP_PRESILU(4)
 
+// 12. SM80+ fused BF16 Tensor Core HC scale_silu + up_proj + post_mix + inject for S >= 5.
+#define HC_UP_TC_ARGS                                                                                      \
+    Q4_GRID_PARAM, const bfloat* __restrict__ down, const bfloat* __restrict__ normed,                     \
+        const uchar* __restrict__ up_w, const bfloat* __restrict__ up_s, const bfloat* __restrict__ up_b,  \
+        bfloat* __restrict__ mixed_out, bfloat* __restrict__ inject_out, const hc_detail::HcUpTcParams p
+
+#define HC_DEFINE_UP_TC(BITS)                                                                              \
+    Q4_KERNEL_BOUNDS(128, 6) hc_up_post_mix_tc_##BITS##b(HC_UP_TC_ARGS) {                                  \
+        (void)q4_threads_per_grid;                                                                         \
+        /* Guarded inside for SM80+ Tensor Cores; launcher checks tuning.tc_cb_qmm. */                     \
+        hc_detail::hc_up_post_mix_tc_impl<BITS>(down, normed, up_w, up_s, up_b, mixed_out, inject_out, p,  \
+                                                threadgroup_position_in_grid());                           \
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+HC_DEFINE_UP_TC(8)
+HC_DEFINE_UP_TC(6)
+HC_DEFINE_UP_TC(4)
+#else
+Q4_KERNEL hc_up_post_mix_tc_8b(HC_UP_TC_ARGS) {
+    (void)q4_threads_per_grid; (void)q4_block_offset; (void)down; (void)normed; (void)up_w; (void)up_s;
+    (void)up_b; (void)mixed_out; (void)inject_out; (void)p;
+}
+Q4_KERNEL hc_up_post_mix_tc_6b(HC_UP_TC_ARGS) {
+    (void)q4_threads_per_grid; (void)q4_block_offset; (void)down; (void)normed; (void)up_w; (void)up_s;
+    (void)up_b; (void)mixed_out; (void)inject_out; (void)p;
+}
+Q4_KERNEL hc_up_post_mix_tc_4b(HC_UP_TC_ARGS) {
+    (void)q4_threads_per_grid; (void)q4_block_offset; (void)down; (void)normed; (void)up_w; (void)up_s;
+    (void)up_b; (void)mixed_out; (void)inject_out; (void)p;
+}
+#endif
+
+#undef HC_DEFINE_UP_TC
+#undef HC_UP_TC_ARGS
 #undef HC_DEFINE_UP_PRESILU
 #undef HC_UP_PRESILU_ARGS
 #undef HC_DEFINE_INJECT_NORM_DOWN

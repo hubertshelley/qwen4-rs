@@ -1417,6 +1417,26 @@ impl<B: Backend> StreamSession<B> {
         matches!(self.phase, StreamPhase::Prefill(_))
     }
 
+    /// Returns `true` if this session is in `Prefill` with at most one chunk (`<= 512` tokens)
+    /// remaining, so burst-arrival coalescing can admit peers into the same decode wave without
+    /// head-of-line stalls behind multi-thousand-token prompts.
+    #[must_use]
+    pub fn is_short_prefill(&self) -> bool {
+        match &self.phase {
+            StreamPhase::Prefill(st) => {
+                st.chunk_bounds.len().saturating_sub(st.next_chunk_idx) <= 1
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the number of tokens emitted by this session so far (1 right after prefill
+    /// finishes).
+    #[must_use]
+    pub fn generated_len(&self) -> usize {
+        self.generated_ids.len()
+    }
+
     /// Returns `true` once prefill is complete and this session is ready to decode tokens.
     #[must_use]
     pub const fn is_decode_ready(&self) -> bool {
