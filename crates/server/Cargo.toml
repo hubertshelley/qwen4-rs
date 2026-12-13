@@ -1,6 +1,6 @@
 [package]
 name = "tensa-server"
-description = "Unified HTTP/SSE/UDS API server and runtime control plane for tensa (OpenAI/Anthropic compatible + multimodal jobs, artifacts, and on-demand model lifecycle)"
+description = "Unified HTTP/SSE/UDS API server and runtime control plane for tensa (OpenAI/Anthropic compatible + ASR/TTS audio endpoints, multimodal jobs, artifacts, and on-demand model lifecycle)"
 categories = ["web-programming::http-server", "science"]
 keywords = ["tensa", "server", "api", "sse", "inference"]
 version.workspace = true
@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4"]
+default = ["qwen4", "asr", "tts"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -27,11 +27,25 @@ qwen4 = [
     "dep:tracing-subscriber",
     "dep:uuid",
 ]
+asr = [
+    "dep:base64",
+    "dep:cohere-transcribe",
+    "dep:cohere-transcribe-core",
+    "dep:tensa-metal",
+]
+tts = [
+    "dep:base64",
+    "dep:tensa-metal",
+    "dep:voxcpm-rs-core",
+]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
 axum.workspace = true
+base64 = { workspace = true, optional = true }
+cohere-transcribe = { workspace = true, optional = true }
+cohere-transcribe-core = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 futures-util.workspace = true
 governor = { workspace = true, optional = true }
@@ -44,6 +58,7 @@ secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
+tensa-metal = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
@@ -51,6 +66,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
+voxcpm-rs-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -60,3 +76,11 @@ tower = { workspace = true, features = ["util"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "qwen4_api_integration"
+required-features = ["qwen4"]
+
+[[test]]
+name = "on_demand_chat"
+required-features = ["qwen4"]

@@ -1,0 +1,38 @@
+[package]
+name = "voxcpm-au-timepitch"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Safe Rust wrapper around macOS AudioToolbox AUNewTimePitch & AUVarispeed (iMovie-grade Preserve Pitch)"
+categories = ["multimedia::audio", "os::macos-apis"]
+keywords = ["audio", "macos", "audiotoolbox", "time-stretch", "pitch-shift"]
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin"]
+
+[dependencies]
+objc2-audio-toolbox.workspace = true
+objc2-core-audio-types.workspace = true
+thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "warn"
+unwrap_used = "warn"

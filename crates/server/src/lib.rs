@@ -9,10 +9,14 @@
 //!    `/v1/runtime/models`, `/v1/runtime/models/{load,unload}`).
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "asr")]
+pub mod asr;
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
 pub mod registry;
 pub mod routes;
+#[cfg(feature = "tts")]
+pub mod tts;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -27,8 +31,8 @@ use tower_http::trace::TraceLayer;
 
 pub use registry::{EndpointRecord, EndpointRegistryGuard};
 
-/// Default HTTP body limit (64 MiB to accommodate audio/image uploads while bounding DoS).
-const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Default HTTP body limit (128 MiB to accommodate audio/image uploads while bounding DoS).
+const DEFAULT_MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Shared state injected into all `tensa-server` control-plane, job, and artifact handlers.
 #[derive(Debug, Clone)]
@@ -84,7 +88,10 @@ pub fn build_platform_router(state: TensaServerState) -> Router {
 /// model capability routes (such as Qwen4 OpenAI/Anthropic/State APIs), and the optional Studio
 /// SPA fallback router.
 pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Router>) -> Router {
-    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "qwen4", feature = "asr", feature = "tts")),
+        allow(unused_mut)
+    )]
     let mut v1 = Router::new()
         .route("/models", get(routes::list_models))
         .route("/models/{id}", get(routes::get_model))
@@ -116,6 +123,16 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
     if let Some(ref chat_state) = state.chat {
         max_body_bytes = max_body_bytes.max(chat_state.config.load().max_body_bytes);
         v1 = v1.merge(qwen4::build_chat_v1_router(chat_state.clone()));
+    }
+
+    #[cfg(feature = "asr")]
+    {
+        v1 = v1.merge(asr::build_asr_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "tts")]
+    {
+        v1 = v1.merge(tts::build_tts_v1_router(state.clone()));
     }
 
     let mut router = Router::new()

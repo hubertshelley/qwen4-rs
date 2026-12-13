@@ -76,7 +76,73 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         approx_size: "~38 GB",
         description: "High-precision 6-bit mixed weights + Lightning MTP",
     },
+    ModelPreset {
+        name: "cohere-asr",
+        repo_id: "CohereLabs/cohere-transcribe-2.0-nano",
+        companion_tokenizer_repo: None,
+        approx_size: "~1.0 GB",
+        description: "ASR (456M FastConformer + 10ms alignment + dual-track filler diff)",
+    },
+    ModelPreset {
+        name: "cohere-asr-full",
+        repo_id: "CohereLabs/cohere-transcribe-2.0",
+        companion_tokenizer_repo: None,
+        approx_size: "~4.0 GB",
+        description: "ASR Full 2B multilingual speech-to-text & forced alignment",
+    },
+    ModelPreset {
+        name: "voxcpm",
+        repo_id: "mlx-community/VoxCPM2-8bit",
+        companion_tokenizer_repo: None,
+        approx_size: "~1.1 GB",
+        description: "TTS (48 kHz bilingual speech synthesis + zero-shot voice cloning)",
+    },
+    ModelPreset {
+        name: "voxcpm-4bit",
+        repo_id: "mlx-community/VoxCPM2-4bit",
+        companion_tokenizer_repo: None,
+        approx_size: "~0.6 GB",
+        description: "TTS compact 4-bit quantized VoxCPM2 weights",
+    },
+    ModelPreset {
+        name: "voxcpm-bf16",
+        repo_id: "mlx-community/VoxCPM2-bf16",
+        companion_tokenizer_repo: None,
+        approx_size: "~2.1 GB",
+        description: "TTS full BF16 precision VoxCPM2 weights",
+    },
 ];
+
+/// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in
+/// `~/.cache/huggingface/hub` containing `config.json`.
+#[cfg(all(
+    any(feature = "asr", feature = "tts"),
+    target_os = "macos",
+    not(feature = "cuda")
+))]
+#[must_use]
+#[allow(clippy::disallowed_methods)]
+pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {
+    let opts = HubOptions::from_env(None, true);
+    let snap_dir = opts.resolved_cache_dir().join(repo_cache_dirname(repo_id));
+    // Prefer `refs/main` pointer if present and valid.
+    let ref_main = snap_dir.join("refs").join("main");
+    if let Ok(rev) = fs::read_to_string(&ref_main) {
+        let candidate = snap_dir.join("snapshots").join(rev.trim());
+        if candidate.join("config.json").is_file() {
+            return Some(candidate);
+        }
+    }
+    let snapshots = snap_dir.join("snapshots");
+    let entries = fs::read_dir(&snapshots).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.join("config.json").is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
 
 /// Resolved local paths ready to pass into `ServerConfig`.
 #[derive(Debug, Clone)]

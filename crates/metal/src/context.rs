@@ -183,6 +183,16 @@ impl GpuProfile {
         self.has_nax = false;
         self
     }
+
+    /// Returns a copy downgraded to Metal 2 compatibility mode (disabling NAX and native BF16
+    /// selection for older-macOS shader testing).
+    #[must_use]
+    pub const fn downgraded_to_metal2(mut self) -> Self {
+        self.tier = MetalTier::Metal2;
+        self.has_nax = false;
+        self.has_native_bf16 = false;
+        self
+    }
 }
 
 /// Namespace-isolated Metal shader library with its own compute pipeline cache.
@@ -326,7 +336,7 @@ impl MetalContext {
     ///
     /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
     pub fn new() -> Result<Self> {
-        Self::init(false)
+        Self::init(None)
     }
 
     /// Initializes the Metal device forced to portable Metal 3 mode (disabling Metal 4 NAX
@@ -336,15 +346,27 @@ impl MetalContext {
     ///
     /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
     pub fn new_metal3() -> Result<Self> {
-        Self::init(true)
+        Self::init(Some(MetalTier::Metal3))
     }
 
-    fn init(force_metal3: bool) -> Result<Self> {
+    /// Initializes the Metal device forced to Metal 2 compatibility mode (for testing Metal 2.4
+    /// software-BF16 shader libraries on newer hosts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
+    pub fn new_metal2() -> Result<Self> {
+        Self::init(Some(MetalTier::Metal2))
+    }
+
+    fn init(max_tier: Option<MetalTier>) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().ok_or(BackendError::NoDevice)?;
         let device_name = device.name().to_string();
         let mut gpu_profile = GpuProfile::detect(&device, &device_name);
-        if force_metal3 {
-            gpu_profile = gpu_profile.downgraded_to_metal3();
+        match max_tier {
+            Some(MetalTier::Metal3) => gpu_profile = gpu_profile.downgraded_to_metal3(),
+            Some(MetalTier::Metal2) => gpu_profile = gpu_profile.downgraded_to_metal2(),
+            Some(MetalTier::Metal4) | None => {}
         }
         let queue = device.newCommandQueue().ok_or_else(|| {
             BackendError::CreationFailed("newCommandQueue returned nil".to_owned())
@@ -431,14 +453,21 @@ impl MetalContext {
     /// Returns [`BackendError::Pipeline`] if all available tiers fail to load.
     pub fn load_tiered_library(&self, bundle: &TieredMetallib) -> Result<MetalLibrary> {
         let mut candidates: Vec<(MetalTier, &[u8])> = Vec::with_capacity(3);
-        if self.gpu_profile.tier >= MetalTier::Metal4
-            && let Some(m4) = bundle.metal4
-        {
-            candidates.push((MetalTier::Metal4, m4));
-        }
-        candidates.push((MetalTier::Metal3, bundle.metal3));
-        if let Some(m2) = bundle.metal2 {
-            candidates.push((MetalTier::Metal2, m2));
+        if self.gpu_profile.tier == MetalTier::Metal2 {
+            if let Some(m2) = bundle.metal2 {
+                candidates.push((MetalTier::Metal2, m2));
+            }
+            candidates.push((MetalTier::Metal3, bundle.metal3));
+        } else {
+            if self.gpu_profile.tier >= MetalTier::Metal4
+                && let Some(m4) = bundle.metal4
+            {
+                candidates.push((MetalTier::Metal4, m4));
+            }
+            candidates.push((MetalTier::Metal3, bundle.metal3));
+            if let Some(m2) = bundle.metal2 {
+                candidates.push((MetalTier::Metal2, m2));
+            }
         }
 
         let mut last_err: Option<BackendError> = None;
