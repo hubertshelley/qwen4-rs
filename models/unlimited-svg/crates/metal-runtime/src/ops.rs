@@ -214,14 +214,39 @@ pub fn linear_bf16(
         let rows_div4 = n.div_ceil(4);
         batch.dispatch_threads((32, rows_div4, m), (32, 4.min(rows_div4.max(1)), 1))?;
     } else {
-        let pipe = ctx.pipeline("bf16_gemm")?;
-        batch.set_kernel(&pipe)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, w)?;
-        batch.set_buffer(2, bias_view)?;
-        batch.set_buffer(3, y)?;
-        batch.set_bytes(4, &params)?;
-        batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (32, 4, 1))?;
+        #[cfg(feature = "cuda")]
+        {
+            if m >= 64 {
+                let pipe = ctx.pipeline("bf16_gemm")?;
+                batch.set_kernel(&pipe)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w)?;
+                batch.set_buffer(2, bias_view)?;
+                batch.set_buffer(3, y)?;
+                batch.set_bytes(4, &params)?;
+                batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(128), 1), (256, 1, 1))?;
+            } else {
+                let pipe = ctx.pipeline("bf16_gemm_small")?;
+                batch.set_kernel(&pipe)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w)?;
+                batch.set_buffer(2, bias_view)?;
+                batch.set_buffer(3, y)?;
+                batch.set_bytes(4, &params)?;
+                batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))?;
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let pipe = ctx.pipeline("bf16_gemm")?;
+            batch.set_kernel(&pipe)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w)?;
+            batch.set_buffer(2, bias_view)?;
+            batch.set_buffer(3, y)?;
+            batch.set_bytes(4, &params)?;
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (32, 4, 1))?;
+        }
     }
     Ok(())
 }
@@ -251,18 +276,55 @@ pub fn linear_weight(
             rows,
             cols,
         } => {
-            let kernel = if *bits == 8 {
-                "qmv_affine_8b"
-            } else {
-                "qmv_affine_4b"
-            };
-            let pipe = ctx.pipeline(kernel)?;
             let params = QuantParams {
                 m: m as u32,
                 n: *rows as u32,
                 k: *cols as u32,
                 g: QUANT_GROUP_SIZE as u32,
             };
+            #[cfg(feature = "cuda")]
+            if m > 4 {
+                let (kernel, tile_m, block_x) = if m >= 64 {
+                    (
+                        if *bits == 8 {
+                            "qmm_affine_8b"
+                        } else {
+                            "qmm_affine_4b"
+                        },
+                        128usize,
+                        256usize,
+                    )
+                } else {
+                    (
+                        if *bits == 8 {
+                            "qmm_affine_8b_small"
+                        } else {
+                            "qmm_affine_4b_small"
+                        },
+                        32usize,
+                        128usize,
+                    )
+                };
+                let pipe = ctx.pipeline(kernel)?;
+                batch.set_kernel(&pipe)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, q_buf.view())?;
+                batch.set_buffer(2, scales.view())?;
+                batch.set_buffer(3, biases.view())?;
+                batch.set_buffer(4, y)?;
+                batch.set_bytes(5, &params)?;
+                batch.dispatch_threadgroups(
+                    (rows.div_ceil(64), m.div_ceil(tile_m), 1),
+                    (block_x, 1, 1),
+                )?;
+                return Ok(());
+            }
+            let kernel = if *bits == 8 {
+                "qmv_affine_8b"
+            } else {
+                "qmv_affine_4b"
+            };
+            let pipe = ctx.pipeline(kernel)?;
             batch.set_kernel(&pipe)?;
             batch.set_buffer(0, x)?;
             batch.set_buffer(1, q_buf.view())?;

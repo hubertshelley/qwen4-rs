@@ -2,5 +2,5 @@
 
 pub use tensa_core::{ARENA_ALIGN, ArenaSlot};
 
-/// Static GPU scratchpad arena backed by a single [`tensa_metal::MetalBuffer`].
-pub type ScratchArena = tensa_core::ScratchArena<tensa_metal::MetalContext>;
+/// Static GPU scratchpad arena backed by a single device buffer on [`crate::DeviceContext`].
+pub type ScratchArena = tensa_core::ScratchArena<crate::context::DeviceContext>;

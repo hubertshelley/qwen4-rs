@@ -9,6 +9,10 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = ["ltx-metal-runtime/cuda"]
+
 [dependencies]
 half.workspace = true
 ltx-core.workspace = true

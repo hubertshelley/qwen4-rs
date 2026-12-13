@@ -132,7 +132,7 @@ impl LoadedVoxCpm {
     /// # Errors
     /// Returns [`RuntimeError::LoadFailed`] if loading or thread spawn fails.
     pub fn spawn_on(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_spec: String,
         lora_path: Option<PathBuf>,
@@ -267,10 +267,10 @@ impl LoadedModel for LoadedVoxCpm {
     }
 }
 
-/// On-demand [`ModelLoader`] for VoxCPM2 sharing a single [`tensa_metal::MetalContext`].
+/// On-demand [`ModelLoader`] for VoxCPM2 sharing a single [`tensa::DefaultBackend`].
 #[derive(Debug)]
 pub struct VoxCpmLoader {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_spec: String,
     lora_path: Option<PathBuf>,
 }
@@ -279,7 +279,7 @@ impl VoxCpmLoader {
     /// Creates a new on-demand VoxCPM2 loader sharing `backend`.
     #[must_use]
     pub const fn new(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_spec: String,
         lora_path: Option<PathBuf>,
     ) -> Self {

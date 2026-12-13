@@ -34,19 +34,19 @@ use crate::{
 #[derive(Debug)]
 pub struct LoadedLtx {
     pipeline: Option<Arc<LtxPipeline>>,
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
 }
 
 impl LoadedLtx {
-    /// Initializes an [`LtxPipeline`] sharing the daemon's [`tensa_metal::MetalContext`].
+    /// Initializes an [`LtxPipeline`] sharing the daemon's [`tensa::DefaultBackend`].
     ///
     /// # Errors
     /// Returns [`RuntimeError::LoadFailed`] if Metal shader compilation fails.
     pub fn load_on(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_dir: PathBuf,
         policy: ResidencyPolicy,
@@ -114,10 +114,10 @@ impl LoadedModel for LoadedLtx {
     }
 }
 
-/// On-demand [`ModelLoader`] for LTX-2.5 sharing a single [`tensa_metal::MetalContext`].
+/// On-demand [`ModelLoader`] for LTX-2.5 sharing a single [`tensa::DefaultBackend`].
 #[derive(Debug)]
 pub struct LtxLoader {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: PathBuf,
     policy: ResidencyPolicy,
 }
@@ -126,7 +126,7 @@ impl LtxLoader {
     /// Creates a new on-demand LTX-2.5 loader sharing `backend`.
     #[must_use]
     pub const fn new(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_dir: PathBuf,
         policy: ResidencyPolicy,
     ) -> Self {

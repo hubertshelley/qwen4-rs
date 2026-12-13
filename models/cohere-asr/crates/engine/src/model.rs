@@ -6,8 +6,8 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 use cohere_transcribe_core::{MelSpectrogram, Precision};
 use cohere_transcribe_metal_runtime::{
-    MetalBuffer, MetalContext, MetalError, MetalOps, MetalResidencySet, SafetensorsReader,
-    ScratchArena, WeightMatrix,
+    DeviceContext, MetalBuffer, MetalContext, MetalError, MetalOps, MetalResidencySet,
+    SafetensorsReader, ScratchArena, WeightMatrix,
 };
 use rand::Rng as _;
 
@@ -215,13 +215,13 @@ impl CohereAsrModel {
         Self::load_with_context(ctx, model_dir, config, precision)
     }
 
-    /// Loads `CohereAsrV2` weights from `model_dir` onto a shared [`tensa_metal::MetalContext`]
+    /// Loads `CohereAsrV2` weights from `model_dir` onto a shared [`DeviceContext`]
     /// owned by `tensa-runtime`.
     ///
     /// # Errors
-    /// Returns [`EngineError`] if safetensors or Metal initialization fails.
+    /// Returns [`EngineError`] if safetensors or GPU initialization fails.
     pub fn load_on(
-        shared_ctx: Arc<tensa_metal::MetalContext>,
+        shared_ctx: Arc<DeviceContext>,
         model_dir: &Path,
         config: ModelConfig,
         precision: Precision,
@@ -774,9 +774,9 @@ impl CohereAsrModel {
         self.residency.total_bytes()
     }
 
-    /// Underlying shared [`tensa_metal::MetalContext`].
+    /// Underlying shared [`DeviceContext`].
     #[must_use]
-    pub fn shared_ctx(&self) -> Arc<tensa_metal::MetalContext> {
+    pub fn shared_ctx(&self) -> Arc<DeviceContext> {
         self.ctx.shared_context()
     }
 

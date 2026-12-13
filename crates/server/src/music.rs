@@ -37,7 +37,7 @@ use crate::{
 #[derive(Debug)]
 pub struct LoadedAceMusic {
     engine: Option<Arc<MetalMusicEngine>>,
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
@@ -45,12 +45,12 @@ pub struct LoadedAceMusic {
 
 impl LoadedAceMusic {
     /// Loads ACE-Music-V1-Flash from `model_dir` onto the shared daemon
-    /// [`tensa_metal::MetalContext`].
+    /// [`tensa::DefaultBackend`].
     ///
     /// # Errors
     /// Returns [`RuntimeError::LoadFailed`] if manifest discovery or Metal loading fails.
     pub fn load_on(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_dir: PathBuf,
         precision: WeightPrecision,
@@ -125,10 +125,10 @@ impl LoadedModel for LoadedAceMusic {
     }
 }
 
-/// On-demand [`ModelLoader`] for ACE-Music-V1-Flash sharing a single [`tensa_metal::MetalContext`].
+/// On-demand [`ModelLoader`] for ACE-Music-V1-Flash sharing a single [`tensa::DefaultBackend`].
 #[derive(Debug)]
 pub struct AceMusicLoader {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     model_dir: PathBuf,
     precision: WeightPrecision,
     loop_depth: LoopDepth,
@@ -138,7 +138,7 @@ impl AceMusicLoader {
     /// Creates a new on-demand ACE-Music loader sharing `backend`.
     #[must_use]
     pub const fn new(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_dir: PathBuf,
         precision: WeightPrecision,
         loop_depth: LoopDepth,

@@ -13,7 +13,25 @@ pub mod ops;
 
 use thiserror::Error;
 
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
 include!(concat!(env!("OUT_DIR"), "/itts_metallib.rs"));
+
+/// Embedded NVIDIA CUDA C++ source bundle for IndexTTS-2.5 model kernels (`clade:RFC-109`).
+#[cfg(feature = "cuda")]
+pub const ITTS_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSourceBundle {
+    name: "itts_kernels.cu",
+    prelude_name: "common.cuh",
+    prelude: tensa_ops::TENSA_CUDA_PRELUDE,
+    sources: &[
+        ("dense_ops.cu", include_str!("../cuda/dense_ops.cu")),
+        ("attention_ops.cu", include_str!("../cuda/attention_ops.cu")),
+        (
+            "conv_audio_ops.cu",
+            include_str!("../cuda/conv_audio_ops.cu"),
+        ),
+        ("asr_f16_ops.cu", include_str!("../cuda/asr_f16_ops.cu")),
+    ],
+};
 
 /// Errors produced by the native Apple Metal runtime and safetensors loader.
 #[derive(Debug, Error)]
@@ -64,13 +82,13 @@ impl From<tensa_core::BackendError> for MetalError {
 pub use asr_ops::AsrMetalOps;
 pub use audio_ops::AudioMetalOps;
 pub use context::{
-    BufferSlice, CommandBatch, MetalBuffer, MetalContext, MetalResidencySet, MetalTier, PodElement,
-    ScratchArena, with_autoreleasepool,
+    BufferSlice, CommandBatch, DeviceContext, MetalBuffer, MetalContext, MetalResidencySet,
+    MetalTier, PodElement, ScratchArena, with_autoreleasepool,
 };
 pub use loader::{LinearWeightF32, QuantizedLinearF32, SafetensorsReader, TensorInfo};
 pub use ops::MetalOps;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos", not(feature = "cuda")))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
@@ -132,5 +150,30 @@ mod tests {
 
         let default_ctx = MetalContext::new().expect("default Metal tier must load");
         assert!(default_ctx.aot_metallib_kb() > 0);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_assemble_index_tts_cuda_translation_unit() {
+        let tu = ITTS_CUDA_BUNDLE.translation_unit();
+        assert!(!tu.is_empty());
+        for kernel in [
+            "groupnorm1_f32",
+            "sdpa_full_d64_f32",
+            "rel_key_attn_f32",
+            "kaiser_upsample_2x_snake_f32",
+            "f16_gemm",
+            "f16_gemm_nax",
+            "sensevoice_ctc_emissions_f16",
+        ] {
+            assert!(
+                tu.contains(kernel),
+                "missing kernel '{kernel}' in ITTS_CUDA_BUNDLE"
+            );
+        }
     }
 }

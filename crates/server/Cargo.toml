@@ -31,11 +31,11 @@ asr = [
     "dep:base64",
     "dep:cohere-transcribe",
     "dep:cohere-transcribe-core",
-    "dep:tensa-metal",
+    "dep:tensa",
 ]
 tts = [
     "dep:base64",
-    "dep:tensa-metal",
+    "dep:tensa",
     "dep:voxcpm-rs-core",
 ]
 indextts = [
@@ -48,20 +48,33 @@ music = [
     "dep:ace-music-metal-runtime",
     "dep:ace-music-pipeline",
     "dep:ace-music-rs-core",
-    "dep:tensa-metal",
+    "dep:tensa",
 ]
 video = [
     "dep:ltx-core",
     "dep:ltx-metal-runtime",
     "dep:ltx-pipeline",
     "dep:tempfile",
-    "dep:tensa-metal",
+    "dep:tensa",
 ]
 svg = [
     "dep:base64",
-    "dep:tensa-metal",
+    "dep:tensa",
     "dep:unlimited-svg",
     "dep:unlimited-svg-core",
+]
+cuda = [
+    "tensa?/cuda",
+    "qwen4-rs-engine?/cuda",
+    "cohere-transcribe?/cuda",
+    "voxcpm-rs-core?/cuda",
+    "index-tts-rs-core?/cuda",
+    "index-tts-rs-director?/cuda",
+    "ace-music-metal-runtime?/cuda",
+    "ace-music-pipeline?/cuda",
+    "ltx-metal-runtime?/cuda",
+    "ltx-pipeline?/cuda",
+    "unlimited-svg?/cuda",
 ]
 
 [dependencies]
@@ -90,8 +103,8 @@ rusqlite = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+tensa = { workspace = true, optional = true }
 tensa-core.workspace = true
-tensa-metal = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true

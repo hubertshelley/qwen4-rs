@@ -12,14 +12,21 @@ readme.workspace = true
 categories = ["multimedia::audio", "hardware-support", "science"]
 keywords = ["metal", "apple-silicon", "tts", "asr", "inference"]
 
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
 [dependencies]
 half.workspace = true
 tensa-core.workspace = true
-tensa-metal.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 tensa-ops.workspace = true
 thiserror.workspace = true
 
-[build-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
 tensa-metal-build.workspace = true
 
 [lints]

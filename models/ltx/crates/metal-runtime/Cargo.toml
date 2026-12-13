@@ -9,17 +9,24 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
 [dependencies]
 half.workspace = true
 ltx-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
-tensa-metal.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 tensa-ops.workspace = true
 thiserror.workspace = true
 
-[build-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
 tensa-metal-build.workspace = true
 
 [dev-dependencies]

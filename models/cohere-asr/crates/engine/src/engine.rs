@@ -11,7 +11,7 @@ use cohere_transcribe_core::{
     decode_audio_file, diff_verbatim_clean, extract_filler_spans, extract_log_mel,
     is_cjk_or_kana_script, split_audio_chunks_energy,
 };
-use cohere_transcribe_metal_runtime::MetalError;
+use cohere_transcribe_metal_runtime::{DeviceContext, MetalError};
 use thiserror::Error;
 use tokenizers::Tokenizer;
 
@@ -152,12 +152,12 @@ impl TranscribeEngine {
         })
     }
 
-    /// Loads a model directly from a local directory onto a shared [`tensa_metal::MetalContext`].
+    /// Loads a model directly from a local directory onto a shared [`DeviceContext`].
     ///
     /// # Errors
-    /// Returns [`EngineError`] on missing files or Metal initialization error.
+    /// Returns [`EngineError`] on missing files or GPU initialization error.
     pub fn from_local_on(
-        shared_ctx: Arc<tensa_metal::MetalContext>,
+        shared_ctx: Arc<DeviceContext>,
         model_dir: &Path,
         cfg: EngineConfig,
     ) -> Result<Self, EngineError> {
@@ -224,9 +224,9 @@ impl TranscribeEngine {
         self.model.residency_bytes()
     }
 
-    /// Underlying shared [`tensa_metal::MetalContext`].
+    /// Underlying shared [`DeviceContext`].
     #[must_use]
-    pub fn shared_ctx(&self) -> Arc<tensa_metal::MetalContext> {
+    pub fn shared_ctx(&self) -> Arc<DeviceContext> {
         self.model.shared_ctx()
     }
 

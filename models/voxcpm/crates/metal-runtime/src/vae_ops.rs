@@ -2,11 +2,9 @@
 
 use std::sync::Arc;
 
-use tensa_metal::ComputePipeline;
-
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
 };
 
 type Pso = ComputePipeline;

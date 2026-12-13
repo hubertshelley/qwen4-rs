@@ -7,11 +7,9 @@
     reason = "Metal shader `uint` dimensions and tensor axes"
 )]
 
-use tensa_metal::ComputePipeline;
-
 use crate::{
     MetalError,
-    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, ComputePipeline, MetalBuffer, MetalContext},
 };
 
 /// Precompiled FP32 convolution and audio-model compute pipelines.
@@ -19,7 +17,11 @@ pub struct AudioMetalOps {
     dw_conv1d_f32: ComputePipeline,
     im2col_1d_f32: ComputePipeline,
     conv1d_general_f32: ComputePipeline,
+    #[cfg(feature = "cuda")]
+    conv1d_tiled_f32: ComputePipeline,
     conv_transpose1d_f32: ComputePipeline,
+    #[cfg(feature = "cuda")]
+    conv_transpose1d_tiled_f32: ComputePipeline,
     kaiser_upsample_2x_snake_f32: ComputePipeline,
     kaiser_downsample_2x_f32: ComputePipeline,
     conv2d_f32: ComputePipeline,
@@ -46,7 +48,11 @@ impl AudioMetalOps {
             dw_conv1d_f32: ctx.pipeline("dw_conv1d_f32")?,
             im2col_1d_f32: ctx.pipeline("im2col_1d_f32")?,
             conv1d_general_f32: ctx.pipeline("conv1d_general_f32")?,
+            #[cfg(feature = "cuda")]
+            conv1d_tiled_f32: ctx.pipeline("conv1d_tiled_f32")?,
             conv_transpose1d_f32: ctx.pipeline("conv_transpose1d_f32")?,
+            #[cfg(feature = "cuda")]
+            conv_transpose1d_tiled_f32: ctx.pipeline("conv_transpose1d_tiled_f32")?,
             kaiser_upsample_2x_snake_f32: ctx.pipeline("kaiser_upsample_2x_snake_f32")?,
             kaiser_downsample_2x_f32: ctx.pipeline("kaiser_downsample_2x_f32")?,
             conv2d_f32: ctx.pipeline("conv2d_f32")?,
@@ -158,6 +164,26 @@ impl AudioMetalOps {
             return;
         }
         let has_bias = u32::from(bias.is_some());
+        #[cfg(feature = "cuda")]
+        if groups == 1 && t_out >= 16 {
+            batch.set_pipeline(&self.conv1d_tiled_f32);
+            batch.set_slice(0, x);
+            batch.set_slice(1, w);
+            batch.set_slice(2, bias.unwrap_or_else(|| self.dummy_buf.as_slice()));
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &(b as u32));
+            batch.set_bytes(5, &(t_in as u32));
+            batch.set_bytes(6, &(t_out as u32));
+            batch.set_bytes(7, &(c_in as u32));
+            batch.set_bytes(8, &(c_out as u32));
+            batch.set_bytes(9, &(kernel_size as u32));
+            batch.set_bytes(10, &(stride as u32));
+            batch.set_bytes(11, &(dilation as u32));
+            batch.set_bytes(12, &pad_left);
+            batch.set_bytes(13, &has_bias);
+            batch.dispatch_threadgroups((c_out.div_ceil(64), t_out.div_ceil(64), b), (128, 1, 1));
+            return;
+        }
         batch.set_pipeline(&self.conv1d_general_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, w);
@@ -200,6 +226,29 @@ impl AudioMetalOps {
             return;
         }
         let has_bias = u32::from(bias.is_some());
+        #[cfg(feature = "cuda")]
+        if t_out >= 16 && stride > 0 {
+            let t_phase_max = t_out.div_ceil(stride);
+            batch.set_pipeline(&self.conv_transpose1d_tiled_f32);
+            batch.set_slice(0, x);
+            batch.set_slice(1, w);
+            batch.set_slice(2, bias.unwrap_or_else(|| self.dummy_buf.as_slice()));
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &(b as u32));
+            batch.set_bytes(5, &(t_in as u32));
+            batch.set_bytes(6, &(t_out as u32));
+            batch.set_bytes(7, &(left_skip as u32));
+            batch.set_bytes(8, &(c_in as u32));
+            batch.set_bytes(9, &(c_out as u32));
+            batch.set_bytes(10, &(kernel_size as u32));
+            batch.set_bytes(11, &(stride as u32));
+            batch.set_bytes(12, &has_bias);
+            batch.dispatch_threadgroups(
+                (c_out.div_ceil(64), t_phase_max.div_ceil(64), b * stride),
+                (128, 1, 1),
+            );
+            return;
+        }
         batch.set_pipeline(&self.conv_transpose1d_f32);
         batch.set_slice(0, x);
         batch.set_slice(1, w);

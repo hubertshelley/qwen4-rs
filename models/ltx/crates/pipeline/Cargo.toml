@@ -9,6 +9,15 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = [
+    "ltx-metal-runtime/cuda",
+    "ltx-gemma/cuda",
+    "ltx-dit/cuda",
+    "ltx-vae/cuda",
+]
+
 [dependencies]
 dirs.workspace = true
 futures-util.workspace = true

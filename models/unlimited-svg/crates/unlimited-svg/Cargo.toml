@@ -12,6 +12,10 @@ repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "unlimited-svg-metal-runtime/cuda"]
+
 [dependencies]
 futures-util.workspace = true
 half.workspace = true
@@ -21,12 +25,15 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
-tensa-metal.workspace = true
+tensa-cuda = { workspace = true, optional = true }
 thiserror.workspace = true
 tokenizers.workspace = true
 tracing.workspace = true
 unlimited-svg-core.workspace = true
 unlimited-svg-metal-runtime.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
 
 [lints]
 workspace = true

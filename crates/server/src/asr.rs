@@ -177,7 +177,7 @@ impl LoadedCohereAsr {
     /// # Errors
     /// Returns [`RuntimeError::LoadFailed`] if model loading or thread creation fails.
     pub fn spawn_on(
-        backend: Arc<tensa_metal::MetalContext>,
+        backend: Arc<tensa::DefaultBackend>,
         model_id: String,
         model_dir: std::path::PathBuf,
         precision: Precision,
@@ -332,17 +332,17 @@ impl LoadedModel for LoadedCohereAsr {
 }
 
 /// On-demand [`ModelLoader`] for Cohere Transcribe 2 sharing a single
-/// [`tensa_metal::MetalContext`].
+/// [`tensa::DefaultBackend`].
 #[derive(Debug)]
 pub struct CohereAsrLoader {
-    backend: Arc<tensa_metal::MetalContext>,
+    backend: Arc<tensa::DefaultBackend>,
     precision: Precision,
 }
 
 impl CohereAsrLoader {
     /// Creates a new on-demand Cohere ASR loader sharing `backend`.
     #[must_use]
-    pub const fn new(backend: Arc<tensa_metal::MetalContext>, precision: Precision) -> Self {
+    pub const fn new(backend: Arc<tensa::DefaultBackend>, precision: Precision) -> Self {
         Self { backend, precision }
     }
 }

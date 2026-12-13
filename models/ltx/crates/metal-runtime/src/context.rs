@@ -1,28 +1,59 @@
-//! Thin zero-`unsafe` Metal context wrapper reusing [`tensa_metal::model_runtime`] and
-//! [`tensa_ops::SharedBf16Ops`] (`clade:RFC-109`).
+//! Thin zero-`unsafe` GPU context wrapper reusing `tensa-metal` / `tensa-cuda` and
+//! `tensa-ops` (`clade:RFC-109`).
 
 use std::{ops::Deref, sync::Arc};
 
 pub use tensa_core::PodElement;
-use tensa_metal::{AtomicScratchArena, ModelMetalRuntime};
+#[cfg(feature = "cuda")]
+use tensa_cuda::{AtomicScratchArena, CudaContext, ModelCudaRuntime as ModelBackendRuntime};
+#[cfg(feature = "cuda")]
+pub use tensa_cuda::{
+    BufferSlice, CudaKernel as ComputePipeline, ResidencyBuilder as MetalResidencySet,
+    ScopedBatch as CommandBatch, ScopedInflightBatch as InflightBatch, SharedBuffer as MetalBuffer,
+};
+#[cfg(not(feature = "cuda"))]
+use tensa_metal::{
+    AtomicScratchArena, MetalContext as SharedMetalContext,
+    ModelMetalRuntime as ModelBackendRuntime,
+};
+#[cfg(not(feature = "cuda"))]
 pub use tensa_metal::{
     BufferSlice, ComputePipeline, ResidencyBuilder as MetalResidencySet,
     ScopedBatch as CommandBatch, ScopedInflightBatch as InflightBatch, SharedBuffer as MetalBuffer,
 };
+#[cfg(not(feature = "cuda"))]
 use tensa_ops::SharedBf16Ops;
+#[cfg(feature = "cuda")]
+use tensa_ops::cuda::SharedBf16Ops;
 
-use crate::{LTX_METALLIB, MetalError};
+#[cfg(feature = "cuda")]
+use crate::LTX_CUDA_BUNDLE;
+#[cfg(not(feature = "cuda"))]
+use crate::LTX_METALLIB;
+use crate::MetalError;
 
-/// Shared Metal GPU context paired with LTX-2.5's namespace-isolated AOT shader library and
+/// Shared underlying GPU backend context (`tensa_cuda::CudaContext` when `feature = "cuda"`,
+/// `tensa_metal::MetalContext` on macOS Metal).
+#[cfg(feature = "cuda")]
+pub type DeviceContext = CudaContext;
+
+/// Shared underlying GPU backend context (`tensa_cuda::CudaContext` when `feature = "cuda"`,
+/// `tensa_metal::MetalContext` on macOS Metal).
+#[cfg(not(feature = "cuda"))]
+pub type DeviceContext = SharedMetalContext;
+
+/// Shared GPU context paired with LTX-2.5's namespace-isolated shader library and
 /// pre-compiled [`SharedBf16Ops`].
 #[derive(Debug)]
 pub struct MetalContext {
-    rt: ModelMetalRuntime,
+    rt: ModelBackendRuntime,
     shared_bf16: SharedBf16Ops,
+    #[cfg(feature = "cuda")]
+    force_portable: bool,
 }
 
 impl Deref for MetalContext {
-    type Target = ModelMetalRuntime;
+    type Target = ModelBackendRuntime;
 
     fn deref(&self) -> &Self::Target {
         &self.rt
@@ -30,34 +61,77 @@ impl Deref for MetalContext {
 }
 
 impl MetalContext {
-    /// Initializes a standalone default Metal context and loads LTX-2.5's embedded `.metallib`.
+    /// Initializes a standalone default GPU context and loads LTX-2.5's embedded kernel library.
     ///
     /// # Errors
-    /// Returns [`MetalError`] if Metal initialization or library loading fails.
+    /// Returns [`MetalError`] if GPU initialization or library loading fails.
     pub fn new() -> Result<Self, MetalError> {
-        let rt = ModelMetalRuntime::open(&LTX_METALLIB, "bf16_gemm_nax_32", None)?;
+        #[cfg(feature = "cuda")]
+        let rt = ModelBackendRuntime::open(&LTX_CUDA_BUNDLE)?;
+        #[cfg(not(feature = "cuda"))]
+        let rt = ModelBackendRuntime::open(&LTX_METALLIB, "bf16_gemm_nax_32", None)?;
         let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        Ok(Self {
+            rt,
+            shared_bf16,
+            #[cfg(feature = "cuda")]
+            force_portable: false,
+        })
     }
 
-    /// Initializes a standalone Metal GPU context forcing portable Metal 3.1.
+    /// Initializes a standalone GPU context forcing portable Metal 3.1 / non-Tensor-Core path.
     ///
     /// # Errors
-    /// Returns [`MetalError`] if Metal initialization or library loading fails.
+    /// Returns [`MetalError`] if GPU initialization or library loading fails.
     pub fn new_metal3() -> Result<Self, MetalError> {
-        let rt = ModelMetalRuntime::open_metal3(&LTX_METALLIB, "bf16_gemm_nax_32")?;
-        let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        #[cfg(feature = "cuda")]
+        {
+            let rt = ModelBackendRuntime::open(&LTX_CUDA_BUNDLE)?;
+            let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
+            Ok(Self {
+                rt,
+                shared_bf16,
+                force_portable: true,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let rt = ModelBackendRuntime::open_metal3(&LTX_METALLIB, "bf16_gemm_nax_32")?;
+            let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
+            Ok(Self { rt, shared_bf16 })
+        }
     }
 
-    /// Binds LTX-2.5's shader library onto a shared [`tensa_metal::MetalContext`].
+    /// Binds LTX-2.5's shader library onto a shared [`DeviceContext`].
     ///
     /// # Errors
     /// Returns [`MetalError`] if shader library loading fails.
-    pub fn from_shared(shared: Arc<tensa_metal::MetalContext>) -> Result<Self, MetalError> {
-        let rt = ModelMetalRuntime::from_shared(shared, &LTX_METALLIB, "bf16_gemm_nax_32")?;
+    pub fn from_shared(shared: Arc<DeviceContext>) -> Result<Self, MetalError> {
+        #[cfg(feature = "cuda")]
+        let rt = ModelBackendRuntime::from_shared(shared, &LTX_CUDA_BUNDLE)?;
+        #[cfg(not(feature = "cuda"))]
+        let rt = ModelBackendRuntime::from_shared(shared, &LTX_METALLIB, "bf16_gemm_nax_32")?;
         let shared_bf16 = SharedBf16Ops::for_runtime(&rt)?;
-        Ok(Self { rt, shared_bf16 })
+        Ok(Self {
+            rt,
+            shared_bf16,
+            #[cfg(feature = "cuda")]
+            force_portable: false,
+        })
+    }
+
+    /// Whether hardware matrix acceleration (Apple Metal 4 NAX or NVIDIA SM80+ Tensor Cores) is
+    /// active for this context.
+    #[must_use]
+    pub fn supports_nax(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            !self.force_portable && self.rt.compute_capability().0 >= 8
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.rt.supports_nax()
+        }
     }
 
     /// Shared pre-compiled BF16 compute ops from `tensa-ops`.
