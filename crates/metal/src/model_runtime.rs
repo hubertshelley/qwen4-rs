@@ -17,13 +17,13 @@ use std::{
 
 use tensa_core::{
     Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary,
-    MetalTier, Placement, PodElement, Result, TieredMetallib,
+    MetalTier, PendingWork, Placement, PodElement, Result, TieredMetallib,
 };
 
 use crate::{
     buffer::MetalBuffer,
     context::{ComputePipeline, MetalContext, MetalLibrary, MetalResidencySet},
-    encoder::CommandBatch,
+    encoder::{CommandBatch, CommittedBatch},
 };
 
 /// Shared GPU context paired with one namespace-isolated model [`MetalLibrary`].
@@ -135,6 +135,12 @@ impl ModelMetalRuntime {
         self.shared.current_allocated_bytes()
     }
 
+    /// Embedded AOT `.metallib` size in bytes.
+    #[must_use]
+    pub fn aot_metallib_bytes(&self) -> usize {
+        self.library.library_bytes()
+    }
+
     /// Embedded AOT `.metallib` size in KiB.
     #[must_use]
     pub fn aot_metallib_kb(&self) -> usize {
@@ -233,6 +239,14 @@ impl SharedBuffer {
     #[must_use]
     pub fn as_slice(&self) -> BufferSlice<'_> {
         BufferSlice::whole(self)
+    }
+
+    /// Returns a bounds-checked [`BufferSlice`] starting at `byte_offset` with length `byte_len`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] if the range exceeds `self.byte_len()`.
+    pub fn subslice(&self, byte_offset: usize, byte_len: usize) -> Result<BufferSlice<'_>> {
+        BufferSlice::new(self, byte_offset, byte_len)
     }
 
     /// Underlying [`MetalBuffer`].
@@ -416,6 +430,11 @@ impl ResidencyBuilder {
         self.pending.clear();
     }
 
+    /// Commits residency and requests immediate GPU page-in (alias for [`Self::commit`]).
+    pub fn commit_and_request(&mut self) {
+        self.commit();
+    }
+
     /// Releases GPU residency immediately (also runs automatically on `Drop`).
     pub fn end_residency(&mut self) {
         self.pending.clear();
@@ -445,6 +464,31 @@ pub struct BufferSlice<'a> {
 }
 
 impl<'a> BufferSlice<'a> {
+    /// Creates a bounds-checked slice spanning `[offset..offset + len]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow or out-of-bounds range.
+    pub fn new(buffer: &'a SharedBuffer, offset: usize, len: usize) -> Result<Self> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "BufferSlice::new",
+                reason: "offset overflow".to_owned(),
+            })?;
+        let cap = buffer.byte_len();
+        if end > cap {
+            return Err(BackendError::InvalidArgs {
+                kernel: "BufferSlice::new",
+                reason: format!("out of bounds: offset={offset} len={len} capacity={cap}"),
+            });
+        }
+        Ok(Self {
+            buffer,
+            offset,
+            len,
+        })
+    }
+
     /// Wraps an entire [`SharedBuffer`] at offset 0.
     #[must_use]
     pub fn whole(buffer: &'a SharedBuffer) -> Self {
@@ -489,6 +533,12 @@ impl<'a> BufferSlice<'a> {
     /// Logical byte length of this slice.
     #[must_use]
     pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Logical byte length of this slice (alias for [`Self::len`]).
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
         self.len
     }
 
@@ -664,6 +714,26 @@ impl AtomicScratchArena {
         BufferSlice::whole(&self.buf).subslice(offset, byte_len)
     }
 
+    /// Allocates a 256-byte-aligned [`BufferSlice`] for `count` elements of `T: PodElement`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow or capacity exceeded.
+    pub fn alloc_elems<T: PodElement>(&self, count: usize) -> Result<BufferSlice<'_>> {
+        let byte_len = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+            BackendError::InvalidArgs {
+                kernel: "AtomicScratchArena::alloc_elems",
+                reason: "size overflow".to_owned(),
+            }
+        })?;
+        self.alloc_slice(byte_len)
+    }
+
+    /// Current allocated byte watermark since the last [`Self::reset`].
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.cursor.load(Ordering::Acquire)
+    }
+
     /// Underlying [`SharedBuffer`].
     #[must_use]
     pub const fn buffer(&self) -> &SharedBuffer {
@@ -724,11 +794,40 @@ impl ScopedBatch {
         let _ = self.inner.borrow_mut().dispatch_threadgroups(g, t);
     }
 
+    /// Inserts a GPU buffer memory barrier (no-op on serial encoders; synchronizes writes on
+    /// concurrent encoders).
+    pub fn memory_barrier(&self) {
+        let _ = self.inner.borrow_mut().barrier();
+    }
+
+    /// Ends encoding and commits the command buffer asynchronously without blocking the host CPU.
+    #[must_use]
+    pub fn commit_async(self) -> ScopedInflightBatch {
+        let pending = self.inner.into_inner().commit_async();
+        ScopedInflightBatch { pending }
+    }
+
     /// Ends encoding, commits the command buffer, waits until completion, and checks GPU status.
     ///
     /// # Errors
     /// Returns [`BackendError::Execution`] if Metal reports a GPU execution error.
     pub fn commit_and_wait(self) -> Result<()> {
         self.inner.into_inner().commit_and_wait()
+    }
+}
+
+/// Handle to an in-flight asynchronous GPU batch submitted via [`ScopedBatch::commit_async`].
+#[derive(Debug)]
+pub struct ScopedInflightBatch {
+    pending: CommittedBatch,
+}
+
+impl ScopedInflightBatch {
+    /// Blocks until the GPU completes execution and validates completion status.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Execution`] if Metal reports a GPU execution error.
+    pub fn wait(self) -> Result<()> {
+        self.pending.wait()
     }
 }

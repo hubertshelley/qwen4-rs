@@ -30,7 +30,7 @@ use tensa_server::{TensaServerState, build_unified_router};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
-    audio::{AsrCliOptions, TtsCliOptions, run_asr, run_tts},
+    audio::{AsrCliOptions, MusicCliOptions, TtsCliOptions, run_asr, run_music, run_tts},
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
     hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
@@ -112,6 +112,12 @@ enum Command {
         /// Model ID exposed in `/v1/runtime/models` for IndexTTS-2.5.
         #[arg(long, default_value = "indextts-2.5")]
         indextts_model_id: String,
+        /// Optional ACE-Music-V1-Flash local model directory (auto-detects `ACEMUSIC_MODELS_DIR`).
+        #[arg(long, env = "ACEMUSIC_MODELS_DIR")]
+        music_model_dir: Option<PathBuf>,
+        /// Model ID exposed in `/v1/runtime/models` for ACE-Music.
+        #[arg(long, default_value = "ace-music-v1-flash")]
+        music_model_id: String,
         /// Optional Studio static frontend directory (falls back to embedded Studio UI).
         #[arg(long)]
         studio_dir: Option<PathBuf>,
@@ -271,10 +277,37 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
-    /// Music generation capability (Phase P4: ace-music).
+    /// Music generation (ACE-Music-V1-Flash) backed by `tensa serve` (`/v1/music/generations`).
     Music {
-        /// Music prompt.
-        prompt: String,
+        /// Musical prompt / caption (omit when using `--preset` or `--list-presets`).
+        prompt: Option<String>,
+        /// Built-in style preset ID (e.g. `motif-tech`, `lofi-chill`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// List curated built-in music presets and exit.
+        #[arg(long)]
+        list_presets: bool,
+        /// Optional lyrics (omit for instrumental music).
+        #[arg(long)]
+        lyrics: Option<String>,
+        /// Target duration in seconds (`1..=600`).
+        #[arg(long, short)]
+        duration: Option<u16>,
+        /// Target tempo in BPM (`20..=300`).
+        #[arg(long)]
+        bpm: Option<u16>,
+        /// Optional deterministic RNG seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Model ID override (defaults to the registered music model).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Output 24-bit stereo 48 kHz WAV file path.
+        #[arg(long, short, default_value = "song.wav")]
+        output: PathBuf,
     },
     /// Video generation capability (Phase P4: ltx).
     Video {
@@ -318,6 +351,8 @@ async fn main() -> Result<()> {
             tts_lora,
             indextts_model_dir,
             indextts_model_id,
+            music_model_dir,
+            music_model_id,
             studio_dir,
         } => {
             cmd_serve(
@@ -338,6 +373,8 @@ async fn main() -> Result<()> {
                 tts_lora,
                 indextts_model_dir,
                 indextts_model_id,
+                music_model_dir,
+                music_model_id,
                 studio_dir,
             )
             .await
@@ -448,8 +485,32 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Music { .. } => {
-            bail!("Music models (ace-music) will be migrated in Phase P4 (clade:RFC-109)")
+        Command::Music {
+            prompt,
+            preset,
+            list_presets,
+            lyrics,
+            duration,
+            bpm,
+            seed,
+            model,
+            keep_alive,
+            output,
+        } => {
+            run_music(MusicCliOptions {
+                url: cli.url,
+                prompt,
+                preset,
+                list_presets,
+                lyrics,
+                duration,
+                bpm,
+                seed,
+                model,
+                keep_alive,
+                output,
+            })
+            .await
         }
         Command::Video { .. } => {
             bail!("Video models (ltx) will be migrated in Phase P4 (clade:RFC-109)")
@@ -566,6 +627,8 @@ async fn cmd_serve(
     tts_lora: Option<PathBuf>,
     indextts_model_dir: Option<PathBuf>,
     indextts_model_id: String,
+    music_model_dir: Option<PathBuf>,
+    music_model_id: String,
     studio_dir: Option<PathBuf>,
 ) -> Result<()> {
     let backend =
@@ -841,6 +904,48 @@ async fn cmd_serve(
     }
     #[cfg(not(all(feature = "indextts", target_os = "macos", not(feature = "cuda"))))]
     let _ = (indextts_model_dir, indextts_model_id);
+
+    #[cfg(all(feature = "music", target_os = "macos", not(feature = "cuda")))]
+    {
+        let resolved_music = music_model_dir.or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            let candidates = [
+                home.join("Library/Caches/ace-music/models/ace-music-v1-flash"),
+                home.join(".cache/ace-music/models/ace-music-v1-flash"),
+                home.join("models/ACE-Music-V1-Flash"),
+            ];
+            candidates
+                .into_iter()
+                .find(|p| p.join("config.json").is_file())
+        });
+        if let Some(dir) = resolved_music {
+            let loader = Arc::new(tensa_server::music::AceMusicLoader::new(
+                Arc::clone(&backend),
+                dir.clone(),
+                ace_music_rs_core::WeightPrecision::Int4,
+                ace_music_rs_core::LoopDepth::Two,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: music_model_id.clone(),
+                    family: "ace-music".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Music],
+                    estimated_bytes: 7_200 * 1024 * 1024,
+                    source_path: Some(dir.clone()),
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+            advertised_caps.push("music".to_owned());
+            tracing::info!(
+                model = %music_model_id,
+                dir = %dir.display(),
+                "registered on-demand ACE-Music-V1-Flash music generation model"
+            );
+        }
+    }
+    #[cfg(not(all(feature = "music", target_os = "macos", not(feature = "cuda"))))]
+    let _ = (music_model_dir, music_model_id);
 
     let watchdog = models.spawn_watchdog();
 

@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts"]
+default = ["qwen4", "asr", "tts", "indextts", "music"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -40,9 +40,15 @@ indextts = [
     "dep:index-tts-rs-core",
     "tensa-server/indextts",
 ]
+music = [
+    "dep:ace-music-rs-core",
+    "dep:tensa-metal",
+    "tensa-server/music",
+]
 cuda = ["tensa/cuda"]
 
 [dependencies]
+ace-music-rs-core = { workspace = true, optional = true }
 anyhow.workspace = true
 arc-swap = { workspace = true, optional = true }
 axum.workspace = true

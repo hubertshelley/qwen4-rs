@@ -3,6 +3,101 @@
 version = 4
 
 [[package]]
+name = "ace-music-decoder"
+version = "0.1.0"
+dependencies = [
+ "ace-music-metal-runtime",
+ "ace-music-rs-core",
+ "half",
+ "proptest",
+ "realfft",
+ "tensa-core",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "ace-music-dit"
+version = "0.1.0"
+dependencies = [
+ "ace-music-metal-runtime",
+ "ace-music-rs-core",
+ "half",
+ "tensa-core",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "ace-music-lm"
+version = "0.1.0"
+dependencies = [
+ "ace-music-metal-runtime",
+ "ace-music-rs-core",
+ "half",
+ "proptest",
+ "rstest",
+ "serde",
+ "tensa-core",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "ace-music-metal-runtime"
+version = "0.1.0"
+dependencies = [
+ "ace-music-rs-core",
+ "half",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror",
+]
+
+[[package]]
+name = "ace-music-pipeline"
+version = "0.1.0"
+dependencies = [
+ "ace-music-decoder",
+ "ace-music-dit",
+ "ace-music-lm",
+ "ace-music-metal-runtime",
+ "ace-music-rs-core",
+ "dashmap",
+ "half",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "thiserror",
+ "tokenizers 0.23.2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ace-music-rs-core"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "config",
+ "dirs",
+ "proptest",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "typed-builder",
+ "validator",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1532,6 +1627,7 @@ checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
 dependencies = [
  "cfg-if",
  "crunchy",
+ "serde",
  "zerocopy",
 ]
 
@@ -4394,6 +4490,7 @@ dependencies = [
 name = "tensa-cli"
 version = "0.1.0"
 dependencies = [
+ "ace-music-rs-core",
  "anyhow",
  "arc-swap",
  "axum",
@@ -4504,6 +4601,9 @@ dependencies = [
 name = "tensa-server"
 version = "0.1.0"
 dependencies = [
+ "ace-music-metal-runtime",
+ "ace-music-pipeline",
+ "ace-music-rs-core",
  "anyhow",
  "arc-swap",
  "axum",

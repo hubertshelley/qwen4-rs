@@ -13,6 +13,8 @@
 pub mod asr;
 #[cfg(feature = "indextts")]
 pub mod indextts;
+#[cfg(feature = "music")]
+pub mod music;
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
 pub mod registry;
@@ -90,7 +92,7 @@ pub fn build_platform_router(state: TensaServerState) -> Router {
 /// SPA fallback router.
 pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Router>) -> Router {
     #[cfg_attr(
-        not(any(feature = "qwen4", feature = "asr", feature = "tts")),
+        not(any(feature = "qwen4", feature = "asr", feature = "tts", feature = "music")),
         allow(unused_mut)
     )]
     let mut v1 = Router::new()
@@ -134,6 +136,11 @@ pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Rou
     #[cfg(feature = "tts")]
     {
         v1 = v1.merge(tts::build_tts_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "music")]
+    {
+        v1 = v1.merge(music::build_music_v1_router(state.clone()));
     }
 
     let mut router = Router::new()
