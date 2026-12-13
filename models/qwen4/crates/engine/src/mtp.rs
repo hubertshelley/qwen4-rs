@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use qwen4_rs_backend::{
-    Backend, CommandList, DeviceBuffer, DeviceView, EmbedParams, HcNormParams, QuantWeight,
-    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, SafetensorsRepo, SampleParams,
+    Backend, CommandList, DeviceBuffer, DeviceView, EmbedParams, HcNormParams, QsaParams,
+    QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, SafetensorsRepo, SampleParams,
 };
 use qwen4_rs_core::{DenseBits, FinishReason, SamplingParams};
 
@@ -15,8 +15,8 @@ use crate::{
     config::TextConfig,
     error::Result,
     model::{
-        GatedResidual, Layer, Mixer, encode_hc_block, encode_moe_block, encode_qsa_block, load_hc,
-        load_moe, load_qsa, load_quant_linear,
+        GatedResidual, Layer, LinearWeight, Mixer, MoeRoutedWeights, encode_hc_block,
+        encode_moe_block, encode_qsa_block, load_hc, load_moe, load_qsa, load_quant_linear,
     },
     vocab::VocabProjectionMap,
 };
@@ -379,16 +379,15 @@ pub struct MtpHead<B: Backend> {
     /// Full-vector RMSNorm (`[HC * D]`) applied to 4-stream hidden state before `fc_hidden`.
     pub(crate) pre_fc_norm_hidden: B::Buffer,
     /// Embedding linear projection `[D, D]`.
-    pub(crate) fc_embedding: QuantWeight<B>,
+    pub(crate) fc_embedding: LinearWeight<B>,
     /// Per-stream hidden linear projection `[D, D]` (applied to `[S * HC, D]`).
-    pub(crate) fc_hidden: QuantWeight<B>,
+    pub(crate) fc_hidden: LinearWeight<B>,
     /// Single QSA + 256-expert MoE + 4-stream HC decoder layer (`mtp.layers.0`).
     pub(crate) layer: Layer<B>,
     /// Final MTP Hyper-Connection mixer (`mtp.hyper_connection_mixer`).
     pub(crate) final_hc: GatedResidual<B>,
-    /// 3-bit GPU-compressed `draft_lm_head` (`[vocab_size, D]`, sliced zero-copy to
-    /// `shortlist_vocab`).
-    pub(crate) draft_lm_head: QuantWeight<B>,
+    /// 3-bit (Metal) or 4-bit Marlin (SM80+ CUDA) GPU-compressed shortlist `draft_lm_head`.
+    pub(crate) draft_lm_head: LinearWeight<B>,
     /// Active shortlist row count (`min(151_680, vocab_size)`, or full `active_vocab` when
     /// `--vocab-filter zh-en` is enabled).
     pub(crate) shortlist_vocab: u32,
@@ -468,9 +467,10 @@ impl<B: Qwen4Backend> MtpHead<B> {
         // via `clade:RFC-69`): the main model strictly verifies all drafted tokens, so compressing
         // MTP's dense projections matches `--dense-bits` with zero output drift.
         if let Some(dense_target) = dense_bits.target_bits() {
-            let mut to_compress: [&mut QuantWeight<B>; 12] = [
-                &mut fc_embedding,
-                &mut fc_hidden,
+            let mut to_compress: Vec<&mut QuantWeight<B>> = Vec::with_capacity(12);
+            to_compress.push(&mut fc_embedding);
+            to_compress.push(&mut fc_hidden);
+            for lw in [
                 &mut attn_hc.down,
                 &mut attn_hc.up,
                 &mut qsa.in_proj,
@@ -481,26 +481,218 @@ impl<B: Qwen4Backend> MtpHead<B> {
                 &mut mlp.shared_down,
                 &mut final_hc.down,
                 &mut final_hc.up,
-            ];
+            ] {
+                if let Some(raw) = lw.as_raw_mut() {
+                    to_compress.push(raw);
+                }
+            }
             let _ =
                 QuantWeight::compress_batch_in_place(ctx, kernels, &mut to_compress, dense_target)?;
         }
 
-        // Build 3-bit g64 `draft_lm_head` on GPU ONLY for the active `shortlist_vocab` rows
-        // (`clade:RFC-69` — saves ~78 MiB RAM and 39% requant time when `--vocab-filter all`!).
+        // Build shortlist `draft_lm_head` on GPU ONLY for the active `shortlist_vocab` rows:
+        // 4-bit Marlin on SM80+ CUDA (167 MiB -> ~0.10 ms + higher acceptance!) or 3-bit on Metal.
         let shortlist_vocab = if vocab_map.is_some() {
             lm_head.out_dim
         } else {
             DRAFT_SHORTLIST_VOCAB.min(lm_head.out_dim)
         };
-        let draft_lm_head = lm_head.requantize_rows(ctx, kernels, 3, shortlist_vocab)?;
+        let draft_bits_target = if kernels.has_marlin() { 4 } else { 3 };
+        let draft_lm_head_raw =
+            lm_head.requantize_rows(ctx, kernels, draft_bits_target, shortlist_vocab)?;
+
+        // Repack MTP dense + 256-expert MoE + 4-bit `draft_lm_head` into SM80+ Marlin tiles so
+        // batched MTP drafting runs in ~0.45 ms!
+        let (fc_embedding, fc_hidden, draft_lm_head) = if kernels.has_marlin() {
+            let can_marlin = |q: &QuantWeight<B>| {
+                matches!(q.bits, 4 | 6 | 8)
+                    && matches!(q.group_size, 64 | 128)
+                    && q.in_dim.is_multiple_of(64)
+            };
+            let mut batch = ctx.begin_batch()?;
+            let new_fc_emb = if can_marlin(&fc_embedding) {
+                Some(kernels.marlin_repack_linear(ctx, &mut batch, &fc_embedding)?)
+            } else {
+                None
+            };
+            let new_fc_hid = if can_marlin(&fc_hidden) {
+                Some(kernels.marlin_repack_linear(ctx, &mut batch, &fc_hidden)?)
+            } else {
+                None
+            };
+            let new_draft_lm = if can_marlin(&draft_lm_head_raw) {
+                Some(kernels.marlin_repack_linear(ctx, &mut batch, &draft_lm_head_raw)?)
+            } else {
+                None
+            };
+            let repack_hc_inline = |hc_w: &mut GatedResidual<B>,
+                                    batch: &mut B::Batch|
+             -> Result<(Option<_>, Option<_>)> {
+                let d_m = match &hc_w.down {
+                    LinearWeight::Raw(q) if can_marlin(q) => {
+                        Some(kernels.marlin_repack_linear(ctx, batch, q)?)
+                    }
+                    _ => None,
+                };
+                let u_m = match &hc_w.up {
+                    LinearWeight::Raw(q)
+                        if can_marlin(q)
+                            && tc.hc_count == 4
+                            && tc.hidden_size.is_multiple_of(16)
+                            && tc.hc_lowrank_dim.is_multiple_of(64) =>
+                    {
+                        Some(kernels.marlin_repack_linear(ctx, batch, q)?)
+                    }
+                    _ => None,
+                };
+                Ok((d_m, u_m))
+            };
+            let (ahc_d, ahc_u) = repack_hc_inline(&mut attn_hc, &mut batch)?;
+            let (mhc_d, mhc_u) = repack_hc_inline(&mut mlp_hc, &mut batch)?;
+            let (fhc_d, fhc_u) = repack_hc_inline(&mut final_hc, &mut batch)?;
+            let new_qsa_in = match &qsa.in_proj {
+                LinearWeight::Raw(q) if can_marlin(q) => {
+                    Some(kernels.marlin_repack_linear(ctx, &mut batch, q)?)
+                }
+                _ => None,
+            };
+            let new_qsa_o = match &qsa.o_proj {
+                LinearWeight::Raw(q) if can_marlin(q) => {
+                    Some(kernels.marlin_repack_linear(ctx, &mut batch, q)?)
+                }
+                _ => None,
+            };
+            let new_sh_gu = match &mlp.shared_gate_up {
+                LinearWeight::Raw(q)
+                    if can_marlin(q)
+                        && q.out_dim == tc.shared_expert_intermediate_size * 2
+                        && tc.shared_expert_intermediate_size.is_multiple_of(8) =>
+                {
+                    let half_i = tc.shared_expert_intermediate_size;
+                    let w_half = (half_i as usize) * (q.in_dim as usize) * (q.bits as usize) / 8;
+                    let sb_half = (half_i as usize) * ((q.in_dim / q.group_size) as usize) * 2;
+                    Some(kernels.marlin_repack_gate_up(
+                        ctx,
+                        &mut batch,
+                        q.w_q.slice(0, w_half)?,
+                        q.scales.slice(0, sb_half)?,
+                        q.biases.slice(0, sb_half)?,
+                        q.w_q.slice(w_half, w_half)?,
+                        q.scales.slice(sb_half, sb_half)?,
+                        q.biases.slice(sb_half, sb_half)?,
+                        1,
+                        half_i,
+                        q.in_dim,
+                        q.bits,
+                        q.group_size,
+                    )?)
+                }
+                _ => None,
+            };
+            let new_sh_down = match &mlp.shared_down {
+                LinearWeight::Raw(q) if can_marlin(q) => {
+                    Some(kernels.marlin_repack_linear(ctx, &mut batch, q)?)
+                }
+                _ => None,
+            };
+            let new_routed = match &mlp.routed {
+                MoeRoutedWeights::Raw {
+                    switch_gate_w,
+                    switch_gate_s,
+                    switch_gate_b,
+                    switch_up_w,
+                    switch_up_s,
+                    switch_up_b,
+                    switch_down_w,
+                    switch_down_s,
+                    switch_down_b,
+                } if tc.hidden_size.is_multiple_of(64)
+                    && tc.moe_intermediate_size.is_multiple_of(64) =>
+                {
+                    let gu = kernels.marlin_repack_gate_up(
+                        ctx,
+                        &mut batch,
+                        switch_gate_w.view(),
+                        switch_gate_s.view(),
+                        switch_gate_b.view(),
+                        switch_up_w.view(),
+                        switch_up_s.view(),
+                        switch_up_b.view(),
+                        tc.num_experts,
+                        tc.moe_intermediate_size,
+                        tc.hidden_size,
+                        4,
+                        64,
+                    )?;
+                    let down = kernels.marlin_repack_3d(
+                        ctx,
+                        &mut batch,
+                        switch_down_w.view(),
+                        switch_down_s.view(),
+                        switch_down_b.view(),
+                        tc.num_experts,
+                        tc.hidden_size,
+                        tc.moe_intermediate_size,
+                        4,
+                        64,
+                    )?;
+                    Some((gu, down))
+                }
+                _ => None,
+            };
+            batch.commit_and_wait()?;
+            if let Some(m) = ahc_d {
+                attn_hc.down = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = ahc_u {
+                attn_hc.up = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = mhc_d {
+                mlp_hc.down = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = mhc_u {
+                mlp_hc.up = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = fhc_d {
+                final_hc.down = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = fhc_u {
+                final_hc.up = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = new_qsa_in {
+                qsa.in_proj = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = new_qsa_o {
+                qsa.o_proj = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = new_sh_gu {
+                mlp.shared_gate_up = LinearWeight::Marlin(m);
+            }
+            if let Some(m) = new_sh_down {
+                mlp.shared_down = LinearWeight::Marlin(m);
+            }
+            if let Some((gu, down)) = new_routed {
+                mlp.routed = MoeRoutedWeights::Marlin { gu, down };
+            }
+            (
+                new_fc_emb.map_or(LinearWeight::Raw(fc_embedding), LinearWeight::Marlin),
+                new_fc_hid.map_or(LinearWeight::Raw(fc_hidden), LinearWeight::Marlin),
+                new_draft_lm.map_or(LinearWeight::Raw(draft_lm_head_raw), LinearWeight::Marlin),
+            )
+        } else {
+            (
+                LinearWeight::Raw(fc_embedding),
+                LinearWeight::Raw(fc_hidden),
+                LinearWeight::Raw(draft_lm_head_raw),
+            )
+        };
 
         tracing::info!(
             shortlist_vocab,
-            draft_bits = draft_lm_head.bits,
+            draft_bits = draft_lm_head.bits(),
             dense_bits = %dense_bits,
             vocab_filtered = vocab_map.is_some(),
-            "loaded embedded Lightning MTP head + 3-bit shortlist draft_lm_head"
+            "loaded embedded Lightning MTP head + shortlist draft_lm_head"
         );
 
         Ok(Some(Self {
@@ -533,38 +725,30 @@ impl<B: Backend> MtpHead<B> {
         }
         fn push_hc<'a, B: Backend>(v: &mut Vec<&'a B::Buffer>, h: &'a GatedResidual<B>) {
             v.push(&h.hc_norm);
-            push_qw(v, &h.down);
-            push_qw(v, &h.up);
+            h.down.push_buffers(v);
+            h.up.push_buffers(v);
         }
         out.push(&self.pre_fc_norm_embedding);
         out.push(&self.pre_fc_norm_hidden);
-        push_qw(out, &self.fc_embedding);
-        push_qw(out, &self.fc_hidden);
+        self.fc_embedding.push_buffers(out);
+        self.fc_hidden.push_buffers(out);
         push_hc(out, &self.layer.attn_hc);
         push_hc(out, &self.layer.mlp_hc);
         if let Mixer::Qsa(q) = &self.layer.mixer {
-            push_qw(out, &q.in_proj);
+            q.in_proj.push_buffers(out);
             out.push(&q.q_norm);
             out.push(&q.k_norm);
             out.push(&q.idx_q_norm);
             out.push(&q.idx_k_norm);
-            push_qw(out, &q.o_proj);
+            q.o_proj.push_buffers(out);
         }
         out.push(&self.layer.mlp.gate_w);
-        out.push(&self.layer.mlp.switch_gate_w);
-        out.push(&self.layer.mlp.switch_gate_s);
-        out.push(&self.layer.mlp.switch_gate_b);
-        out.push(&self.layer.mlp.switch_up_w);
-        out.push(&self.layer.mlp.switch_up_s);
-        out.push(&self.layer.mlp.switch_up_b);
-        out.push(&self.layer.mlp.switch_down_w);
-        out.push(&self.layer.mlp.switch_down_s);
-        out.push(&self.layer.mlp.switch_down_b);
-        push_qw(out, &self.layer.mlp.shared_gate_up);
-        push_qw(out, &self.layer.mlp.shared_down);
+        self.layer.mlp.routed.push_buffers(out);
+        self.layer.mlp.shared_gate_up.push_buffers(out);
+        self.layer.mlp.shared_down.push_buffers(out);
         push_qw(out, &self.layer.mlp.shared_gate);
         push_hc(out, &self.final_hc);
-        push_qw(out, &self.draft_lm_head);
+        self.draft_lm_head.push_buffers(out);
     }
 
     /// Encodes one Lightning MTP step (`s` tokens) into `batch`:
@@ -653,22 +837,12 @@ impl<B: Backend> MtpHead<B> {
             d,
             tc.rms_norm_eps,
         )?;
-        pipes.qmv_or_qmm(
-            batch,
-            hid_norm_v,
-            self.fc_hidden.as_view(),
-            proj_hid_v,
-            s * hc,
-        )?;
+        self.fc_hidden
+            .encode_matmul(pipes, batch, hid_norm_v, proj_hid_v, s * hc)?;
         batch.barrier()?;
 
-        pipes.qmv_or_qmm(
-            batch,
-            emb_norm_v,
-            self.fc_embedding.as_view(),
-            proj_emb_v,
-            s,
-        )?;
+        self.fc_embedding
+            .encode_matmul(pipes, batch, emb_norm_v, proj_emb_v, s)?;
         batch.barrier()?;
 
         // 3. Broadcast add -> `h_stream[S, HC*D]`
@@ -770,10 +944,17 @@ impl<B: Backend> MtpHead<B> {
             pipes.copy_bf16_slice(batch, final_h_tail, h_dst, 0, 0, hc * d)?;
         }
 
-        // 6. 3-bit shortlist `draft_lm_head` + GPU argmax / Top-P sampler (emitting original IDs!)
-        let shortlist_w = self.draft_lm_head.slice_rows_view(self.shortlist_vocab)?;
+        // 6. Shortlist `draft_lm_head` + GPU argmax / Top-P sampler (emitting original IDs!)
         let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
-        pipes.qmv_or_qmm(batch, mixed_v, shortlist_w, logits_v, 1)?;
+        match &self.draft_lm_head {
+            LinearWeight::Marlin(mw) => {
+                pipes.qmm_marlin(batch, mixed_v, mw.as_view(), logits_v, 1)?;
+            }
+            LinearWeight::Raw(q) => {
+                let shortlist_w = q.slice_rows_view(self.shortlist_vocab)?;
+                pipes.qmv_or_qmm(batch, mixed_v, shortlist_w, logits_v, 1)?;
+            }
+        }
         batch.barrier()?;
         if sampling.is_greedy() {
             pipes.argmax_bf16_mapped(
@@ -809,6 +990,241 @@ impl<B: Backend> MtpHead<B> {
                 self.shortlist_vocab,
             )?;
         }
+        batch.barrier()?;
+        Ok(())
+    }
+
+    /// Encodes one pointer-table batched Lightning MTP step across `s` independent sequences:
+    /// - `out_draft_toks == None`: **prime-only mode** (advances `mtp_qsa_slots` KV caches and
+    ///   stops before MoE / `final_hc` / `draft_lm_head`, taking `< 0.08 ms`).
+    /// - `out_draft_toks == Some(dst)`: **batched draft mode** (runs 1-layer QSA + Marlin MoE +
+    ///   `final_hc` + shortlist `draft_lm_head` + GPU argmax across all `s` sequences in ONE
+    ///   command list -> `~0.45 ms`!).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoder or buffer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_batched_step(
+        &self,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        tc: &TextConfig,
+        embed: &QuantWeight<B>,
+        hidden_in: B::View<'_>,
+        next_token_ids: B::View<'_>,
+        s: u32,
+        mtp_qsa_slots: B::View<'_>,
+        scratch: &Scratch<B>,
+        out_draft_toks: Option<B::View<'_>>,
+    ) -> Result<()> {
+        let d = tc.hidden_size;
+        let hc = tc.hc_count;
+        let lr = tc.hc_lowrank_dim;
+        let a = &scratch.arena;
+
+        let emb_v = a.view(scratch.mtp_emb)?;
+        let emb_norm_v = a.view(scratch.mtp_emb_norm)?;
+        let proj_emb_v = a.view(scratch.mtp_proj_emb)?;
+        let hid_norm_v = a.view(scratch.mtp_hid_norm)?;
+        let proj_hid_v = a.view(scratch.mtp_proj_hid)?;
+        let mut h_view = a.view(scratch.h_stream)?;
+        let mut h_alt_view = a.view(scratch.h_stream_alt)?;
+        let normed_v = a.view(scratch.normed)?;
+        let hc_down_v = a.view(scratch.hc_down)?;
+        let hc_w_v = a.view(scratch.hc_w)?;
+        let hc_up_v = a.view(scratch.hc_up)?;
+        let mixed_v = a.view(scratch.mixed_in)?;
+        let in_proj_v = a.view(scratch.in_proj_all)?;
+        let q_v = a.view(scratch.q_buf)?;
+        let attn_gated_v = a.view(scratch.attn_gated)?;
+        let block_out_v = a.view(scratch.block_out)?;
+        let inj_a_v = a.view(scratch.inject_a)?;
+        let inj_b_v = a.view(scratch.inject_b)?;
+        let logits_v = a.view(scratch.logits)?;
+
+        // 1. Concurrent: [embed_tile || pre_fc_norm_hidden]
+        pipes.embedding_tile(
+            batch,
+            next_token_ids,
+            embed.w_q.view(),
+            embed.scales.view(),
+            embed.biases.view(),
+            emb_v,
+            EmbedParams {
+                s,
+                d,
+                hc: 1,
+                bits: embed.bits,
+                g: embed.group_size,
+            },
+        )?;
+        pipes.rms_norm_full(
+            batch,
+            hidden_in,
+            self.pre_fc_norm_hidden.view(),
+            hid_norm_v,
+            s,
+            hc * d,
+            tc.rms_norm_eps,
+        )?;
+        batch.barrier()?;
+
+        // 2. Concurrent: [pre_fc_norm_embedding || fc_hidden]
+        pipes.rms_norm_full(
+            batch,
+            emb_v,
+            self.pre_fc_norm_embedding.view(),
+            emb_norm_v,
+            s,
+            d,
+            tc.rms_norm_eps,
+        )?;
+        self.fc_hidden
+            .encode_matmul(pipes, batch, hid_norm_v, proj_hid_v, s * hc)?;
+        batch.barrier()?;
+
+        self.fc_embedding
+            .encode_matmul(pipes, batch, emb_norm_v, proj_emb_v, s)?;
+        batch.barrier()?;
+
+        pipes.mtp_add_broadcast(batch, proj_emb_v, proj_hid_v, h_view, s, hc, d)?;
+        batch.barrier()?;
+
+        // 3. Attention HC + Batched Pointer-Table QSA
+        let norm_p = HcNormParams {
+            s,
+            hc,
+            d,
+            eps: tc.rms_norm_eps,
+        };
+        let next_h = encode_hc_block(
+            batch,
+            pipes,
+            &self.layer.attn_hc,
+            h_view,
+            h_alt_view,
+            None,
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_a_v,
+            norm_p,
+            lr,
+        )?;
+        if next_h == h_alt_view {
+            std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
+
+        if let Mixer::Qsa(qsa) = &self.layer.mixer {
+            qsa.in_proj
+                .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+            batch.barrier()?;
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_p = QsaParams {
+                s,
+                hq: tc.num_attention_heads,
+                hk: tc.num_key_value_heads,
+                d: tc.head_dim,
+                in_stride: qsa.in_proj.out_dim(),
+                k_off: qsa.splits[0],
+                v_off: qsa.splits[1],
+                rotary_dim,
+                offset: 0,
+                max_ctx: 0,
+                eps: tc.rms_norm_eps,
+                log_theta_inv,
+                scale: (tc.head_dim as f32).sqrt().recip(),
+            };
+            pipes.qsa_qk_rope_kv_batched(
+                batch,
+                in_proj_v,
+                qsa.q_norm.view(),
+                qsa.k_norm.view(),
+                q_v,
+                mtp_qsa_slots,
+                qsa_p,
+            )?;
+            batch.barrier()?;
+
+            // Prime-only mode stops right after appending K/V into `mtp_layer`!
+            if out_draft_toks.is_none() {
+                return Ok(());
+            }
+
+            pipes.qsa_dense_sdpa_gated_batched(
+                batch,
+                q_v,
+                in_proj_v,
+                mtp_qsa_slots,
+                attn_gated_v,
+                qsa_p,
+            )?;
+            batch.barrier()?;
+            qsa.o_proj
+                .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+            batch.barrier()?;
+        }
+
+        let Some(draft_toks_out) = out_draft_toks else {
+            return Ok(());
+        };
+
+        // 4. MLP HC + 256-expert Marlin MoE
+        let next_h = encode_hc_block(
+            batch,
+            pipes,
+            &self.layer.mlp_hc,
+            h_view,
+            h_alt_view,
+            Some((block_out_v, inj_a_v)),
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_b_v,
+            norm_p,
+            lr,
+        )?;
+        if next_h == h_alt_view {
+            std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
+        encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
+
+        // 5. Final MTP HC (`s = B`) + 4-bit Marlin Shortlist `draft_lm_head` + Argmax
+        let _ = encode_hc_block(
+            batch,
+            pipes,
+            &self.final_hc,
+            h_view,
+            h_alt_view,
+            Some((block_out_v, inj_b_v)),
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_a_v,
+            norm_p,
+            lr,
+        )?;
+        let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
+        self.draft_lm_head
+            .encode_matmul(pipes, batch, mixed_v, logits_v, s)?;
+        batch.barrier()?;
+        pipes.argmax_bf16_mapped(
+            batch,
+            logits_v,
+            draft_toks_out,
+            c2o,
+            s,
+            self.shortlist_vocab,
+        )?;
         batch.barrier()?;
         Ok(())
     }

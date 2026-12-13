@@ -60,6 +60,13 @@ pub struct LaunchTuning {
     /// continuous batching emits ONE launch per layer with ZERO per-step CUDA Graph node updates
     /// (`true` on CUDA, `false` on Metal).
     pub batched_slot_tables: bool,
+    /// Repack eligible 4-bit and 8-bit linear/MoE weights on GPU into SM80+ Marlin Zero-SMEM
+    /// register-direct MMA layout and use persistent dynamic non-empty MoE task queues
+    /// (`true` on SM80+ CUDA, `false` on Metal).
+    pub marlin_sm80: bool,
+    /// GPU multiprocessor count (`sm_count` on CUDA, `0` on Metal), used to size Split-K and
+    /// persistent MoE grids cleanly without hardcoding A100-only constants.
+    pub sm_count: u32,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -143,6 +150,8 @@ mod metal_impl {
             grouped_moe_compact_experts: false,
             tc_cb_qmm: false,
             batched_slot_tables: false,
+            marlin_sm80: false,
+            sm_count: 0,
         }
     }
 
@@ -202,6 +211,7 @@ mod cuda_impl {
         prelude: include_str!("../kernels/common.cuh"),
         sources: &[
             ("qmv_affine.cu", include_str!("../kernels/qmv_affine.cu")),
+            ("marlin_ops.cu", include_str!("../kernels/marlin_ops.cu")),
             ("requantize.cu", include_str!("../kernels/requantize.cu")),
             ("hc_ops.cu", include_str!("../kernels/hc_ops.cu")),
             ("gdn_ops.cu", include_str!("../kernels/gdn_ops.cu")),
@@ -251,6 +261,8 @@ mod cuda_impl {
                 grouped_moe_compact_experts: true,
                 tc_cb_qmm: self.compute_capability().0 >= 8,
                 batched_slot_tables: true,
+                marlin_sm80: self.compute_capability().0 >= 8,
+                sm_count: self.sm_count(),
             }
         }
     }

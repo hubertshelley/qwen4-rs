@@ -41,6 +41,11 @@ const MIN_AUTO_PREFIX_HIT: usize = 16;
 /// requests join continuous batching without head-of-line stalls.
 const SOLO_DECODE_QUANTUM: usize = 4;
 
+/// Decode quantum (batched steps/MTP cycles) executed in a tight zero-reallocation loop while
+/// no new requests are queued in `rx`/`pending_gens`, eliminating per-step actor loop bubbles
+/// while still streaming every token immediately over SSE.
+const BATCH_DECODE_QUANTUM: usize = 8;
+
 /// Maximum prefill chunks run before yielding back to active decode sessions so concurrent
 /// streams maintain smooth token pacing during heavy prefill arrivals.
 const PREFILL_CHUNK_QUANTUM: usize = 1;
@@ -85,8 +90,8 @@ pub fn default_prefix_cache_tokens(working_set_bytes: u64) -> usize {
 #[must_use]
 pub fn default_max_active_sessions(working_set_bytes: u64) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
-    if working_set_bytes >= 80 * GIB {
-        16
+    if working_set_bytes >= 72 * GIB {
+        32
     } else if working_set_bytes >= 36 * GIB {
         8
     } else {
@@ -979,6 +984,9 @@ fn run_gpu_thread(
         default_max_active_sessions(working_set_bytes)
     };
     let max_active_sessions = base_active_sessions.min(cfg.max_concurrency.max(1));
+    let max_prefix_cache = cfg
+        .max_prefix_cache
+        .max(max_active_sessions.saturating_mul(2));
 
     tracing::info!(
         device = model.device_name(),
@@ -998,7 +1006,7 @@ fn run_gpu_thread(
         has_mtp = model.has_mtp(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
-        prefix_cache_entries = cfg.max_prefix_cache,
+        prefix_cache_entries = max_prefix_cache,
         prefix_cache_tokens = prefix_token_budget,
         max_active_sessions,
         "qwen4-gpu actor loaded and warmed up the model"
@@ -1024,11 +1032,12 @@ fn run_gpu_thread(
     }
 
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
-    let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache, prefix_token_budget);
+    let mut prefix_cache = PrefixCache::new(max_prefix_cache, prefix_token_budget);
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
     let mut active_sessions: Vec<ActiveSession> = Vec::new();
     let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
     let mut prefill_cursor: usize = 0;
+    let mut consecutive_short_prefills: usize = 0;
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -1097,6 +1106,7 @@ fn run_gpu_thread(
                 &metrics,
                 &mut state_pool,
                 &mut prefix_cache,
+                &pending_gens,
                 req,
             ) {
                 active_sessions.push(session);
@@ -1140,19 +1150,28 @@ fn run_gpu_thread(
                 active,
                 outcome,
             );
-            // During a cold burst of short prompts, keep draining waiting short prefills (and
-            // newly arrived peers from `rx`) before launching batched decode so the full wave
-            // enters `step_batched_decode` at target `B` in unison.
-            let more_burst_prefill = burst_cold_start
-                && was_short_prefill
-                && ((active_sessions.len() < max_active_sessions
-                    && (!pending_gens.is_empty() || !rx.is_empty()))
-                    || active_sessions.iter().any(|s| s.session.is_prefill()));
-            if more_burst_prefill {
+            // Coalesce consecutive short prefills (`<= 512` remaining tokens) before launching the
+            // next decode step so a burst of concurrent arrivals enters `step_batched_mtp_decode`
+            // together at full target `B` instead of capturing `B-1` intermediate CUDA graphs and
+            // staggering tail TTFT. Bounded to `max_active_sessions` during cold start (and 32
+            // chunks during mid-decode burst joins) so long prompts never stall active decoders.
+            let has_waiting_peers = (active_sessions.len() < max_active_sessions
+                && (!pending_gens.is_empty() || !rx.is_empty()))
+                || active_sessions.iter().any(|s| s.session.is_short_prefill());
+            let burst_limit = if burst_cold_start {
+                max_active_sessions.saturating_mul(2)
+            } else {
+                32
+            };
+            if was_short_prefill && has_waiting_peers && consecutive_short_prefills < burst_limit {
+                consecutive_short_prefills += 1;
                 continue;
             }
+            consecutive_short_prefills = 0;
             // Otherwise fall through to step active decode sessions this turn too so prefill
             // arrivals never starve steady-state decoders!
+        } else {
+            consecutive_short_prefills = 0;
         }
 
         // 2. Iteration-Level Continuous Batching Decode:
@@ -1284,56 +1303,235 @@ fn run_gpu_thread(
 
                 match ws_res {
                     Ok(ws) => {
-                        let sampled_res = {
-                            let mut cache_refs: Vec<&mut EngineCache> =
-                                ready_sessions.iter_mut().map(|s| &mut s.cache).collect();
-                            let slot_views = slot_sampling_views(&preps);
-                            model.step_batched_decode(
-                                &input_tokens,
-                                &mut cache_refs,
-                                &slot_views,
-                                ws,
-                            )
-                        };
-                        match sampled_res {
-                            Ok(sampled_tokens) => {
-                                for (mut active, tok) in
-                                    ready_sessions.into_iter().zip(sampled_tokens)
-                                {
-                                    let tx = active.req.tx.clone();
-                                    let cancel = Arc::clone(&active.req.cancel);
-                                    let g_opt = active
-                                        .grammar
-                                        .as_mut()
-                                        .map(|g| g as &mut dyn GrammarDriver);
-                                    let commit_res = active.session.commit_batched_token(
-                                        tok,
-                                        &cancel,
-                                        g_opt,
-                                        |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                        // Tight multi-step batched decode loop (Item 4 Batched MTP + Item 5
+                        // zero-bubble quantum): keeps the GPU saturated across consecutive steps
+                        // while streaming every token immediately over SSE and yielding whenever a
+                        // new request arrives or any slot finishes.
+                        let mut cur_sessions = ready_sessions;
+                        let mut cur_preps = preps;
+                        let mut cur_inputs = input_tokens;
+                        let mut quantum_step = 0_usize;
+
+                        loop {
+                            let all_mtp_eligible = cfg.mtp_enabled
+                                && cur_preps.iter().all(|p| match p {
+                                    BatchedSlotPrep::Ready {
+                                        sampling,
+                                        penalty_bufs,
+                                        grammar_mask,
+                                        ..
+                                    } => {
+                                        sampling.is_greedy()
+                                            && penalty_bufs.is_none()
+                                            && grammar_mask.is_none()
+                                    }
+                                    BatchedSlotPrep::Finished(_) => false,
+                                });
+                            let use_batched_mtp = all_mtp_eligible && {
+                                let cache_refs: Vec<&mut EngineCache> =
+                                    cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
+                                let ok = model.can_batched_mtp(&cache_refs);
+                                if !ok {
+                                    tracing::debug!(
+                                        batch = cache_refs.len(),
+                                        "falling back to non-MTP batched decode because a slot \
+                                         lacks aligned MTP cache"
                                     );
-                                    handle_session_outcome(
-                                        &model,
-                                        &message_end_tokens,
-                                        &metrics,
-                                        &mut peak_gpu_bytes,
-                                        &mut state_pool,
-                                        &mut prefix_cache,
-                                        &mut active_sessions,
-                                        active,
-                                        commit_res,
-                                    );
+                                }
+                                ok
+                            };
+
+                            let mut next_sessions: Vec<ActiveSession> =
+                                Vec::with_capacity(cur_sessions.len());
+                            let mut any_finished = false;
+
+                            if use_batched_mtp {
+                                let max_accept: Vec<usize> = cur_sessions
+                                    .iter()
+                                    .map(|s| s.session.remaining_tokens())
+                                    .collect();
+                                let mtp_res = {
+                                    let mut cache_refs: Vec<&mut EngineCache> =
+                                        cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
+                                    model.step_batched_mtp_decode(
+                                        &cur_inputs,
+                                        &eos_ids,
+                                        &max_accept,
+                                        &mut cache_refs,
+                                        ws,
+                                    )
+                                };
+                                match mtp_res {
+                                    Ok(outcomes) => {
+                                        for (mut active, outcome) in
+                                            cur_sessions.into_iter().zip(outcomes)
+                                        {
+                                            let tx = active.req.tx.clone();
+                                            let cancel = Arc::clone(&active.req.cancel);
+                                            let commit_res =
+                                                active.session.commit_batched_mtp_outcome(
+                                                    outcome,
+                                                    &cancel,
+                                                    |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                                );
+                                            match commit_res {
+                                                Ok(StreamStepOutcome::Continue) => {
+                                                    next_sessions.push(active);
+                                                }
+                                                other => {
+                                                    any_finished = true;
+                                                    handle_session_outcome(
+                                                        &model,
+                                                        &message_end_tokens,
+                                                        &metrics,
+                                                        &mut peak_gpu_bytes,
+                                                        &mut state_pool,
+                                                        &mut prefix_cache,
+                                                        &mut active_sessions,
+                                                        active,
+                                                        other,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        for active in cur_sessions {
+                                            metrics.record_failure();
+                                            let _ = active.req.tx.send(TokenEvent::Error(
+                                                ActorError::internal(msg.clone()),
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // Non-MTP batched step: clear any stale MTP state so prefix-cache
+                                // entries remain 100% aligned.
+                                for s in &mut cur_sessions {
+                                    s.cache.mtp_layer = None;
+                                    s.cache.last_h = None;
+                                }
+                                let sampled_res = {
+                                    let mut cache_refs: Vec<&mut EngineCache> =
+                                        cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
+                                    let slot_views = slot_sampling_views(&cur_preps);
+                                    model.step_batched_decode(
+                                        &cur_inputs,
+                                        &mut cache_refs,
+                                        &slot_views,
+                                        ws,
+                                    )
+                                };
+                                match sampled_res {
+                                    Ok(sampled_tokens) => {
+                                        for (mut active, tok) in
+                                            cur_sessions.into_iter().zip(sampled_tokens)
+                                        {
+                                            let tx = active.req.tx.clone();
+                                            let cancel = Arc::clone(&active.req.cancel);
+                                            let g_opt = active
+                                                .grammar
+                                                .as_mut()
+                                                .map(|g| g as &mut dyn GrammarDriver);
+                                            let commit_res = active.session.commit_batched_token(
+                                                tok,
+                                                &cancel,
+                                                g_opt,
+                                                |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                            );
+                                            match commit_res {
+                                                Ok(StreamStepOutcome::Continue) => {
+                                                    next_sessions.push(active);
+                                                }
+                                                other => {
+                                                    any_finished = true;
+                                                    handle_session_outcome(
+                                                        &model,
+                                                        &message_end_tokens,
+                                                        &metrics,
+                                                        &mut peak_gpu_bytes,
+                                                        &mut state_pool,
+                                                        &mut prefix_cache,
+                                                        &mut active_sessions,
+                                                        active,
+                                                        other,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        for active in cur_sessions {
+                                            metrics.record_failure();
+                                            let _ = active.req.tx.send(TokenEvent::Error(
+                                                ActorError::internal(msg.clone()),
+                                            ));
+                                        }
+                                        break;
+                                    }
                                 }
                             }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                for active in ready_sessions {
-                                    metrics.record_failure();
-                                    let _ = active
-                                        .req
-                                        .tx
-                                        .send(TokenEvent::Error(ActorError::internal(msg.clone())));
+
+                            quantum_step += 1;
+                            let can_continue_tight = quantum_step < BATCH_DECODE_QUANTUM
+                                && !any_finished
+                                && next_sessions.len() >= 2
+                                && active_sessions.is_empty()
+                                && pending_gens.is_empty()
+                                && rx.is_empty()
+                                && !shutdown.load(Ordering::Acquire);
+                            if !can_continue_tight {
+                                active_sessions.extend(next_sessions);
+                                break;
+                            }
+
+                            // Re-prepare slots directly in place for the next tight quantum step!
+                            cur_sessions = Vec::with_capacity(next_sessions.len());
+                            cur_preps = Vec::with_capacity(next_sessions.len());
+                            cur_inputs = Vec::with_capacity(next_sessions.len());
+                            for mut active in next_sessions {
+                                let cancel = Arc::clone(&active.req.cancel);
+                                let g_opt =
+                                    active.grammar.as_mut().map(|g| g as &mut dyn GrammarDriver);
+                                match active.session.prepare_batched_slot(
+                                    &model,
+                                    &mut active.cache,
+                                    &cancel,
+                                    g_opt,
+                                ) {
+                                    Ok(prep @ BatchedSlotPrep::Ready { input_token, .. }) => {
+                                        cur_inputs.push(input_token);
+                                        cur_preps.push(prep);
+                                        cur_sessions.push(active);
+                                    }
+                                    Ok(BatchedSlotPrep::Finished(stats)) => {
+                                        finalize_generation(
+                                            &model,
+                                            &message_end_tokens,
+                                            &metrics,
+                                            &mut peak_gpu_bytes,
+                                            &mut state_pool,
+                                            &mut prefix_cache,
+                                            active.req,
+                                            active.cache,
+                                            active.pregen_checkpoint_len,
+                                            stats,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        metrics.record_failure();
+                                        let _ = active.req.tx.send(TokenEvent::Error(
+                                            ActorError::internal(e.to_string()),
+                                        ));
+                                    }
                                 }
+                            }
+                            if cur_sessions.len() < 2 {
+                                active_sessions.extend(cur_sessions);
+                                break;
                             }
                         }
                     }
@@ -1782,6 +1980,7 @@ fn start_active_session(
     metrics: &ServerMetrics,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
+    pending_gens: &VecDeque<GenerateCommand>,
     mut req: GenerateCommand,
 ) -> Option<ActiveSession> {
     if req.cancel.load(Ordering::Relaxed) {
@@ -1799,13 +1998,32 @@ fn start_active_session(
         .take()
         .map(|m| OwnedGrammarDriver::new(m, req.matcher_activate_after));
 
-    let checkpoints: &[usize] = if req.base_state_id.is_none() {
+    let raw_checkpoints: &[usize] = if req.base_state_id.is_none() {
         &req.checkpoint_offsets
     } else {
         &[]
     };
     let (header_checkpoint_len, pregen_checkpoint_len) =
-        classify_checkpoints(req.prompt_ids.len(), checkpoints);
+        classify_checkpoints(req.prompt_ids.len(), raw_checkpoints);
+    // Avoid splitting short distinct prompts (`< 128` tokens) into two 40-layer prefill passes + a
+    // synchronous mid-prefill `clone_cache`; `finalize_generation` still caches the completed
+    // conversation zero-copy. Preserve `SystemHeader` (`>= 64`), longer `PreGen` (`>= 128`), and
+    // any short `PreGen` (`>= 16`) that matches a waiting sibling request in `pending_gens` so
+    // shared-prompt bursts (`same_prompt`) immediately hit `PreGen` on peers #1..N!
+    let mut filtered_checkpoints: Vec<usize> = Vec::with_capacity(raw_checkpoints.len());
+    for &cp in raw_checkpoints {
+        let is_header = header_checkpoint_len == Some(cp);
+        let min_cp = if is_header { 64 } else { 128 };
+        let sibling_shares = cp >= MIN_AUTO_PREFIX_HIT
+            && req.prompt_ids.get(..cp).is_some_and(|prefix| {
+                pending_gens
+                    .iter()
+                    .any(|p| p.prompt_ids.get(..cp) == Some(prefix))
+            });
+        if cp >= min_cp || sibling_shares {
+            filtered_checkpoints.push(cp);
+        }
+    }
     let new_prompt_slice = req.prompt_ids.get(slice_start..).unwrap_or_default();
 
     let session = match model.start_stream_session(
@@ -1817,7 +2035,7 @@ fn start_active_session(
         cfg.mtp_enabled,
         cfg.mtp_draft_depth,
         grammar.is_some(),
-        checkpoints,
+        &filtered_checkpoints,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -1864,7 +2082,7 @@ mod tests {
 
         assert_eq!(default_max_active_sessions(32 * GIB), 4);
         assert_eq!(default_max_active_sessions(48 * GIB), 8);
-        assert_eq!(default_max_active_sessions(96 * GIB), 16);
+        assert_eq!(default_max_active_sessions(96 * GIB), 32);
     }
 
     #[test]

@@ -335,6 +335,12 @@ struct GdnSlotDesc {
     unsigned long long rec_state;
 };
 
+// Byte-identical to Rust `#[repr(C)] GdnVerify2SlotDesc` (16 bytes, 8-byte aligned).
+struct GdnVerify2SlotDesc {
+    unsigned long long rec_state;
+    unsigned long long spec_state;
+};
+
 }  // namespace gdn_detail
 
 // 4. Batched pointer-table Stage 1 (`gdn_pre_gbeta_batched_native`): runs B independent single-token
@@ -506,5 +512,326 @@ Q4_KERNEL gdn_step_batched_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, c
     for (uint r = 0u; r < NR; ++r) {
         const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
         *reinterpret_cast<float4*>(state + row_off) = make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+    }
+}
+
+// 6. Fused Batched DeltaNet Step + Gated RMSNorm (`gdn_step_norm_gated_batched_native`):
+//    One block of 8 warps (256 threads) owns ONE entire (b, hv) head (`D = 128`): each warp updates
+//    16 Dv rows of `rec_state` in 4 chunks of NR=4, writes its 16 bf16-rounded `y` values to 512 B
+//    SMEM, computes `inv_rms`, reads `proj_all[z]` and `norm_w`, and writes `attn_gated` directly!
+//    Eliminates 30 kernel launches, 30 barriers, `gdn_y` DRAM round-trips, and 32x redundant
+//    q/k/g/beta loads while maintaining 100% bit-exact parity with separate step + norm_gated.
+//    dispatch_threadgroups grid (1, HV, B), block (32, 8, 1).
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_batched_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    using namespace gdn_detail;
+    (void)q4_threads_per_grid;
+    __shared__ float s_y[128u];
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    if (hv >= p.HV || b >= p.S) {
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();  // 0..7
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;  // 128
+
+    float* state = reinterpret_cast<float*>(slots[b].rec_state);
+    const float gt = g[size_t(b) * size_t(p.HV) + hv];
+    const float bt = beta[size_t(b) * size_t(p.HV) + hv];
+    const size_t qk_off = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    const F4 q4 = load_bf4(q + qk_off);
+    const F4 k4 = load_bf4(k + qk_off);
+    const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
+    const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    const size_t v_head_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+
+    // 8 warps x 16 rows = 128 Dv rows, processed in 4 chunks of 4 rows with streaming L2-bypass
+    // (`__ldcs` / `__stcs`) so 4 GiB of single-use `rec_state` never evicts hot weights from L2,
+    // plus software-pipelined chunk prefetching (`st_nxt`) to hide HBM2e read latency.
+    const uint dv_warp_base = warp * 16u;
+    float st_cur[4][4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + lane * 4u;
+        const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
+        st_cur[r][0] = sv.x;
+        st_cur[r][1] = sv.y;
+        st_cur[r][2] = sv.z;
+        st_cur[r][3] = sv.w;
+    }
+
+#pragma unroll
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint dv0 = dv_warp_base + ch * 4u;
+        float st_nxt[4][4];
+        if (ch + 1u < 4u) {
+            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + lane * 4u;
+                const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
+                st_nxt[r][0] = sv.x;
+                st_nxt[r][1] = sv.y;
+                st_nxt[r][2] = sv.z;
+                st_nxt[r][3] = sv.w;
+            }
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            st_cur[r][0] *= gt;
+            st_cur[r][1] *= gt;
+            st_cur[r][2] *= gt;
+            st_cur[r][3] *= gt;
+            const float kv_part = fmaf(st_cur[r][0], kv[0], fmaf(st_cur[r][1], kv[1], fmaf(st_cur[r][2], kv[2], st_cur[r][3] * kv[3])));
+            const float kv_mem = simd_sum(kv_part);
+            const float delta = (float(v[v_head_base + dv0 + r]) - kv_mem) * bt;
+            st_cur[r][0] = fmaf(kv[0], delta, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv[1], delta, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv[2], delta, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv[3], delta, st_cur[r][3]);
+            const float y_part = fmaf(st_cur[r][0], qv[0], fmaf(st_cur[r][1], qv[1], fmaf(st_cur[r][2], qv[2], st_cur[r][3] * qv[3])));
+            const float y_val = simd_sum(y_part);
+            if (lane == 0u) {
+                // Match bf16 round-trip of gdn_y before RMSNorm for bit-exact parity.
+                s_y[dv0 + r] = float(bfloat(y_val));
+            }
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            __stcs(reinterpret_cast<float4*>(state + row_off),
+                   make_float4(st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]));
+        }
+        if (ch + 1u < 4u) {
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                st_cur[r][0] = st_nxt[r][0];
+                st_cur[r][1] = st_nxt[r][1];
+                st_cur[r][2] = st_nxt[r][2];
+                st_cur[r][3] = st_nxt[r][3];
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    // Warp 0 finishes gated RMSNorm over all 128 elements (4 elements per lane) in ~20 cycles.
+    if (warp == 0u) {
+        const uint d_off = lane * 4u;
+        const float x0 = s_y[d_off + 0u];
+        const float x1 = s_y[d_off + 1u];
+        const float x2 = s_y[d_off + 2u];
+        const float x3 = s_y[d_off + 3u];
+        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
+
+        const size_t z_base = size_t(b) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        const F4 gv = load_bf4(proj_all + z_base + d_off);
+        const F4 nw = load_bf4(norm_w + d_off);
+        const float x4[4] = {x0, x1, x2, x3};
+        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
+        float res[4];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sig = 1.0f / (1.0f + expf(-g4[i]));
+            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+            res[i] = (x4[i] * inv_rms * n4[i]) * act;
+        }
+        store_bf4(out + v_head_base + d_off, res[0], res[1], res[2], res[3]);
+    }
+}
+
+// 7. Fused Batched K=1 MTP Verify DeltaNet Step + Gated RMSNorm (`gdn_step_norm_gated_verify2_batched_native`):
+//    Processes `[B accepted tokens | B speculative draft tokens]` (`2 * B` total rows) with ONE
+//    single streaming read of `rec_state` per `(hv, b)` head:
+//      - Token 0 (index `b`): updates `st_cur` in registers -> writes accepted post-tok0 state
+//        in-place to `slots[b].rec_state` -> writes `s_y0`
+//      - Token 1 (index `B + b`): updates the SAME register state -> writes speculative post-tok1
+//        state to `slots[b].spec_state` (O(1) pointer-swapped on accept, zero-cost no-op on reject!)
+//        -> writes `s_y1`
+//      - Warps 0 and 1 run gated RMSNorm concurrently for token 0 and token 1!
+//    Saves 25% GDN HBM bandwidth per token vs non-MTP and eliminates all GDN rollback kernels.
+//    dispatch_threadgroups grid (1, HV, B), block (32, 8, 1), `p.S = B`.
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnVerify2SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    using namespace gdn_detail;
+    (void)q4_threads_per_grid;
+    __shared__ float s_y0[128u];
+    __shared__ float s_y1[128u];
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    const uint B = p.S;
+    if (hv >= p.HV || b >= B) {
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;  // 128
+
+    const GdnVerify2SlotDesc desc = slots[b];
+    float* state = reinterpret_cast<float*>(desc.rec_state);
+    float* spec_state = reinterpret_cast<float*>(desc.spec_state);
+
+    const uint b1 = B + b;
+    const float gt0 = g[size_t(b) * size_t(p.HV) + hv];
+    const float bt0 = beta[size_t(b) * size_t(p.HV) + hv];
+    const float gt1 = g[size_t(b1) * size_t(p.HV) + hv];
+    const float bt1 = beta[size_t(b1) * size_t(p.HV) + hv];
+
+    const size_t qk_off0 = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    const size_t qk_off1 = (size_t(b1) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    const F4 q0_4 = load_bf4(q + qk_off0);
+    const F4 k0_4 = load_bf4(k + qk_off0);
+    const F4 q1_4 = load_bf4(q + qk_off1);
+    const F4 k1_4 = load_bf4(k + qk_off1);
+    const float qv0[4] = {q0_4.x, q0_4.y, q0_4.z, q0_4.w};
+    const float kv0[4] = {k0_4.x, k0_4.y, k0_4.z, k0_4.w};
+    const float qv1[4] = {q1_4.x, q1_4.y, q1_4.z, q1_4.w};
+    const float kv1[4] = {k1_4.x, k1_4.y, k1_4.z, k1_4.w};
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    const size_t v_head_base0 = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    const size_t v_head_base1 = (size_t(b1) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+
+    const uint dv_warp_base = warp * 16u;
+    float st_cur[4][4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + lane * 4u;
+        const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
+        st_cur[r][0] = sv.x;
+        st_cur[r][1] = sv.y;
+        st_cur[r][2] = sv.z;
+        st_cur[r][3] = sv.w;
+    }
+
+#pragma unroll
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint dv0 = dv_warp_base + ch * 4u;
+        float st_nxt[4][4];
+        if (ch + 1u < 4u) {
+            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + lane * 4u;
+                const float4 sv = __ldcs(reinterpret_cast<const float4*>(state + row_off));
+                st_nxt[r][0] = sv.x;
+                st_nxt[r][1] = sv.y;
+                st_nxt[r][2] = sv.z;
+                st_nxt[r][3] = sv.w;
+            }
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            // Step 0: accepted token `b`
+            st_cur[r][0] *= gt0;
+            st_cur[r][1] *= gt0;
+            st_cur[r][2] *= gt0;
+            st_cur[r][3] *= gt0;
+            const float kv0_part = fmaf(st_cur[r][0], kv0[0], fmaf(st_cur[r][1], kv0[1], fmaf(st_cur[r][2], kv0[2], st_cur[r][3] * kv0[3])));
+            const float delta0 = (float(v[v_head_base0 + dv0 + r]) - simd_sum(kv0_part)) * bt0;
+            st_cur[r][0] = fmaf(kv0[0], delta0, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv0[1], delta0, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv0[2], delta0, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv0[3], delta0, st_cur[r][3]);
+            const float y0_part = fmaf(st_cur[r][0], qv0[0], fmaf(st_cur[r][1], qv0[1], fmaf(st_cur[r][2], qv0[2], st_cur[r][3] * qv0[3])));
+            const float y0_val = simd_sum(y0_part);
+            if (lane == 0u) {
+                s_y0[dv0 + r] = float(bfloat(y0_val));
+            }
+            __stcs(reinterpret_cast<float4*>(state + row_off),
+                   make_float4(st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]));
+
+            // Step 1: speculative draft token `B + b` (directly from registers — zero extra read!)
+            st_cur[r][0] *= gt1;
+            st_cur[r][1] *= gt1;
+            st_cur[r][2] *= gt1;
+            st_cur[r][3] *= gt1;
+            const float kv1_part = fmaf(st_cur[r][0], kv1[0], fmaf(st_cur[r][1], kv1[1], fmaf(st_cur[r][2], kv1[2], st_cur[r][3] * kv1[3])));
+            const float delta1 = (float(v[v_head_base1 + dv0 + r]) - simd_sum(kv1_part)) * bt1;
+            st_cur[r][0] = fmaf(kv1[0], delta1, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv1[1], delta1, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv1[2], delta1, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv1[3], delta1, st_cur[r][3]);
+            const float y1_part = fmaf(st_cur[r][0], qv1[0], fmaf(st_cur[r][1], qv1[1], fmaf(st_cur[r][2], qv1[2], st_cur[r][3] * qv1[3])));
+            const float y1_val = simd_sum(y1_part);
+            if (lane == 0u) {
+                s_y1[dv0 + r] = float(bfloat(y1_val));
+            }
+            __stcs(reinterpret_cast<float4*>(spec_state + row_off),
+                   make_float4(st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]));
+        }
+        if (ch + 1u < 4u) {
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                st_cur[r][0] = st_nxt[r][0];
+                st_cur[r][1] = st_nxt[r][1];
+                st_cur[r][2] = st_nxt[r][2];
+                st_cur[r][3] = st_nxt[r][3];
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    // Warp 0 finishes gated RMSNorm for token 0 (`b`); Warp 1 finishes token 1 (`B + b`) in parallel!
+    if (warp < 2u) {
+        const uint tok_idx = (warp == 0u) ? b : b1;
+        const float* sy = (warp == 0u) ? s_y0 : s_y1;
+        const size_t v_base = (warp == 0u) ? v_head_base0 : v_head_base1;
+        const uint d_off = lane * 4u;
+        const float x0 = sy[d_off + 0u];
+        const float x1 = sy[d_off + 1u];
+        const float x2 = sy[d_off + 2u];
+        const float x3 = sy[d_off + 3u];
+        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
+
+        const size_t z_base = size_t(tok_idx) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        const F4 gv = load_bf4(proj_all + z_base + d_off);
+        const F4 nw = load_bf4(norm_w + d_off);
+        const float x4[4] = {x0, x1, x2, x3};
+        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
+        float res[4];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sig = 1.0f / (1.0f + expf(-g4[i]));
+            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+            res[i] = (x4[i] * inv_rms * n4[i]) * act;
+        }
+        store_bf4(out + v_base + d_off, res[0], res[1], res[2], res[3]);
     }
 }

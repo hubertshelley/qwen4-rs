@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-use cudarc::driver::{CudaContext as DriverContext, result, sys};
+use cudarc::driver::{CudaContext as DriverContext, CudaStream, result, sys};
 use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, PodElement, Result};
 
 use crate::context::CudaContext;
@@ -24,6 +24,9 @@ use crate::context::CudaContext;
 /// One driver allocation, freed when the last buffer or in-flight batch referencing it drops.
 pub(crate) struct Allocation {
     ctx: Arc<DriverContext>,
+    /// When `Some`, this device allocation came from the CUDA stream-ordered memory pool
+    /// (`cuMemAllocAsync`) and is returned via `cuMemFreeAsync` with zero device synchronization.
+    async_stream: Option<Arc<CudaStream>>,
     ptr: sys::CUdeviceptr,
     len_bytes: usize,
     placement: Placement,
@@ -36,14 +39,19 @@ impl fmt::Debug for Allocation {
             .field("ptr", &format_args!("{:#x}", self.ptr))
             .field("len_bytes", &self.len_bytes)
             .field("placement", &self.placement)
+            .field("async_pool", &self.async_stream.is_some())
             .finish()
     }
 }
 
 impl Allocation {
     /// Allocates `len_bytes` (at least one byte, CUDA rejects empty allocations).
+    ///
+    /// When `async_stream` is `Some` and `placement` is device-only, allocates from CUDA's
+    /// stream-ordered memory pool (`cuMemAllocAsync`) to avoid legacy `cuMemAlloc` device stalls.
     pub(crate) fn new(
         ctx: &Arc<DriverContext>,
+        async_stream: Option<&Arc<CudaStream>>,
         len_bytes: usize,
         placement: Placement,
         allocated: &Arc<AtomicUsize>,
@@ -55,20 +63,26 @@ impl Allocation {
             ))
         };
         ctx.bind_to_thread().map_err(alloc_err)?;
+        let use_async_stream = match placement {
+            Placement::Device | Placement::DeviceUntracked => async_stream.map(Arc::clone),
+            Placement::Host => None,
+        };
         // SAFETY: the context is bound to this thread; the returned pointer is owned by this
-        // `Allocation` and freed exactly once in `Drop`.
+        // `Allocation` and freed exactly once in `Drop` (on the same stream when async-allocated).
         #[allow(unsafe_code)]
         let ptr = unsafe {
-            match placement {
-                Placement::Host => {
+            match (&placement, &use_async_stream) {
+                (Placement::Host, _) => {
                     result::malloc_managed(alloc_len, sys::CUmemAttach_flags::CU_MEM_ATTACH_GLOBAL)
                 }
-                Placement::Device | Placement::DeviceUntracked => result::malloc_sync(alloc_len),
+                (_, Some(stream)) => result::malloc_async(stream.cu_stream(), alloc_len),
+                (_, None) => result::malloc_sync(alloc_len),
             }
         }
         .map_err(alloc_err)?;
         let alloc = Self {
             ctx: Arc::clone(ctx),
+            async_stream: use_async_stream,
             ptr,
             len_bytes: alloc_len,
             placement,
@@ -178,18 +192,23 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        // `cuMemFree` synchronizes with outstanding work that uses the allocation, so a buffer
-        // dropped while a batch still reads it stays valid until that batch completes.
+        // Stream-ordered allocations return to CUDA's driver memory pool via `cuMemFreeAsync`
+        // (zero device sync; ordered after any in-flight kernel on `stream`). Legacy/managed
+        // allocations use `cuMemFree`.
         let freed = self.ctx.bind_to_thread().and_then(|()| {
-            // SAFETY: `ptr` came from `malloc_managed`/`malloc_sync` in `Allocation::new` and is
-            // freed only here.
+            // SAFETY: `ptr` came from `malloc_async`/`malloc_managed`/`malloc_sync` in
+            // `Allocation::new` and is freed only here.
             #[allow(unsafe_code)]
             unsafe {
-                result::free_sync(self.ptr)
+                if let Some(ref stream) = self.async_stream {
+                    result::free_async(self.ptr, stream.cu_stream())
+                } else {
+                    result::free_sync(self.ptr)
+                }
             }
         });
         if let Err(err) = freed {
-            tracing::warn!(error = %err, len_bytes = self.len_bytes, "cuMemFree failed");
+            tracing::warn!(error = %err, len_bytes = self.len_bytes, "CUDA buffer free failed");
         }
         self.allocated.fetch_sub(self.len_bytes, Ordering::Relaxed);
     }

@@ -784,6 +784,7 @@ Q4_KERNEL embedding_affine_tile(Q4_GRID_PARAM, const int* __restrict__ token_ids
 }
 
 // 2. HC grouped RMSNorm ([S, HC * D] -> [S, HC * D]), 256 threads per (s, c) stream.
+//    Vectorized 128-bit uint4 fast path when D == 2048 (1 single 16B load + store per thread!).
 //    dispatch_threadgroups (1, HC, S), threadgroup (256, 1, 1).
 Q4_KERNEL hc_grouped_rms_norm_native(Q4_GRID_PARAM, const bfloat* __restrict__ h, const bfloat* __restrict__ w,
                                      bfloat* __restrict__ out, const hc_detail::HcNormParams p) {
@@ -800,8 +801,38 @@ Q4_KERNEL hc_grouped_rms_norm_native(Q4_GRID_PARAM, const bfloat* __restrict__ h
     const bfloat* h_row = h + base;
     const bfloat* w_row = w + w_base;
     bfloat* out_row = out + base;
-    const uint d4 = p.D >> 2;
 
+    if (p.D == 2048u) {
+        const uint off = tid * 8u;
+        const uint4 hq = __ldg(reinterpret_cast<const uint4*>(h_row + off));
+        const uint4 wq = __ldg(reinterpret_cast<const uint4*>(w_row + off));
+        const uint hw[4] = {hq.x, hq.y, hq.z, hq.w};
+        const uint ww[4] = {wq.x, wq.y, wq.z, wq.w};
+        float hf[8];
+        float sq = 0.0f;
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float v0 = __uint_as_float(hw[j] << 16);
+            const float v1 = __uint_as_float(hw[j] & 0xffff0000u);
+            hf[2u * j] = v0;
+            hf[2u * j + 1u] = v1;
+            sq = fmaf(v0, v0, fmaf(v1, v1, sq));
+        }
+        const float inv_rms = block256_inv_rms(sq, 2048.0f, p.eps);
+        uint ow[4];
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float w0 = __uint_as_float(ww[j] << 16);
+            const float w1 = __uint_as_float(ww[j] & 0xffff0000u);
+            const ushort b0 = q4_f32_to_bf16(hf[2u * j] * inv_rms * w0);
+            const ushort b1 = q4_f32_to_bf16(hf[2u * j + 1u] * inv_rms * w1);
+            ow[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+        }
+        *reinterpret_cast<uint4*>(out_row + off) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        return;
+    }
+
+    const uint d4 = p.D >> 2;
     F4 regs[4];
     float sq = 0.0f;
     uint r = 0;
@@ -824,6 +855,7 @@ Q4_KERNEL hc_grouped_rms_norm_native(Q4_GRID_PARAM, const bfloat* __restrict__ h
 }
 
 // 3. Fused HC deferred inject (h += inject * prev_x) + next grouped RMSNorm.
+//    Vectorized 128-bit uint4 fast path when D == 2048 (1 load + 1 store per thread!).
 //    dispatch_threadgroups (1, HC, S), threadgroup (256, 1, 1).
 Q4_KERNEL hc_inject_and_norm_native(Q4_GRID_PARAM, bfloat* __restrict__ h, const bfloat* __restrict__ prev_x,
                                     const bfloat* __restrict__ inject, const bfloat* __restrict__ w,
@@ -845,8 +877,49 @@ Q4_KERNEL hc_inject_and_norm_native(Q4_GRID_PARAM, bfloat* __restrict__ h, const
     const bfloat* x_row = prev_x + x_base;
     const bfloat* w_row = w + w_base;
     bfloat* n_row = normed + h_base;
-    const uint d4 = p.D >> 2;
 
+    if (p.D == 2048u) {
+        const uint off = tid * 8u;
+        const uint4 xq = __ldg(reinterpret_cast<const uint4*>(x_row + off));
+        const uint4 hq = *reinterpret_cast<const uint4*>(h_row + off);
+        const uint4 wq = __ldg(reinterpret_cast<const uint4*>(w_row + off));
+        const uint xw[4] = {xq.x, xq.y, xq.z, xq.w};
+        const uint hw[4] = {hq.x, hq.y, hq.z, hq.w};
+        const uint ww[4] = {wq.x, wq.y, wq.z, wq.w};
+        uint uw[4];
+        float uf[8];
+        float sq = 0.0f;
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float x0 = __uint_as_float(xw[j] << 16);
+            const float x1 = __uint_as_float(xw[j] & 0xffff0000u);
+            const float h0 = __uint_as_float(hw[j] << 16);
+            const float h1 = __uint_as_float(hw[j] & 0xffff0000u);
+            const ushort b0 = q4_f32_to_bf16(fmaf(inj, x0, h0));
+            const ushort b1 = q4_f32_to_bf16(fmaf(inj, x1, h1));
+            uw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+            const float u0 = q4_bf16_to_f32(b0);
+            const float u1 = q4_bf16_to_f32(b1);
+            uf[2u * j] = u0;
+            uf[2u * j + 1u] = u1;
+            sq = fmaf(u0, u0, fmaf(u1, u1, sq));
+        }
+        *reinterpret_cast<uint4*>(h_row + off) = make_uint4(uw[0], uw[1], uw[2], uw[3]);
+        const float inv_rms = block256_inv_rms(sq, 2048.0f, p.eps);
+        uint nw[4];
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float w0 = __uint_as_float(ww[j] << 16);
+            const float w1 = __uint_as_float(ww[j] & 0xffff0000u);
+            const ushort b0 = q4_f32_to_bf16(uf[2u * j] * inv_rms * w0);
+            const ushort b1 = q4_f32_to_bf16(uf[2u * j + 1u] * inv_rms * w1);
+            nw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+        }
+        *reinterpret_cast<uint4*>(n_row + off) = make_uint4(nw[0], nw[1], nw[2], nw[3]);
+        return;
+    }
+
+    const uint d4 = p.D >> 2;
     F4 regs[4];
     float sq = 0.0f;
     uint r = 0;

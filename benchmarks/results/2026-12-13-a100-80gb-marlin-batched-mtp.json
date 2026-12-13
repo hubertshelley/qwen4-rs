@@ -1,0 +1,112 @@
+{
+  "benchmark_date": "2026-12-13",
+  "commit": "389b769",
+  "branch": "perf/cuda-marlin-moe-fusion",
+  "hardware": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "compute_capability": "8.0",
+    "sm_count": 108,
+    "hbm_bandwidth_gb_s": 2039,
+    "vram_mib": 81920,
+    "cuda_version": "13.0",
+    "driver_version": "580.82.07"
+  },
+  "optimizations": [
+    "SM80+ Marlin 3-stage cp.async load-time repacked 4-bit/8-bit GEMM and lossless 6b->8b lm_head",
+    "Zero-SMEM register-direct Marlin GEMV for M<=2",
+    "Persistent 8*SM (864 CTA) 2-warp 3-stage cp.async Marlin MoE with 8-warp parallel prefix-sum task builder",
+    "Fused HC up+post-mix Marlin GEMM (BM=16, SMEM union) and BN=8 4-warp intra-CTA K-split router top-k",
+    "Streaming L2-bypass (__ldcs/__stcs) fused GDN recurrence + Verify2 single-read dual-write batched kernel",
+    "Zero-copy O(1) pointer-swap Batched MTP (K=1) with fused 1-Graph Draft+Verify and fixed-s=B Prime",
+    "CUDA 11.2+ stream-ordered async memory pool (cuMemAllocAsync/cuMemFreeAsync + cuMemPoolTrimTo(0) on unload)",
+    "Arena-packed QSA KV cache, sibling-aware PreGen checkpoints, and burst-coalesced continuous batching"
+  ],
+  "model": {
+    "tensa_checkpoint": "Qwen4-35B-A3B-oQ4e-mtp",
+    "tensa_precision": "native 8-bit dense + 8-bit lossless Marlin lm_head + 4-bit Marlin MoE + 4-bit Marlin shortlist MTP",
+    "tensa_warm_load_s": 19.81,
+    "tensa_marlin_repack_ms": 4787.2,
+    "tensa_wired_mib": 33031,
+    "tensa_unload_verified": {
+      "vram_loaded_mib": 33838,
+      "vram_after_req_mib": 33880,
+      "vram_after_api_unload_mib": 470,
+      "device_allocated_bytes_after_unload": 0,
+      "vram_after_exit_mib": 0
+    },
+    "vllm_baseline_version": "vllm 0.35.0",
+    "vllm_baseline_checkpoint": "Brian6145/Qwen4-35B-A3B-AWQ-INT4",
+    "vllm_init_s": 176.8,
+    "vllm_locked_vram_gib": 77.0
+  },
+  "engine_non_mtp_dense_native": {
+    "distinct": {
+      "b1": { "ms_per_step": 5.79, "aggregate_tps": 172.6, "per_user_tps": 172.6, "parity_16": "EXACT" },
+      "b4": { "ms_per_step": 10.01, "aggregate_tps": 399.7, "per_user_tps": 99.9, "parity_16": "EXACT" },
+      "b8": { "ms_per_step": 11.93, "aggregate_tps": 670.7, "per_user_tps": 83.8, "parity_16": "EXACT" },
+      "b16": { "ms_per_step": 15.58, "aggregate_tps": 1027.0, "per_user_tps": 64.2, "parity_16": "EXACT" },
+      "b32": { "ms_per_step": 18.55, "aggregate_tps": 1725.5, "per_user_tps": 53.9 }
+    },
+    "same_prompt": {
+      "b4": { "ms_per_step": 8.25, "aggregate_tps": 485.0, "per_user_tps": 121.3, "parity_16": "EXACT" },
+      "b8": { "ms_per_step": 8.50, "aggregate_tps": 941.1, "per_user_tps": 117.6, "parity_16": "EXACT" },
+      "b16": { "ms_per_step": 9.63, "aggregate_tps": 1660.6, "per_user_tps": 103.8, "parity_16": "EXACT" },
+      "b32": { "ms_per_step": 13.23, "aggregate_tps": 2419.0, "per_user_tps": 75.6, "parity_16": "EXACT" }
+    },
+    "b32_distinct_stage_breakdown_ms": {
+      "total_step_ms": 18.55,
+      "hc_81x_ms": 2.65,
+      "gdn_proj_30x_ms": 1.47,
+      "gdn_core_30x_ms": 3.14,
+      "qsa_10x_ms": 1.23,
+      "moe_router_and_shared_40x_ms": 1.84,
+      "moe_routed_marlin_40x_ms": 8.52,
+      "lm_head_and_argmax_ms": 0.40
+    }
+  },
+  "engine_batched_mtp_k1_fused_1graph": {
+    "distinct": {
+      "b2": { "ms_per_cycle": 11.37, "accept_pct": 87.5, "tok_per_cycle": 1.88, "per_user_tps": 164.8, "aggregate_tps": 329.7, "parity_16": "EXACT" },
+      "b4": { "ms_per_cycle": 13.53, "accept_pct": 81.6, "tok_per_cycle": 1.82, "per_user_tps": 134.2, "aggregate_tps": 536.9 },
+      "b8": { "ms_per_cycle": 16.91, "accept_pct": 79.6, "tok_per_cycle": 1.80, "per_user_tps": 106.2, "aggregate_tps": 849.6 },
+      "b16": { "ms_per_cycle": 22.71, "accept_pct": 79.1, "tok_per_cycle": 1.79, "per_user_tps": 78.8, "aggregate_tps": 1261.5 },
+      "b32": { "ms_per_cycle": 29.37, "accept_pct": 79.1, "tok_per_cycle": 1.79, "per_user_tps": 61.0, "aggregate_tps": 1951.3 }
+    },
+    "same_prompt": {
+      "b2": { "ms_per_cycle": 10.60, "accept_pct": 97.0, "tok_per_cycle": 1.97, "per_user_tps": 185.8, "aggregate_tps": 371.6, "parity_16": "EXACT" },
+      "b4": { "ms_per_cycle": 10.95, "accept_pct": 97.0, "tok_per_cycle": 1.97, "per_user_tps": 179.9, "aggregate_tps": 719.4, "parity_16": "EXACT" },
+      "b8": { "ms_per_cycle": 11.77, "accept_pct": 97.0, "tok_per_cycle": 1.97, "per_user_tps": 167.3, "aggregate_tps": 1338.6, "parity_16": "EXACT" },
+      "b16": { "ms_per_cycle": 15.33, "accept_pct": 97.0, "tok_per_cycle": 1.97, "per_user_tps": 128.5, "aggregate_tps": 2056.4, "parity_16": "EXACT" },
+      "b32": { "ms_per_cycle": 22.42, "accept_pct": 97.0, "tok_per_cycle": 1.97, "per_user_tps": 87.9, "aggregate_tps": 2811.7, "parity_16": "EXACT" }
+    }
+  },
+  "http_sse_shootout_256t_greedy": {
+    "tensa_serve_v4": {
+      "distinct_b1": { "batch": 1, "total_tokens": 256, "wall_s": 1.104, "aggregate_tps": 231.8, "per_user_tps": 231.8, "avg_ttft_ms": 23.4, "peak_solo_run_tps": 257.5, "peak_solo_ttft_ms": 16.1 },
+      "distinct_b4": { "batch": 4, "total_tokens": 1024, "wall_s": 2.066, "aggregate_tps": 495.6, "per_user_tps": 123.9, "avg_ttft_ms": 63.0 },
+      "distinct_b8": { "batch": 8, "total_tokens": 2048, "wall_s": 2.747, "aggregate_tps": 745.5, "per_user_tps": 93.2, "avg_ttft_ms": 99.1 },
+      "distinct_b16": { "batch": 16, "total_tokens": 4096, "wall_s": 3.810, "aggregate_tps": 1075.0, "per_user_tps": 67.2, "avg_ttft_ms": 203.6 },
+      "distinct_b32": { "batch": 32, "total_tokens": 8192, "wall_s": 5.736, "aggregate_tps": 1428.2, "per_user_tps": 44.6, "avg_ttft_ms": 378.6 },
+      "same_prompt_b4": { "batch": 4, "total_tokens": 1024, "wall_s": 1.609, "aggregate_tps": 636.5, "per_user_tps": 159.1, "avg_ttft_ms": 61.2 },
+      "same_prompt_b8": { "batch": 8, "total_tokens": 2048, "wall_s": 1.764, "aggregate_tps": 1161.0, "per_user_tps": 145.1, "avg_ttft_ms": 52.3 },
+      "same_prompt_b16": { "batch": 16, "total_tokens": 4096, "wall_s": 2.326, "aggregate_tps": 1760.6, "per_user_tps": 110.0, "avg_ttft_ms": 96.8 },
+      "same_prompt_b32": { "batch": 32, "total_tokens": 8192, "wall_s": 3.623, "aggregate_tps": 2260.8, "per_user_tps": 70.7, "avg_ttft_ms": 184.2 }
+    },
+    "vllm_serve_0_35_0_awq_int4": {
+      "distinct_b1": { "batch": 1, "aggregate_tps": 127.0, "per_user_tps": 127.0 },
+      "distinct_b4": { "batch": 4, "aggregate_tps": 268.4, "per_user_tps": 67.1 },
+      "distinct_b8": { "batch": 8, "aggregate_tps": 501.7, "per_user_tps": 62.7 },
+      "distinct_b16": { "batch": 16, "aggregate_tps": 867.3, "per_user_tps": 54.2 },
+      "same_prompt_b8": { "batch": 8, "aggregate_tps": 782.4, "per_user_tps": 97.8 },
+      "same_prompt_b16": { "batch": 16, "aggregate_tps": 1417.5, "per_user_tps": 88.6 }
+    },
+    "tensa_speedup_vs_vllm": {
+      "distinct_b1": "1.83x-2.03x",
+      "distinct_b4": "1.85x",
+      "distinct_b8": "1.49x",
+      "distinct_b16": "1.24x",
+      "same_prompt_b8": "1.48x",
+      "same_prompt_b16": "1.24x"
+    }
+  }
+}

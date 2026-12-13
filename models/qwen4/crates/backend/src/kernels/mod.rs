@@ -9,12 +9,15 @@
 //! launches inside one method are ordered by the backend, launches across methods are ordered by
 //! the caller's [`crate::CommandList::barrier`] calls.
 
+mod marlin;
 mod quant;
 
+use marlin::MarlinKernels;
+pub use marlin::{MarlinView, MarlinWeight};
 use quant::QuantKernels;
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
-    QuantView, Result,
+    QuantView, QuantWeight, Result,
 };
 
 use crate::{
@@ -36,6 +39,8 @@ const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
 struct BatchedSlotKernels<B: Backend> {
     gdn_pre_gbeta: B::Kernel,
     gdn_step: B::Kernel,
+    gdn_step_norm_gated: B::Kernel,
+    gdn_step_norm_gated_verify2: B::Kernel,
     qsa_indexer_update: B::Kernel,
     qsa_qk_rope_kv: B::Kernel,
     qsa_dense_sdpa_gated: B::Kernel,
@@ -151,9 +156,14 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional SM80+ BF16 Tensor Core fused `hc_scale_silu + hc.up + hc_post_mix + inject`
     /// (`[8b/6b/4b]`) for `S >= 5`, loaded when `LaunchTuning::tc_cb_qmm` is set.
     pub hc_up_post_mix_tc: Option<[B::Kernel; 3]>,
-    /// Optional fused MoE `router + top-k softmax` (`S <= 16`), loaded when
+    /// Optional fused MoE `router + top-k softmax` (`S <= 32`), loaded when
     /// `LaunchTuning::fuse_moe_router_topk` is set.
     pub moe_router_topk_fused: Option<B::Kernel>,
+    /// Optional SM80+ BF16 Tensor Core fused MoE `router + top-k softmax` (`S >= 5`), loaded when
+    /// `LaunchTuning::marlin_sm80` and `LaunchTuning::fuse_moe_router_topk` are set.
+    pub moe_router_topk_tc: Option<B::Kernel>,
+    /// Optional SM80+ Marlin Zero-SMEM register-direct kernels and Split-K / MoE task buffers.
+    marlin: Option<MarlinKernels<B>>,
     /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
     /// `LaunchTuning::fuse_moe_shared_down` is set.
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
@@ -228,16 +238,25 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             None
         };
-        let (moe_router_topk_fused, moe_router_done) = if tuning.fuse_moe_router_topk {
+        let (moe_router_topk_fused, moe_router_topk_tc, moe_router_done) = if tuning
+            .fuse_moe_router_topk
+        {
+            let tc = if tuning.marlin_sm80 {
+                Some(lib.kernel("moe_router_topk_tc_native")?)
+            } else {
+                None
+            };
             (
                 Some(lib.kernel("moe_router_topk_fused_native")?),
+                tc,
                 Some(
                     dev.alloc_zeroed_buffer((FUSED_ATOMIC_MAX_S as usize) * 4, Placement::Device)?,
                 ),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
+        let marlin = MarlinKernels::load(dev, &lib, tuning)?;
         let moe_down_shared_combine = if tuning.fuse_moe_shared_down {
             Some([
                 lib.kernel("moe_down_shared_combine_8b")?,
@@ -266,6 +285,9 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             Some(BatchedSlotKernels {
                 gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
                 gdn_step: lib.kernel("gdn_step_batched_native")?,
+                gdn_step_norm_gated: lib.kernel("gdn_step_norm_gated_batched_native")?,
+                gdn_step_norm_gated_verify2: lib
+                    .kernel("gdn_step_norm_gated_verify2_batched_native")?,
                 qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_batched_native")?,
                 qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_batched_native")?,
                 qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
@@ -368,6 +390,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             hc_up_post_mix_presilu,
             hc_up_post_mix_tc,
             moe_router_topk_fused,
+            moe_router_topk_tc,
+            marlin,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
             batched_slots,
@@ -1360,9 +1384,13 @@ impl<B: Backend> Qwen4Kernels<B> {
     /// Whether the fused MoE `router + top-k softmax` kernel supports this shape.
     #[must_use]
     pub const fn can_fuse_moe_router_topk(&self, params: MoeParams) -> bool {
-        self.moe_router_topk_fused.is_some()
+        let tc_ok = self.moe_router_topk_tc.is_some()
+            && params.s >= 5
+            && params.d.is_multiple_of(64)
+            && params.s.div_ceil(16) <= FUSED_ATOMIC_MAX_S;
+        let mv_ok = self.moe_router_topk_fused.is_some() && params.s <= FUSED_ATOMIC_MAX_S;
+        (tc_ok || mv_ok)
             && params.s > 0
-            && params.s <= FUSED_ATOMIC_MAX_S
             && params.e > 0
             && params.e.is_multiple_of(32)
             && params.e <= 512
@@ -1371,8 +1399,8 @@ impl<B: Backend> Qwen4Kernels<B> {
     }
 
     /// Encodes full-GPU parallel BF16 MoE router matvec + Top-K selection + Softmax. Uses the
-    /// single-launch atomic-completion kernel when enabled by the backend (`S <= 16`), otherwise
-    /// falls back to `moe_router_mv` + barrier + `moe_topk8`.
+    /// SM80+ Tensor Core fused kernel for `S >= 5` or single-launch atomic matvec kernel for
+    /// `S <= 4` when enabled by the backend, otherwise falls back to `moe_router_mv` + `moe_topk8`.
     ///
     /// # Errors
     ///
@@ -1387,8 +1415,27 @@ impl<B: Backend> Qwen4Kernels<B> {
         top_weights_out: B::View<'_>,
         params: MoeParams,
     ) -> Result<()> {
+        if self.can_fuse_moe_router_topk(params)
+            && params.s >= 5
+            && params.d.is_multiple_of(64)
+            && params.s.div_ceil(16) <= FUSED_ATOMIC_MAX_S
+            && let (Some(tc_kernel), Some(done)) = (&self.moe_router_topk_tc, &self.moe_router_done)
+        {
+            let blocks_x = (params.e as usize).div_ceil(8);
+            let blocks_y = (params.s as usize).div_ceil(16);
+            batch.set_kernel(tc_kernel)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_buffer(3, top_idx_out)?;
+            batch.set_buffer(4, top_weights_out)?;
+            batch.set_buffer(5, done.view())?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups((blocks_x, blocks_y, 1), (32, 4, 1));
+        }
         if let (Some(kernel), Some(done)) = (&self.moe_router_topk_fused, &self.moe_router_done)
             && self.can_fuse_moe_router_topk(params)
+            && params.s <= FUSED_ATOMIC_MAX_S
         {
             let rows = self.quant.tuning().rows.moe_router.max(1) as usize;
             let blocks_x = (params.e as usize).div_ceil(rows * 4);
@@ -2876,6 +2923,390 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(6, y_buf)?;
         batch.set_bytes(7, &params)?;
         batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
+    }
+
+    /// Encodes fused batched DeltaNet recurrence + gated RMSNorm in ONE launch (`D == 128`),
+    /// eliminating `gdn_y` DRAM writes/reads and 30 barriers per decode step.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_step_norm_gated_batched(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        slots: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_batched",
+                reason: format!(
+                    "fused batched GDN step+norm requires D==128, got {}",
+                    params.d
+                ),
+            });
+        }
+        batch.set_kernel(&bs.gdn_step_norm_gated)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, slots)?;
+        batch.set_buffer(6, proj_all)?;
+        batch.set_buffer(7, norm_w)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Encodes fused batched K=1 MTP verify DeltaNet recurrence + gated RMSNorm (`D == 128`,
+    /// `[B accepted | B draft]` token layout) reading `rec_state` once, updating accepted state
+    /// in-place, and writing speculative state into `slots[b].spec_state` for O(1) pointer swap.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_step_norm_gated_verify2_batched(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        slots: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_verify2_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_verify2_batched",
+                reason: format!(
+                    "fused batched verify2 GDN requires D==128, got {}",
+                    params.d
+                ),
+            });
+        }
+        batch.set_kernel(&bs.gdn_step_norm_gated_verify2)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, slots)?;
+        batch.set_buffer(6, proj_all)?;
+        batch.set_buffer(7, norm_w)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Whether SM80+ Marlin Zero-SMEM register-direct kernels are available on this backend.
+    #[must_use]
+    pub const fn has_marlin(&self) -> bool {
+        self.marlin.is_some()
+    }
+
+    /// Repacks a standard 2-D affine quantized weight `[N, K]` (`bits in {4, 8}`, `K % 64 == 0`)
+    /// on GPU into [`MarlinWeight`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, allocation, or encoder errors.
+    pub fn marlin_repack_linear(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        w: &QuantWeight<B>,
+    ) -> Result<MarlinWeight<B>> {
+        let Some(m) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "marlin_repack_linear",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        m.repack_linear(dev, batch, w)
+    }
+
+    /// Repacks a 3-D affine quantized stack `[E, N, K]` (`bits in {4, 8}`, `K % 64 == 0`) on GPU
+    /// into [`MarlinWeight`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, allocation, or encoder errors.
+    pub fn marlin_repack_3d(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        w_q: B::View<'_>,
+        scales: B::View<'_>,
+        biases: B::View<'_>,
+        e: u32,
+        n: u32,
+        k: u32,
+        bits: u32,
+        g: u32,
+    ) -> Result<MarlinWeight<B>> {
+        let Some(m) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "marlin_repack_3d",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        m.repack_3d(dev, batch, w_q, scales, biases, e, n, k, bits, g)
+    }
+
+    /// Repacks paired `(gate[E, I, K], up[E, I, K])` weights into one fused Marlin gate+up weight.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, allocation, or encoder errors.
+    pub fn marlin_repack_gate_up(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        e: u32,
+        i: u32,
+        k: u32,
+        bits: u32,
+        g: u32,
+    ) -> Result<MarlinWeight<B>> {
+        let Some(m) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "marlin_repack_gate_up",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        m.repack_gate_up(
+            dev, batch, gate_w, gate_s, gate_b, up_w, up_s, up_b, e, i, k, bits, g,
+        )
+    }
+
+    /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` via SM80+ Zero-SMEM Marlin GEMM.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qmm_marlin(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: MarlinView<'_, B>,
+        y: B::View<'_>,
+        m: u32,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qmm_marlin",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.qmm_marlin(batch, x, w, y, m)
+    }
+
+    /// Encodes fused `y [M, I] = silu(x @ W_gate^T) * (x @ W_up^T)` via SM80+ Marlin GEMM.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qmm_marlin_swiglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: MarlinView<'_, B>,
+        y: B::View<'_>,
+        m: u32,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qmm_marlin_swiglu",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.qmm_marlin_swiglu(batch, x, w, y, m)
+    }
+
+    /// Encodes fused HC `scale_silu + hc.up (Marlin) + post_mix + inject` for any `S >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn hc_up_post_mix_marlin(
+        &self,
+        batch: &mut B::Batch,
+        down: B::View<'_>,
+        normed: B::View<'_>,
+        up: MarlinView<'_, B>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_marlin",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.hc_up_post_mix_marlin(
+            batch,
+            down,
+            normed,
+            up,
+            mixed_out,
+            inject_out,
+            s,
+            hc,
+            d,
+            lowrank,
+            down_dim,
+            emit_inject,
+        )
+    }
+
+    /// Encodes Stage 1 of Dynamic Marlin MoE (`moe_build_marlin_tasks_native`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_build_marlin_tasks(
+        &self,
+        batch: &mut B::Batch,
+        top_idx: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_build_marlin_tasks",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_build_tasks(batch, top_idx, expert_offsets, sorted_slots, params)
+    }
+
+    /// Encodes Stages 2–4 of Dynamic Marlin MoE (`gate_up_swiglu` -> `down` -> `combine_shared`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_marlin_exec_and_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_exec_and_combine_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_gate_up_swiglu_4b(batch, x, sorted_slots, gu_marlin, inter_buf, params)?;
+        batch.barrier()?;
+        mk.moe_down_4b(
+            batch,
+            inter_buf,
+            sorted_slots,
+            top_weights,
+            down_marlin,
+            expert_out_buf,
+            params,
+        )?;
+        batch.barrier()?;
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
+    /// Small-S (`S <= 2`) direct Marlin MoE GEMV path: `moe_marlin_gemv_gate_up_swiglu_4b` ->
+    /// `moe_marlin_gemv_down_combine_4b` (skips task queue, `expert_out`, and
+    /// `moe_combine_shared`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_marlin_gemv_exec_and_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_gemv_exec_and_combine_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_gemv_gate_up_swiglu_4b(batch, x, top_idx, gu_marlin, inter_buf, params)?;
+        batch.barrier()?;
+        mk.moe_gemv_down_combine_4b(
+            batch,
+            inter_buf,
+            top_idx,
+            top_weights,
+            down_marlin,
+            shared_out,
+            shared_gate_logit,
+            out,
+            params,
+        )
     }
 
     /// Encodes batched pointer-table QSA sparse indexer block-key update across `params.s` slots

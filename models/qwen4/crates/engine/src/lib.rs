@@ -20,7 +20,9 @@ pub mod vocab;
 pub use cache::{LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
 pub use error::{EngineError, Result};
-pub use model::{BatchedDecodeWorkspace, BatchedSlotSampling, GenReport, Qwen4Model};
+pub use model::{
+    BatchedDecodeWorkspace, BatchedMtpSlotOutcome, BatchedSlotSampling, GenReport, Qwen4Model,
+};
 pub use mtp::{
     DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver, MaskAction, MtpHead, MtpReport,
     PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
