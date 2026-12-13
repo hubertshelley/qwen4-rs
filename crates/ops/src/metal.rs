@@ -272,7 +272,7 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &k_u);
             batch.set_bytes(6, &n_u);
             batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
         } else {
             batch.set_pipeline(&self.bf16_gemm);
             batch.set_slice(0, x);
@@ -369,7 +369,7 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &n_u);
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
         } else {
             let pso = match bits {
                 8 => &self.qmm_affine_8b,
@@ -909,6 +909,88 @@ mod tests {
                     (got - ref_val).abs() < 5e-2,
                     "mismatch at ({r},{c}): got={got} ref={ref_val}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_for_qmv_and_qmm_affine_8b_and_4b() {
+        let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "bf16_gemm_nax", None)
+            .expect("open Metal runtime");
+        let bf16_ops = SharedBf16Ops::for_runtime(&rt).expect("init SharedBf16Ops");
+
+        for &bits in &[8u8, 4u8] {
+            for &gs in &[32usize, 64, 128] {
+                for &(m, k, n) in &[(1usize, 256usize, 70usize), (22, 256, 70)] {
+                    let num_groups = k / gs;
+                    let x_bf: Vec<u16> = (0..m * k)
+                        .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_bits())
+                        .collect();
+                    let scales_bf: Vec<u16> = (0..n * num_groups)
+                        .map(|i| bf16::from_f32(0.01 + (i % 5) as f32 * 0.005).to_bits())
+                        .collect();
+                    let zeros_bf: Vec<u16> = (0..n * num_groups)
+                        .map(|i| bf16::from_f32(-0.2 + (i % 7) as f32 * 0.04).to_bits())
+                        .collect();
+                    let wq_bytes: Vec<u8> = if bits == 8 {
+                        (0..n * k).map(|i| ((i * 19 + 7) % 256) as u8).collect()
+                    } else {
+                        (0..n * (k / 2))
+                            .map(|i| ((i * 29 + 11) % 256) as u8)
+                            .collect()
+                    };
+
+                    let x_buf = rt.buffer_from_slice(&x_bf).expect("x");
+                    let w_buf = rt.buffer_from_slice(&wq_bytes).expect("w");
+                    let s_buf = rt.buffer_from_slice(&scales_bf).expect("s");
+                    let z_buf = rt.buffer_from_slice(&zeros_bf).expect("z");
+                    let y_buf = rt.alloc_buffer(m * n * 2).expect("y");
+
+                    let batch = rt.begin_batch().expect("batch");
+                    bf16_ops
+                        .linear_affine_quantized(
+                            &batch,
+                            x_buf.as_slice(),
+                            &w_buf,
+                            &s_buf,
+                            &z_buf,
+                            None,
+                            y_buf.as_slice(),
+                            m,
+                            k,
+                            n,
+                            gs,
+                            bits,
+                        )
+                        .expect("linear_affine_quantized");
+                    batch.commit_and_wait().expect("commit");
+
+                    let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
+                    for r in 0..m {
+                        for c in 0..n {
+                            let mut ref_val = 0.0f32;
+                            for j in 0..k {
+                                let g = j / gs;
+                                let sc = bf16::from_bits(scales_bf[c * num_groups + g]).to_f32();
+                                let zr = bf16::from_bits(zeros_bf[c * num_groups + g]).to_f32();
+                                let q = if bits == 8 {
+                                    f32::from(wq_bytes[c * k + j])
+                                } else {
+                                    let b = wq_bytes[c * (k / 2) + (j / 2)];
+                                    f32::from(if j % 2 == 0 { b & 0xF } else { b >> 4 })
+                                };
+                                let x_v = bf16::from_bits(x_bf[r * k + j]).to_f32();
+                                ref_val += x_v * (q * sc + zr);
+                            }
+                            let got = bf16::from_bits(y_out[r * n + c]).to_f32();
+                            let tol = 0.08 + ref_val.abs() * 0.03;
+                            assert!(
+                                (got - ref_val).abs() <= tol,
+                                "bits={bits} gs={gs} m={m} ({r},{c}): got={got} ref={ref_val}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
