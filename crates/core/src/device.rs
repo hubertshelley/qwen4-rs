@@ -412,6 +412,12 @@ pub trait DeviceView: Copy + PartialEq + fmt::Debug {
     ///
     /// Returns [`crate::BackendError::InvalidArgs`] when the range exceeds the view.
     fn subslice(&self, rel_offset: usize, len_bytes: usize) -> Result<Self>;
+
+    /// Returns the GPU virtual address of the first byte of this view when the backend supports
+    /// indirect pointer-table dispatches (CUDA device pointers).
+    fn gpu_address(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Records kernel launches and submits them as one unit of GPU work.

@@ -130,5 +130,35 @@
     {"kernel": "rmsnorm_bf16", "shape": "1024x4096", "round1_gb_s": 803.1, "final_gb_s": 1691.8, "speedup": 2.11},
     {"kernel": "bf16_gemv", "shape": "1x4096x4096", "final_gb_s": 1575.4},
     {"kernel": "f32_gemv", "shape": "1x1024x4096", "final_gb_s": 1668.6}
-  ]
+  ],
+  "continuous_batching_a100": {
+    "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp (8-bit dense, 6-bit lm_head, 4-bit 256-expert MoE)",
+    "load_s": 16.39,
+    "steps": 128,
+    "engine_distinct_prompts": [
+      {"batch_size": 1, "ms_per_step": 5.58, "per_user_tok_s": 179.1, "aggregate_tok_s": 179.1, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 2, "ms_per_step": 7.20, "per_user_tok_s": 138.8, "aggregate_tok_s": 277.7, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 4, "ms_per_step": 10.68, "per_user_tok_s": 93.7, "aggregate_tok_s": 374.6, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 8, "ms_per_step": 15.34, "per_user_tok_s": 65.2, "aggregate_tok_s": 521.4, "step1_parity": "EXACT", "parity_16": "EXACT"},
+      {"batch_size": 16, "ms_per_step": 21.61, "per_user_tok_s": 46.3, "aggregate_tok_s": 740.5, "step1_parity": "EXACT", "baseline_tok_s": 76.4, "speedup_vs_baseline": 9.69},
+      {"batch_size": 32, "ms_per_step": 37.03, "per_user_tok_s": 27.0, "aggregate_tok_s": 864.3, "step1_parity": "EXACT"}
+    ],
+    "http_sse_tensa_serve": {
+      "cold_load_first_req_s": 16.37,
+      "solo_b1_mtp_k2": [
+        {"tokens": 256, "wall_tok_s": 219.5, "decode_tok_s": 222.81, "ttft_ms": 21.8},
+        {"tokens": 256, "wall_tok_s": 224.41, "decode_tok_s": 226.57, "ttft_ms": 15.3}
+      ],
+      "concurrent_distinct_prompts": [
+        {"batch_size": 4, "total_tokens": 991, "wall_s": 3.04, "aggregate_tok_s": 325.56, "per_req_tok_s": 81.39, "avg_ttft_ms": 226.2},
+        {"batch_size": 8, "total_tokens": 2011, "wall_s": 4.55, "aggregate_tok_s": 441.79, "per_req_tok_s": 55.22, "avg_ttft_ms": 335.3},
+        {"batch_size": 16, "total_tokens": 4063, "wall_s": 6.84, "aggregate_tok_s": 593.6, "per_req_tok_s": 37.1, "avg_ttft_ms": 641.0}
+      ],
+      "concurrent_same_prompt": [
+        {"batch_size": 8, "total_tokens": 2048, "wall_s": 4.84, "aggregate_tok_s": 422.82, "per_req_tok_s": 52.85, "avg_ttft_ms": 553.1},
+        {"batch_size": 16, "total_tokens": 4096, "wall_s": 6.33, "aggregate_tok_s": 647.45, "per_req_tok_s": 40.47, "avg_ttft_ms": 346.6}
+      ],
+      "unload_after_gib": 0.0
+    }
+  }
 }

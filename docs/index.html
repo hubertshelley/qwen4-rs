@@ -516,7 +516,114 @@
                 <text x="1194" y="300" text-anchor="middle" class="svg-sub">qwen3.5:35b Q4_K_M</text>
 
                 <text x="325" y="330" text-anchor="middle" class="svg-sub">tensa beats mlx-vlm by 2.62× (no MTP) / 3.86× (MTP K=2) &amp; prior Rust+MLX by +33.0%</text>
-                <text x="994" y="330" text-anchor="middle" class="svg-sub">Batch=1: tensa is 2.15× vLLM &amp; 2.62× Ollama · High-batch note: vLLM measured 697.7 (b=8) / 1,174.4 tok/s (b=16)</text>
+                <text x="994" y="330" text-anchor="middle" class="svg-sub">Batch=1: tensa is 2.15× vLLM &amp; 2.62× Ollama · Continuous Batching scaling on A100 shown directly below</text>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Chart 1B: Full-width A100 Continuous Batching Scaling (Engine + End-to-End HTTP/SSE) -->
+          <div class="chart-card full">
+            <div class="chart-head">
+              <h3 data-i18n="sc1b_title">NVIDIA A100 Iteration-Level Continuous Batching Scaling — Engine &amp; End-to-End HTTP/SSE</h3>
+              <span class="tag tag-green" data-i18n="sc1b_tag">9.69× Speedup vs R0 · 0 Graph Updates/Step · 0.00 GiB Unload</span>
+            </div>
+            <p class="sub" data-i18n="sc1b_sub">Left: tensa Native CUDA engine on 16 genuinely distinct prompts (oQ4e-mtp 8b dense + ~101 active 4b experts/layer, 128 steps). Right: end-to-end tensa serve HTTP/SSE (256t streaming, 16.4 s cold load -> 0.00 GiB unload) vs vLLM 0.35.0 ([prompt]*B AWQ-INT4, 65 s init, 36.1 GiB resident).</p>
+
+            <div class="svg-wrap">
+              <svg class="chart-svg" viewBox="0 0 1320 330" role="img" aria-label="NVIDIA A100 Continuous Batching Throughput Scaling">
+                <!-- LEFT PANEL: tensa Engine Scaling B=1..32 (scale 0..960 -> 210px, 0.21875 px/tok/s) -->
+                <text x="24" y="24" class="svg-label" fill="var(--cuda)">TENSA ENGINE — 16 Distinct Prompts (Aggregate tok/s, SM80 Tensor Core + Slot-Table Graph)</text>
+                <line x1="24" y1="254" x2="636" y2="254" class="svg-axis" />
+                <line x1="24" y1="201" x2="636" y2="201" class="svg-grid" />
+                <line x1="24" y1="149" x2="636" y2="149" class="svg-grid" />
+                <line x1="24" y1="96" x2="636" y2="96" class="svg-grid" />
+                <line x1="24" y1="44" x2="636" y2="44" class="svg-grid" />
+
+                <!-- B=1: 179.1 -> h=39, y=215 -->
+                <rect x="44" y="215" width="68" height="39" rx="6" fill="var(--cuda)" fill-opacity="0.58" />
+                <text x="78" y="206" text-anchor="middle" class="svg-val-cuda">179.1</text>
+                <text x="78" y="274" text-anchor="middle" class="svg-label">B = 1</text>
+                <text x="78" y="290" text-anchor="middle" class="svg-sub">5.58 ms</text>
+
+                <!-- B=2: 277.7 -> h=61, y=193 -->
+                <rect x="142" y="193" width="68" height="61" rx="6" fill="var(--cuda)" fill-opacity="0.68" />
+                <text x="176" y="184" text-anchor="middle" class="svg-val-cuda">277.7</text>
+                <text x="176" y="274" text-anchor="middle" class="svg-label">B = 2</text>
+                <text x="176" y="290" text-anchor="middle" class="svg-sub">7.20 ms</text>
+
+                <!-- B=4: 374.6 -> h=82, y=172 -->
+                <rect x="240" y="172" width="68" height="82" rx="6" fill="var(--cuda)" fill-opacity="0.78" />
+                <text x="274" y="163" text-anchor="middle" class="svg-val-cuda">374.6</text>
+                <text x="274" y="274" text-anchor="middle" class="svg-label">B = 4</text>
+                <text x="274" y="290" text-anchor="middle" class="svg-sub">10.68 ms</text>
+
+                <!-- B=8: 521.4 -> h=114, y=140 -->
+                <rect x="338" y="140" width="68" height="114" rx="6" fill="var(--cuda)" fill-opacity="0.88" />
+                <text x="372" y="131" text-anchor="middle" class="svg-val-cuda">521.4</text>
+                <text x="372" y="274" text-anchor="middle" class="svg-label">B = 8</text>
+                <text x="372" y="290" text-anchor="middle" class="svg-sub">15.34 ms</text>
+
+                <!-- B=16: 740.5 -> h=162, y=92 -->
+                <rect x="436" y="92" width="68" height="162" rx="6" fill="var(--cuda)" />
+                <text x="470" y="83" text-anchor="middle" class="svg-val-cuda">740.5</text>
+                <text x="470" y="274" text-anchor="middle" class="svg-label">B = 16</text>
+                <text x="470" y="290" text-anchor="middle" class="svg-sub">21.61 ms (9.7×)</text>
+
+                <!-- B=32: 864.3 -> h=189, y=65 -->
+                <rect x="534" y="65" width="68" height="189" rx="6" fill="var(--accent)" />
+                <text x="568" y="56" text-anchor="middle" class="svg-val-accent">864.3</text>
+                <text x="568" y="274" text-anchor="middle" class="svg-label">B = 32</text>
+                <text x="568" y="290" text-anchor="middle" class="svg-sub">37.03 ms</text>
+
+                <!-- Divider -->
+                <line x1="664" y1="16" x2="664" y2="318" class="svg-axis" stroke-dasharray="5 5" />
+
+                <!-- RIGHT PANEL: End-to-End Serving Comparison (scale 0..1300 -> 210px, 0.1615 px/tok/s) -->
+                <text x="692" y="24" class="svg-label" fill="var(--ink)">END-TO-END CONCURRENT SERVING — tensa serve HTTP/SSE vs vLLM 0.35.0 (tok/s)</text>
+                <line x1="692" y1="254" x2="1296" y2="254" class="svg-axis" />
+                <line x1="692" y1="201" x2="1296" y2="201" class="svg-grid" />
+                <line x1="692" y1="149" x2="1296" y2="149" class="svg-grid" />
+                <line x1="692" y1="96" x2="1296" y2="96" class="svg-grid" />
+                <line x1="692" y1="44" x2="1296" y2="44" class="svg-grid" />
+
+                <!-- 1. tensa HTTP B=1 MTP: 226.6 -> h=37, y=217 -->
+                <rect x="708" y="217" width="76" height="37" rx="6" fill="var(--cuda)" />
+                <text x="746" y="208" text-anchor="middle" class="svg-val-cuda">226.6</text>
+                <text x="746" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
+                <text x="746" y="290" text-anchor="middle" class="svg-sub">B=1 MTP (15ms)</text>
+
+                <!-- 2. tensa HTTP B=8 Distinct: 441.8 -> h=71, y=183 -->
+                <rect x="808" y="183" width="76" height="71" rx="6" fill="var(--cuda)" fill-opacity="0.86" />
+                <text x="846" y="174" text-anchor="middle" class="svg-val-cuda">441.8</text>
+                <text x="846" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
+                <text x="846" y="290" text-anchor="middle" class="svg-sub">B=8 Distinct</text>
+
+                <!-- 3. tensa HTTP B=16 Distinct: 593.6 -> h=96, y=158 -->
+                <rect x="908" y="158" width="76" height="96" rx="6" fill="var(--cuda)" />
+                <text x="946" y="149" text-anchor="middle" class="svg-val-cuda">593.6</text>
+                <text x="946" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
+                <text x="946" y="290" text-anchor="middle" class="svg-sub">B=16 Distinct</text>
+
+                <!-- 4. tensa HTTP B=16 SamePrompt: 647.5 -> h=105, y=149 -->
+                <rect x="1008" y="149" width="76" height="105" rx="6" fill="var(--accent)" />
+                <text x="1046" y="140" text-anchor="middle" class="svg-val-accent">647.5</text>
+                <text x="1046" y="274" text-anchor="middle" class="svg-label">tensa HTTP</text>
+                <text x="1046" y="290" text-anchor="middle" class="svg-sub">B=16 SamePrompt</text>
+
+                <!-- 5. vLLM B=8 AWQ-INT4: 697.7 -> h=113, y=141 -->
+                <rect x="1108" y="141" width="76" height="113" rx="6" fill="var(--purple)" fill-opacity="0.82" />
+                <text x="1146" y="132" text-anchor="middle" class="svg-val">697.7</text>
+                <text x="1146" y="274" text-anchor="middle" class="svg-label">vLLM 0.35.0</text>
+                <text x="1146" y="290" text-anchor="middle" class="svg-sub">B=8 AWQ-INT4</text>
+
+                <!-- 6. vLLM B=16 AWQ-INT4: 1174.4 -> h=190, y=64 -->
+                <rect x="1208" y="64" width="76" height="190" rx="6" fill="var(--purple)" />
+                <text x="1246" y="55" text-anchor="middle" class="svg-val">1,174.4</text>
+                <text x="1246" y="274" text-anchor="middle" class="svg-label">vLLM 0.35.0</text>
+                <text x="1246" y="290" text-anchor="middle" class="svg-sub">B=16 AWQ-INT4</text>
+
+                <text x="330" y="316" text-anchor="middle" class="svg-sub">A100 B=1..8 exact 16-step parity · M5 Pro Metal 4 NAX scales to 185.7 tok/s @ B=4 (2.20× B=1, HTTP/SSE 156.5 tok/s)</text>
+                <text x="994" y="316" text-anchor="middle" class="svg-sub">tensa leads B=1 by 2.15× &amp; loads in 16.4 s (-&gt; 0.00 GiB); vLLM leads B=16 via AWQ-INT4 Marlin MoE</text>
               </svg>
             </div>
           </div>
@@ -1222,6 +1329,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           sc1_title: "同机 LLM 解码大比拼 — Apple M5 Pro（Metal）与 NVIDIA A100（CUDA）",
           sc1_tag: "35B-A3B 4-bit MoE · 256t 贪心 · 单路 Batch=1",
           sc1_sub: "左：同一份 mlx-community/Qwen4-35B-A3B-oQ4e-mtp 权重在 M5 Pro 64 GB 上实测；右：A100-SXM4-40GB 单路实测（vLLM 0.35.0 跑 Qwen4-AWQ-INT4，Ollama 0.40.22 跑 qwen3.5:35b Q4_K_M）。",
+          sc1b_title: "NVIDIA A100 迭代级连续批处理扩展性 — 引擎基准与端到端 HTTP/SSE",
+          sc1b_tag: "较第 0 轮提速 9.69× · 每步 0 次图更新 · 卸载归零 0.00 GiB",
+          sc1b_sub: "左：tensa 原生 CUDA 引擎 16 条异构 Prompt 实测（oQ4e-mtp 8-bit Dense + 每层约 101 活跃 4-bit 专家，128 步）。右：端到端 tensa serve HTTP/SSE（256t 流式，16.4 s 按需加载 -> 0.00 GiB 卸载）对比 vLLM 0.35.0（[prompt]*B 同构 AWQ-INT4，65 s 初始化，常驻 36.1 GiB）。",
           m_asr_a100_title: "A100 语音识别实测（同一 5.76 s 音频）",
           m_asr_a100_sub: "在 NVIDIA A100-SXM4-40GB 上直接对比 CUDA ASR 引擎（一字不差转写）",
           m_asr_a100_note: "tensa 在 125 ms 内单次编码输出双轨逐字+净化+口癖 Diff，零 Python；PyTorch Whisper 仅模型加载就需 13.11 s。",

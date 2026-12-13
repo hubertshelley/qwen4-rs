@@ -75,8 +75,9 @@ Every number below is **100% directly measured on real hardware** (archived with
 | :--- | :--- | :--- | ---: | :--- |
 | **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native CUDA, MTP `K=2`)* | `Qwen4-35B-A3B` (`oQ4e-mtp`) | **236.9–251.8 tok/s** | **2.15× faster** than `vLLM` `b=1`; `0.00 GiB` idle |
 | **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native CUDA, Greedy)* | `Qwen4-35B-A3B` (`oQ4e-mtp`) | **195.4–200.1 tok/s** | **1.71× faster** than `vLLM` `b=1`, **2.08×** vs `Ollama` |
+| **LLM (`batch=8 / 16 / 32`)** | **`tensa 0.1.0`** *(Native CUDA Continuous Batching)* | `Qwen4-35B-A3B` (`oQ4e-mtp`, 8b dense) | **521.4 / 740.5 / 864.3 tok/s** | 16 genuinely distinct prompts (~101 active experts/layer); HTTP/SSE `593.6` (distinct) / `647.5 tok/s` (same-prompt) @ `b=16`; `16.4 s` load -> `0.00 GiB` unload |
 | **LLM (`batch=1`)** | **`vLLM 0.35.0`** *(torch 2.14.0+cu130, CUDA Graph)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **116.5–117.1 tok/s** | Engine init `38.67 s`; `36.14 GiB` VRAM resident |
-| **LLM (`batch=8 / 16`)** | **`vLLM 0.35.0`** *(high-batch serving)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | `87.2 / 73.4 tok/s` per req (continuous batching sweet spot) |
+| **LLM (`batch=8 / 16`)** | **`vLLM 0.35.0`** *(high-batch serving)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | `[prompt] * B` AWQ-INT4 Marlin Tensor Core MoE (`87.2 / 73.4 tok/s` per req) |
 | **LLM (`batch=1`)** | **`Ollama 0.40.22`** *(libggml-cuda v13, 41/41 GPU)* | `qwen3.5:35b` (`qwen35moe` Q4_K_M) | **96.1–96.2 tok/s** | 256t greedy, 521× CUDA Graphs reused |
 | **ASR (`5.76 s` WAV)** | **`tensa 0.1.0`** *(Native CUDA, Dual track)* | `cohere-transcribe-2.0-nano` | **125.3–132.8 ms (`39.8× RT`)** | Single-encode verbatim + clean + filler diff |
 | **ASR (`5.76 s` WAV)** | **`faster-whisper 1.2.1`** *(CTranslate2 fp16)* | `large-v3-turbo` (`beam=1 / 5`) | **158.1 / 218.9 ms (`36.4× / 26.3× RT`)** | `2.16 s` load |
@@ -88,6 +89,7 @@ Every number below is **100% directly measured on real hardware** (archived with
 | :--- | :--- | :--- | ---: | :--- |
 | **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native Metal 4, MTP `K=2`)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **132.2 tok/s** (`122.2` `<think>`) | **3.86× faster** than `mlx-vlm`; `5.22 s` load; `19.6 GiB` compact |
 | **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native Metal 4, Greedy)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **89.5 tok/s** | **2.62× faster** than `mlx-vlm` without MTP |
+| **LLM (`batch=2 / 4`)** | **`tensa 0.1.0`** *(Native Metal 4 Continuous Batching)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`dense_bits=4`) | **133.1 / 185.7 tok/s** | **2.20×** aggregate vs `b=1` (`parity_16=EXACT`); HTTP/SSE **`156.5 tok/s`** @ `b=4`; `0.00 GiB` unload |
 | **LLM (`batch=1`)** | **Prior Rust+MLX 0.32.5** *(same host)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **99.4 tok/s** (`77.0` `<think>`) | `~15 s` cold load; `65.8 tok/s` JSON Schema |
 | **LLM (`batch=1`)** | **`mlx-vlm 0.8.4`** *(Python, mlx 0.32.5)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **31.9–34.2 tok/s** | `7.07 s` warm-cache load; `34.92 GiB` peak RAM |
 | **ASR (`5.76 s` WAV)** | **`tensa 0.1.0`** *(Native Metal 4, Dual)* | `cohere-transcribe-2.0-nano` | **197.6–210.3 ms (`29.1× RT`)** | `31.7× RT` on 6.24 s clip; `1.17 GiB -> 0.00 GiB` |

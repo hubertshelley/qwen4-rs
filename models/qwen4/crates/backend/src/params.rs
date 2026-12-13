@@ -77,6 +77,57 @@ pub struct GdnParams {
     pub eps: f32,
 }
 
+/// Per-slot device pointer descriptor for batched Gated DeltaNet decode (`24` bytes, 8-byte
+/// aligned; matches CUDA `gdn_detail::GdnSlotDesc`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnSlotDesc {
+    /// Device pointer to `prev_conv_state`.
+    pub prev_conv: u64,
+    /// Device pointer to `new_conv_state`.
+    pub new_conv: u64,
+    /// Device pointer to in-place `recurrent_state`.
+    pub rec_state: u64,
+}
+
+/// Per-slot device pointer and position descriptor for batched QSA decode (`48` bytes, 8-byte
+/// aligned; matches CUDA `qsa_ops_detail::QsaSlotDesc`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QsaSlotDesc {
+    /// Device pointer to `k_cache`.
+    pub k_cache: u64,
+    /// Device pointer to `v_cache`.
+    pub v_cache: u64,
+    /// Device pointer to `pending_k`.
+    pub pending_k: u64,
+    /// Device pointer to `block_keys`.
+    pub block_keys: u64,
+    /// Current KV cache offset before appending this token.
+    pub offset: u32,
+    /// Pre-allocated KV cache time capacity for this slot.
+    pub max_ctx: u32,
+    /// Total completed indexer blocks after appending this token (`(offset + 1) / r`).
+    pub n_blocks: u32,
+    /// Explicit struct tail padding.
+    pub _pad: u32,
+}
+
+/// Per-slot device pointer descriptor for batched Layer-1 PLE decode (`32` bytes, 8-byte aligned;
+/// matches CUDA `ple_and_sample_detail::PleSlotDesc`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PleSlotDesc {
+    /// Device pointer to `prev_tail`.
+    pub prev_tail: u64,
+    /// Device pointer to `new_tail`.
+    pub new_tail: u64,
+    /// Device pointer to `prev_conv_state`.
+    pub prev_conv: u64,
+    /// Device pointer to `new_conv_state`.
+    pub new_conv: u64,
+}
+
 /// Uniform parameters for End-to-End Fused MoE kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

@@ -279,15 +279,27 @@ template <int BITS> __device__ __forceinline__ float weight_at(const Raw& r, uin
 template <int BITS> __device__ __forceinline__ float dot8_raw(const Raw& r, uint s8, const float (&xv)[8]) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     if constexpr (BITS == 4) {
-        const uint packed = r.w[s8];
-        a0 = fmaf(static_cast<float>((packed) & 0xFu), xv[0], a0);
-        a1 = fmaf(static_cast<float>((packed >> 4) & 0xFu), xv[1], a1);
-        a2 = fmaf(static_cast<float>((packed >> 8) & 0xFu), xv[2], a2);
-        a3 = fmaf(static_cast<float>((packed >> 12) & 0xFu), xv[3], a3);
-        a0 = fmaf(static_cast<float>((packed >> 16) & 0xFu), xv[4], a0);
-        a1 = fmaf(static_cast<float>((packed >> 20) & 0xFu), xv[5], a1);
-        a2 = fmaf(static_cast<float>((packed >> 24) & 0xFu), xv[6], a2);
-        a3 = fmaf(static_cast<float>((packed >> 28) & 0xFu), xv[7], a3);
+        // Bit-exact IEEE-754 4-bit -> f32 unpack without `I2F` (`cvt.rn.f32.u32` runs at 1/4
+        // FFMA throughput on Ampere) and with only 1 shift for all 8 nibbles:
+        // `as_float(0x4B000000 | (q << s)) * 2^-s - (2^(23-s))` is bit-identical to `float(q)`.
+        const uint lo = r.w[s8];
+        const uint hi = lo >> 16;
+        const float q0 = __uint_as_float(0x4B000000u | (lo & 0x000Fu)) - 8388608.0f;
+        const float q1 = fmaf(__uint_as_float(0x4B000000u | (lo & 0x00F0u)), 0.0625f, -524288.0f);
+        const float q2 = fmaf(__uint_as_float(0x4B000000u | (lo & 0x0F00u)), 0.00390625f, -32768.0f);
+        const float q3 = fmaf(__uint_as_float(0x4B000000u | (lo & 0xF000u)), 0.000244140625f, -2048.0f);
+        const float q4 = __uint_as_float(0x4B000000u | (hi & 0x000Fu)) - 8388608.0f;
+        const float q5 = fmaf(__uint_as_float(0x4B000000u | (hi & 0x00F0u)), 0.0625f, -524288.0f);
+        const float q6 = fmaf(__uint_as_float(0x4B000000u | (hi & 0x0F00u)), 0.00390625f, -32768.0f);
+        const float q7 = fmaf(__uint_as_float(0x4B000000u | (hi & 0xF000u)), 0.000244140625f, -2048.0f);
+        a0 = fmaf(q0, xv[0], a0);
+        a1 = fmaf(q1, xv[1], a1);
+        a2 = fmaf(q2, xv[2], a2);
+        a3 = fmaf(q3, xv[3], a3);
+        a0 = fmaf(q4, xv[4], a0);
+        a1 = fmaf(q5, xv[5], a1);
+        a2 = fmaf(q6, xv[6], a2);
+        a3 = fmaf(q7, xv[7], a3);
     } else if constexpr (BITS == 8) {
         const uint w0 = r.w[2u * s8];
         const uint w1 = r.w[2u * s8 + 1u];
@@ -488,5 +500,46 @@ template <int BITS, uint ROWS> struct WarpUnroll {
 };
 
 }  // namespace q4q
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// SM80+ BF16 Tensor Core MMA & ldmatrix helpers for quantized tiled GEMM.
+__device__ __forceinline__ uint q4_f32x2_to_bf16x2(float lo, float hi) {
+    uint out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
+__device__ __forceinline__ uint q4_smem_addr(const void* ptr) {
+    return static_cast<uint>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void q4_ldmatrix_x4(uint (&r)[4], const void* smem_ptr) {
+    const uint addr = q4_smem_addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(addr)
+    );
+}
+
+__device__ __forceinline__ void q4_mma_m16n8k16_bf16(
+    float (&d)[4],
+    const uint (&a)[4],
+    const uint (&b)[2],
+    const float (&c)[4]
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+}
+#endif  // __CUDA_ARCH__ >= 800
 
 #endif  // QWEN4_COMMON_CUH

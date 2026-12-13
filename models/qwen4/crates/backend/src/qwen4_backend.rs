@@ -27,6 +27,39 @@ pub struct LaunchTuning {
     pub fuse_moe_shared_down: bool,
     /// Use multi-block argmax over large vocabularies (`S <= 16`).
     pub multiblock_argmax: bool,
+    /// Minimum batch/sequence length `S` where `encode_moe_block` switches from direct per-slot
+    /// MoE kernels to expert-grouped sorted prefill MoE (`8` on Metal NAX, `64` on CUDA where
+    /// direct MoE is much faster for `batch = 1..=32` continuous batching).
+    pub grouped_moe_min_s: u32,
+    /// Minimum row count `M` where `qmv_or_qmm` switches from warp-per-row `qmm_small_m` to
+    /// hardware matrix-unit `qmm_tiled` (`9` on Metal, `5` on CUDA SM80+ Tensor Cores).
+    pub tiled_qmm_min_m: u32,
+    /// Minimum output width `N` where `qmm_tiled` (64-col tiles) saturates the GPU SMs; narrower
+    /// shapes with `M >= 5` stay on warp-per-row `qmm_small_m` or `qmm_splitk_small_m` (`0` on
+    /// Metal, `4096` on wide CUDA GPUs).
+    pub tiled_qmm_min_n: u32,
+    /// Rows per SIMD group computed by `qmm_small_m` (`2` on Metal, `1` on wide CUDA GPUs).
+    pub small_m_nr: u32,
+    /// Maximum output width `N` for `qmm_splitk_small_m` (`0` disables; `512` on wide CUDA GPUs
+    /// covers `hc.down` N=260 and `shared_gate` N=1 across all `M >= 5`).
+    pub splitk_small_m_max_n: u32,
+    /// Output rows per threadgroup for `moe_grouped_gate_up_swiglu_4b` (`64` on Metal NAX, `8` on
+    /// CUDA register-resident warp-per-row grouped MoE).
+    pub grouped_moe_gate_up_bn: u32,
+    /// Output rows per threadgroup for `moe_grouped_down_4b` (`64` on Metal NAX, `32` on CUDA
+    /// register-resident half-warp-per-row grouped MoE).
+    pub grouped_moe_down_bn: u32,
+    /// Use compact active-expert list (`expert_offsets[E+1..]`) and `grid.z = min(E, S*top_k)` in
+    /// `moe_grouped_prefill_4b` (`true` on CUDA, `false` on Metal).
+    pub grouped_moe_compact_experts: bool,
+    /// Use SM80+ BF16 Tensor Core `qmm_tc16`/`qmm_tc32` (`BN=16, BK=128`, 2-stage SMEM, optional
+    /// Split-K) for continuous batching `5 <= M <= 32, N > 32` (`true` on SM80+ CUDA, `false` on
+    /// Metal).
+    pub tc_cb_qmm: bool,
+    /// Use indirect GPU pointer-table batched kernels for per-slot GDN/QSA/PLE decode steps so
+    /// continuous batching emits ONE launch per layer with ZERO per-step CUDA Graph node updates
+    /// (`true` on CUDA, `false` on Metal).
+    pub batched_slot_tables: bool,
 }
 
 /// Output rows each SIMD group computes in Qwen4's warp-per-rows decode kernels.
@@ -100,6 +133,16 @@ mod metal_impl {
             fuse_moe_router_topk: false,
             fuse_moe_shared_down: false,
             multiblock_argmax: false,
+            grouped_moe_min_s: 16,
+            tiled_qmm_min_m: if profile.has_nax { 8 } else { 9 },
+            tiled_qmm_min_n: 0,
+            small_m_nr: 2,
+            splitk_small_m_max_n: 0,
+            grouped_moe_gate_up_bn: 64,
+            grouped_moe_down_bn: 64,
+            grouped_moe_compact_experts: false,
+            tc_cb_qmm: false,
+            batched_slot_tables: false,
         }
     }
 
@@ -198,6 +241,16 @@ mod cuda_impl {
                 fuse_moe_router_topk: true,
                 fuse_moe_shared_down: true,
                 multiblock_argmax: true,
+                grouped_moe_min_s: 8,
+                tiled_qmm_min_m: 5,
+                tiled_qmm_min_n: 4096,
+                small_m_nr: 1,
+                splitk_small_m_max_n: 32,
+                grouped_moe_gate_up_bn: 8,
+                grouped_moe_down_bn: 32,
+                grouped_moe_compact_experts: true,
+                tc_cb_qmm: self.compute_capability().0 >= 8,
+                batched_slot_tables: true,
             }
         }
     }

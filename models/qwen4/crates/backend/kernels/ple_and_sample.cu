@@ -618,3 +618,92 @@ Q4_KERNEL gpu_argmax_bf16_multiblock_native(Q4_GRID_PARAM, const bfloat* __restr
     ple_and_sample_detail::argmax_bf16_multiblock(logits, out_ids, vocab_map, partial_vals,
                                                   partial_idxs, done, p, tgid.x, tgid.y);
 }
+
+namespace ple_and_sample_detail {
+
+// Byte-identical to Rust `#[repr(C)] PleSlotDesc` (32 bytes, 8-byte aligned).
+struct PleSlotDesc {
+    unsigned long long prev_tail;
+    unsigned long long new_tail;
+    unsigned long long prev_conv;
+    unsigned long long new_conv;
+};
+
+}  // namespace ple_and_sample_detail
+
+// Batched pointer-table PLE n-gram hash lookup for B independent slots in ONE launch.
+// Grid: (head_dim, num_heads, B) threads, block (min(head_dim, 128), 1, 1).
+Q4_KERNEL ple_ngram_hash_lookup_batched_native(Q4_GRID_PARAM,
+                                               const ple_and_sample_detail::PleSlotDesc* __restrict__ slots,
+                                               const int* __restrict__ token_ids,
+                                               const long long* __restrict__ mults,
+                                               const long long* __restrict__ head_sizes,
+                                               const long long* __restrict__ head_row_offs,
+                                               const uchar* __restrict__ table_w,
+                                               const bfloat* __restrict__ table_s,
+                                               const bfloat* __restrict__ table_b,
+                                               bfloat* __restrict__ emb_out,
+                                               const ple_and_sample_detail::PleHashParams p) {
+    using namespace ple_and_sample_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;
+    }
+    const uint3 gid = thread_position_in_grid();
+    const uint b = gid.z;
+    if (gid.x >= p.head_dim || gid.y >= p.num_heads || b >= p.S) {
+        return;
+    }
+    const PleSlotDesc desc = slots[b];
+    PleHashParams lp = p;
+    lp.S = 1u;
+    ngram_hash_lookup(
+        reinterpret_cast<const int*>(desc.prev_tail),
+        token_ids + b,
+        mults,
+        head_sizes,
+        head_row_offs,
+        table_w,
+        table_s,
+        table_b,
+        emb_out + usize(b) * usize(p.num_heads * p.head_dim),
+        reinterpret_cast<int*>(desc.new_tail),
+        lp,
+        gid.x,
+        gid.y,
+        0u
+    );
+}
+
+// Batched pointer-table PLE dilated short-conv1d + SiLU + residual add for B slots in ONE launch.
+// Grid: (HC * D, B, 1) threads, block (min(HC * D, 256), 1, 1).
+Q4_KERNEL ple_short_conv_add_batched_native(Q4_GRID_PARAM, const bfloat* __restrict__ conv_in,
+                                            const bfloat* __restrict__ gated,
+                                            const ple_and_sample_detail::PleSlotDesc* __restrict__ slots,
+                                            const bfloat* __restrict__ conv_w,
+                                            bfloat* __restrict__ hidden_inout,
+                                            const ple_and_sample_detail::PleGateParams p) {
+    using namespace ple_and_sample_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;
+    }
+    const uint3 gid = thread_position_in_grid();
+    const uint b = gid.y;
+    if (gid.x >= p.HC * p.D || b >= p.S) {
+        return;
+    }
+    const PleSlotDesc desc = slots[b];
+    PleGateParams lp = p;
+    lp.S = 1u;
+    const usize row_elems = usize(p.HC) * usize(p.D);
+    short_conv_add(
+        conv_in + usize(b) * row_elems,
+        gated + usize(b) * row_elems,
+        reinterpret_cast<const bfloat*>(desc.prev_conv),
+        conv_w,
+        reinterpret_cast<bfloat*>(desc.new_conv),
+        hidden_inout + usize(b) * row_elems,
+        lp,
+        gid.x,
+        0u
+    );
+}

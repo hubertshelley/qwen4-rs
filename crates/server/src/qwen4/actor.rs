@@ -18,8 +18,9 @@ use std::{
 
 use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_engine::{
-    DefaultBackend, GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, Qwen4Model,
-    StreamGenerationStats, StreamSession, StreamStepOutcome,
+    BatchedDecodeWorkspace, BatchedSlotPrep, DefaultBackend, GrammarDriver, MaskAction, ModelCache,
+    ModelLoadOptions, Qwen4Model, StreamGenerationStats, StreamSession, StreamStepOutcome,
+    slot_sampling_views,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
@@ -35,12 +36,14 @@ use super::metrics::ServerMetrics;
 /// Minimum shared prefix token count required to trigger an automatic prefix-cache hit.
 const MIN_AUTO_PREFIX_HIT: usize = 16;
 
-/// Decode quantum (steps or MTP verify cycles) per active session when multiple concurrent
-/// requests are interleaved in round-robin mode (~150–250 ms per slice).
-const CONCURRENT_DECODE_QUANTUM: usize = 16;
+/// Decode quantum (steps or MTP verify cycles) when only a single request is active: keeps solo
+/// `batch=1` at full Lightning MTP speed while checking `rx` every ~30–60 ms so newly arriving
+/// requests join continuous batching without head-of-line stalls.
+const SOLO_DECODE_QUANTUM: usize = 4;
 
-/// Decode quantum when only a single request is active (zero switching overhead).
-const SOLO_DECODE_QUANTUM: usize = 256;
+/// Maximum prefill chunks run before yielding back to active decode sessions so concurrent
+/// streams maintain smooth token pacing during heavy prefill arrivals.
+const PREFILL_CHUNK_QUANTUM: usize = 1;
 
 /// GPU backend this server runs the engine on (`clade:DES-439` §6).
 type EngineBackend = DefaultBackend;
@@ -73,17 +76,21 @@ pub fn default_prefix_cache_tokens(working_set_bytes: u64) -> usize {
     }
 }
 
-/// Computes the maximum number of concurrently resident active generation sessions interleaved
-/// by the GPU actor based on available GPU working-set memory.
+/// Computes the maximum number of concurrently active continuous-batching sessions based on
+/// available GPU working-set memory.
+///
+/// Qwen4-35B-A3B's 30 GDN layers use fixed-size recurrent state (~4 MiB/request) and its 10 QSA
+/// layers consume only ~20.5 KiB/token, so 8–16 concurrent sessions fit comfortably alongside
+/// the weights and amortize weight bandwidth across the entire batch.
 #[must_use]
 pub fn default_max_active_sessions(working_set_bytes: u64) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     if working_set_bytes >= 80 * GIB {
-        4
-    } else if working_set_bytes >= 40 * GIB {
-        3
+        16
+    } else if working_set_bytes >= 36 * GIB {
+        8
     } else {
-        2
+        4
     }
 }
 
@@ -966,8 +973,12 @@ fn run_gpu_thread(
         .max_prefix_cache_tokens
         .unwrap_or_else(|| default_prefix_cache_tokens(working_set_bytes));
     let state_token_budget = prefix_token_budget.max(262_144);
-    let max_active_sessions =
-        default_max_active_sessions(working_set_bytes).min(cfg.max_concurrency.max(1));
+    let base_active_sessions = if caps.is_wide_gpu {
+        default_max_active_sessions(working_set_bytes).max(16)
+    } else {
+        default_max_active_sessions(working_set_bytes)
+    };
+    let max_active_sessions = base_active_sessions.min(cfg.max_concurrency.max(1));
 
     tracing::info!(
         device = model.device_name(),
@@ -1015,7 +1026,9 @@ fn run_gpu_thread(
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
     let mut prefix_cache = PrefixCache::new(cfg.max_prefix_cache, prefix_token_budget);
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
-    let mut active_sessions: VecDeque<ActiveSession> = VecDeque::new();
+    let mut active_sessions: Vec<ActiveSession> = Vec::new();
+    let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
+    let mut prefill_cursor: usize = 0;
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -1069,77 +1082,249 @@ fn run_gpu_thread(
                 &mut prefix_cache,
                 req,
             ) {
-                active_sessions.push_back(session);
+                active_sessions.push(session);
             }
         }
 
-        // Advance one active session by a single cooperative quantum (one prefill chunk or
-        // `CONCURRENT_DECODE_QUANTUM` decode steps when siblings are active) and rotate it to the
-        // back of the queue so multiple concurrent agents stream smoothly without stalling.
-        if let Some(mut active) = active_sessions.pop_front() {
-            let decode_quantum = if active_sessions.is_empty() && pending_gens.is_empty() {
+        if active_sessions.is_empty() {
+            continue;
+        }
+
+        // 1. Chunked Prefill: advance at most ONE prefill chunk per loop turn (round-robin across
+        //    prefilling sessions) so incoming requests enter the decode batch rapidly while
+        //    existing decode streams never stall.
+        let prefill_idx = if !active_sessions.is_empty() {
+            let n = active_sessions.len();
+            let start = prefill_cursor % n;
+            (0..n)
+                .map(|off| (start + off) % n)
+                .find(|&idx| active_sessions[idx].session.is_prefill())
+        } else {
+            None
+        };
+        if let Some(idx) = prefill_idx {
+            prefill_cursor = idx.wrapping_add(1);
+            let mut active = active_sessions.remove(idx);
+            let outcome = step_solo_session(
+                &model,
+                &mut active,
+                PREFILL_CHUNK_QUANTUM,
+                &mut prefix_cache,
+            );
+            handle_session_outcome(
+                &model,
+                &message_end_tokens,
+                &metrics,
+                &mut peak_gpu_bytes,
+                &mut state_pool,
+                &mut prefix_cache,
+                &mut active_sessions,
+                active,
+                outcome,
+            );
+            // If there are already >=2 decode-ready sessions, fall through to step them once
+            // this turn too so prefill arrivals never starve active decoders!
+        }
+
+        // 2. Iteration-Level Continuous Batching Decode:
+        //    - Solo decode (`decode_ready == 1` and no prefilling siblings): run native solo
+        //      `StreamSession::step` with Lightning MTP (`K=2`) for zero single-user regression!
+        //    - Concurrent decode (`decode_ready >= 2`): step ALL ready decode sessions together in
+        //      ONE GPU command list via `Qwen4Model::step_batched_decode`, amortizing 100% of model
+        //      weight reads across all active requests!
+        let decode_indices: Vec<usize> = active_sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.session.is_decode_ready().then_some(i))
+            .collect();
+
+        if decode_indices.len() == 1 && active_sessions.len() == 1 {
+            let mut active = active_sessions.remove(0);
+            let quantum = if pending_gens.is_empty() {
                 SOLO_DECODE_QUANTUM
             } else {
-                CONCURRENT_DECODE_QUANTUM
+                1
             };
-            let prompt_for_cp = active.req.prompt_ids.clone();
-            let header_cp = active.header_checkpoint_len;
-            let tx = active.req.tx.clone();
-            let cancel = Arc::clone(&active.req.cancel);
-
-            let step_res = active.session.step(
+            let outcome = step_solo_session(&model, &mut active, quantum, &mut prefix_cache);
+            handle_session_outcome(
                 &model,
-                &mut active.cache,
-                &cancel,
-                decode_quantum,
-                active.grammar.as_mut(),
-                |cp_cache, cp_len| {
-                    if cp_len >= MIN_AUTO_PREFIX_HIT
-                        && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
-                        && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
-                        && let Ok(cloned) = model.clone_cache(cp_cache)
-                    {
-                        let kind = if header_cp == Some(cp_len) {
-                            PrefixKind::SystemHeader
-                        } else {
-                            PrefixKind::PreGen
-                        };
-                        prefix_cache.insert(prefix_slice.to_vec(), cloned, kind, None);
-                    }
-                },
-                |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
+                &message_end_tokens,
+                &metrics,
+                &mut peak_gpu_bytes,
+                &mut state_pool,
+                &mut prefix_cache,
+                &mut active_sessions,
+                active,
+                outcome,
             );
+        } else if decode_indices.len() == 1 {
+            let idx = decode_indices[0];
+            let mut active = active_sessions.remove(idx);
+            let outcome = step_solo_session(&model, &mut active, 1, &mut prefix_cache);
+            handle_session_outcome(
+                &model,
+                &message_end_tokens,
+                &metrics,
+                &mut peak_gpu_bytes,
+                &mut state_pool,
+                &mut prefix_cache,
+                &mut active_sessions,
+                active,
+                outcome,
+            );
+        } else if decode_indices.len() >= 2 {
+            // Pull all decode-ready sessions out while keeping any prefilling sessions intact.
+            let mut decode_sessions: Vec<ActiveSession> = Vec::with_capacity(decode_indices.len());
+            let mut remaining_prefill: Vec<ActiveSession> =
+                Vec::with_capacity(active_sessions.len().saturating_sub(decode_indices.len()));
+            for s in active_sessions.drain(..) {
+                if s.session.is_decode_ready() {
+                    decode_sessions.push(s);
+                } else {
+                    remaining_prefill.push(s);
+                }
+            }
+            active_sessions = remaining_prefill;
 
-            match step_res {
-                Ok(StreamStepOutcome::Continue) => {
-                    active_sessions.push_back(active);
+            // Prepare every decode session's input token + optional penalty/grammar buffers.
+            let mut ready_sessions: Vec<ActiveSession> = Vec::with_capacity(decode_sessions.len());
+            let mut preps: Vec<BatchedSlotPrep<EngineBackend>> =
+                Vec::with_capacity(decode_sessions.len());
+            let mut input_tokens: Vec<i32> = Vec::with_capacity(decode_sessions.len());
+
+            for mut active in decode_sessions {
+                let cancel = Arc::clone(&active.req.cancel);
+                let g_opt = active.grammar.as_mut().map(|g| g as &mut dyn GrammarDriver);
+                match active
+                    .session
+                    .prepare_batched_slot(&model, &mut active.cache, &cancel, g_opt)
+                {
+                    Ok(prep @ BatchedSlotPrep::Ready { input_token, .. }) => {
+                        input_tokens.push(input_token);
+                        preps.push(prep);
+                        ready_sessions.push(active);
+                    }
+                    Ok(BatchedSlotPrep::Finished(stats)) => {
+                        finalize_generation(
+                            &model,
+                            &message_end_tokens,
+                            &metrics,
+                            &mut peak_gpu_bytes,
+                            &mut state_pool,
+                            &mut prefix_cache,
+                            active.req,
+                            active.cache,
+                            active.pregen_checkpoint_len,
+                            stats,
+                        );
+                    }
+                    Err(e) => {
+                        metrics.record_failure();
+                        let _ = active
+                            .req
+                            .tx
+                            .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+                    }
                 }
-                Ok(StreamStepOutcome::Finished(stats)) => {
-                    finalize_generation(
-                        &model,
-                        &message_end_tokens,
-                        &metrics,
-                        &mut peak_gpu_bytes,
-                        &mut state_pool,
-                        &mut prefix_cache,
-                        active.req,
-                        active.cache,
-                        active.pregen_checkpoint_len,
-                        stats,
-                    );
+            }
+
+            if ready_sessions.len() == 1 {
+                // Only one remained after cancellation/max_tokens checks: put it back for solo.
+                if let Some(s) = ready_sessions.pop() {
+                    active_sessions.push(s);
                 }
-                Err(e) => {
-                    metrics.record_failure();
-                    let _ = active
-                        .req
-                        .tx
-                        .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+            } else if ready_sessions.len() >= 2 {
+                let ws_res: std::result::Result<&mut BatchedDecodeWorkspace<EngineBackend>, _> =
+                    match batched_ws.as_mut() {
+                        Some(ws) => Ok(ws),
+                        None => {
+                            let max_ctx = ready_sessions
+                                .iter()
+                                .map(|s| s.cache.max_ctx)
+                                .max()
+                                .unwrap_or(4096);
+                            let init_b =
+                                u32::try_from(max_active_sessions.max(ready_sessions.len()))
+                                    .unwrap_or(16);
+                            match model.new_batched_decode_workspace(init_b, max_ctx) {
+                                Ok(ws) => Ok(batched_ws.insert(ws)),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+
+                match ws_res {
+                    Ok(ws) => {
+                        let sampled_res = {
+                            let mut cache_refs: Vec<&mut EngineCache> =
+                                ready_sessions.iter_mut().map(|s| &mut s.cache).collect();
+                            let slot_views = slot_sampling_views(&preps);
+                            model.step_batched_decode(
+                                &input_tokens,
+                                &mut cache_refs,
+                                &slot_views,
+                                ws,
+                            )
+                        };
+                        match sampled_res {
+                            Ok(sampled_tokens) => {
+                                for (mut active, tok) in
+                                    ready_sessions.into_iter().zip(sampled_tokens)
+                                {
+                                    let tx = active.req.tx.clone();
+                                    let cancel = Arc::clone(&active.req.cancel);
+                                    let g_opt = active
+                                        .grammar
+                                        .as_mut()
+                                        .map(|g| g as &mut dyn GrammarDriver);
+                                    let commit_res = active.session.commit_batched_token(
+                                        tok,
+                                        &cancel,
+                                        g_opt,
+                                        |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                    );
+                                    handle_session_outcome(
+                                        &model,
+                                        &message_end_tokens,
+                                        &metrics,
+                                        &mut peak_gpu_bytes,
+                                        &mut state_pool,
+                                        &mut prefix_cache,
+                                        &mut active_sessions,
+                                        active,
+                                        commit_res,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for active in ready_sessions {
+                                    metrics.record_failure();
+                                    let _ = active
+                                        .req
+                                        .tx
+                                        .send(TokenEvent::Error(ActorError::internal(msg.clone())));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for active in ready_sessions {
+                            metrics.record_failure();
+                            let _ = active
+                                .req
+                                .tx
+                                .send(TokenEvent::Error(ActorError::internal(msg.clone())));
+                        }
+                    }
                 }
             }
         }
     }
 
     shared_ctx.with_autoreleasepool(|| {
+        drop(batched_ws);
         drop(active_sessions);
         drop(pending_gens);
         drop(state_pool);
@@ -1152,6 +1337,80 @@ fn run_gpu_thread(
         allocated_mib = shared_ctx.current_allocated_bytes() / (1024 * 1024),
         "qwen4-gpu actor shut down cleanly and reclaimed GPU memory"
     );
+}
+
+fn step_solo_session(
+    model: &EngineModel,
+    active: &mut ActiveSession,
+    decode_quantum: usize,
+    prefix_cache: &mut PrefixCache,
+) -> qwen4_rs_engine::Result<StreamStepOutcome> {
+    let prompt_for_cp = active.req.prompt_ids.clone();
+    let header_cp = active.header_checkpoint_len;
+    let tx = active.req.tx.clone();
+    let cancel = Arc::clone(&active.req.cancel);
+    active.session.step(
+        model,
+        &mut active.cache,
+        &cancel,
+        decode_quantum,
+        active.grammar.as_mut(),
+        |cp_cache, cp_len| {
+            if cp_len >= MIN_AUTO_PREFIX_HIT
+                && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
+                && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
+                && let Ok(cloned) = model.clone_cache(cp_cache)
+            {
+                let kind = if header_cp == Some(cp_len) {
+                    PrefixKind::SystemHeader
+                } else {
+                    PrefixKind::PreGen
+                };
+                prefix_cache.insert(prefix_slice.to_vec(), cloned, kind, None);
+            }
+        },
+        |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_session_outcome(
+    model: &EngineModel,
+    message_end_tokens: &[u32],
+    metrics: &Arc<ServerMetrics>,
+    peak_gpu_bytes: &mut usize,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    active_sessions: &mut Vec<ActiveSession>,
+    active: ActiveSession,
+    outcome: qwen4_rs_engine::Result<StreamStepOutcome>,
+) {
+    match outcome {
+        Ok(StreamStepOutcome::Continue) => {
+            active_sessions.push(active);
+        }
+        Ok(StreamStepOutcome::Finished(stats)) => {
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                peak_gpu_bytes,
+                state_pool,
+                prefix_cache,
+                active.req,
+                active.cache,
+                active.pregen_checkpoint_len,
+                stats,
+            );
+        }
+        Err(e) => {
+            metrics.record_failure();
+            let _ = active
+                .req
+                .tx
+                .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+        }
+    }
 }
 
 fn dispatch_or_enqueue(
@@ -1574,9 +1833,9 @@ mod tests {
         assert_eq!(default_prefix_cache_tokens(96 * GIB), 524_288);
         assert_eq!(default_prefix_cache_tokens(160 * GIB), 1_048_576);
 
-        assert_eq!(default_max_active_sessions(32 * GIB), 2);
-        assert_eq!(default_max_active_sessions(48 * GIB), 3);
-        assert_eq!(default_max_active_sessions(96 * GIB), 4);
+        assert_eq!(default_max_active_sessions(32 * GIB), 4);
+        assert_eq!(default_max_active_sessions(48 * GIB), 8);
+        assert_eq!(default_max_active_sessions(96 * GIB), 16);
     }
 
     #[test]

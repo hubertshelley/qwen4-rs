@@ -102,6 +102,27 @@ impl KernelLibrary<CudaContext> for CudaLibrary {
                 reason: format!("kernel not found in CUDA module: {err}"),
             })?;
         let raw = function.cu_function();
+        // Maximize shared-memory carveout for kernels with > 8 KiB static SMEM (e.g. SM80+
+        // 2-stage Tensor Core QMM) so A100/H100 grant up to 164 KiB/SM instead of the 48 KiB
+        // default, raising occupancy from 3 blocks/SM to 8 blocks/SM.
+        // SAFETY: `raw` is a live `CUfunction` belonging to `self.module`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut smem_bytes: i32 = 0;
+            if sys::cuFuncGetAttribute(
+                &raw mut smem_bytes,
+                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+                raw,
+            ) == sys::CUresult::CUDA_SUCCESS
+                && smem_bytes > 8192
+            {
+                let _ = sys::cuFuncSetAttribute(
+                    raw,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                );
+            }
+        }
         Ok(CudaKernel {
             name: Arc::from(name),
             module: Arc::clone(&self.module),

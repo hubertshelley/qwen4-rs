@@ -580,3 +580,90 @@ Q4_KERNEL qsa_indexed_sdpa_prefill_gqa8_native(Q4_GRID_PARAM, const bfloat* __re
 
     gqa8_store_gated(proj_all, out, p, s, hq, d_off, o, l_sum);
 }
+
+namespace qsa_ops_detail {
+
+// Byte-identical to Rust `#[repr(C)] QsaSlotDesc` (48 bytes, 8-byte aligned).
+struct QsaSlotDesc {
+    unsigned long long k_cache;
+    unsigned long long v_cache;
+    unsigned long long pending_k;
+    unsigned long long block_keys;
+    uint offset;
+    uint max_ctx;
+    uint n_blocks;
+    uint _pad;
+};
+
+}  // namespace qsa_ops_detail
+
+// 4. Batched pointer-table Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append across B
+//    heterogeneous slots in ONE launch (reads per-slot `k_cache`, `v_cache`, `offset`, `max_ctx`).
+//    dispatch_threads grid (32, ceil((HQ + 2*HK)/4)*4, B), threadgroup (32, 4, 1).
+Q4_KERNEL qsa_qk_norm_rope_kv_write_batched_native(Q4_GRID_PARAM, const bfloat* __restrict__ proj_all,
+                                                   const bfloat* __restrict__ q_w,
+                                                   const bfloat* __restrict__ k_w,
+                                                   bfloat* __restrict__ q_out,
+                                                   const qsa_ops_detail::QsaSlotDesc* __restrict__ slots,
+                                                   const qsa_ops_detail::QsaParams p) {
+    using namespace qsa_ops_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;  // warp-uniform (blockDim.x == 32)
+    }
+    const uint3 gid = thread_position_in_grid();
+    const uint head_slot = gid.y;
+    const uint b = gid.z;
+    if (head_slot >= p.HQ + 2u * p.HK || b >= p.S) {
+        return;
+    }
+    const QsaSlotDesc desc = slots[b];
+    QsaParams lp = p;
+    lp.S = 1u;
+    lp.offset = desc.offset;
+    lp.max_ctx = desc.max_ctx;
+    qk_norm_rope_kv_write(
+        proj_all + usize(b) * usize(p.in_stride),
+        q_w,
+        k_w,
+        q_out + usize(b) * usize(p.HQ) * usize(p.D),
+        reinterpret_cast<bfloat*>(desc.k_cache),
+        reinterpret_cast<bfloat*>(desc.v_cache),
+        lp,
+        thread_index_in_simdgroup(),
+        head_slot,
+        0u
+    );
+}
+
+// 5. Batched pointer-table flash-decoding dense GQA SDPA + fused output sigmoid gate across B
+//    heterogeneous slots in ONE launch (eliminates B-way graph node mutations on `offset`).
+//    dispatch_threadgroups (1, HQ, B), threadgroup (32, 8, 1).
+Q4_KERNEL qsa_dense_sdpa_gated_batched_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_in,
+                                              const bfloat* __restrict__ proj_all,
+                                              const qsa_ops_detail::QsaSlotDesc* __restrict__ slots,
+                                              bfloat* __restrict__ out,
+                                              const qsa_ops_detail::QsaParams p) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint b = tgid.z;
+    if (tgid.y >= p.HQ || b >= p.S) {
+        return;  // block-uniform
+    }
+    const QsaSlotDesc desc = slots[b];
+    QsaParams lp = p;
+    lp.S = 1u;
+    lp.offset = desc.offset;
+    lp.max_ctx = desc.max_ctx;
+    sdpa_decode_gated<false>(
+        q_in + usize(b) * usize(p.HQ) * usize(p.D),
+        reinterpret_cast<const bfloat*>(desc.k_cache),
+        reinterpret_cast<const bfloat*>(desc.v_cache),
+        proj_all + usize(b) * usize(p.in_stride),
+        nullptr,
+        out + usize(b) * usize(p.HQ) * usize(p.D),
+        lp,
+        0u,
+        make_uint3(0u, tgid.y, 0u)
+    );
+}
