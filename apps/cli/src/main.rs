@@ -106,6 +106,12 @@ enum Command {
         /// Optional VoxCPM2 LoRA adapter checkpoint directory or `.safetensors` file.
         #[arg(long)]
         tts_lora: Option<PathBuf>,
+        /// Optional IndexTTS-2.5 local checkpoint directory (auto-detects local HF cache).
+        #[arg(long)]
+        indextts_model_dir: Option<PathBuf>,
+        /// Model ID exposed in `/v1/runtime/models` for IndexTTS-2.5.
+        #[arg(long, default_value = "indextts-2.5")]
+        indextts_model_id: String,
         /// Optional Studio static frontend directory (falls back to embedded Studio UI).
         #[arg(long)]
         studio_dir: Option<PathBuf>,
@@ -208,6 +214,21 @@ enum Command {
         /// Pitch fine-tuning in semitones (`-6.0..=+6.0`).
         #[arg(long, default_value_t = 0.0)]
         pitch: f32,
+        /// 8-class emotion vector for IndexTTS-2.5 (`happy:0.6,calm:0.2` or 8 floats).
+        #[arg(long)]
+        emo: Option<String>,
+        /// Emotion blending alpha for IndexTTS-2.5 (`0.0..=2.0`, default `1.0`).
+        #[arg(long)]
+        emo_alpha: Option<f32>,
+        /// GPT sampling temperature for IndexTTS-2.5 (`0.05..=2.0`).
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// GPT top-k for IndexTTS-2.5 (`0..=8194`, default `3`).
+        #[arg(long)]
+        top_k: Option<u32>,
+        /// Language hint (`zh` or `en`).
+        #[arg(long, short)]
+        language: Option<String>,
         /// Output audio format (`wav` or `pcm`).
         #[arg(long, default_value = "wav")]
         format: String,
@@ -255,7 +276,7 @@ enum Command {
         /// Music prompt.
         prompt: String,
     },
-    /// Video generation capability (Phase P4: ltfx).
+    /// Video generation capability (Phase P4: ltx).
     Video {
         /// Video prompt.
         prompt: String,
@@ -295,6 +316,8 @@ async fn main() -> Result<()> {
             tts_model,
             tts_model_id,
             tts_lora,
+            indextts_model_dir,
+            indextts_model_id,
             studio_dir,
         } => {
             cmd_serve(
@@ -313,6 +336,8 @@ async fn main() -> Result<()> {
                 tts_model,
                 tts_model_id,
                 tts_lora,
+                indextts_model_dir,
+                indextts_model_id,
                 studio_dir,
             )
             .await
@@ -364,6 +389,11 @@ async fn main() -> Result<()> {
             prompt_text,
             speed,
             pitch,
+            emo,
+            emo_alpha,
+            temperature,
+            top_k,
+            language,
             format,
             keep_alive,
             output,
@@ -380,6 +410,11 @@ async fn main() -> Result<()> {
                 prompt_text,
                 speed,
                 pitch,
+                emo,
+                emo_alpha,
+                temperature,
+                top_k,
+                language,
                 format,
                 keep_alive,
                 output,
@@ -417,7 +452,7 @@ async fn main() -> Result<()> {
             bail!("Music models (ace-music) will be migrated in Phase P4 (clade:RFC-109)")
         }
         Command::Video { .. } => {
-            bail!("Video models (ltfx) will be migrated in Phase P4 (clade:RFC-109)")
+            bail!("Video models (ltx) will be migrated in Phase P4 (clade:RFC-109)")
         }
         Command::Svg { .. } => {
             bail!("SVG models (unlimited-svg) will be migrated in Phase P4 (clade:RFC-109)")
@@ -529,6 +564,8 @@ async fn cmd_serve(
     tts_model: Option<String>,
     tts_model_id: String,
     tts_lora: Option<PathBuf>,
+    indextts_model_dir: Option<PathBuf>,
+    indextts_model_id: String,
     studio_dir: Option<PathBuf>,
 ) -> Result<()> {
     let backend =
@@ -765,6 +802,45 @@ async fn cmd_serve(
     }
     #[cfg(not(all(feature = "tts", target_os = "macos", not(feature = "cuda"))))]
     let _ = (tts_model, tts_model_id, tts_lora);
+
+    #[cfg(all(feature = "indextts", target_os = "macos", not(feature = "cuda")))]
+    {
+        let resolved_itts = indextts_model_dir.or_else(|| {
+            index_tts_rs_core::models::resolve_model_dir(
+                None,
+                index_tts_rs_core::config::DEFAULT_MODEL_REPO,
+            )
+            .ok()
+        });
+        if let Some(dir) = resolved_itts {
+            let loader = Arc::new(tensa_server::indextts::IndexTtsLoader::new(
+                Arc::clone(&backend),
+                dir.clone(),
+                None,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: indextts_model_id.clone(),
+                    family: "index-tts".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Tts],
+                    estimated_bytes: 2_200 * 1024 * 1024,
+                    source_path: Some(dir.clone()),
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+            if !advertised_caps.iter().any(|c| c == "tts") {
+                advertised_caps.push("tts".to_owned());
+            }
+            tracing::info!(
+                model = %indextts_model_id,
+                dir = %dir.display(),
+                "registered on-demand IndexTTS-2.5 expressive TTS model"
+            );
+        }
+    }
+    #[cfg(not(all(feature = "indextts", target_os = "macos", not(feature = "cuda"))))]
+    let _ = (indextts_model_dir, indextts_model_id);
 
     let watchdog = models.spawn_watchdog();
 

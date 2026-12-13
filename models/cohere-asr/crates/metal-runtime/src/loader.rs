@@ -1,18 +1,12 @@
-//! Direct-`pread` safetensors loader (single-file and sharded), load-time FP32 `BatchNorm1d`
-//! folding for Conformer depthwise convolutions, and GPU online `Q8`/`Q4` weight quantization.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+//! Direct-`pread` safetensors loader backed by [`tensa_core::SafetensorsRepo`], load-time FP32
+//! `BatchNorm1d` folding for Conformer depthwise convolutions, and GPU online `Q8`/`Q4` weight
+//! quantization.
 
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::Read as _,
-    os::unix::fs::FileExt as _,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 use cohere_transcribe_core::Precision;
 use half::bf16;
-use serde::Deserialize;
+use tensa_core::SafetensorsRepo;
 
 use crate::{
     MetalError,
@@ -20,41 +14,11 @@ use crate::{
     ops::MetalOps,
 };
 
-#[derive(Debug, Clone, Deserialize)]
-struct TensorEntry {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [usize; 2],
-}
-
-#[derive(Debug, Deserialize)]
-struct ShardedIndex {
-    weight_map: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone)]
-struct TensorLoc {
-    file_idx: usize,
-    dtype: String,
-    shape: Vec<usize>,
-    abs_offset: u64,
-    byte_len: usize,
-}
-
 /// Zero-copy, direct-`pread` safetensors reader supporting both single `model.safetensors` and
-/// sharded `model.safetensors.index.json` checkpoints.
+/// sharded `model.safetensors.index.json` checkpoints via [`tensa_core::SafetensorsRepo`].
+#[derive(Debug)]
 pub struct SafetensorsReader {
-    files: Vec<File>,
-    tensors: HashMap<String, TensorLoc>,
-}
-
-impl std::fmt::Debug for SafetensorsReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SafetensorsReader")
-            .field("num_files", &self.files.len())
-            .field("num_tensors", &self.tensors.len())
-            .finish()
-    }
+    repo: SafetensorsRepo,
 }
 
 impl SafetensorsReader {
@@ -64,73 +28,15 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] on missing files or malformed safetensors headers.
     pub fn open_dir(model_dir: &Path) -> Result<Self, MetalError> {
-        let single = model_dir.join("model.safetensors");
-        let index = model_dir.join("model.safetensors.index.json");
-
-        let file_paths: Vec<PathBuf> = if single.is_file() {
-            vec![single]
-        } else if index.is_file() {
-            let text = std::fs::read_to_string(&index)?;
-            let parsed: ShardedIndex = serde_json::from_str(&text)
-                .map_err(|e| MetalError::Safetensors(format!("invalid index json: {e}")))?;
-            let mut uniq: Vec<String> = parsed.weight_map.into_values().collect();
-            uniq.sort();
-            uniq.dedup();
-            uniq.into_iter().map(|f| model_dir.join(f)).collect()
-        } else {
-            return Err(MetalError::Safetensors(format!(
-                "no model.safetensors or model.safetensors.index.json in {}",
-                model_dir.display()
-            )));
-        };
-
-        let mut files = Vec::with_capacity(file_paths.len());
-        let mut tensors = HashMap::new();
-
-        for (file_idx, path) in file_paths.iter().enumerate() {
-            let mut f = File::open(path)?;
-            let mut len_buf = [0u8; 8];
-            f.read_exact(&mut len_buf)?;
-            let hdr_len = u64::from_le_bytes(len_buf) as usize;
-            let mut hdr_bytes = vec![0u8; hdr_len];
-            f.read_exact(&mut hdr_bytes)?;
-            let raw_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&hdr_bytes)
-                .map_err(|e| {
-                    MetalError::Safetensors(format!(
-                        "invalid safetensors header in {}: {e}",
-                        path.display()
-                    ))
-                })?;
-            let data_start = 8u64 + hdr_len as u64;
-            for (name, val) in raw_map {
-                if name == "__metadata__" {
-                    continue;
-                }
-                let entry: TensorEntry = serde_json::from_value(val).map_err(|e| {
-                    MetalError::Safetensors(format!("invalid tensor entry '{name}': {e}"))
-                })?;
-                let byte_len = entry.data_offsets[1].saturating_sub(entry.data_offsets[0]);
-                tensors.insert(
-                    name,
-                    TensorLoc {
-                        file_idx,
-                        dtype: entry.dtype,
-                        shape: entry.shape,
-                        abs_offset: data_start + entry.data_offsets[0] as u64,
-                        byte_len,
-                    },
-                );
-            }
-            files.push(f);
-        }
-
-        Ok(Self { files, tensors })
+        let repo =
+            SafetensorsRepo::open(model_dir).map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        Ok(Self { repo })
     }
 
     /// Returns `true` if `name` exists in the checkpoint.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
+        self.repo.contains(name)
     }
 
     /// Returns the shape of `name`.
@@ -138,9 +44,9 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError::Safetensors`] if `name` is missing.
     pub fn shape(&self, name: &str) -> Result<&[usize], MetalError> {
-        self.tensors
-            .get(name)
-            .map(|l| l.shape.as_slice())
+        self.repo
+            .meta(name)
+            .map(|m| m.shape.as_slice())
             .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))
     }
 
@@ -149,13 +55,11 @@ impl SafetensorsReader {
     /// # Errors
     /// Returns [`MetalError`] if missing or read fails.
     pub fn read_raw(&self, name: &str) -> Result<(Vec<u8>, String, Vec<usize>), MetalError> {
-        let loc = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
-        let mut buf = vec![0u8; loc.byte_len];
-        self.files[loc.file_idx].read_exact_at(&mut buf, loc.abs_offset)?;
-        Ok((buf, loc.dtype.clone(), loc.shape.clone()))
+        let (meta, buf) = self
+            .repo
+            .read_vec(name)
+            .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+        Ok((buf, meta.dtype_str().to_owned(), meta.shape.clone()))
     }
 
     /// Reads a tensor as `Vec<f32>` (supporting `BF16`, `F16`, and `F32` storage).
@@ -251,7 +155,7 @@ impl SafetensorsReader {
             ctx.buffer_from_slice(&bf)?
         };
 
-        if precision == Precision::Bf16 || in_dim < 64 {
+        if precision == Precision::Bf16 || !in_dim.is_multiple_of(64) {
             residency.add_buffer(&bf16_buf);
             return Ok(WeightMatrix::Bf16 {
                 weights: bf16_buf,
@@ -269,7 +173,7 @@ impl SafetensorsReader {
                 let q_buf = ctx.alloc_buffer(out_dim * in_dim)?;
                 let batch = ctx.begin_batch()?;
                 ops.requantize_q8(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
-                batch.commit_and_wait();
+                batch.commit_and_wait()?;
                 residency.add_buffer(&q_buf);
                 residency.add_buffer(&scales);
                 residency.add_buffer(&zeros);
@@ -286,7 +190,7 @@ impl SafetensorsReader {
                 let q_buf = ctx.alloc_buffer(out_dim * packed_cols)?;
                 let batch = ctx.begin_batch()?;
                 ops.requantize_q4(&batch, &bf16_buf, &q_buf, &scales, &zeros, out_dim, in_dim)?;
-                batch.commit_and_wait();
+                batch.commit_and_wait()?;
                 residency.add_buffer(&q_buf);
                 residency.add_buffer(&scales);
                 residency.add_buffer(&zeros);

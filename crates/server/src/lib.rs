@@ -11,6 +11,8 @@
 
 #[cfg(feature = "asr")]
 pub mod asr;
+#[cfg(feature = "indextts")]
+pub mod indextts;
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
 pub mod registry;
@@ -25,11 +27,10 @@ use axum::{
     extract::DefaultBodyLimit,
     routing::{get, post},
 };
+pub use registry::{EndpointRecord, EndpointRegistryGuard};
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager};
 use tokio::net::{TcpListener, UnixListener};
 use tower_http::trace::TraceLayer;
-
-pub use registry::{EndpointRecord, EndpointRegistryGuard};
 
 /// Default HTTP body limit (128 MiB to accommodate audio/image uploads while bounding DoS).
 const DEFAULT_MAX_BODY_BYTES: usize = 128 * 1024 * 1024;

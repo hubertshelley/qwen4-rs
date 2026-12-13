@@ -1,7 +1,8 @@
 //! Zero-MLX native Apple Metal 2/3/4 AOT compute runtime for `voxcpm-rs`, backed by the shared
 //! `tensa-metal` GPU context and isolated `MetalLibrary` (`clade:RFC-109`, `clade:DES-418`).
 //!
-//! All raw `objc2-metal` FFI stays inside `tensa-metal`; this crate enforces `#![forbid(unsafe_code)]`.
+//! All raw `objc2-metal` FFI stays inside `tensa-metal`; this crate enforces
+//! `#![forbid(unsafe_code)]`.
 #![forbid(unsafe_code)]
 
 pub mod context;

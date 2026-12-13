@@ -335,26 +335,23 @@ fn resolve_tts_model_id(
     }
     snapshots
         .into_iter()
-        .find(|m| {
-            m.descriptor
-                .capabilities
-                .contains(&ModelCapability::Tts)
-        })
+        .find(|m| m.descriptor.capabilities.contains(&ModelCapability::Tts))
         .map(|m| m.descriptor.id)
         .ok_or_else(|| {
             api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "tts_model_unavailable",
-                "no TTS model is registered on this tensa daemon; run `tensa pull voxcpm` and restart `tensa serve`",
+                "no TTS model is registered on this tensa daemon; run `tensa pull voxcpm` and \
+                 restart `tensa serve`",
             )
         })
 }
 
-async fn acquire_tts(
+async fn acquire_tts_lease(
     state: &TensaServerState,
     headers: &HeaderMap,
     requested_model: Option<&str>,
-) -> Result<(TtsActorHandle, tensa_runtime::ModelLease), Response> {
+) -> Result<(String, tensa_runtime::ModelLease), Response> {
     let model_id = resolve_tts_model_id(state, requested_model)?;
     let opts = AcquireOptions {
         keep_alive: parse_keep_alive_header(headers),
@@ -365,14 +362,7 @@ async fn acquire_tts(
         .acquire(&model_id, opts)
         .await
         .map_err(error_response)?;
-    let loaded = lease.downcast_ref::<LoadedVoxCpm>().ok_or_else(|| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "wrong_model_type",
-            format!("model `{model_id}` is not a VoxCPM TTS engine"),
-        )
-    })?;
-    Ok((loaded.handle(), lease))
+    Ok((model_id, lease))
 }
 
 #[derive(Debug, Deserialize)]
@@ -422,6 +412,25 @@ struct SpeechRequest {
     /// Save synthesized WAV to `ArtifactStore` history (defaults to `true` for non-streaming WAV).
     #[serde(default, alias = "save_artifact")]
     save_artifact: Option<bool>,
+    /// Optional 8-class emotion vector for IndexTTS-2.5
+    /// (`[happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]`).
+    #[serde(default, alias = "emo_vec", alias = "emo_vector")]
+    emo_vector: Option<[f32; 8]>,
+    /// Optional emotion blending multiplier for IndexTTS-2.5 (`0.0..=2.0`, default `1.0`).
+    #[serde(default, alias = "emo_alpha")]
+    emo_alpha: Option<f32>,
+    /// Optional base64-encoded emotion reference audio for IndexTTS-2.5.
+    #[serde(default, alias = "emo_audio_base64")]
+    emo_audio_base64: Option<String>,
+    /// Optional GPT sampling temperature for IndexTTS-2.5 (`0.05..=2.0`).
+    #[serde(default)]
+    temperature: Option<f32>,
+    /// Optional GPT top-k for IndexTTS-2.5 (`0..=8194`, default `3`).
+    #[serde(default, alias = "top_k")]
+    top_k: Option<u32>,
+    /// Optional explicit language hint (`"zh"` or `"en"`).
+    #[serde(default)]
+    language: Option<String>,
 }
 
 fn default_wav() -> String {
@@ -514,6 +523,93 @@ async fn handle_audio_speech(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    let emo_wav = match decode_optional_audio_b64(req.emo_audio_base64.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let (model_id, lease) = match acquire_tts_lease(&state, &headers, req.model.as_deref()).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+
+    #[cfg(feature = "indextts")]
+    if let Some(loaded_itts) = lease.downcast_ref::<crate::indextts::LoadedIndexTts>() {
+        let engine = loaded_itts.engine();
+        let format = req.response_format.trim().to_ascii_lowercase();
+        let outcome = match crate::indextts::synthesize_indextts(
+            &engine,
+            crate::indextts::IndexTtsSynthParams {
+                text,
+                voice: req.voice.as_deref(),
+                ref_wav: ref_wav.as_deref(),
+                emo_wav: emo_wav.as_deref(),
+                emo_vector: req.emo_vector,
+                emo_alpha: req.emo_alpha,
+                speed: req.speed,
+                temperature: req.temperature,
+                top_k: req.top_k,
+                language: req.language.as_deref(),
+                format: &format,
+            },
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
+        };
+        drop(lease);
+
+        let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
+            let preview: String = text.chars().take(120).collect();
+            state
+                .artifacts
+                .put_bytes(
+                    ModelCapability::Tts,
+                    &model_id,
+                    outcome.content_type,
+                    outcome.ext,
+                    &preview,
+                    &outcome.payload,
+                )
+                .await
+                .ok()
+                .map(|meta| meta.id)
+        } else {
+            None
+        };
+
+        let mut resp = (
+            [(header::CONTENT_TYPE, outcome.content_type)],
+            outcome.payload,
+        )
+            .into_response();
+        if let Ok(sr) = HeaderValue::from_str(&outcome.sample_rate.to_string()) {
+            resp.headers_mut().insert("x-audio-sample-rate", sr);
+        }
+        if let Ok(dur) = HeaderValue::from_str(&outcome.duration_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-duration-ms", dur);
+        }
+        if let Ok(elapsed) = HeaderValue::from_str(&outcome.elapsed_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Some(id) = artifact_id
+            && let Ok(val) = HeaderValue::from_str(&id)
+        {
+            resp.headers_mut().insert("x-tensa-artifact-id", val);
+        }
+        return resp;
+    }
+
+    let _ = emo_wav;
+    let Some(loaded_vox) = lease.downcast_ref::<LoadedVoxCpm>() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wrong_model_type",
+            format!("model `{model_id}` is not a supported TTS engine"),
+        );
+    };
+    let handle = loaded_vox.handle();
 
     let mut resolved_instruct = req.instruct.clone();
     let mut voice_prompt = match VoicePrompt::from_wav_bytes(
@@ -569,10 +665,6 @@ async fn handle_audio_speech(
     synth.instruct = resolved_instruct;
     synth.voice_prompt = voice_prompt;
 
-    let (handle, lease) = match acquire_tts(&state, &headers, req.model.as_deref()).await {
-        Ok(pair) => pair,
-        Err(resp) => return resp,
-    };
     let sample_rate = handle.sample_rate();
 
     if req.stream {
@@ -693,9 +785,14 @@ async fn handle_list_voices() -> impl IntoResponse {
     let saved = VoiceStore::open(VoiceStore::default_dir())
         .and_then(|store| store.list())
         .unwrap_or_default();
+    #[cfg(feature = "indextts")]
+    let indextts_voices = crate::indextts::list_indextts_voices().await;
+    #[cfg(not(feature = "indextts"))]
+    let indextts_voices: Vec<serde_json::Value> = Vec::new();
     Json(serde_json::json!({
         "presets": presets,
         "voices": saved,
+        "indexttsVoices": indextts_voices,
     }))
 }
 

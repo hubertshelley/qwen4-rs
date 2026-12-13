@@ -315,12 +315,9 @@ mod tests {
         let ctx = MetalContext::new()?;
         let lib = ctx.compile_source(
             "test_noop",
-            "kernel void noop_copy(device const uint* src [[buffer(0)]], \
-             device uint* dst [[buffer(1)]], \
-             constant uint* params [[buffer(2)]], \
-             uint gid [[thread_position_in_grid]]) { \
-                 if (gid == 0) { dst[0] = src[0] + params[0]; } \
-             }",
+            "kernel void noop_copy(device const uint* src [[buffer(0)]], device uint* dst \
+             [[buffer(1)]], constant uint* params [[buffer(2)]], uint gid \
+             [[thread_position_in_grid]]) { if (gid == 0) { dst[0] = src[0] + params[0]; } }",
         )?;
         let pipe = lib.kernel("noop_copy")?;
         let src = ctx.alloc_buffer(64, Placement::Host)?;

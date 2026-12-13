@@ -13,10 +13,9 @@ keywords = ["metal", "apple-silicon", "tts", "voxcpm", "inference"]
 
 [dependencies]
 half.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tensa-core.workspace = true
 tensa-metal.workspace = true
+tensa-ops.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]

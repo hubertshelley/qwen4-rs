@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts"]
+default = ["qwen4", "asr", "tts", "indextts"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -35,6 +35,11 @@ tts = [
     "dep:voxcpm-rs-core",
     "tensa-server/tts",
 ]
+indextts = [
+    "tts",
+    "dep:index-tts-rs-core",
+    "tensa-server/indextts",
+]
 cuda = ["tensa/cuda"]
 
 [dependencies]
@@ -45,6 +50,7 @@ base64.workspace = true
 clap.workspace = true
 cohere-transcribe = { workspace = true, optional = true }
 futures-util.workspace = true
+index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
 mime_guess.workspace = true
 qwen4-rs-core = { workspace = true, optional = true }

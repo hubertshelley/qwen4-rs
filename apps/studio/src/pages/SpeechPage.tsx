@@ -19,6 +19,18 @@ interface SavedVoice {
   hasRefAudio?: boolean;
 }
 
+interface IndexTtsVoice {
+  id: string;
+  path: string;
+  sizeBytes: number;
+}
+
+interface TtsModelOption {
+  id: string;
+  family: string;
+  state: string;
+}
+
 interface HistoryItem {
   id: string;
   capability: string;
@@ -33,6 +45,17 @@ interface SpeechPageProps {
   onModelActivity: () => void;
 }
 
+const EMOTION_LABELS: readonly string[] = [
+  "Happy",
+  "Angry",
+  "Sad",
+  "Afraid",
+  "Disgusted",
+  "Melancholic",
+  "Surprised",
+  "Calm",
+];
+
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -45,14 +68,19 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 
 export function SpeechPage({ onModelActivity }: SpeechPageProps) {
   const [text, setText] = useState(
-    "Hello from Tensa Studio! VoxCPM2 loads on demand and reclaims GPU memory automatically when idle.",
+    "Hello from Tensa Studio! Speech models load on demand and reclaim GPU memory automatically when idle.",
   );
+  const [ttsModels, setTtsModels] = useState<TtsModelOption[]>([]);
+  const [selectedModel, setSelectedModel] = useState<string>("");
   const [presets, setPresets] = useState<VoicePreset[]>([]);
   const [savedVoices, setSavedVoices] = useState<SavedVoice[]>([]);
+  const [indexttsVoices, setIndexttsVoices] = useState<IndexTtsVoice[]>([]);
   const [voice, setVoice] = useState<string>("");
   const [instruct, setInstruct] = useState<string>("");
   const [speed, setSpeed] = useState<number>(1.0);
   const [pitch, setPitch] = useState<number>(0.0);
+  const [emoVec, setEmoVec] = useState<number[]>([0, 0, 0, 0, 0, 0, 0, 0]);
+  const [emoAlpha, setEmoAlpha] = useState<number>(1.0);
   const [unloadAfter, setUnloadAfter] = useState<boolean>(false);
   const [refFileName, setRefFileName] = useState<string | null>(null);
   const [refAudioBase64, setRefAudioBase64] = useState<string | null>(null);
@@ -63,19 +91,46 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
   const [metaInfo, setMetaInfo] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
 
+  const activeModelMeta = ttsModels.find((m) => m.id === selectedModel);
+  const isIndexTts =
+    activeModelMeta?.family === "index-tts" ||
+    selectedModel.toLowerCase().includes("indextts");
+
   const loadVoicesAndHistory = useCallback(async () => {
     try {
-      const [vRes, hRes] = await Promise.all([
+      const [mRes, vRes, hRes] = await Promise.all([
+        fetch("/v1/runtime/models"),
         fetch("/v1/audio/voices"),
         fetch("/v1/history?capability=tts&limit=12"),
       ]);
+      if (mRes.ok) {
+        const mData = (await mRes.json()) as {
+          models?: Array<{
+            descriptor: { id: string; family: string; capabilities: string[] };
+            state: string;
+          }>;
+        };
+        const options = (mData.models ?? [])
+          .filter((m) => m.descriptor.capabilities.includes("tts"))
+          .map((m) => ({
+            id: m.descriptor.id,
+            family: m.descriptor.family,
+            state: m.state,
+          }));
+        setTtsModels(options);
+        setSelectedModel((prev) =>
+          prev && options.some((o) => o.id === prev) ? prev : (options[0]?.id ?? ""),
+        );
+      }
       if (vRes.ok) {
         const data = (await vRes.json()) as {
           presets?: VoicePreset[];
           voices?: SavedVoice[];
+          indexttsVoices?: IndexTtsVoice[];
         };
         setPresets(data.presets ?? []);
         setSavedVoices(data.voices ?? []);
+        setIndexttsVoices(data.indexttsVoices ?? []);
       }
       if (hRes.ok) {
         const hData = (await hRes.json()) as { items?: HistoryItem[] };
@@ -109,6 +164,8 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
     setRefFileName(file.name);
   };
 
+  const hasNonZeroEmotion = emoVec.some((v) => v > 0);
+
   const handleSynthesize = async () => {
     if (!text.trim() || busy) return;
     setBusy(true);
@@ -125,11 +182,14 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
         method: "POST",
         headers,
         body: JSON.stringify({
+          model: selectedModel || undefined,
           input: text,
           voice: voice || undefined,
-          instruct: instruct.trim() || undefined,
+          instruct: !isIndexTts && instruct.trim() ? instruct.trim() : undefined,
           speed,
-          pitchSemitones: pitch,
+          pitchSemitones: isIndexTts ? 0 : pitch,
+          emoVector: isIndexTts && hasNonZeroEmotion ? emoVec : undefined,
+          emoAlpha: isIndexTts && hasNonZeroEmotion ? emoAlpha : undefined,
           responseFormat: "wav",
           refAudioBase64: refAudioBase64 ?? undefined,
           saveArtifact: true,
@@ -148,7 +208,11 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
         return nextUrl;
       });
       const elapsedS = ((performance.now() - t0) / 1000).toFixed(2);
-      const parts = [`${(blob.size / 1024).toFixed(1)} KiB`, `wall ${elapsedS}s`];
+      const parts = [
+        selectedModel || "tts",
+        `${(blob.size / 1024).toFixed(1)} KiB`,
+        `wall ${elapsedS}s`,
+      ];
       if (durationMs) parts.push(`${(Number(durationMs) / 1000).toFixed(2)}s audio`);
       if (artifactId) parts.push(`artifact ${artifactId.slice(0, 8)}`);
       setMetaInfo(parts.join(" · "));
@@ -164,29 +228,54 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
   return (
     <div className="flex h-full flex-col overflow-y-auto p-6">
       <div className="mx-auto w-full max-w-4xl space-y-6">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="flex items-center gap-2 text-lg font-semibold text-zinc-100">
               <Volume2 className="h-5 w-5 text-emerald-400" />
-              Speech Studio (VoxCPM2)
+              Speech Studio
             </h1>
             <p className="text-xs text-zinc-400">
-              48 kHz native Metal TTS with voice presets, style instructions, and zero-shot WAV
-              cloning. Loads on demand and unloads automatically.
+              Unified on-demand native Metal TTS supporting VoxCPM2 (48 kHz zero-shot clone) and
+              IndexTTS-2.5 (8-class emotion vectors &amp; [[emo=...]] director scripts).
             </p>
           </div>
+          {ttsModels.length > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-zinc-400">Engine</span>
+              <select
+                value={selectedModel}
+                onChange={(e) => {
+                  setSelectedModel(e.target.value);
+                  setVoice("");
+                }}
+                className="rounded-lg border border-zinc-700/80 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-100 outline-none focus:border-emerald-500"
+              >
+                {ttsModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id} ({m.family} · {m.state})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         <div className="grid gap-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              Text to Synthesize
+              {isIndexTts
+                ? "Text or Director Script (supports [[emo=happy:0.6,calm:0.2]], [[pause=500]], [[speed=0.95]])"
+                : "Text to Synthesize"}
             </label>
             <textarea
               rows={4}
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="Enter English, Chinese, or mixed-language text..."
+              placeholder={
+                isIndexTts
+                  ? "输入中文/英文文本，或使用 [[emo=calm:0.5]][[pause=400]] 导演标记..."
+                  : "Enter English, Chinese, or mixed-language text..."
+              }
               className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 p-3 text-sm text-zinc-100 outline-none focus:border-emerald-500"
             />
           </div>
@@ -194,38 +283,52 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                Voice Preset / Saved Voice
+                {isIndexTts ? "IndexTTS Voice Profile (.itts_voice)" : "Voice Preset / Saved Voice"}
               </label>
               <select
                 value={voice}
                 onChange={(e) => {
                   const id = e.target.value;
                   setVoice(id);
-                  const preset = presets.find((p) => p.id === id);
-                  if (preset) {
-                    setInstruct(preset.instruct);
+                  if (!isIndexTts) {
+                    const preset = presets.find((p) => p.id === id);
+                    if (preset) {
+                      setInstruct(preset.instruct);
+                    }
                   }
                 }}
                 className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500"
               >
-                <option value="">Default neutral voice</option>
-                {savedVoices.length > 0 && (
-                  <optgroup label="Saved Cloned Voices">
-                    {savedVoices.map((v) => (
-                      <option key={v.name} value={v.name}>
-                        {v.name} {v.description ? `— ${v.description}` : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {presets.length > 0 && (
-                  <optgroup label="Built-in Presets">
-                    {presets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label} ({p.category})
-                      </option>
-                    ))}
-                  </optgroup>
+                <option value="">
+                  {isIndexTts ? "Auto (first .itts_voice or reference WAV)" : "Default neutral voice"}
+                </option>
+                {isIndexTts ? (
+                  indexttsVoices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.id} ({(v.sizeBytes / 1024).toFixed(1)} KiB)
+                    </option>
+                  ))
+                ) : (
+                  <>
+                    {savedVoices.length > 0 && (
+                      <optgroup label="Saved Cloned Voices">
+                        {savedVoices.map((v) => (
+                          <option key={v.name} value={v.name}>
+                            {v.name} {v.description ? `— ${v.description}` : ""}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {presets.length > 0 && (
+                      <optgroup label="Built-in Presets">
+                        {presets.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label} ({p.category})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </>
                 )}
               </select>
             </div>
@@ -258,18 +361,75 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
             </div>
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              Style / Voice Design Instruction (Optional)
-            </label>
-            <input
-              type="text"
-              value={instruct}
-              onChange={(e) => setInstruct(e.target.value)}
-              placeholder="e.g. Warm calm podcast host, clear articulation"
-              className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500"
-            />
-          </div>
+          {isIndexTts ? (
+            <div className="space-y-3 rounded-lg border border-zinc-800/90 bg-zinc-950/60 p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-zinc-300">
+                  8-Class Emotion Control
+                </span>
+                <div className="flex items-center gap-3 text-xs text-zinc-400">
+                  <label className="flex items-center gap-2">
+                    <span>Alpha {emoAlpha.toFixed(2)}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.05}
+                      value={emoAlpha}
+                      onChange={(e) => setEmoAlpha(Number(e.target.value))}
+                      className="w-20 accent-emerald-500"
+                    />
+                  </label>
+                  {hasNonZeroEmotion && (
+                    <button
+                      type="button"
+                      onClick={() => setEmoVec([0, 0, 0, 0, 0, 0, 0, 0])}
+                      className="text-zinc-400 underline hover:text-zinc-200"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4">
+                {EMOTION_LABELS.map((label, idx) => (
+                  <div key={label}>
+                    <div className="mb-0.5 flex justify-between text-[11px] text-zinc-400">
+                      <span>{label}</span>
+                      <span className="font-mono text-zinc-200">
+                        {(emoVec[idx] ?? 0).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={emoVec[idx] ?? 0}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setEmoVec((prev) => prev.map((v, i) => (i === idx ? val : v)));
+                      }}
+                      className="w-full accent-emerald-500"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-zinc-300">
+                Style / Voice Design Instruction (Optional)
+              </label>
+              <input
+                type="text"
+                value={instruct}
+                onChange={(e) => setInstruct(e.target.value)}
+                placeholder="e.g. Warm calm podcast host, clear articulation"
+                className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500"
+              />
+            </div>
+          )}
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
@@ -288,23 +448,25 @@ export function SpeechPage({ onModelActivity }: SpeechPageProps) {
               />
             </div>
 
-            <div>
-              <div className="mb-1 flex justify-between text-xs text-zinc-400">
-                <span>Pitch</span>
-                <span className="font-mono text-zinc-200">
-                  {pitch > 0 ? `+${pitch.toFixed(1)}` : pitch.toFixed(1)} st
-                </span>
+            {!isIndexTts && (
+              <div>
+                <div className="mb-1 flex justify-between text-xs text-zinc-400">
+                  <span>Pitch</span>
+                  <span className="font-mono text-zinc-200">
+                    {pitch > 0 ? `+${pitch.toFixed(1)}` : pitch.toFixed(1)} st
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-6}
+                  max={6}
+                  step={0.5}
+                  value={pitch}
+                  onChange={(e) => setPitch(Number(e.target.value))}
+                  className="w-full accent-emerald-500"
+                />
               </div>
-              <input
-                type="range"
-                min={-6}
-                max={6}
-                step={0.5}
-                value={pitch}
-                onChange={(e) => setPitch(Number(e.target.value))}
-                className="w-full accent-emerald-500"
-              />
-            </div>
+            )}
 
             <label className="flex items-center gap-2 self-end pb-1 text-xs text-zinc-300">
               <input

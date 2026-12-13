@@ -3,9 +3,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Portable BF16 storage and conversion helpers across all Apple Silicon Metal tiers:
+// Portable BF16 storage and conversion helpers shared across all tensa Metal models:
 // - Metal 3.1+ / Metal 4.0 (macOS 14.0+): zero-overhead native hardware `bfloat` / `bfloat4`.
-// - Metal 2.4 / 3.0 (macOS 12.0–13.x): exact IEEE-754 RNE software conversion over `ushort`.
+// - Metal 2.4 / 3.0 (macOS 12.0-13.x): exact IEEE-754 RNE software conversion over `ushort`.
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
 
 typedef bfloat bf16_t;

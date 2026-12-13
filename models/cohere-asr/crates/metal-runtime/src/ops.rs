@@ -3,27 +3,29 @@
 
 use std::sync::Arc;
 
+use tensa_ops::SharedBf16Ops;
+
 use crate::{
     MetalError,
-    context::{CommandBatch, MetalBuffer, MetalContext},
+    context::{BufferSlice, CommandBatch, MetalBuffer, MetalContext},
     loader::WeightMatrix,
 };
 
-/// Thin handle holding the shared [`MetalContext`] and dummy bias buffer for optional-bias ops.
+/// Thin handle holding the shared [`MetalContext`] and pre-compiled [`SharedBf16Ops`] pipelines.
 #[derive(Debug, Clone)]
 pub struct MetalOps {
     ctx: Arc<MetalContext>,
-    dummy_buf: Arc<MetalBuffer>,
+    shared: Arc<SharedBf16Ops>,
 }
 
 impl MetalOps {
     /// Creates [`MetalOps`] bound to `ctx`.
     ///
     /// # Errors
-    /// Returns [`MetalError::Init`] if the tiny placeholder buffer cannot be allocated.
+    /// Returns [`MetalError`] if shared pipelines cannot be initialized.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
-        let dummy_buf = Arc::new(ctx.alloc_buffer(64)?);
-        Ok(Self { ctx, dummy_buf })
+        let shared = Arc::new(SharedBf16Ops::for_runtime(&ctx)?);
+        Ok(Self { ctx, shared })
     }
 
     /// Returns the underlying [`MetalContext`].
@@ -94,12 +96,12 @@ impl MetalOps {
         Ok(())
     }
 
-    /// Dispatches `Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]` (automatically picking GEMV for `M ==
-    /// 1`, NAX `bf16_gemm_nax` for aligned BF16 matrices on M5+, and Q8/Q4 kernels for quantized
-    /// weights).
+    /// Dispatches `Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]` via shared [`SharedBf16Ops`]
+    /// (automatically picking GEMV/QMV for `M == 1`, Metal 4 NAX GEMM/QMM on M5+, and
+    /// `simdgroup_matrix` GEMM/QMM on Metal 3).
     ///
     /// # Errors
-    /// Returns [`MetalError`] on pipeline resolution error.
+    /// Returns [`MetalError`] on pipeline or bounds validation error.
     #[allow(clippy::too_many_arguments)]
     pub fn linear(
         &self,
@@ -114,97 +116,22 @@ impl MetalOps {
     ) -> Result<(), MetalError> {
         let n_dim = w.out_dim();
         let k_dim = w.in_dim();
-        let (bias_buf, has_bias): (&MetalBuffer, u32) = match bias {
-            Some(b) => (b, 1),
-            None => (&self.dummy_buf, 0),
-        };
-
-        if m_dim == 1 {
-            match w {
-                WeightMatrix::Bf16 { weights, .. } => {
-                    let pso = self.ctx.pipeline("bf16_gemv")?;
-                    batch.set_pipeline(&pso);
-                    batch.set_buffer(0, x_buf, x_off);
-                    batch.set_buffer(1, weights, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_buffer(3, y_buf, y_off);
-                    batch.set_bytes(4, &(k_dim as u32));
-                    batch.set_bytes(5, &(n_dim as u32));
-                    batch.set_bytes(6, &has_bias);
-                    batch.dispatch_threadgroups((n_dim.div_ceil(4), 1, 1), (128, 1, 1));
-                }
-                WeightMatrix::Q8 {
-                    weights,
-                    scales,
-                    zeros,
-                    ..
-                } => {
-                    let pso = self.ctx.pipeline("qmv_affine_8b")?;
-                    batch.set_pipeline(&pso);
-                    batch.set_buffer(0, x_buf, x_off);
-                    batch.set_buffer(1, weights, 0);
-                    batch.set_buffer(2, scales, 0);
-                    batch.set_buffer(3, zeros, 0);
-                    batch.set_buffer(4, bias_buf, 0);
-                    batch.set_buffer(5, y_buf, y_off);
-                    batch.set_bytes(6, &(k_dim as u32));
-                    batch.set_bytes(7, &(n_dim as u32));
-                    batch.set_bytes(8, &has_bias);
-                    batch.dispatch_threadgroups((n_dim.div_ceil(4), 1, 1), (128, 1, 1));
-                }
-                WeightMatrix::Q4 {
-                    weights,
-                    scales,
-                    zeros,
-                    ..
-                } => {
-                    let pso = self.ctx.pipeline("qmv_affine_4b")?;
-                    batch.set_pipeline(&pso);
-                    batch.set_buffer(0, x_buf, x_off);
-                    batch.set_buffer(1, weights, 0);
-                    batch.set_buffer(2, scales, 0);
-                    batch.set_buffer(3, zeros, 0);
-                    batch.set_buffer(4, bias_buf, 0);
-                    batch.set_buffer(5, y_buf, y_off);
-                    batch.set_bytes(6, &(k_dim as u32));
-                    batch.set_bytes(7, &(n_dim as u32));
-                    batch.set_bytes(8, &has_bias);
-                    batch.dispatch_threadgroups((n_dim.div_ceil(4), 1, 1), (128, 1, 1));
-                }
-            }
-            return Ok(());
-        }
+        let x_slice = BufferSlice::from_offset(x_buf, x_off)?;
+        let y_slice = BufferSlice::from_offset(y_buf, y_off)?;
 
         match w {
             WeightMatrix::Bf16 { weights, .. } => {
-                if self.ctx.supports_nax() && m_dim >= 16 && k_dim.is_multiple_of(32) {
-                    let pso = self.ctx.pipeline("bf16_gemm_nax")?;
-                    batch.set_pipeline(&pso);
-                    batch.set_buffer(0, x_buf, x_off);
-                    batch.set_buffer(1, weights, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_buffer(3, y_buf, y_off);
-                    batch.set_bytes(4, &(m_dim as u32));
-                    batch.set_bytes(5, &(k_dim as u32));
-                    batch.set_bytes(6, &(n_dim as u32));
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threadgroups(
-                        (n_dim.div_ceil(32), m_dim.div_ceil(32), 1),
-                        (128, 1, 1),
-                    );
-                } else {
-                    let pso = self.ctx.pipeline("bf16_gemm")?;
-                    batch.set_pipeline(&pso);
-                    batch.set_buffer(0, x_buf, x_off);
-                    batch.set_buffer(1, weights, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_buffer(3, y_buf, y_off);
-                    batch.set_bytes(4, &(m_dim as u32));
-                    batch.set_bytes(5, &(k_dim as u32));
-                    batch.set_bytes(6, &(n_dim as u32));
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threads((n_dim, m_dim, 1), (16.min(n_dim), 16.min(m_dim), 1));
-                }
+                self.shared.linear_bf16(
+                    batch,
+                    x_slice,
+                    weights,
+                    bias,
+                    y_slice,
+                    m_dim,
+                    k_dim,
+                    n_dim,
+                    m_dim >= 16 && k_dim.is_multiple_of(32),
+                )?;
             }
             WeightMatrix::Q8 {
                 weights,
@@ -212,19 +139,10 @@ impl MetalOps {
                 zeros,
                 ..
             } => {
-                let pso = self.ctx.pipeline("qmm_affine_8b")?;
-                batch.set_pipeline(&pso);
-                batch.set_buffer(0, x_buf, x_off);
-                batch.set_buffer(1, weights, 0);
-                batch.set_buffer(2, scales, 0);
-                batch.set_buffer(3, zeros, 0);
-                batch.set_buffer(4, bias_buf, 0);
-                batch.set_buffer(5, y_buf, y_off);
-                batch.set_bytes(6, &(m_dim as u32));
-                batch.set_bytes(7, &(k_dim as u32));
-                batch.set_bytes(8, &(n_dim as u32));
-                batch.set_bytes(9, &has_bias);
-                batch.dispatch_threads((n_dim, m_dim, 1), (16.min(n_dim), 16.min(m_dim), 1));
+                self.shared.linear_affine_quantized(
+                    batch, x_slice, weights, scales, zeros, bias, y_slice, m_dim, k_dim, n_dim, 64,
+                    8,
+                )?;
             }
             WeightMatrix::Q4 {
                 weights,
@@ -232,19 +150,10 @@ impl MetalOps {
                 zeros,
                 ..
             } => {
-                let pso = self.ctx.pipeline("qmm_affine_4b")?;
-                batch.set_pipeline(&pso);
-                batch.set_buffer(0, x_buf, x_off);
-                batch.set_buffer(1, weights, 0);
-                batch.set_buffer(2, scales, 0);
-                batch.set_buffer(3, zeros, 0);
-                batch.set_buffer(4, bias_buf, 0);
-                batch.set_buffer(5, y_buf, y_off);
-                batch.set_bytes(6, &(m_dim as u32));
-                batch.set_bytes(7, &(k_dim as u32));
-                batch.set_bytes(8, &(n_dim as u32));
-                batch.set_bytes(9, &has_bias);
-                batch.dispatch_threads((n_dim, m_dim, 1), (16.min(n_dim), 16.min(m_dim), 1));
+                self.shared.linear_affine_quantized(
+                    batch, x_slice, weights, scales, zeros, bias, y_slice, m_dim, k_dim, n_dim, 64,
+                    4,
+                )?;
             }
         }
         Ok(())
@@ -276,7 +185,7 @@ impl MetalOps {
     /// Per-row RMSNorm in BF16.
     ///
     /// # Errors
-    /// Returns [`MetalError`] on pipeline resolution error.
+    /// Returns [`MetalError`] on pipeline or bounds error.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm(
         &self,
@@ -290,21 +199,17 @@ impl MetalOps {
         d_dim: usize,
         eps: f32,
     ) -> Result<(), MetalError> {
-        let pso = self.ctx.pipeline("rmsnorm_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_buffer(0, x_buf, x_off);
-        batch.set_buffer(1, weight, 0);
-        batch.set_buffer(2, y_buf, y_off);
-        batch.set_bytes(3, &(d_dim as u32));
-        batch.set_bytes(4, &eps);
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        let x = BufferSlice::from_offset(x_buf, x_off)?;
+        let y = BufferSlice::from_offset(y_buf, y_off)?;
+        self.shared
+            .rmsnorm_bf16(batch, x, weight, y, rows, d_dim, eps)?;
         Ok(())
     }
 
     /// Elementwise SwiGLU (`silu(gate) * up`).
     ///
     /// # Errors
-    /// Returns [`MetalError`] on pipeline resolution error.
+    /// Returns [`MetalError`] on pipeline or bounds error.
     #[allow(clippy::too_many_arguments)]
     pub fn swiglu(
         &self,
@@ -317,20 +222,17 @@ impl MetalOps {
         out_off: usize,
         count: usize,
     ) -> Result<(), MetalError> {
-        let pso = self.ctx.pipeline("swiglu_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_buffer(0, gate_buf, gate_off);
-        batch.set_buffer(1, up_buf, up_off);
-        batch.set_buffer(2, out_buf, out_off);
-        batch.set_bytes(3, &(count as u32));
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        let gate = BufferSlice::from_offset(gate_buf, gate_off)?;
+        let up = BufferSlice::from_offset(up_buf, up_off)?;
+        let out = BufferSlice::from_offset(out_buf, out_off)?;
+        self.shared.swiglu_bf16(batch, gate, up, out, count)?;
         Ok(())
     }
 
     /// Scaled residual add (`dst = a + scale * b`).
     ///
     /// # Errors
-    /// Returns [`MetalError`] on pipeline resolution error.
+    /// Returns [`MetalError`] on pipeline or bounds error.
     #[allow(clippy::too_many_arguments)]
     pub fn add_scaled(
         &self,
@@ -344,21 +246,18 @@ impl MetalOps {
         scale: f32,
         count: usize,
     ) -> Result<(), MetalError> {
-        let pso = self.ctx.pipeline("add_scaled_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_buffer(0, a_buf, a_off);
-        batch.set_buffer(1, b_buf, b_off);
-        batch.set_buffer(2, dst_buf, dst_off);
-        batch.set_bytes(3, &scale);
-        batch.set_bytes(4, &(count as u32));
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        let a = BufferSlice::from_offset(a_buf, a_off)?;
+        let b = BufferSlice::from_offset(b_buf, b_off)?;
+        let dst = BufferSlice::from_offset(dst_buf, dst_off)?;
+        self.shared
+            .add_scaled_bf16(batch, a, b, dst, scale, count)?;
         Ok(())
     }
 
     /// Converts FP32 buffer to BF16.
     ///
     /// # Errors
-    /// Returns [`MetalError`] on pipeline resolution error.
+    /// Returns [`MetalError`] on pipeline or bounds error.
     pub fn f32_to_bf16(
         &self,
         batch: &CommandBatch,
@@ -367,12 +266,9 @@ impl MetalOps {
         dst_off: usize,
         count: usize,
     ) -> Result<(), MetalError> {
-        let pso = self.ctx.pipeline("f32_to_bf16")?;
-        batch.set_pipeline(&pso);
-        batch.set_buffer(0, src, 0);
-        batch.set_buffer(1, dst, dst_off);
-        batch.set_bytes(2, &(count as u32));
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        let dst_s = BufferSlice::from_offset(dst, dst_off)?;
+        self.shared
+            .f32_to_bf16(batch, src.as_slice(), dst_s, count)?;
         Ok(())
     }
 
