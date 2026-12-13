@@ -1,0 +1,142 @@
+{
+  "date": "2026-12-13",
+  "host": {
+    "device": "Apple M5 Pro",
+    "memory_gib": 64,
+    "memory_bandwidth_gb_s": 307,
+    "backend": "Metal 4 NAX (AOT metallib)",
+    "os": "macOS 27.0.1"
+  },
+  "prompt_llm": "Implement a thread-safe generic LRU cache in Rust with O(1) get and put. Output code only.",
+  "prompt_tts": "Native CUDA Tensor Cores and unified on-demand memory make multimodal inference effortless.",
+  "llm_shootout": [
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "mode": "Native Metal 4 NAX, --dense-bits 4, Lightning MTP K=2 (HTTP/SSE)",
+      "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "batch_size": 1,
+      "max_tokens": 256,
+      "decode_tok_s": 132.2,
+      "cold_load_s": 5.22,
+      "wired_memory_gib": 19.6,
+      "wired_memory_note": "--profile compact (32.1 GiB unpruned; 0.00 GiB idle)"
+    },
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "mode": "Native Metal 4 NAX, Anthropic /v1/messages <think> SSE",
+      "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "batch_size": 1,
+      "decode_tok_s": 122.2
+    },
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "mode": "Native Metal 4 NAX, --dense-bits 4, Greedy (no MTP)",
+      "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "batch_size": 1,
+      "max_tokens": 256,
+      "decode_tok_s": 89.5
+    },
+    {
+      "engine": "prior-rust-mlx",
+      "version": "mlx 0.32.5",
+      "mode": "Rust + MLX Metal 4 NAX, MTP K=2 (HTTP/SSE)",
+      "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "batch_size": 1,
+      "max_tokens": 256,
+      "decode_tok_s": 99.4,
+      "think_sse_tok_s": 77.0,
+      "cold_load_s": 15.0
+    },
+    {
+      "engine": "mlx-vlm",
+      "version": "0.8.4 (mlx 0.32.5)",
+      "mode": "Python mlx-vlm, Greedy (temp=0.0)",
+      "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "batch_size": 1,
+      "max_tokens": 256,
+      "runs_tok_s": [31.88, 34.22],
+      "decode_tok_s": 34.22,
+      "warm_cache_load_s": 7.07,
+      "active_memory_gib": 32.32,
+      "peak_memory_gib": 34.92
+    }
+  ],
+  "asr_shootout": [
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "model": "CohereLabs/cohere-transcribe-2.0-nano",
+      "mode": "Dual-track verbatim + clean + filler diff (HTTP + CLI e2e)",
+      "audio_duration_s": 5.76,
+      "runs_ms": [199.1, 210.3, 197.6],
+      "best_ms": 197.6,
+      "best_rtf": 29.14,
+      "note": "Also measured 196.7 ms (31.7x RT) on 6.24 s clip; 1.17 GiB -> 0.00 GiB on unload"
+    },
+    {
+      "engine": "whisper.cpp",
+      "version": "whisper-cli (Homebrew Metal)",
+      "model": "ggerganov/whisper.cpp ggml-large-v3-turbo-q5_0.bin",
+      "mode": "Metal CLI end-to-end (includes ~156 ms model load)",
+      "audio_duration_s": 5.76,
+      "runs_e2e_ms": [551.6, 607.3, 547.0],
+      "best_e2e_ms": 547.0,
+      "best_e2e_rtf": 10.53,
+      "runs_compute_only_ms": [277.15, 318.74, 262.81],
+      "best_compute_only_ms": 262.81,
+      "best_compute_only_rtf": 21.92
+    }
+  ],
+  "tts_shootout": [
+    {
+      "engine": "mlx-audio",
+      "version": "0.6.10 (mlx 0.32.5)",
+      "model": "mlx-community/VoxCPM2-8bit",
+      "sample_rate_hz": 48000,
+      "cold_load_s": 1.998,
+      "peak_memory_gib": 3.09,
+      "runs": [
+        {"wall_s": 2.441, "audio_s": 5.76, "rtf": 2.36},
+        {"wall_s": 1.716, "audio_s": 5.28, "rtf": 3.08}
+      ],
+      "best_rtf": 3.08
+    },
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "model": "mlx-community/VoxCPM2-8bit",
+      "sample_rate_hz": 48000,
+      "cold_load_plus_first_clip_s": 1.193,
+      "resident_memory_gib": 3.06,
+      "runs": [
+        {"wall_s": 3.035, "audio_s": 6.24, "rtf": 2.06},
+        {"wall_s": 3.283, "audio_s": 6.72, "rtf": 2.05}
+      ],
+      "best_rtf": 2.06,
+      "note": "Unloads cleanly to 0.00 GiB via `tensa unload --all`"
+    }
+  ],
+  "other_tensa_modalities": [
+    {
+      "model": "yunfengwang/IndexTTS-2.5-mlx",
+      "workload": "Zero-shot voice cloning (--ref-audio + GPT + CFM DiT + BigVGANv2)",
+      "init_ms": 379.8,
+      "runs": [
+        {"wall_s": 4.372, "audio_s": 3.67, "rtf": 0.84},
+        {"wall_s": 4.396, "audio_s": 3.67, "rtf": 0.83}
+      ],
+      "resident_memory_gib": 2.15
+    },
+    {
+      "model": "baidu/Unlimited-SVG (Q8)",
+      "workload": "DeepEncoder SAM+CLIP + 64-expert MoE SVG vectorization (128x128 icon)",
+      "decode_tok_s_range": [218.6, 234.2],
+      "decode_tok_s_avg": 225.1,
+      "wall_s": 7.25,
+      "resident_memory_gib": 5.03
+    }
+  ]
+}

@@ -16,6 +16,12 @@ bench-decode:
 bench-mtp:
 	@cargo run --release -p qwen4-rs-engine --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
 
+bench-metal-shootout:
+	@python3 benchmarks/run_metal_shootout.py
+
+bench-cuda-shootout:
+	@python3 benchmarks/run_cuda_shootout.py $(CUDA_BENCH_ARGS)
+
 golden-check:
 	@QWEN4_MODEL_DIR=$(MODEL_DIR) cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1
 

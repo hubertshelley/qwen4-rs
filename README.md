@@ -65,19 +65,35 @@ Every `tensa` number below was measured live on real hardware running identical 
 | **`Unlimited-SVG`** (`Q8`) | DeepEncoder SAM+CLIP + 64-expert MoE SVG | **`225.1 tok/s` decode (`7.25 s` total, `5.03 GiB`)** | **`303.8 tok/s` decode (`3.02–3.22 s` total)** | `2.4×` faster A100 wall time via SM80 Tensor Core visual prefill |
 | **On-Demand Memory Unload** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`** (`0/5` loaded) | **`10.91 GiB -> 0.00 GiB`** (`0/4` loaded) | Zero-leak GPU reclamation on both Metal and CUDA |
 
-### 2. Direct Same-Host Comparison (`tensa` Native Metal 4 NAX vs Prior MLX 0.32.5)
+### 2. Direct Same-Machine Shootout vs Popular Engines (`benchmarks/results/`)
 
-Measured side-by-side on the exact same **Apple M5 Pro 64 GB** machine with identical `Qwen4-35B-A3B` weights and HTTP/SSE requests:
+Every number below is **100% directly measured on real hardware** (archived with reproducible scripts in [`benchmarks/`](benchmarks/README.md); zero estimated ranges):
 
-| Workload (`Qwen4-35B-A3B`, Apple M5 Pro 64 GB) | `tensa` Native Metal 4 NAX | Prior MLX 0.32.5 | Delta |
-| :--- | ---: | ---: | ---: |
-| **Greedy coding SSE (256t, MTP `K=2`)** | **132.2 tok/s** | 99.4 tok/s | **+33.0%** |
-| **Anthropic `<think>` SSE (`/v1/messages`)** | **122.2 tok/s** | 77.0 tok/s | **+58.7%** |
-| **Stochastic coding SSE (`top_p=0.95`)** | **117.8 tok/s** | 91.5 tok/s | **+28.7%** |
-| **JSON Schema (`llguidance` GPU bitmask)** | **81.6 tok/s** | 65.8 tok/s | **+24.0%** |
-| **6.4K / 67.4K context prefill** | **1,135 / 1,058 tok/s** | 444 / 380 tok/s | **2.55–2.79×** |
-| **Cold load time (35B checkpoint)** | **5.1–5.7 s** | ~14–16 s | **~2.8× faster** |
-| **2-way GPU state fork (`/v1/state/fork`)** | **6.51 ms** | 14.9 ms | **2.29× faster** |
+#### NVIDIA A100-SXM4-40GB (CUDA SM 8.0, 1,555 GB/s HBM2e)
+
+| Category | Engine & Version | Checkpoint / Precision | Latency / Throughput | Notes |
+| :--- | :--- | :--- | ---: | :--- |
+| **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native CUDA, MTP `K=2`)* | `Qwen4-35B-A3B` (`oQ4e-mtp`) | **236.9–251.8 tok/s** | **2.15× faster** than `vLLM` `b=1`; `0.00 GiB` idle |
+| **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native CUDA, Greedy)* | `Qwen4-35B-A3B` (`oQ4e-mtp`) | **195.4–200.1 tok/s** | **1.71× faster** than `vLLM` `b=1`, **2.08×** vs `Ollama` |
+| **LLM (`batch=1`)** | **`vLLM 0.35.0`** *(torch 2.14.0+cu130, CUDA Graph)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **116.5–117.1 tok/s** | Engine init `38.67 s`; `36.14 GiB` VRAM resident |
+| **LLM (`batch=8 / 16`)** | **`vLLM 0.35.0`** *(high-batch serving)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | `87.2 / 73.4 tok/s` per req (continuous batching sweet spot) |
+| **LLM (`batch=1`)** | **`Ollama 0.40.22`** *(libggml-cuda v13, 41/41 GPU)* | `qwen3.5:35b` (`qwen35moe` Q4_K_M) | **96.1–96.2 tok/s** | 256t greedy, 521× CUDA Graphs reused |
+| **ASR (`5.76 s` WAV)** | **`tensa 0.1.0`** *(Native CUDA, Dual track)* | `cohere-transcribe-2.0-nano` | **125.3–132.8 ms (`39.8× RT`)** | Single-encode verbatim + clean + filler diff |
+| **ASR (`5.76 s` WAV)** | **`faster-whisper 1.2.1`** *(CTranslate2 fp16)* | `large-v3-turbo` (`beam=1 / 5`) | **158.1 / 218.9 ms (`36.4× / 26.3× RT`)** | `2.16 s` load |
+| **ASR (`5.76 s` WAV)** | **`PyTorch 2.14.0 + Transformers 5.24.1`** | `whisper-large-v3-turbo` (bf16) | **166.1–176.6 ms (`34.7× RT`)** | `13.11 s` model load |
+
+#### Apple M5 Pro 64 GB (Metal 4 NAX, 307 GB/s LPDDR5X)
+
+| Category | Engine & Version | Checkpoint / Precision | Latency / Throughput | Notes |
+| :--- | :--- | :--- | ---: | :--- |
+| **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native Metal 4, MTP `K=2`)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **132.2 tok/s** (`122.2` `<think>`) | **3.86× faster** than `mlx-vlm`; `5.22 s` load; `19.6 GiB` compact |
+| **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native Metal 4, Greedy)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **89.5 tok/s** | **2.62× faster** than `mlx-vlm` without MTP |
+| **LLM (`batch=1`)** | **Prior Rust+MLX 0.32.5** *(same host)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **99.4 tok/s** (`77.0` `<think>`) | `~15 s` cold load; `65.8 tok/s` JSON Schema |
+| **LLM (`batch=1`)** | **`mlx-vlm 0.8.4`** *(Python, mlx 0.32.5)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **31.9–34.2 tok/s** | `7.07 s` warm-cache load; `34.92 GiB` peak RAM |
+| **ASR (`5.76 s` WAV)** | **`tensa 0.1.0`** *(Native Metal 4, Dual)* | `cohere-transcribe-2.0-nano` | **197.6–210.3 ms (`29.1× RT`)** | `31.7× RT` on 6.24 s clip; `1.17 GiB -> 0.00 GiB` |
+| **ASR (`5.76 s` WAV)** | **`whisper.cpp`** *(Homebrew Metal CLI)* | `ggml-large-v3-turbo-q5_0.bin` | **262.8 ms compute (`21.9× RT`)** | `547–607 ms` (`10.5× RT`) CLI e2e incl. `156 ms` load |
+| **48 kHz TTS** | **`mlx-audio 0.6.10`** *(Python, mlx 0.32.5)* | `mlx-community/VoxCPM2-8bit` | **1.72–2.44 s (`2.36–3.08× RT`)** | `2.00 s` load; `3.09 GiB` peak RAM (Python MLX faster warm) |
+| **48 kHz TTS** | **`tensa 0.1.0`** *(Native Metal 4)* | `mlx-community/VoxCPM2-8bit` | **3.04–3.28 s (`2.05–2.06× RT`)** | `1.19 s` cold load + 1st clip; `3.06 GiB -> 0.00 GiB` unload |
 
 ### 3. Architecture & Feature Matrix vs Popular Local Engines
 
