@@ -13,6 +13,7 @@ import { App as ChatPage } from "./App";
 import { MusicPage } from "./pages/MusicPage";
 import { RuntimePage } from "./pages/RuntimePage";
 import { SpeechPage } from "./pages/SpeechPage";
+import { SvgPage } from "./pages/SvgPage";
 import { TranscribePage } from "./pages/TranscribePage";
 import { VideoPage } from "./pages/VideoPage";
 import {
@@ -32,7 +33,6 @@ interface NavItem {
   id: StudioTab;
   label: string;
   icon: typeof MessageSquare;
-  phase?: string;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -41,7 +41,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "asr", label: "Transcribe", icon: Mic },
   { id: "music", label: "Music", icon: Music },
   { id: "video", label: "Video", icon: Film },
-  { id: "svg", label: "SVG", icon: Shapes, phase: "P4" },
+  { id: "svg", label: "SVG", icon: Shapes },
   { id: "runtime", label: "Runtime", icon: Cpu },
 ];
 
@@ -82,7 +82,6 @@ export function StudioShell() {
   }, [refresh]);
 
   const loadedModels = models.filter((m) => m.state === "ready");
-  const activeItem = NAV_ITEMS.find((item) => item.id === tab);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
@@ -102,7 +101,7 @@ export function StudioShell() {
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              title={item.phase ? `${item.label} (${item.phase})` : item.label}
+              title={item.label}
               className={`flex h-11 w-11 flex-col items-center justify-center rounded-xl transition ${
                 active
                   ? "bg-zinc-800 text-zinc-50"
@@ -165,21 +164,10 @@ export function StudioShell() {
             <MusicPage onModelActivity={() => void refresh()} />
           ) : tab === "video" ? (
             <VideoPage onModelActivity={() => void refresh()} />
-          ) : tab === "runtime" ? (
-            <RuntimePage status={status} models={models} jobs={jobs} onRefresh={() => void refresh()} />
+          ) : tab === "svg" ? (
+            <SvgPage onModelActivity={() => void refresh()} />
           ) : (
-            <div className="flex h-full items-center justify-center p-8 text-center">
-              <div className="max-w-md space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-6">
-                <h2 className="text-base font-semibold text-zinc-100">
-                  {activeItem?.label} Studio
-                </h2>
-                <p className="text-sm text-zinc-400">
-                  This capability page is wired into the unified Tensa Studio shell and will mount
-                  its models as soon as Phase {activeItem?.phase} migrates the corresponding engine
-                  into `models/` (see `clade:RFC-109`).
-                </p>
-              </div>
-            </div>
+            <RuntimePage status={status} models={models} jobs={jobs} onRefresh={() => void refresh()} />
           )}
         </main>
       </div>

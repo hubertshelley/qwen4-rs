@@ -483,6 +483,83 @@ pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
     poll_job_and_download(&client, base, &job_id, "video", &opts.output).await
 }
 
+/// Options for `tensa svg`.
+#[derive(Debug)]
+pub struct SvgCliOptions {
+    pub url: String,
+    pub image: PathBuf,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub seed: Option<u64>,
+    pub model: Option<String>,
+    pub keep_alive: Option<String>,
+    pub output: PathBuf,
+}
+
+/// Runs `tensa svg` against `/v1/svg/vectorize` + `/v1/jobs/{id}` + `/v1/artifacts/{id}`.
+pub async fn run_svg(opts: SvgCliOptions) -> Result<()> {
+    let client = reqwest::Client::new();
+    let base = trim_base(&opts.url);
+    let img_bytes = tokio::fs::read(&opts.image)
+        .await
+        .with_context(|| format!("failed to read input image {}", opts.image.display()))?;
+    let file_name = opts
+        .image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.png")
+        .to_owned();
+    let mime = mime_guess::from_path(&opts.image)
+        .first_or_octet_stream()
+        .to_string();
+
+    let mut form = reqwest::multipart::Form::new().part(
+        "image",
+        reqwest::multipart::Part::bytes(img_bytes)
+            .file_name(file_name)
+            .mime_str(&mime)
+            .context("invalid image MIME type")?,
+    );
+    if let Some(ref m) = opts.model {
+        form = form.text("model", m.clone());
+    }
+    if let Some(max_toks) = opts.max_tokens {
+        form = form.text("maxTokens", max_toks.to_string());
+    }
+    if let Some(temp) = opts.temperature {
+        form = form.text("temperature", temp.to_string());
+    }
+    if let Some(p) = opts.top_p {
+        form = form.text("topP", p.to_string());
+    }
+    if let Some(seed) = opts.seed {
+        form = form.text("seed", seed.to_string());
+    }
+
+    let url = format!("{base}/v1/svg/vectorize");
+    let mut req = client.post(&url).multipart(form);
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("x-tensa-keep-alive", ka);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to {url}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.context("failed to parse job JSON")?;
+    if !status.is_success() {
+        bail!("SVG vectorization request failed ({status}): {body}");
+    }
+    let job_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .context("missing job `id` in response")?
+        .to_owned();
+
+    poll_job_and_download(&client, base, &job_id, "svg", &opts.output).await
+}
+
 /// Polls `/v1/jobs/{job_id}` until terminal completion and downloads the generated artifact to
 /// `output`.
 pub async fn poll_job_and_download(

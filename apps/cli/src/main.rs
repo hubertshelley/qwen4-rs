@@ -21,8 +21,8 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use tensa_core::Backend;
 use tensa_runtime::{ArtifactStore, BackendMemoryDriver, JobManager, ModelManager, RuntimeConfig};
@@ -31,8 +31,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     audio::{
-        AsrCliOptions, MusicCliOptions, TtsCliOptions, VideoCliOptions, run_asr, run_music,
-        run_tts, run_video,
+        AsrCliOptions, MusicCliOptions, SvgCliOptions, TtsCliOptions, VideoCliOptions, run_asr,
+        run_music, run_svg, run_tts, run_video,
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
@@ -58,79 +58,92 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Bind address (`host:port`).
+    #[arg(long, default_value = "127.0.0.1:8420")]
+    bind: SocketAddr,
+    /// Explicit GPU memory budget in GiB (defaults to 78% of recommended working set).
+    #[arg(long)]
+    memory_budget_gib: Option<u64>,
+    /// Default idle TTL in seconds before unpinned models are automatically unloaded.
+    #[arg(long, default_value_t = 300)]
+    keep_alive_s: u64,
+    /// Pre-load registered models immediately at startup instead of waiting for first request.
+    #[arg(long)]
+    preload: bool,
+    /// Local data directory for SQLite history, conversations, and generated artifacts.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Optional Unix Domain Socket path for zero-port local CLI access.
+    #[arg(long)]
+    uds: Option<PathBuf>,
+    /// Optional YAML configuration file for Qwen4 chat server parameters.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Optional local Qwen4 checkpoint directory (auto-detects local HF cache when omitted).
+    #[arg(long)]
+    qwen4_model_dir: Option<PathBuf>,
+    /// Optional explicit `tokenizer.json` path for Qwen4.
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for Qwen4.
+    #[arg(long, default_value = "qwen4-35b-a3b")]
+    qwen4_model_id: String,
+    /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
+    #[arg(long)]
+    asr_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for Cohere ASR.
+    #[arg(long, default_value = "cohere-transcribe-nano")]
+    asr_model_id: String,
+    /// Optional VoxCPM2 TTS local directory or HF repo ID (auto-detects HF cache).
+    #[arg(long)]
+    tts_model: Option<String>,
+    /// Model ID exposed in `/v1/runtime/models` for VoxCPM2 TTS.
+    #[arg(long, default_value = "voxcpm2-8bit")]
+    tts_model_id: String,
+    /// Optional VoxCPM2 LoRA adapter checkpoint directory or `.safetensors` file.
+    #[arg(long)]
+    tts_lora: Option<PathBuf>,
+    /// Optional IndexTTS-2.5 local checkpoint directory (auto-detects local HF cache).
+    #[arg(long)]
+    indextts_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for IndexTTS-2.5.
+    #[arg(long, default_value = "indextts-2.5")]
+    indextts_model_id: String,
+    /// Optional ACE-Music-V1-Flash local model directory (auto-detects `ACEMUSIC_MODELS_DIR`).
+    #[arg(long, env = "ACEMUSIC_MODELS_DIR")]
+    music_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for ACE-Music.
+    #[arg(long, default_value = "ace-music-v1-flash")]
+    music_model_id: String,
+    /// Optional LTX-2.5 local checkpoint directory (auto-detects `LTX_MODELS_DIR`).
+    #[arg(long, env = "LTX_MODELS_DIR")]
+    video_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for LTX-2.5 video generation.
+    #[arg(long, default_value = "ltx-2.5")]
+    video_model_id: String,
+    /// Optional Unlimited-SVG local snapshot directory (auto-detects cached
+    /// `baidu/Unlimited-SVG`).
+    #[arg(long, env = "UNLIMITED_SVG_MODEL_DIR")]
+    svg_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for Unlimited-SVG vectorization.
+    #[arg(long, default_value = "unlimited-svg")]
+    svg_model_id: String,
+    /// Decoder weight precision for Unlimited-SVG (`bf16`, `q8`, `q4`).
+    #[arg(long, default_value = "q8")]
+    svg_precision: String,
+    /// Optional Studio static frontend directory (falls back to embedded Studio UI).
+    #[arg(long)]
+    studio_dir: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Inspect local GPU hardware, backend tier, embedded Studio UI, and default memory budget.
     Hardware,
     /// Start the unified HTTP/SSE/UDS inference server and Tensa Studio UI.
-    Serve {
-        /// Bind address (`host:port`).
-        #[arg(long, default_value = "127.0.0.1:8420")]
-        bind: SocketAddr,
-        /// Explicit GPU memory budget in GiB (defaults to 78% of recommended working set).
-        #[arg(long)]
-        memory_budget_gib: Option<u64>,
-        /// Default idle TTL in seconds before unpinned models are automatically unloaded.
-        #[arg(long, default_value_t = 300)]
-        keep_alive_s: u64,
-        /// Pre-load registered models immediately at startup instead of waiting for first request.
-        #[arg(long)]
-        preload: bool,
-        /// Local data directory for SQLite history, conversations, and generated artifacts.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Optional Unix Domain Socket path for zero-port local CLI access.
-        #[arg(long)]
-        uds: Option<PathBuf>,
-        /// Optional YAML configuration file for Qwen4 chat server parameters.
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Optional local Qwen4 checkpoint directory (auto-detects local HF cache when omitted).
-        #[arg(long)]
-        qwen4_model_dir: Option<PathBuf>,
-        /// Optional explicit `tokenizer.json` path for Qwen4.
-        #[arg(long)]
-        tokenizer: Option<PathBuf>,
-        /// Model ID exposed in `/v1/runtime/models` for Qwen4.
-        #[arg(long, default_value = "qwen4-35b-a3b")]
-        qwen4_model_id: String,
-        /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
-        #[arg(long)]
-        asr_model_dir: Option<PathBuf>,
-        /// Model ID exposed in `/v1/runtime/models` for Cohere ASR.
-        #[arg(long, default_value = "cohere-transcribe-nano")]
-        asr_model_id: String,
-        /// Optional VoxCPM2 TTS local directory or HF repo ID (auto-detects HF cache).
-        #[arg(long)]
-        tts_model: Option<String>,
-        /// Model ID exposed in `/v1/runtime/models` for VoxCPM2 TTS.
-        #[arg(long, default_value = "voxcpm2-8bit")]
-        tts_model_id: String,
-        /// Optional VoxCPM2 LoRA adapter checkpoint directory or `.safetensors` file.
-        #[arg(long)]
-        tts_lora: Option<PathBuf>,
-        /// Optional IndexTTS-2.5 local checkpoint directory (auto-detects local HF cache).
-        #[arg(long)]
-        indextts_model_dir: Option<PathBuf>,
-        /// Model ID exposed in `/v1/runtime/models` for IndexTTS-2.5.
-        #[arg(long, default_value = "indextts-2.5")]
-        indextts_model_id: String,
-        /// Optional ACE-Music-V1-Flash local model directory (auto-detects `ACEMUSIC_MODELS_DIR`).
-        #[arg(long, env = "ACEMUSIC_MODELS_DIR")]
-        music_model_dir: Option<PathBuf>,
-        /// Model ID exposed in `/v1/runtime/models` for ACE-Music.
-        #[arg(long, default_value = "ace-music-v1-flash")]
-        music_model_id: String,
-        /// Optional LTX-2.5 local checkpoint directory (auto-detects `LTX_MODELS_DIR`).
-        #[arg(long, env = "LTX_MODELS_DIR")]
-        video_model_dir: Option<PathBuf>,
-        /// Model ID exposed in `/v1/runtime/models` for LTX-2.5 video generation.
-        #[arg(long, default_value = "ltx-2.5")]
-        video_model_id: String,
-        /// Optional Studio static frontend directory (falls back to embedded Studio UI).
-        #[arg(long)]
-        studio_dir: Option<PathBuf>,
-    },
+    Serve(Box<ServeArgs>),
     /// Show live GPU memory usage and resident models on the running daemon.
     Ps,
     /// List all registered models and their capabilities/load states.
@@ -347,10 +360,31 @@ enum Command {
         #[arg(long, short, default_value = "out.mp4")]
         output: PathBuf,
     },
-    /// Image-to-SVG vectorization capability (Phase P4: unlimited-svg).
+    /// Image-to-SVG vectorization (Unlimited-SVG) backed by `tensa serve` (`/v1/svg/vectorize`).
     Svg {
-        /// Input raster image path.
+        /// Input raster image path (PNG, JPEG, WebP, etc.).
         image: PathBuf,
+        /// Maximum SVG tokens to generate (default: `8192`).
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Sampling temperature (`0.0` for greedy deterministic output).
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Nucleus sampling top-p (`0.0..=1.0`).
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Optional deterministic RNG seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Model ID override (defaults to the registered SVG model).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Output `.svg` file path.
+        #[arg(long, short, default_value = "out.svg")]
+        output: PathBuf,
     },
 }
 
@@ -366,56 +400,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Hardware => cmd_hardware(),
-        Command::Serve {
-            bind,
-            memory_budget_gib,
-            keep_alive_s,
-            preload,
-            data_dir,
-            uds,
-            config,
-            qwen4_model_dir,
-            tokenizer,
-            qwen4_model_id,
-            asr_model_dir,
-            asr_model_id,
-            tts_model,
-            tts_model_id,
-            tts_lora,
-            indextts_model_dir,
-            indextts_model_id,
-            music_model_dir,
-            music_model_id,
-            video_model_dir,
-            video_model_id,
-            studio_dir,
-        } => {
-            cmd_serve(
-                bind,
-                memory_budget_gib,
-                keep_alive_s,
-                preload,
-                data_dir,
-                uds,
-                config,
-                qwen4_model_dir,
-                tokenizer,
-                qwen4_model_id,
-                asr_model_dir,
-                asr_model_id,
-                tts_model,
-                tts_model_id,
-                tts_lora,
-                indextts_model_dir,
-                indextts_model_id,
-                music_model_dir,
-                music_model_id,
-                video_model_dir,
-                video_model_id,
-                studio_dir,
-            )
-            .await
-        }
+        Command::Serve(args) => cmd_serve(*args).await,
         Command::Ps => cmd_ps(&cli.url).await,
         Command::Models => cmd_models(&cli.url).await,
         Command::Load {
@@ -574,8 +559,28 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Command::Svg { .. } => {
-            bail!("SVG models (unlimited-svg) will be migrated in Phase P4 (clade:RFC-109)")
+        Command::Svg {
+            image,
+            max_tokens,
+            temperature,
+            top_p,
+            seed,
+            model,
+            keep_alive,
+            output,
+        } => {
+            run_svg(SvgCliOptions {
+                url: cli.url,
+                image,
+                max_tokens,
+                temperature,
+                top_p,
+                seed,
+                model,
+                keep_alive,
+                output,
+            })
+            .await
         }
     }
 }
@@ -667,31 +672,35 @@ async fn cmd_pull(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn cmd_serve(
-    bind: SocketAddr,
-    memory_budget_gib: Option<u64>,
-    keep_alive_s: u64,
-    preload: bool,
-    data_dir: Option<PathBuf>,
-    uds: Option<PathBuf>,
-    config_path: Option<PathBuf>,
-    qwen4_model_dir: Option<PathBuf>,
-    tokenizer_override: Option<PathBuf>,
-    qwen4_model_id: String,
-    asr_model_dir: Option<PathBuf>,
-    asr_model_id: String,
-    tts_model: Option<String>,
-    tts_model_id: String,
-    tts_lora: Option<PathBuf>,
-    indextts_model_dir: Option<PathBuf>,
-    indextts_model_id: String,
-    music_model_dir: Option<PathBuf>,
-    music_model_id: String,
-    video_model_dir: Option<PathBuf>,
-    video_model_id: String,
-    studio_dir: Option<PathBuf>,
-) -> Result<()> {
+#[allow(clippy::too_many_lines)]
+async fn cmd_serve(args: ServeArgs) -> Result<()> {
+    let ServeArgs {
+        bind,
+        memory_budget_gib,
+        keep_alive_s,
+        preload,
+        data_dir,
+        uds,
+        config: config_path,
+        qwen4_model_dir,
+        tokenizer: tokenizer_override,
+        qwen4_model_id,
+        asr_model_dir,
+        asr_model_id,
+        tts_model,
+        tts_model_id,
+        tts_lora,
+        indextts_model_dir,
+        indextts_model_id,
+        music_model_dir,
+        music_model_id,
+        video_model_dir,
+        video_model_id,
+        svg_model_dir,
+        svg_model_id,
+        svg_precision,
+        studio_dir,
+    } = args;
     let backend =
         Arc::new(tensa::DefaultBackend::open().context("failed to initialize shared GPU backend")?);
     let driver = Arc::new(BackendMemoryDriver::new(Arc::clone(&backend)));
@@ -1045,6 +1054,51 @@ async fn cmd_serve(
     }
     #[cfg(not(all(feature = "video", target_os = "macos", not(feature = "cuda"))))]
     let _ = (video_model_dir, video_model_id);
+
+    #[cfg(all(feature = "svg", target_os = "macos", not(feature = "cuda")))]
+    {
+        let resolved_svg = svg_model_dir
+            .or_else(|| hub::find_cached_hf_snapshot(unlimited_svg_core::DEFAULT_MODEL_REPO));
+        if let Some(dir) = resolved_svg {
+            let precision = match svg_precision.trim().to_ascii_lowercase().as_str() {
+                "bf16" => unlimited_svg_core::Precision::Bf16,
+                "q4" => unlimited_svg_core::Precision::Q4,
+                _ => unlimited_svg_core::Precision::Q8,
+            };
+            let estimated_bytes = match precision {
+                unlimited_svg_core::Precision::Bf16 => 7_200 * 1024 * 1024,
+                unlimited_svg_core::Precision::Q8 => 4_000 * 1024 * 1024,
+                unlimited_svg_core::Precision::Q4 => 2_500 * 1024 * 1024,
+                _ => 4_000 * 1024 * 1024,
+            };
+            let loader = Arc::new(tensa_server::svg::UnlimitedSvgLoader::new(
+                Arc::clone(&backend),
+                dir.clone(),
+                precision,
+                18_432,
+            ));
+            models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: svg_model_id.clone(),
+                    family: "unlimited-svg".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Svg],
+                    estimated_bytes,
+                    source_path: Some(dir.clone()),
+                    default_keep_alive_s: Some(keep_alive_s),
+                },
+                loader,
+            );
+            advertised_caps.push("svg".to_owned());
+            tracing::info!(
+                model = %svg_model_id,
+                dir = %dir.display(),
+                precision = precision.as_str(),
+                "registered on-demand Unlimited-SVG image-to-SVG model"
+            );
+        }
+    }
+    #[cfg(not(all(feature = "svg", target_os = "macos", not(feature = "cuda"))))]
+    let _ = (svg_model_dir, svg_model_id, svg_precision);
 
     let watchdog = models.spawn_watchdog();
 
