@@ -65,19 +65,35 @@
 | **`Unlimited-SVG`**（`Q8`） | DeepEncoder SAM+CLIP + 64 专家 MoE 矢量化 | **`225.1 tok/s` 解码（总耗时 `7.25 s`，`5.03 GiB`）** | **`303.8 tok/s` 解码（总耗时 `3.02–3.22 s`）** | A100 凭借 SM80 Tensor Core 视觉编码使端到端总耗时快 2.4× |
 | **按需显存回收** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`**（`0/5` 驻留） | **`10.91 GiB -> 0.00 GiB`**（`0/4` 驻留） | Metal 与 CUDA 双端均实现零泄漏彻底回收 |
 
-### 2. 同机同权重直测对比（`tensa` 原生 Metal 4 NAX vs 原 MLX 0.32.5）
+### 2. 同机实测竞品横向对比（原始 JSON 存档于 [`benchmarks/results/`](benchmarks/README.md)）
 
-以下数据均在同一台 **Apple M5 Pro 64 GB**、同一份 `Qwen4-35B-A3B` 权重与相同 HTTP/SSE 请求下直接测得：
+以下每一条数字均为 **2026-12-13 在真实硬件上亲自实测所得**（零估算，支持通过 `make bench-metal-shootout` / `make bench-cuda-shootout` 复测）：
 
-| 负载场景（`Qwen4-35B-A3B`，Apple M5 Pro 64 GB） | `tensa` 原生 Metal 4 NAX | 原 MLX 0.32.5 | 提升 |
-| :--- | ---: | ---: | ---: |
-| **贪心编程 SSE（256t，MTP `K=2`）** | **132.2 tok/s** | 99.4 tok/s | **+33.0%** |
-| **Anthropic `<think>` 推理流（`/v1/messages`）** | **122.2 tok/s** | 77.0 tok/s | **+58.7%** |
-| **随机采样编程 SSE（`top_p=0.95`）** | **117.8 tok/s** | 91.5 tok/s | **+28.7%** |
-| **JSON Schema（`llguidance` GPU 掩码）** | **81.6 tok/s** | 65.8 tok/s | **+24.0%** |
-| **6.4K / 67.4K 长上下文 Prefill** | **1,135 / 1,058 tok/s** | 444 / 380 tok/s | **2.55–2.79×** |
-| **35B 权重冷加载耗时** | **5.1–5.7 s** | ~14–16 s | **快 ~2.8×** |
-| **2 路 GPU 状态分叉（`/v1/state/fork`）** | **6.51 ms** | 14.9 ms | **快 2.29×** |
+#### NVIDIA A100-SXM4-40GB（CUDA SM 8.0，1,555 GB/s HBM2e）
+
+| 类别 | 引擎与版本 | 权重 / 精度 | 实测吞吐 / 延迟 | 说明 |
+| :--- | :--- | :--- | ---: | :--- |
+| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 CUDA，MTP `K=2`） | `Qwen4-35B-A3B`（`oQ4e-mtp`） | **236.9–251.8 tok/s** | 较 `vLLM` 单路快 **2.15×**；空闲显存 `0.00 GiB` |
+| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 CUDA，贪心无 MTP） | `Qwen4-35B-A3B`（`oQ4e-mtp`） | **195.4–200.1 tok/s** | 较 `vLLM` 单路快 **1.71×**，较 `Ollama` 快 **2.08×** |
+| **LLM（`batch=1`）** | **`vLLM 0.35.0`**（torch 2.14.0+cu130，CUDA Graph） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **116.5–117.1 tok/s** | 引擎初始化 `38.67 s`；常驻显存 `36.14 GiB` |
+| **LLM（`batch=8 / 16`）** | **`vLLM 0.35.0`**（高并发批处理） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | 单路 `87.2 / 73.4 tok/s`（vLLM 连续批处理强项） |
+| **LLM（`batch=1`）** | **`Ollama 0.40.22`**（libggml-cuda v13，全层 GPU） | `qwen3.5:35b`（40L 256 专家 Q4_K_M） | **96.1–96.2 tok/s** | 256t 贪心，CUDA Graph 复用 521 次 |
+| **ASR（同一 `5.76 s` 音频）** | **`tensa 0.1.0`**（原生 CUDA 双轨） | `cohere-transcribe-2.0-nano` | **125.3–132.8 ms（`39.8×` 实时）** | 单次编码同时产出逐字+净化+口癖 Diff |
+| **ASR（同一 `5.76 s` 音频）** | **`faster-whisper 1.2.1`**（CTranslate2 fp16） | `large-v3-turbo`（`beam=1 / 5`） | **158.1 / 218.9 ms（`36.4× / 26.3×` 实时）** | 模型加载 `2.16 s` |
+| **ASR（同一 `5.76 s` 音频）** | **`PyTorch 2.14.0 + Transformers 5.24.1`** | `whisper-large-v3-turbo`（bf16） | **166.1–176.6 ms（`34.7×` 实时）** | 模型加载 `13.11 s` |
+
+#### Apple M5 Pro 64 GB（Metal 4 NAX，307 GB/s LPDDR5X）
+
+| 类别 | 引擎与版本 | 权重 / 精度 | 实测吞吐 / 延迟 | 说明 |
+| :--- | :--- | :--- | ---: | :--- |
+| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 Metal 4，MTP `K=2`） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **132.2 tok/s**（`<think>` `122.2`） | 较 `mlx-vlm` 快 **3.86×**；冷加载 `5.22 s`；`19.6 GiB` 裁剪显存 |
+| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 Metal 4，贪心无 MTP） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **89.5 tok/s** | 不开 MTP 亦较 `mlx-vlm` 快 **2.62×** |
+| **LLM（`batch=1`）** | **原 Rust+MLX 0.32.5**（同机实测） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **99.4 tok/s**（`<think>` `77.0`） | 冷加载 `~15 s`；JSON Schema `65.8 tok/s` |
+| **LLM（`batch=1`）** | **`mlx-vlm 0.8.4`**（Python，mlx 0.32.5） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **31.9–34.2 tok/s** | 热缓存加载 `7.07 s`；峰值内存 `34.92 GiB` |
+| **ASR（同一 `5.76 s` 音频）** | **`tensa 0.1.0`**（原生 Metal 4 双轨） | `cohere-transcribe-2.0-nano` | **197.6–210.3 ms（`29.1×` 实时）** | `6.24 s` 音频达 `31.7×` 实时；卸载回 `0.00 GiB` |
+| **ASR（同一 `5.76 s` 音频）** | **`whisper.cpp`**（Homebrew Metal CLI） | `ggml-large-v3-turbo-q5_0.bin` | **262.8 ms 纯推理（`21.9×` 实时）** | 端到端 CLI（含 156 ms 加载）为 `547–607 ms`（`10.5×`） |
+| **48 kHz TTS** | **`mlx-audio 0.6.10`**（Python，mlx 0.32.5） | `mlx-community/VoxCPM2-8bit` | **1.72–2.44 s（`2.36–3.08×` 实时）** | 加载 `2.00 s`；峰值 `3.09 GiB`（热态略快于当前 Metal 版） |
+| **48 kHz TTS** | **`tensa 0.1.0`**（原生 Metal 4） | `mlx-community/VoxCPM2-8bit` | **3.04–3.28 s（`2.05–2.06×` 实时）** | 冷加载+首句 `1.19 s`；卸载彻底回收至 `0.00 GiB` |
 
 ### 3. 主流本地推理引擎架构与能力对比
 

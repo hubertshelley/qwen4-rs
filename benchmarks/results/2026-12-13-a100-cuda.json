@@ -1,0 +1,134 @@
+{
+  "date": "2026-12-13",
+  "host": {
+    "device": "NVIDIA A100-SXM4-40GB",
+    "compute_capability": "SM 8.0",
+    "sm_count": 108,
+    "vram_gib": 40,
+    "hbm2e_bandwidth_gb_s": 1555,
+    "driver": "580.82.07",
+    "cuda_runtime": "13.0"
+  },
+  "prompt_llm": "Implement a thread-safe generic LRU cache in Rust with O(1) get and put. Output code only.",
+  "prompt_tts": "Native CUDA Tensor Cores and unified on-demand memory make multimodal inference effortless.",
+  "llm_shootout": [
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "mode": "Native CUDA (NVRTC + CUDA Graph DAG + Lightning MTP K=2)",
+      "checkpoint": "Qwen4-35B-A3B (oQ4e-mtp)",
+      "batch_size": 1,
+      "decode_tok_s_range": [236.9, 251.8],
+      "decode_tok_s": 251.8,
+      "idle_memory_gib": 0.0
+    },
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "mode": "Native CUDA (NVRTC + CUDA Graph DAG, Greedy no-MTP)",
+      "checkpoint": "Qwen4-35B-A3B (oQ4e-mtp)",
+      "batch_size": 1,
+      "decode_tok_s_range": [195.4, 200.1],
+      "decode_tok_s": 200.1,
+      "idle_memory_gib": 0.0
+    },
+    {
+      "engine": "vLLM",
+      "version": "0.35.0 (torch 2.14.0+cu130)",
+      "mode": "Full CUDA Graph, AWQ-INT4 (Qwen4ExpForConditionalGeneration)",
+      "checkpoint": "Brian6145/Qwen4-35B-A3B-AWQ-INT4",
+      "engine_init_s": 38.67,
+      "cuda_graph_capture_s": 26.0,
+      "gpu_memory_gib": 36.14,
+      "batch_1_runs_tok_s": [116.52, 116.96, 117.06],
+      "batch_1_tok_s": 117.06,
+      "batch_8_agg_tok_s": 697.69,
+      "batch_8_per_req_tok_s": 87.21,
+      "batch_16_agg_tok_s": 1174.39,
+      "batch_16_per_req_tok_s": 73.4
+    },
+    {
+      "engine": "Ollama",
+      "version": "0.40.22 (libggml-cuda v13)",
+      "mode": "41/41 layers GPU, CUDA Graph reused (521x), Q4_K_M",
+      "checkpoint": "qwen3.5:35b (qwen35moe 40L 256-expert Q4_K_M)",
+      "batch_size": 1,
+      "max_tokens": 256,
+      "runs_tok_s": [96.13, 96.21],
+      "decode_tok_s": 96.21
+    }
+  ],
+  "asr_shootout": [
+    {
+      "engine": "tensa",
+      "version": "0.1.0",
+      "model": "CohereLabs/cohere-transcribe-2.0-nano",
+      "mode": "Native CUDA dual-track verbatim + clean + filler diff",
+      "runs_ms": [125.3, 132.8],
+      "best_ms": 125.3,
+      "decode_tok_s": 685.4,
+      "best_rtf": 39.8
+    },
+    {
+      "engine": "faster-whisper",
+      "version": "1.2.1 (CTranslate2 float16 CUDA)",
+      "model": "large-v3-turbo",
+      "audio_duration_s": 5.76,
+      "load_s": 2.16,
+      "beam_1_runs_ms": [168.3, 158.1, 159.0],
+      "beam_1_best_ms": 158.1,
+      "beam_1_best_rtf": 36.44,
+      "beam_5_runs_ms": [226.0, 218.9],
+      "beam_5_best_ms": 218.9,
+      "beam_5_best_rtf": 26.31
+    },
+    {
+      "engine": "PyTorch + Transformers",
+      "version": "torch 2.14.0+cu130, transformers 5.24.1",
+      "model": "openai/whisper-large-v3-turbo (bf16 CUDA)",
+      "audio_duration_s": 5.76,
+      "load_s": 13.11,
+      "runs_ms": [176.5, 176.6, 166.1],
+      "best_ms": 166.1,
+      "best_rtf": 34.68
+    }
+  ],
+  "other_tensa_modalities": [
+    {
+      "model": "mlx-community/VoxCPM2-8bit",
+      "workload": "48 kHz TTS synthesis (5.0-5.8 s audio)",
+      "round1_s": 2.805,
+      "optimized_s_range": [1.27, 1.346],
+      "rtf_range": [3.91, 3.92]
+    },
+    {
+      "model": "yunfengwang/IndexTTS-2.5-mlx",
+      "workload": "Zero-shot voice cloning (--ref-audio + GPT + CFM + BigVGANv2)",
+      "round1_s": 5.487,
+      "optimized_s_range": [4.219, 4.413]
+    },
+    {
+      "model": "baidu/Unlimited-SVG (Q8)",
+      "workload": "DeepEncoder SAM+CLIP + 64-expert MoE SVG vectorization",
+      "round1_s": 3.627,
+      "optimized_s_range": [3.018, 3.22],
+      "decode_tok_s": 303.8
+    },
+    {
+      "model": "tensa unload --all",
+      "workload": "4 resident multimodal models reclaimed",
+      "before_gib": 10.91,
+      "after_gib": 0.0
+    }
+  ],
+  "tensa_ops_cuda_bench": [
+    {"kernel": "bf16_gemm", "shape": "2048x4096x4096", "round1_tflops": 30.47, "final_tflops": 146.2, "speedup": 4.8},
+    {"kernel": "bf16_gemm", "shape": "1024x2048x4096", "round1_tflops": 37.11, "final_tflops": 109.32, "speedup": 2.95},
+    {"kernel": "qmm_4b", "shape": "512x4096x4096", "round1_tflops": 19.07, "final_tflops": 60.55, "speedup": 3.18},
+    {"kernel": "qmm_8b", "shape": "512x4096x4096", "round1_tflops": 11.55, "final_tflops": 50.97, "speedup": 4.41},
+    {"kernel": "qmv_8b", "shape": "1x4096x4096", "round1_gb_s": 357.9, "final_gb_s": 971.1, "speedup": 2.71},
+    {"kernel": "rmsnorm_bf16", "shape": "1024x4096", "round1_gb_s": 803.1, "final_gb_s": 1691.8, "speedup": 2.11},
+    {"kernel": "bf16_gemv", "shape": "1x4096x4096", "final_gb_s": 1575.4},
+    {"kernel": "f32_gemv", "shape": "1x1024x4096", "final_gb_s": 1668.6}
+  ]
+}
