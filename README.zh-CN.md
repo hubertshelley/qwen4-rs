@@ -51,37 +51,42 @@
 
 完整可视化柱状图与双端横向对比图表请查看 **[Tensa GitHub Pages](https://tyrchen.github.io/tensa/#benchmarks)**。
 
-### 1. Apple M5 Pro（Metal 4 NAX）与 NVIDIA A100（CUDA）双平台端到端实测
+### 1. 全部 7 大模型家族真机端到端实测（Apple M5 Pro Metal 4 NAX 与 NVIDIA A100-SXM4-80GB CUDA）
 
-以下 `tensa` 数据均在真实硬件上以零 Python、零 MLX 原生运行相同负载直接测得，并在每次测试后验证显存彻底回收至 `0.00 GiB`：
+以下 `tensa` 数据均通过单一零 Python Rust 二进制在真实硬件上直接测得，且每个模型均已验证 `tensa unload --all` 彻底回收至 `0.00 GiB`（原始日志存档于 [`benchmarks/results/2026-12-13-a100-80gb-full-7models.json`](benchmarks/results/2026-12-13-a100-80gb-full-7models.json)）：
 
-| 模型家族 | 实测负载（温启动） | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-40GB（CUDA） | 亮点与说明 |
+| 模型家族 | 实测负载（温启动） | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-80GB（CUDA SM80） | 显存与亮点 |
 | :--- | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** | 贪心 / Lightning MTP `K=2` 解码 | **89.5 / 132.2 tok/s**（HTTP/SSE） | **195.4–200.1 / 236.9–251.8 tok/s** | M5 较原 MLX（99.4）**+33.0%**，1,135 tok/s prefill，19.6 GiB 裁剪显存，6.51 ms 状态分叉 |
-| **`Qwen4-35B-A3B`** | Anthropic `<think>` 推理流 | **122.2 tok/s**（较 MLX 77.0 **+58.7%**） | **236.9–251.8 tok/s** | 原生 `thinking` / `signature_delta` 流式输出 + 81.6 tok/s `llguidance` JSON 约束 |
-| **`VoxCPM2-8bit`** | 48 kHz 语音合成（5.0–6.7s 音频） | **`3.04–3.28 s`（`2.05–2.06×` 实时，`3.06 GiB`）** | **`1.27–1.35 s`（`3.91–3.92×` 实时）** | A100 跨分组并行 QMV 提速 1.91×；M5 冷加载+首句仅 1.19 s |
-| **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`196.7–199.7 ms`（`31.2–31.7×` 实时，`1.17 GiB`）** | **`125.3–132.8 ms`（`685.4 tok/s`，`39.8×` 实时）** | 单次编码同时输出逐字/净化与口癖 Diff；M5 冷加载+首句仅 412 ms |
-| **`IndexTTS-2.5`** | 零样本音色克隆（`--ref-audio` + BigVGANv2） | **`4.37–4.40 s`（`0.84×` 实时，`2.15 GiB`）** | **`4.22–4.41 s`（较第 1 轮提速 1.28×）** | 64×64×16 Implicit-GEMM 分块卷积声码器；M5 模型初始化 380 ms |
-| **`Unlimited-SVG`**（`Q8`） | DeepEncoder SAM+CLIP + 64 专家 MoE 矢量化 | **`225.1 tok/s` 解码（总耗时 `7.25 s`，`5.03 GiB`）** | **`303.8 tok/s` 解码（总耗时 `3.02–3.22 s`）** | A100 凭借 SM80 Tensor Core 视觉编码使端到端总耗时快 2.4× |
-| **按需显存回收** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`**（`0/5` 驻留） | **`10.91 GiB -> 0.00 GiB`**（`0/4` 驻留） | Metal 与 CUDA 双端均实现零泄漏彻底回收 |
+| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与连续批处理 | **132.2（`B=1`）· 185.7（`B=4`）tok/s** | **263.1（`B=1`）· 618.3（`B=16`）· 1,589.3（`B=32`）** | `32.8 GiB -> 0.00 GiB` · `16.1 s` 热加载 · M5 `<think>` `122.2 tok/s` |
+| **`VoxCPM2-8bit`** | 48 kHz 语音合成（5.3–6.4 s 音频） | **`3.04–3.28 s`（`2.06×` 实时，`3.06 GiB`）** | **`1.34–1.62 s`（`3.94–3.96×` 实时）** | `3.58 GiB -> 0.00 GiB` · 跨分组并行 QMV 使 A100 速度翻倍 |
+| **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`196.7–199.7 ms`（`31.7×` 实时，`1.17 GiB`）** | **`125.3 ms` 引擎（`39.8×`）· `390 ms` CLI 端到端** | `1.57 GiB -> 0.00 GiB` · 一字不差转写 + 双轨口癖 Diff |
+| **`IndexTTS-2.5`** | 零样本音色克隆 + BigVGANv2 | **`4.37–4.40 s`（`0.84×` 实时，`2.15 GiB`）** | **`5.19 s` / `5.50 s` 音频（`1.06×` 实时）** | `2.07 GiB -> 0.00 GiB` · A100 上零样本克隆突破实时倍率 |
+| **`Unlimited-SVG`**（`Q8`） | DeepEncoder SAM+CLIP + 64 专家 MoE | **`225.1 tok/s`（`7.25 s`，`5.03 GiB`）** | **`303.8 tok/s`（端到端 `3.02–3.22 s`）** | `5.78 GiB -> 0.00 GiB` · SM80 Tensor Core 视觉编码提速 2.4× |
+| **`ACE-Music-V1-Flash`** | 48 kHz 立体声音乐生成 | 原生 Metal 4 NAX 支持 | **`49.0 s`（15 s）· `79.6 s`（30 s，`0.38×` 实时）** | `7.35 GiB -> 0.00 GiB` · 48 kHz 立体声 WAV，LM + DiT + Audio VAE |
+| **`LTX-2.5`**（`22B INT8`） | 音视频联合扩散 + 48 kHz 立体声 AAC | 原生 Metal 4 NAX 支持 | **`14.9 s`（`draft 25f`）· `29.7 s`（`balanced 49f`）** | `37.1 GiB -> 0.00 GiB` · `384×256` 与 `768×512` @ 24 fps + 立体声 AAC MP4 |
+| **按需显存回收** | `tensa unload --all` | **`-> 0.00 GiB`**（`0` 驻留） | **`-> 0.00 GiB`**（`deviceAllocatedBytes: 0`） | 全部 7 大模型均验证零泄漏彻底回收 |
 
 ### 2. 同机实测竞品横向对比（原始 JSON 存档于 [`benchmarks/results/`](benchmarks/README.md)）
 
 以下每一条数字均为 **2026-12-13 在真实硬件上亲自实测所得**（零估算，支持通过 `make bench-metal-shootout` / `make bench-cuda-shootout` 复测）：
 
-#### NVIDIA A100-SXM4-40GB（CUDA SM 8.0，1,555 GB/s HBM2e）
+#### NVIDIA A100-SXM4-80GB — 同机 OpenAI HTTP/SSE 并发大比拼（`tensa serve` vs `vllm serve 0.35.0`）
 
-| 类别 | 引擎与版本 | 权重 / 精度 | 实测吞吐 / 延迟 | 说明 |
-| :--- | :--- | :--- | ---: | :--- |
-| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 CUDA，MTP `K=2`） | `Qwen4-35B-A3B`（`oQ4e-mtp`） | **236.9–251.8 tok/s** | 较 `vLLM` 单路快 **2.15×**；空闲显存 `0.00 GiB` |
-| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 CUDA，贪心无 MTP） | `Qwen4-35B-A3B`（`oQ4e-mtp`） | **195.4–200.1 tok/s** | 较 `vLLM` 单路快 **1.71×**，较 `Ollama` 快 **2.08×** |
-| **LLM（`batch=8 / 16 / 32`）** | **`tensa 0.1.0`**（原生 CUDA 连续批处理） | `Qwen4-35B-A3B`（`oQ4e-mtp`，8-bit Dense） | **521.4 / 740.5 / 864.3 tok/s** | 16 条异构 Prompt（每层激活约 101 专家）；HTTP/SSE `b=16` 为 `593.6`（异构）/ `647.5 tok/s`（同构）；`16.4 s` 加载且可卸载回 `0.00 GiB` |
-| **LLM（`batch=1`）** | **`vLLM 0.35.0`**（torch 2.14.0+cu130，CUDA Graph） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **116.5–117.1 tok/s** | 引擎初始化 `38.67 s`；常驻显存 `36.14 GiB` |
-| **LLM（`batch=8 / 16`）** | **`vLLM 0.35.0`**（高并发批处理） | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | `[prompt] * B` 同构 AWQ-INT4 Marlin Tensor Core MoE（单路 `87.2 / 73.4 tok/s`） |
-| **LLM（`batch=1`）** | **`Ollama 0.40.22`**（libggml-cuda v13，全层 GPU） | `qwen3.5:35b`（40L 256 专家 Q4_K_M） | **96.1–96.2 tok/s** | 256t 贪心，CUDA Graph 复用 521 次 |
-| **ASR（同一 `5.76 s` 音频）** | **`tensa 0.1.0`**（原生 CUDA 双轨） | `cohere-transcribe-2.0-nano` | **125.3–132.8 ms（`39.8×` 实时）** | 单次编码同时产出逐字+净化+口癖 Diff |
-| **ASR（同一 `5.76 s` 音频）** | **`faster-whisper 1.2.1`**（CTranslate2 fp16） | `large-v3-turbo`（`beam=1 / 5`） | **158.1 / 218.9 ms（`36.4× / 26.3×` 实时）** | 模型加载 `2.16 s` |
-| **ASR（同一 `5.76 s` 音频）** | **`PyTorch 2.14.0 + Transformers 5.24.1`** | `whisper-large-v3-turbo`（bf16） | **166.1–176.6 ms（`34.7×` 实时）** | 模型加载 `13.11 s` |
+同一台机器（`NVIDIA A100-SXM4-80GB`，CUDA `13.0`）、完全相同的 16 条异构 Prompt 与同一条单 Prompt、同一个 OpenAI 流式 HTTP/SSE 客户端（`max_tokens=256`，`temperature=0.0`）：
+
+| 并发负载（HTTP/SSE） | **`tensa serve 0.1.0`**（`oQ4e-mtp`，8-bit Dense） | **`vllm serve 0.35.0`**（`AWQ-INT4` Marlin） | 对比结论 |
+| :--- | ---: | ---: | :--- |
+| **启动 / 加载耗时** | **`16.1 s`**（冷盘首次 `56.9 s`） | `176.8 s`（`131.9 s` 权重重排 + `44.9 s` 初始化） | **`tensa` 热加载快 11.0×** |
+| **常驻显存 / 卸载** | **`32.8 GiB -> 0.00 GiB`** | `77.0 GiB`（永久锁定） | **`tensa` 可 100% 释放显存** |
+| **`B = 1` 单路** | **`263.1 tok/s`**（`0.973 s`，MTP `K=2`） | `127.0 tok/s`（`2.015 s`） | **`tensa` 快 2.07×** |
+| **`B = 4` 异构并发** | **`342.1 tok/s`**（`85.5 /路`） | `268.4 tok/s`（`67.1 /路`） | **`tensa` 快 1.27×** |
+| **`B = 8` 异构并发** | **`441.4 tok/s`**（`55.2 /路`；引擎 `496.1`） | `501.7 tok/s`（`62.7 /路`） | 差距 12% 以内（8-bit Dense vs 全 4-bit AWQ） |
+| **`B = 16` 异构并发** | **`618.3 tok/s`**（`38.6 /路`；引擎 `744.1`） | `867.3 tok/s`（`54.2 /路`） | `vLLM` 靠全 4-bit Marlin MoE 在高并发领先 |
+| **`B = 8` 同构突发** | **`578.5 tok/s`**（`72.3 /路`；引擎 `629.2`） | `782.4 tok/s`（`97.8 /路`） | 共享路由专家缓存 |
+| **`B = 16` 同构突发** | **`998.7 tok/s`**（`62.4 /路`；引擎 `1,115.3`） | `1,417.5 tok/s`（`88.6 /路`） | `tensa` HTTP/SSE 逼近千 tok/s |
+| **`B = 32` 原生引擎峰值** | **`1,055.6` 异构 / `1,589.3 tok/s` 同构** | — | 128 步无 MTP，SM80 TC MoE + 宽 N TC QMM（`EXACT`） |
+
+A100-SXM4-40GB 同机基线补充：`Ollama 0.40.22`（`qwen3.5:35b` Q4_K_M 单路）：**`96.2 tok/s`**（`tensa` 快 `2.7×`）；**ASR（同一 `5.76 s` 音频）**：`tensa` Cohere 双轨 **`125.3 ms`（`39.8×` 实时）** vs `faster-whisper 1.2.1`（`beam=1`：`158.1 ms` / `36.4×`；`beam=5`：`218.9 ms` / `26.3×`）vs `PyTorch 2.14 + Transformers`（`166.1 ms` / `34.7×`，仅加载耗时 `13.11 s`）。
 
 #### Apple M5 Pro 64 GB（Metal 4 NAX，307 GB/s LPDDR5X）
 
@@ -108,7 +113,7 @@
 | **`mlx-lm` / `mlx-audio`** | Python + MLX | 仅 Apple Silicon | 按模态分仓库 | 进程常驻 |
 | **`LM Studio`** | Electron 桌面应用 | Metal + CUDA | LLM / VLM | 手动 |
 
-### 3. 共享 `tensa-ops` CUDA 算子微基准（`cuda_bench`，A100-SXM4-40GB）
+### 4. 共享 `tensa-ops` CUDA 算子微基准（`cuda_bench`，A100-SXM4-40GB）
 
 | 算子 | 维度 | 第 1 轮基线 | 最终优化版 | 加速比 | 核心优化手段 |
 | :--- | :--- | ---: | ---: | ---: | :--- |

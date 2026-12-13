@@ -46,6 +46,8 @@ const TC_SPLIT_K_MAX_TILES: usize = 128;
 struct TcCbKernels<B: Backend> {
     k16: [B::Kernel; 4],
     k32: [B::Kernel; 4],
+    wide16: [B::Kernel; 4],
+    wide32: [B::Kernel; 4],
     partial: B::Buffer,
     done: B::Buffer,
 }
@@ -90,12 +92,16 @@ impl<B: Backend> QuantKernels<B> {
         let tc_cb = if tuning.tc_cb_qmm {
             let k16 = load4("qmm_tc16")?;
             let k32 = load4("qmm_tc32")?;
+            let wide16 = load4("qmm_tc_wide16")?;
+            let wide32 = load4("qmm_tc_wide32")?;
             let partial = dev
                 .alloc_zeroed_buffer(TC_SPLIT_K_MAX_TILE_SPLITS * 32 * 16 * 4, Placement::Device)?;
             let done = dev.alloc_zeroed_buffer(TC_SPLIT_K_MAX_TILES * 4, Placement::Device)?;
             Some(TcCbKernels {
                 k16,
                 k32,
+                wide16,
+                wide32,
                 partial,
                 done,
             })
@@ -295,6 +301,23 @@ impl<B: Backend> QuantKernels<B> {
             && w.out_dim > self.tuning.splitk_small_m_max_n
             && let Some(tc) = &self.tc_cb
         {
+            // Wide projections (`N >= 12000`: `gdn.in_proj` 12,352 and `lm_head` 248,320) fill
+            // >= 2 full waves on 108 SMs with `BN = 64` and ZERO intra-CTA K-reduction, cutting
+            // A-matrix traffic by 4x! Narrower `qsa.in_proj` (6,656) stays on `BN = 16` (416
+            // blocks).
+            if w.out_dim >= 12_000 {
+                let (bm, pipe) = if m <= 16 {
+                    (16_usize, &tc.wide16[slot])
+                } else {
+                    (32_usize, &tc.wide32[slot])
+                };
+                let tg_x = (w.out_dim as usize).div_ceil(64);
+                let tg_y = (m as usize).div_ceil(bm);
+                batch.set_kernel(pipe)?;
+                Self::bind(batch, x, w, y, &params)?;
+                batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))?;
+                return Ok(());
+            }
             let (bm, pipe) = if m <= 16 {
                 (16_usize, &tc.k16[slot])
             } else {

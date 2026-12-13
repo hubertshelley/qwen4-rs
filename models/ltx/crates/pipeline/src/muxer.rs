@@ -51,7 +51,15 @@ impl StreamingMp4Muxer {
             })
             .transpose()?;
 
-        let mut child = spawn_ffmpeg(output_mp4, width, height, wav_tmp.as_deref(), fps, true)?;
+        let use_videotoolbox = cfg!(target_os = "macos");
+        let mut child = spawn_ffmpeg(
+            output_mp4,
+            width,
+            height,
+            wav_tmp.as_deref(),
+            fps,
+            use_videotoolbox,
+        )?;
         let stdin = child.stdin.take();
         Ok(Self {
             child: Some(child),

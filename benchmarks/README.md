@@ -4,6 +4,23 @@ Every number published in `README.md`, `README.zh-CN.md`, and GitHub Pages (`doc
 
 ## Archived Hardware Runs
 
+- **[`results/2026-12-13-a100-80gb-full-7models.json`](results/2026-12-13-a100-80gb-full-7models.json)** — NVIDIA A100-SXM4-80GB (`SM 8.0`, `2,039 GB/s` HBM2e, CUDA `13.0`, Driver `580.82.07`):
+  - **Same-Machine OpenAI HTTP/SSE Shootout (`tensa serve` vs `vllm serve 0.35.0`, identical 16 prompts, `max_tokens=256`, `temperature=0.0`)**:
+    - Startup & VRAM: `tensa` (`oQ4e-mtp`, 8b dense / 6b `lm_head` / 4b MoE) loads in **`16.1 s`** warm (`56.9 s` cold page cache), uses `32.8 GiB`, and unloads cleanly to **`0.00 GiB`**; `vLLM 0.35.0` (`AWQ-INT4` Marlin) takes **`176.8 s`** (`131.9 s` repack + `44.9 s` init) and permanently locks **`77.0 GiB`**.
+    - **`B = 1` Solo HTTP/SSE**: `tensa` **`263.1 tok/s`** (MTP `K=2`, `0.973 s`) vs `vLLM` `127.0 tok/s` (`2.015 s`) -> **`tensa` 2.07× faster**.
+    - **`B = 4` Distinct Prompts HTTP/SSE**: `tensa` **`342.1 tok/s`** (`85.5/user`) vs `vLLM` `268.4 tok/s` (`67.1/user`) -> **`tensa` 1.27× faster**.
+    - **`B = 8` Distinct Prompts HTTP/SSE**: `tensa` **`441.4 tok/s`** (`55.2/user`; engine `496.1`) vs `vLLM` `501.7 tok/s` (`62.7/user`).
+    - **`B = 16` Distinct Prompts HTTP/SSE**: `tensa` **`618.3 tok/s`** (`38.6/user`; engine `744.1`) vs `vLLM` `867.3 tok/s` (`54.2/user`).
+    - **`B = 8 / 16` SamePrompt HTTP/SSE**: `tensa` **`578.5 / 998.7 tok/s`** vs `vLLM` `782.4 / 1,417.5 tok/s`.
+    - **`tensa` Native CUDA Engine Peak (`B = 32`, 128 steps, no MTP, SM80 TC grouped MoE + HC TC fusion + wide-N TC QMM)**: **`1,055.6 tok/s`** (Distinct, `30.31 ms/step`) / **`1,589.3 tok/s`** (SamePrompt, `20.13 ms/step`, `EXACT`).
+  - **All 7 Model Families Verified End-to-End Through Single `tensa` Binary (every model verified `0.00 GiB` unload)**:
+    1. **`Qwen4-35B-A3B`**: `263.1 tok/s` (HTTP `B=1`), `618.3` (`B=16` Distinct), `998.7` (`B=16` Same), `1,589.3` (Engine `B=32`); `32.8 GiB -> 0.00 GiB`.
+    2. **`VoxCPM2-8bit`** (48 kHz TTS): **`3.94–3.96× RT`** (`1.341 s / 5.28 s`, `1.618 s / 6.40 s`); `3.58 GiB -> 0.00 GiB`.
+    3. **`Cohere-Transcribe-2.0-Nano`** (Dual ASR): **`390.0 ms`** CLI e2e (`13.5× RT`, exact word-for-word match; `125.3 ms` / `39.8× RT` direct engine); `1.57 GiB -> 0.00 GiB`.
+    4. **`IndexTTS-2.5`** (Zero-Shot Voice Clone): **`5.194 s`** for `5.50 s` audio (**`1.06× RT`**); `2.07 GiB -> 0.00 GiB`.
+    5. **`Unlimited-SVG`** (`Q8`): **`3.222 s`** end-to-end (`303.8 tok/s` direct engine); `5.78 GiB -> 0.00 GiB`.
+    6. **`ACE-Music-V1-Flash`** (48 kHz Stereo Music): `15 s` WAV in **`49.024 s`** (`0.31× RT`), `30 s` in **`79.564 s`** (`0.38× RT`); `7.35 GiB -> 0.00 GiB`.
+    7. **`LTX-2.5`** (22B Distilled INT8 Joint Audio-Video + 48 kHz AAC): `draft` (`384×256`, 25f) **`14.88 s`** warm (`35.1 GiB`), `balanced` (`768×512`, 49f) **`29.74 s`** warm (`37.1 GiB -> 0.00 GiB`).
 - **[`results/2026-12-13-m5-pro-metal.json`](results/2026-12-13-m5-pro-metal.json)** — Apple M5 Pro 64 GB (`307 GB/s` LPDDR5X, Metal 4 NAX):
   - **LLM (exact same `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` weights, 256t greedy)**: `tensa` Native Metal 4 NAX (`132.2 tok/s` MTP `K=2` / `89.5 tok/s` greedy no-MTP) vs Prior Rust+MLX 0.32.5 (`99.4 tok/s`) vs Python `mlx-vlm 0.8.4` (`31.88–34.22 tok/s`, `34.92 GiB` peak RAM).
   - **LLM Continuous Batching (`Qwen4-35B-A3B` `oQ4e-mtp`, `dense_bits=4`, distinct prompts, `7.50 s` load)**: `tensa` Native Metal 4 NAX scales from `84.4 tok/s` (`batch=1`) -> `133.1 tok/s` (`batch=2`) -> **`185.7 tok/s` (`batch=4`, `2.20×` over B=1, `parity_16=EXACT`)** (`162.5 tok/s` @ `batch=8`). End-to-end `tensa serve` HTTP/SSE: `101.5 tok/s` solo MTP `K=2` unpruned (`24.7 ms` TTFT), `108.3` / **`156.5 tok/s`** (`batch=2/4` distinct), unloading to `0.00 GiB`.

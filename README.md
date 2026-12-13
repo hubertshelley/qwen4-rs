@@ -51,37 +51,42 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
 
 See interactive comparison charts on the **[Tensa GitHub Pages](https://tyrchen.github.io/tensa/#benchmarks)**.
 
-### 1. Cross-Platform End-to-End Benchmarks (Apple M5 Pro Metal 4 NAX vs NVIDIA A100 CUDA)
+### 1. All 7 Model Families — End-to-End Real-Hardware Benchmarks (Apple M5 Pro Metal 4 NAX & NVIDIA A100-SXM4-80GB CUDA)
 
-Every `tensa` number below was measured live on real hardware running identical workloads with zero Python and zero MLX, unloading cleanly to `0.00 GiB` between models:
+Every `tensa` number below was measured live on real hardware through the single unified Rust binary with zero Python and zero MLX, unloading cleanly to `0.00 GiB` between models (archived in [`benchmarks/results/2026-12-13-a100-80gb-full-7models.json`](benchmarks/results/2026-12-13-a100-80gb-full-7models.json)):
 
-| Model Family | Workload (Warm) | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-40GB (CUDA) | Notes |
+| Model Family | Workload (Warm) | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80) | VRAM & Highlights |
 | :--- | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** | Greedy / MTP `K=2` decode | **89.5 / 132.2 tok/s** (HTTP/SSE) | **195.4–200.1 / 236.9–251.8 tok/s** | M5 Pro: `+33.0%` vs prior MLX (`99.4 tok/s`), `1,135 tok/s` prefill, `19.6 GiB` compact wired RAM, `6.51 ms` state fork |
-| **`Qwen4-35B-A3B`** | Anthropic `<think>` SSE (`/v1/messages`) | **122.2 tok/s** (`+58.7%` vs MLX `77.0`) | **236.9–251.8 tok/s** | Full `thinking` / `signature_delta` streaming + `81.6 tok/s` `llguidance` JSON Schema |
-| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (5.0–6.7 s audio) | **`3.04–3.28 s` (`2.05–2.06× RT`, `3.06 GiB`)** | **`1.27–1.35 s` (`3.91–3.92× RT`)** | `1.91×` A100 speedup via parallel-group QMV; `1.19 s` M5 cold load + 1st clip |
-| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`196.7–199.7 ms` (`31.2–31.7× RT`, `1.17 GiB`)** | **`125.3–132.8 ms` (`685.4 tok/s`, `39.8× RT`)** | Single-encode dual-track filler diff; `412 ms` M5 cold load + 1st dual pass |
-| **`IndexTTS-2.5`** | Zero-shot voice cloning (`--ref-audio` + BigVGANv2) | **`4.37–4.40 s` (`0.84× RT`, `2.15 GiB`)** | **`4.22–4.41 s` (`1.28×` vs R1)** | `64×64×16` implicit-GEMM BigVGAN `Conv1d`/`ConvTranspose1d`; `380 ms` M5 init |
-| **`Unlimited-SVG`** (`Q8`) | DeepEncoder SAM+CLIP + 64-expert MoE SVG | **`225.1 tok/s` decode (`7.25 s` total, `5.03 GiB`)** | **`303.8 tok/s` decode (`3.02–3.22 s` total)** | `2.4×` faster A100 wall time via SM80 Tensor Core visual prefill |
-| **On-Demand Memory Unload** | `tensa unload --all` | **`5.03 GiB -> 0.00 GiB`** (`0/5` loaded) | **`10.91 GiB -> 0.00 GiB`** (`0/4` loaded) | Zero-leak GPU reclamation on both Metal and CUDA |
+| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Continuous Batching | **132.2 (`B=1`) · 185.7 (`B=4`) tok/s** | **263.1 (`B=1`) · 618.3 (`B=16`) · 1,589.3 (`B=32`)** | `32.8 GiB -> 0.00 GiB` · `16.1 s` warm load · `122.2 tok/s` M5 `<think>` SSE |
+| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (5.3–6.4 s audio) | **`3.04–3.28 s` (`2.06× RT`, `3.06 GiB`)** | **`1.34–1.62 s` (`3.94–3.96× RT`)** | `3.58 GiB -> 0.00 GiB` · parallel-group QMV doubles A100 speed |
+| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`196.7–199.7 ms` (`31.7× RT`, `1.17 GiB`)** | **`125.3 ms` eng (`39.8× RT`) · `390 ms` CLI e2e** | `1.57 GiB -> 0.00 GiB` · exact word-for-word dual + filler diff |
+| **`IndexTTS-2.5`** | Zero-shot voice cloning + BigVGANv2 | **`4.37–4.40 s` (`0.84× RT`, `2.15 GiB`)** | **`5.19 s` / `5.50 s` audio (`1.06× RT`)** | `2.07 GiB -> 0.00 GiB` · faster-than-realtime zero-shot voice clone on A100 |
+| **`Unlimited-SVG`** (`Q8`) | DeepEncoder SAM+CLIP + 64-expert MoE | **`225.1 tok/s` (`7.25 s`, `5.03 GiB`)** | **`303.8 tok/s` (`3.02–3.22 s` e2e)** | `5.78 GiB -> 0.00 GiB` · `2.4×` faster wall time via SM80 TC visual prefill |
+| **`ACE-Music-V1-Flash`** | 48 kHz stereo music generation | Metal 4 NAX supported | **`49.0 s` (`15 s`) · `79.6 s` (`30 s`, `0.38× RT`)** | `7.35 GiB -> 0.00 GiB` · 48 kHz stereo WAV, LM + DiT + Audio VAE |
+| **`LTX-2.5`** (`22B INT8`) | Joint audio-video diffusion + 48 kHz AAC | Metal 4 NAX supported | **`14.9 s` (`draft 25f`) · `29.7 s` (`balanced 49f`)** | `37.1 GiB -> 0.00 GiB` · `384×256` & `768×512` @ 24 fps + stereo AAC MP4 |
+| **On-Demand Unload** | `tensa unload --all` | **`-> 0.00 GiB`** (`0` loaded) | **`-> 0.00 GiB`** (`deviceAllocatedBytes: 0`) | Zero-leak GPU reclamation verified across all 7 models |
 
 ### 2. Direct Same-Machine Shootout vs Popular Engines (`benchmarks/results/`)
 
 Every number below is **100% directly measured on real hardware** (archived with reproducible scripts in [`benchmarks/`](benchmarks/README.md); zero estimated ranges):
 
-#### NVIDIA A100-SXM4-40GB (CUDA SM 8.0, 1,555 GB/s HBM2e)
+#### NVIDIA A100-SXM4-80GB — Same-Machine OpenAI HTTP/SSE Shootout (`tensa serve` vs `vllm serve 0.35.0`)
 
-| Category | Engine & Version | Checkpoint / Precision | Latency / Throughput | Notes |
-| :--- | :--- | :--- | ---: | :--- |
-| **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native CUDA, MTP `K=2`)* | `Qwen4-35B-A3B` (`oQ4e-mtp`) | **236.9–251.8 tok/s** | **2.15× faster** than `vLLM` `b=1`; `0.00 GiB` idle |
-| **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native CUDA, Greedy)* | `Qwen4-35B-A3B` (`oQ4e-mtp`) | **195.4–200.1 tok/s** | **1.71× faster** than `vLLM` `b=1`, **2.08×** vs `Ollama` |
-| **LLM (`batch=8 / 16 / 32`)** | **`tensa 0.1.0`** *(Native CUDA Continuous Batching)* | `Qwen4-35B-A3B` (`oQ4e-mtp`, 8b dense) | **521.4 / 740.5 / 864.3 tok/s** | 16 genuinely distinct prompts (~101 active experts/layer); HTTP/SSE `593.6` (distinct) / `647.5 tok/s` (same-prompt) @ `b=16`; `16.4 s` load -> `0.00 GiB` unload |
-| **LLM (`batch=1`)** | **`vLLM 0.35.0`** *(torch 2.14.0+cu130, CUDA Graph)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **116.5–117.1 tok/s** | Engine init `38.67 s`; `36.14 GiB` VRAM resident |
-| **LLM (`batch=8 / 16`)** | **`vLLM 0.35.0`** *(high-batch serving)* | `Brian6145/Qwen4-35B-A3B-AWQ-INT4` | **697.7 / 1,174.4 tok/s** | `[prompt] * B` AWQ-INT4 Marlin Tensor Core MoE (`87.2 / 73.4 tok/s` per req) |
-| **LLM (`batch=1`)** | **`Ollama 0.40.22`** *(libggml-cuda v13, 41/41 GPU)* | `qwen3.5:35b` (`qwen35moe` Q4_K_M) | **96.1–96.2 tok/s** | 256t greedy, 521× CUDA Graphs reused |
-| **ASR (`5.76 s` WAV)** | **`tensa 0.1.0`** *(Native CUDA, Dual track)* | `cohere-transcribe-2.0-nano` | **125.3–132.8 ms (`39.8× RT`)** | Single-encode verbatim + clean + filler diff |
-| **ASR (`5.76 s` WAV)** | **`faster-whisper 1.2.1`** *(CTranslate2 fp16)* | `large-v3-turbo` (`beam=1 / 5`) | **158.1 / 218.9 ms (`36.4× / 26.3× RT`)** | `2.16 s` load |
-| **ASR (`5.76 s` WAV)** | **`PyTorch 2.14.0 + Transformers 5.24.1`** | `whisper-large-v3-turbo` (bf16) | **166.1–176.6 ms (`34.7× RT`)** | `13.11 s` model load |
+Identical host (`NVIDIA A100-SXM4-80GB`, CUDA `13.0`), identical 16 distinct prompts and identical single prompt, identical OpenAI streaming HTTP/SSE client (`max_tokens=256`, `temperature=0.0`):
+
+| Workload (HTTP/SSE) | **`tensa serve 0.1.0`** (`oQ4e-mtp`, 8b dense) | **`vllm serve 0.35.0`** (`AWQ-INT4` Marlin) | Comparison |
+| :--- | ---: | ---: | :--- |
+| **Startup / Warm Load** | **`16.1 s`** (`56.9 s` cold FS) | `176.8 s` (`131.9 s` repack + `44.9 s` init) | **`tensa` 11.0× faster** warm start |
+| **Resident VRAM / Unload** | **`32.8 GiB -> 0.00 GiB`** | `77.0 GiB` (permanently locked) | **`tensa` frees 100%** VRAM on unload |
+| **`B = 1` Solo** | **`263.1 tok/s`** (`0.973 s`, MTP `K=2`) | `127.0 tok/s` (`2.015 s`) | **`tensa` 2.07× faster** |
+| **`B = 4` Distinct Prompts** | **`342.1 tok/s`** (`85.5 /user`) | `268.4 tok/s` (`67.1 /user`) | **`tensa` 1.27× faster** |
+| **`B = 8` Distinct Prompts** | **`441.4 tok/s`** (`55.2 /user`; eng `496.1`) | `501.7 tok/s` (`62.7 /user`) | Within 12% (`tensa` 8b dense vs all-4b AWQ) |
+| **`B = 16` Distinct Prompts** | **`618.3 tok/s`** (`38.6 /user`; eng `744.1`) | `867.3 tok/s` (`54.2 /user`) | `vLLM` leads high-B via all-4b Marlin MoE |
+| **`B = 8` SamePrompt Burst** | **`578.5 tok/s`** (`72.3 /user`; eng `629.2`) | `782.4 tok/s` (`97.8 /user`) | Shared expert routing cache |
+| **`B = 16` SamePrompt Burst** | **`998.7 tok/s`** (`62.4 /user`; eng `1,115.3`) | `1,417.5 tok/s` (`88.6 /user`) | `tensa` approaches `1k tok/s` over HTTP/SSE |
+| **`B = 32` Native Engine Peak** | **`1,055.6` Distinct / `1,589.3 tok/s` Same** | — | 128 steps, no MTP, SM80 TC MoE + wide-N TC QMM (`EXACT`) |
+
+Additional NVIDIA A100-SXM4-40GB same-host baselines: `Ollama 0.40.22` (`qwen3.5:35b` Q4_K_M, `B=1`): **`96.2 tok/s`** (`tensa` is `2.7×` faster); **ASR (`5.76 s` WAV)**: `tensa` Cohere Dual **`125.3 ms` (`39.8× RT`)** vs `faster-whisper 1.2.1` (`beam=1`: `158.1 ms` / `36.4× RT`; `beam=5`: `218.9 ms` / `26.3× RT`) vs `PyTorch 2.14 + Transformers` (`166.1 ms` / `34.7× RT`, `13.11 s` load).
 
 #### Apple M5 Pro 64 GB (Metal 4 NAX, 307 GB/s LPDDR5X)
 
@@ -108,7 +113,7 @@ Every number below is **100% directly measured on real hardware** (archived with
 | **`mlx-lm` / `mlx-audio`** | Python + MLX | Apple Silicon only | Split repos per modality | Process-resident |
 | **`LM Studio`** | Electron desktop app | Metal + CUDA | LLM / VLM | Manual |
 
-### 3. Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB)
+### 4. Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB)
 
 | Kernel | Shape | Round 1 Baseline | Final Optimized | Speedup | Key Optimization |
 | :--- | :--- | ---: | ---: | ---: | :--- |

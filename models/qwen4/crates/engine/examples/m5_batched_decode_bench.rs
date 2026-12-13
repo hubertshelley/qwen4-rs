@@ -109,6 +109,8 @@ fn main() -> Result<()> {
         })
         .unwrap_or_else(|| vec![1, 2, 4, 8]);
     let steps: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(128);
+    let same_prompt = args.iter().any(|a| a == "--same-prompt");
+    let do_profile = args.iter().any(|a| a == "--profile");
 
     let tokenizer = Tokenizer::from_file(&tok_path)
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
@@ -186,7 +188,11 @@ fn main() -> Result<()> {
         let mut cur_toks: Vec<i32> = Vec::with_capacity(b);
         let mut history: Vec<Vec<u32>> = Vec::with_capacity(b);
         for slot_idx in 0..b {
-            let pid = slot_idx % base_caches.len();
+            let pid = if same_prompt {
+                0
+            } else {
+                slot_idx % base_caches.len()
+            };
             caches.push(model.clone_cache(&base_caches[pid].0)?);
             let first = base_caches[pid].1;
             cur_toks.push(i32::try_from(first).unwrap_or(0));
@@ -198,7 +204,11 @@ fn main() -> Result<()> {
         // Warmup 2 steps
         let mut warmup_caches: Vec<ModelCache<DefaultBackend>> = Vec::with_capacity(b);
         for slot_idx in 0..b {
-            let pid = slot_idx % base_caches.len();
+            let pid = if same_prompt {
+                0
+            } else {
+                slot_idx % base_caches.len()
+            };
             warmup_caches.push(model.clone_cache(&base_caches[pid].0)?);
         }
         let mut warmup_toks = cur_toks.clone();
@@ -231,7 +241,11 @@ fn main() -> Result<()> {
         let mut step1_diffs = 0usize;
         let mut mismatches = 0usize;
         for (slot_idx, hist) in history.iter().enumerate() {
-            let pid = slot_idx % refs.len();
+            let pid = if same_prompt {
+                0
+            } else {
+                slot_idx % refs.len()
+            };
             if hist.get(1) != refs[pid].get(1) {
                 step1_diffs += 1;
             }
@@ -255,6 +269,21 @@ fn main() -> Result<()> {
                 format!("{mismatches}_DIFF")
             }
         );
+        if do_profile && b == max_b && b >= 2 {
+            let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> = caches.iter_mut().collect();
+            let breakdown = model.profile_batched_decode_breakdown(&mut refs_mut, &mut ws)?;
+            println!(
+                " --- Breakdown at batch={b} ({}) ---",
+                if same_prompt {
+                    "SamePrompt"
+                } else {
+                    "Distinct"
+                }
+            );
+            for (name, ms) in breakdown {
+                println!("   {name:<26}: {ms:6.2} ms");
+            }
+        }
     }
     println!("========================================================================\n");
     Ok(())
