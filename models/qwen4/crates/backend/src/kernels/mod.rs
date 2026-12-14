@@ -41,12 +41,16 @@ struct BatchedSlotKernels<B: Backend> {
     gdn_pre_gbeta: B::Kernel,
     gdn_step: B::Kernel,
     gdn_step_norm_gated: B::Kernel,
+    gdn_step_norm_gated_int8: Option<B::Kernel>,
     gdn_step_norm_gated_verify2: B::Kernel,
+    gdn_step_norm_gated_verify2_int8: B::Kernel,
     gdn_fused_step: Option<B::Kernel>,
     gdn_fused_step_fp16: Option<B::Kernel>,
+    gdn_fused_step_int8: Option<B::Kernel>,
     gdn_step_norm_gated_verify2_fp16: Option<B::Kernel>,
     gdn_step_norm_gated_verify3: Option<B::Kernel>,
     gdn_step_norm_gated_verify3_fp16: Option<B::Kernel>,
+    gdn_step_norm_gated_verify3_int8: Option<B::Kernel>,
     qsa_indexer_update: B::Kernel,
     qsa_qk_rope_kv: B::Kernel,
     qsa_dense_sdpa_gated: B::Kernel,
@@ -178,6 +182,9 @@ pub struct Qwen4Kernels<B: Backend> {
     hc_inject_add_f32: Option<B::Kernel>,
     /// Optional SM80+ FP16-storage / FP32-compute DeltaNet recurrent step (prefill & solo decode).
     gdn_step_fp16: Option<B::Kernel>,
+    /// Per-Row INT8-storage / FP32-compute DeltaNet recurrent step (prefill & solo decode, RFC-129
+    /// M0).
+    gdn_step_int8: B::Kernel,
     /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
     /// `LaunchTuning::fuse_moe_shared_down` is set.
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
@@ -338,31 +345,51 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             let (
                 gdn_fused_step,
                 gdn_fused_step_fp16,
+                gdn_fused_step_int8,
+                gdn_step_norm_gated_int8,
                 gdn_step_norm_gated_verify2_fp16,
                 gdn_step_norm_gated_verify3,
                 gdn_step_norm_gated_verify3_fp16,
+                gdn_step_norm_gated_verify3_int8,
             ) = if tuning.marlin_sm80 {
                 (
                     Some(lib.kernel("gdn_fused_step_batched_native")?),
                     Some(lib.kernel("gdn_fused_step_batched_fp16_native")?),
+                    Some(lib.kernel("gdn_fused_step_batched_int8_native")?),
+                    None,
                     Some(lib.kernel("gdn_step_norm_gated_verify2_batched_fp16_native")?),
                     Some(lib.kernel("gdn_step_norm_gated_verify3_batched_native")?),
                     Some(lib.kernel("gdn_step_norm_gated_verify3_batched_fp16_native")?),
+                    Some(lib.kernel("gdn_step_norm_gated_verify3_batched_int8_native")?),
                 )
             } else {
-                (None, None, None, None, None)
+                (
+                    None,
+                    None,
+                    None,
+                    Some(lib.kernel("gdn_step_norm_gated_batched_int8_native")?),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             };
             Some(BatchedSlotKernels {
                 gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
                 gdn_step: lib.kernel("gdn_step_batched_native")?,
                 gdn_step_norm_gated: lib.kernel("gdn_step_norm_gated_batched_native")?,
+                gdn_step_norm_gated_int8,
                 gdn_step_norm_gated_verify2: lib
                     .kernel("gdn_step_norm_gated_verify2_batched_native")?,
+                gdn_step_norm_gated_verify2_int8: lib
+                    .kernel("gdn_step_norm_gated_verify2_batched_int8_native")?,
                 gdn_fused_step,
                 gdn_fused_step_fp16,
+                gdn_fused_step_int8,
                 gdn_step_norm_gated_verify2_fp16,
                 gdn_step_norm_gated_verify3,
                 gdn_step_norm_gated_verify3_fp16,
+                gdn_step_norm_gated_verify3_int8,
                 qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_batched_native")?,
                 qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_batched_native")?,
                 qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
@@ -472,6 +499,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             hc_inject_norm_f32,
             hc_inject_add_f32,
             gdn_step_fp16,
+            gdn_step_int8: lib.kernel("gdn_gated_delta_step_int8_native")?,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
             moe_compact_qmv_4b,
@@ -2650,6 +2678,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         self.gdn_step_fp16.is_some()
     }
 
+    /// Whether the Per-Row INT8-storage / FP32-compute DeltaNet kernels are available (`RFC-129`
+    /// M0).
+    #[must_use]
+    pub const fn has_gdn_int8_state(&self) -> bool {
+        true
+    }
+
     /// Whether the single-launch mega-fused batched GDN kernel (`conv1d + SiLU + Q/K norm +
     /// conv_state + g/beta + DeltaNet recurrence + gated RMSNorm`) is available on this backend.
     #[must_use]
@@ -2703,6 +2738,73 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(8, &params)?;
         let dv_groups = (params.d as usize).div_ceil(4);
         batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Encodes Per-Row INT8-storage / FP32-compute packed DeltaNet recurrence (prefill & solo
+    /// decode, `clade:RFC-129` M0).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_step_only_int8(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.gdn_step_int8)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Encodes packed DeltaNet recurrence dispatched by storage mode (`0=FP32`, `1=FP16`,
+    /// `2=INT8`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_only_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        match state_mode {
+            1 => self.gdn_step_only_fp16(
+                batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            ),
+            2 => self.gdn_step_only_int8(
+                batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            ),
+            _ => self.gdn_step_only(
+                batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            ),
+        }
     }
 
     /// Encodes Gated DeltaNet Conv1d state rollback after partial speculative accept.
@@ -3336,6 +3438,73 @@ impl<B: Backend> Qwen4Kernels<B> {
     /// # Errors
     ///
     /// Propagates validation or encoder errors.
+    /// Encodes fused batched DeltaNet recurrence + gated RMSNorm (`D == 128`) dispatched by
+    /// recurrent state precision (`0=FP32`, `2=INT8`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_norm_gated_batched_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        slots: B::View<'_>,
+        proj_all: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_batched_typed",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_norm_gated_batched_typed",
+                reason: format!(
+                    "fused batched GDN step+norm requires D==128, got {}",
+                    params.d
+                ),
+            });
+        }
+        let kernel = match state_mode {
+            2 => bs
+                .gdn_step_norm_gated_int8
+                .as_ref()
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "gdn_step_norm_gated_batched_int8",
+                    reason: "INT8 batched GDN step+norm kernel unavailable on this backend"
+                        .to_owned(),
+                })?,
+            _ => &bs.gdn_step_norm_gated,
+        };
+        batch.set_kernel(kernel)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, slots)?;
+        batch.set_buffer(6, proj_all)?;
+        batch.set_buffer(7, norm_w)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Encodes fused batched DeltaNet recurrence + gated RMSNorm (`D == 128`, FP32 state).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
     pub fn gdn_step_norm_gated_batched(
         &self,
         batch: &mut B::Batch,
@@ -3350,33 +3519,9 @@ impl<B: Backend> Qwen4Kernels<B> {
         out: B::View<'_>,
         params: GdnParams,
     ) -> Result<()> {
-        let Some(bs) = &self.batched_slots else {
-            return Err(BackendError::InvalidArgs {
-                kernel: "gdn_step_norm_gated_batched",
-                reason: "batched slot table kernels unavailable on this backend".to_owned(),
-            });
-        };
-        if params.d != 128 {
-            return Err(BackendError::InvalidArgs {
-                kernel: "gdn_step_norm_gated_batched",
-                reason: format!(
-                    "fused batched GDN step+norm requires D==128, got {}",
-                    params.d
-                ),
-            });
-        }
-        batch.set_kernel(&bs.gdn_step_norm_gated)?;
-        batch.set_buffer(0, q_buf)?;
-        batch.set_buffer(1, k_buf)?;
-        batch.set_buffer(2, v_buf)?;
-        batch.set_buffer(3, g_buf)?;
-        batch.set_buffer(4, beta_buf)?;
-        batch.set_buffer(5, slots)?;
-        batch.set_buffer(6, proj_all)?;
-        batch.set_buffer(7, norm_w)?;
-        batch.set_buffer(8, out)?;
-        batch.set_bytes(9, &params)?;
-        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+        self.gdn_step_norm_gated_batched_typed(
+            batch, q_buf, k_buf, v_buf, g_buf, beta_buf, slots, proj_all, norm_w, out, params, 0,
+        )
     }
 
     /// Encodes fused batched K=1 MTP verify DeltaNet recurrence + gated RMSNorm (`D == 128`,
@@ -3447,7 +3592,7 @@ impl<B: Backend> Qwen4Kernels<B> {
         norm_w: B::View<'_>,
         out: B::View<'_>,
         params: GdnParams,
-        fp16_state: bool,
+        state_mode: u8,
     ) -> Result<()> {
         let Some(bs) = &self.batched_slots else {
             return Err(BackendError::InvalidArgs {
@@ -3455,10 +3600,10 @@ impl<B: Backend> Qwen4Kernels<B> {
                 reason: "batched slot table kernels unavailable on this backend".to_owned(),
             });
         };
-        let kernel = if fp16_state {
-            bs.gdn_fused_step_fp16.as_ref()
-        } else {
-            bs.gdn_fused_step.as_ref()
+        let kernel = match state_mode {
+            1 => bs.gdn_fused_step_fp16.as_ref(),
+            2 => bs.gdn_fused_step_int8.as_ref(),
+            _ => bs.gdn_fused_step.as_ref(),
         };
         let Some(k) = kernel else {
             return Err(BackendError::InvalidArgs {
@@ -3487,12 +3632,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
     }
 
-    /// Encodes fused batched K=1 MTP verify DeltaNet recurrence + gated RMSNorm with optional
-    /// FP16-storage / FP32-compute recurrent state (`D == 128`).
+    /// Encodes fused batched K=1 MTP verify DeltaNet recurrence + gated RMSNorm with configurable
+    /// recurrent state precision (`0=FP32`, `1=FP16`, `2=INT8`, `D == 128`).
     ///
     /// # Errors
     ///
     /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
     pub fn gdn_step_norm_gated_verify2_batched_typed(
         &self,
         batch: &mut B::Batch,
@@ -3506,26 +3652,33 @@ impl<B: Backend> Qwen4Kernels<B> {
         norm_w: B::View<'_>,
         out: B::View<'_>,
         params: GdnParams,
-        fp16_state: bool,
+        state_mode: u8,
     ) -> Result<()> {
-        if !fp16_state {
+        if state_mode == 0 {
             return self.gdn_step_norm_gated_verify2_batched(
                 batch, q_buf, k_buf, v_buf, g_buf, beta_buf, slots, proj_all, norm_w, out, params,
             );
         }
-        let Some(k) = self
-            .batched_slots
-            .as_ref()
-            .and_then(|bs| bs.gdn_step_norm_gated_verify2_fp16.as_ref())
-        else {
+        let Some(bs) = &self.batched_slots else {
             return Err(BackendError::InvalidArgs {
-                kernel: "gdn_step_norm_gated_verify2_batched_fp16",
-                reason: "FP16 verify2 GDN kernel unavailable on this backend".to_owned(),
+                kernel: "gdn_step_norm_gated_verify2_batched_typed",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
             });
+        };
+        let k = match state_mode {
+            1 => bs
+                .gdn_step_norm_gated_verify2_fp16
+                .as_ref()
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "gdn_step_norm_gated_verify2_batched_fp16",
+                    reason: "FP16 verify2 GDN kernel unavailable on this backend".to_owned(),
+                })?,
+            2 => &bs.gdn_step_norm_gated_verify2_int8,
+            _ => &bs.gdn_step_norm_gated_verify2,
         };
         if params.d != 128 {
             return Err(BackendError::InvalidArgs {
-                kernel: "gdn_step_norm_gated_verify2_batched_fp16",
+                kernel: "gdn_step_norm_gated_verify2_batched_typed",
                 reason: format!("verify2 GDN requires D==128, got {}", params.d),
             });
         }
@@ -3549,6 +3702,7 @@ impl<B: Backend> Qwen4Kernels<B> {
     /// # Errors
     ///
     /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
     pub fn gdn_step_norm_gated_verify3_batched(
         &self,
         batch: &mut B::Batch,
@@ -3562,7 +3716,7 @@ impl<B: Backend> Qwen4Kernels<B> {
         norm_w: B::View<'_>,
         out: B::View<'_>,
         params: GdnParams,
-        fp16_state: bool,
+        state_mode: u8,
     ) -> Result<()> {
         let Some(bs) = &self.batched_slots else {
             return Err(BackendError::InvalidArgs {
@@ -3570,10 +3724,10 @@ impl<B: Backend> Qwen4Kernels<B> {
                 reason: "batched slot table kernels unavailable on this backend".to_owned(),
             });
         };
-        let kernel = if fp16_state {
-            bs.gdn_step_norm_gated_verify3_fp16.as_ref()
-        } else {
-            bs.gdn_step_norm_gated_verify3.as_ref()
+        let kernel = match state_mode {
+            1 => bs.gdn_step_norm_gated_verify3_fp16.as_ref(),
+            2 => bs.gdn_step_norm_gated_verify3_int8.as_ref(),
+            _ => bs.gdn_step_norm_gated_verify3.as_ref(),
         };
         let Some(k) = kernel else {
             return Err(BackendError::InvalidArgs {

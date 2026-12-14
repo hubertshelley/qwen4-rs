@@ -82,18 +82,77 @@ __device__ __forceinline__ void store_state4_fp16_cs(void* base, size_t off, flo
     __stcs(reinterpret_cast<uint2*>(reinterpret_cast<ushort*>(base) + off), u);
 }
 
-template <bool FP16_STATE>
-__device__ __forceinline__ float4 load_state4_cs(const void* base, size_t off) {
-    if constexpr (FP16_STATE) {
+__device__ __forceinline__ float4 load_state4_int8_cs(
+    const void* base, size_t off, uint hv, uint dv, uint hv_total, uint dk
+) {
+    const size_t scale_byte_off = size_t(hv_total) * size_t(dk) * size_t(dk);
+    const ushort sc_h = reinterpret_cast<const ushort*>(
+        reinterpret_cast<const uchar*>(base) + scale_byte_off
+    )[size_t(hv) * size_t(dk) + dv];
+    const float sc = q4_f16_to_f32(sc_h);
+    const uint packed = __ldcs(reinterpret_cast<const uint*>(
+        reinterpret_cast<const int8_t*>(base) + off
+    ));
+    const int8_t q0 = static_cast<int8_t>(packed & 0xffu);
+    const int8_t q1 = static_cast<int8_t>((packed >> 8) & 0xffu);
+    const int8_t q2 = static_cast<int8_t>((packed >> 16) & 0xffu);
+    const int8_t q3 = static_cast<int8_t>((packed >> 24) & 0xffu);
+    return make_float4(float(q0) * sc, float(q1) * sc, float(q2) * sc, float(q3) * sc);
+}
+
+__device__ __forceinline__ void store_state4_int8_cs(
+    void* base, size_t off, uint hv, uint dv, uint hv_total, uint dk, uint lane,
+    float a, float b, float c, float d
+) {
+    float amax = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    auto q_clip = [](float v) -> uint {
+        int qi = __float2int_rn(v);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        return static_cast<uint>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+    const uint packed = q_clip(a * inv_sc)
+        | (q_clip(b * inv_sc) << 8)
+        | (q_clip(c * inv_sc) << 16)
+        | (q_clip(d * inv_sc) << 24);
+    __stcs(reinterpret_cast<uint*>(reinterpret_cast<int8_t*>(base) + off), packed);
+    if (lane == 0u) {
+        const size_t scale_byte_off = size_t(hv_total) * size_t(dk) * size_t(dk);
+        reinterpret_cast<ushort*>(
+            reinterpret_cast<uchar*>(base) + scale_byte_off
+        )[size_t(hv) * size_t(dk) + dv] = q4_f32_to_f16(sc);
+    }
+}
+
+// STATE_FMT: 0 = FP32, 1 = FP16, 2 = INT8 per-[hv, dv] row with inline trailing FP16 scales.
+template <int STATE_FMT>
+__device__ __forceinline__ float4 load_state4_cs(
+    const void* base, size_t off, uint hv, uint dv, uint hv_total, uint dk
+) {
+    if constexpr (STATE_FMT == 2) {
+        return load_state4_int8_cs(base, off, hv, dv, hv_total, dk);
+    } else if constexpr (STATE_FMT == 1) {
         return load_state4_fp16_cs(base, off);
     } else {
         return load_state4_fp32_cs(base, off);
     }
 }
 
-template <bool FP16_STATE>
-__device__ __forceinline__ void store_state4_cs(void* base, size_t off, float a, float b, float c, float d) {
-    if constexpr (FP16_STATE) {
+template <int STATE_FMT>
+__device__ __forceinline__ void store_state4_cs(
+    void* base, size_t off, uint hv, uint dv, uint hv_total, uint dk, uint lane,
+    float a, float b, float c, float d
+) {
+    if constexpr (STATE_FMT == 2) {
+        store_state4_int8_cs(base, off, hv, dv, hv_total, dk, lane, a, b, c, d);
+    } else if constexpr (STATE_FMT == 1) {
         store_state4_fp16_cs(base, off, a, b, c, d);
     } else {
         store_state4_fp32_cs(base, off, a, b, c, d);
@@ -958,14 +1017,74 @@ Q4_KERNEL gdn_gated_delta_step_fp16_native(Q4_GRID_PARAM, const bfloat* __restri
     }
 }
 
+// 2c. Per-row INT8-storage / FP32-compute packed gated DeltaNet recurrence (prefill & solo decode).
+Q4_KERNEL gdn_gated_delta_step_int8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
+                                           const bfloat* __restrict__ v, const float* __restrict__ g,
+                                           const float* __restrict__ beta, const uchar* state_in,
+                                           bfloat* __restrict__ y_out, uchar* state_out,
+                                           const gdn_detail::GdnParams p) {
+    using namespace gdn_detail;
+    constexpr uint NR = 4;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint dv0 = gid.y * NR;
+    const uint hv = gid.z;
+    if (!q4_in_grid(q4_threads_per_grid) || dv0 >= p.D || hv >= p.HV) return;
+
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+
+    float st[NR][4];
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
+        const float4 sv = load_state4_int8_cs(state_in, row_off, hv, dv0 + r, p.HV, dk);
+        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
+    }
+
+    for (uint t = 0; t < p.S; ++t) {
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4;
+        const F4 q4 = load_bf4(q + qk_off);
+        const F4 k4 = load_bf4(k + qk_off);
+        const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
+        const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+#pragma unroll
+        for (uint r = 0; r < NR; ++r) {
+            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
+            const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
+            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            st[r][0] = fmaf(kv[0], delta, st[r][0]);
+            st[r][1] = fmaf(kv[1], delta, st[r][1]);
+            st[r][2] = fmaf(kv[2], delta, st[r][2]);
+            st[r][3] = fmaf(kv[3], delta, st[r][3]);
+            const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
+            const float y_val = simd_sum(y_part);
+            if (lane == 0) y_out[v_base + r] = bfloat(y_val);
+        }
+    }
+
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
+        store_state4_int8_cs(state_out, row_off, hv, dv0 + r, p.HV, dk, lane, st[r][0], st[r][1], st[r][2], st[r][3]);
+    }
+}
+
 namespace gdn_detail {
 
 // 8. MEGA-FUSED Single-Launch Batched GDN (`conv1d + SiLU + Q/K L2-norm + conv_state + (g, beta)
 //    + streaming DeltaNet recurrence + gated RMSNorm`): eliminates `gdn_pre_gbeta_batched_native`,
 //    30 barriers/step, and all intermediate `q, k, v, g, beta` HBM traffic!
-//    Supports both lossless FP32 state (`FP16_STATE = false`) and half-bandwidth FP16 state
-//    (`FP16_STATE = true`, FP32 register math).
-template <bool FP16_STATE>
+//    Supports FP32 (`STATE_FMT = 0`), FP16 (`STATE_FMT = 1`), and Per-Row INT8 (`STATE_FMT = 2`).
+template <int STATE_FMT>
 __device__ __forceinline__ void gdn_fused_step_batched_impl(
     const bfloat* __restrict__ proj_all,
     const GdnSlotDesc* __restrict__ slots,
@@ -1081,7 +1200,7 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
 #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
-        const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+        const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_warp_base + r, p.HV, dk);
         st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
     }
 
@@ -1094,7 +1213,7 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+                const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_n + r, p.HV, dk);
                 st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
             }
         }
@@ -1111,7 +1230,7 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
             const float y_val = simd_sum(y_part);
             if (lane == 0u) s_y[dv0 + r] = float(bfloat(y_val));
             const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
-            store_state4_cs<FP16_STATE>(state, row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            store_state4_cs<STATE_FMT>(state, row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
         }
         if (ch + 1u < 4u) {
 #pragma unroll
@@ -1147,8 +1266,8 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
     }
 }
 
-// 9. Templated FP32 / FP16 Batched Verify2 (`K=1`) and Verify3 (`K=2`) GDN Step + Gated RMSNorm!
-template <bool FP16_STATE>
+// 9. Templated FP32 / FP16 / INT8-Per-Row Batched Verify2 (`K=1`) and Verify3 (`K=2`) GDN Step + Gated RMSNorm!
+template <int STATE_FMT>
 __device__ __forceinline__ void gdn_verify2_batched_impl(
     const bfloat* __restrict__ q,
     const bfloat* __restrict__ k,
@@ -1206,7 +1325,7 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
 #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
-        const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+        const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_warp_base + r, p.HV, dk);
         st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
     }
 
@@ -1219,7 +1338,7 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+                const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_n + r, p.HV, dk);
                 st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
             }
         }
@@ -1235,7 +1354,7 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
             st_cur[r][3] = fmaf(kv0[3], delta0, st_cur[r][3]);
             const float y0_val = simd_sum(fmaf(st_cur[r][0], qv0[0], fmaf(st_cur[r][1], qv0[1], fmaf(st_cur[r][2], qv0[2], st_cur[r][3] * qv0[3]))));
             if (lane == 0u) s_y0[dv0 + r] = float(bfloat(y0_val));
-            store_state4_cs<FP16_STATE>(state, row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            store_state4_cs<STATE_FMT>(state, row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
 
             st_cur[r][0] *= gt1; st_cur[r][1] *= gt1; st_cur[r][2] *= gt1; st_cur[r][3] *= gt1;
             const float kv1_part = fmaf(st_cur[r][0], kv1[0], fmaf(st_cur[r][1], kv1[1], fmaf(st_cur[r][2], kv1[2], st_cur[r][3] * kv1[3])));
@@ -1246,7 +1365,7 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
             st_cur[r][3] = fmaf(kv1[3], delta1, st_cur[r][3]);
             const float y1_val = simd_sum(fmaf(st_cur[r][0], qv1[0], fmaf(st_cur[r][1], qv1[1], fmaf(st_cur[r][2], qv1[2], st_cur[r][3] * qv1[3]))));
             if (lane == 0u) s_y1[dv0 + r] = float(bfloat(y1_val));
-            store_state4_cs<FP16_STATE>(spec_state, row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            store_state4_cs<STATE_FMT>(spec_state, row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
         }
         if (ch + 1u < 4u) {
 #pragma unroll
@@ -1285,7 +1404,7 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
     }
 }
 
-template <bool FP16_STATE>
+template <int STATE_FMT>
 __device__ __forceinline__ void gdn_verify3_batched_impl(
     const bfloat* __restrict__ q,
     const bfloat* __restrict__ k,
@@ -1343,7 +1462,7 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
 #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
-        const float4 sv = load_state4_cs<FP16_STATE>(st_ptrs[0], row_off);
+        const float4 sv = load_state4_cs<STATE_FMT>(st_ptrs[0], row_off, hv, dv_warp_base + r, p.HV, dk);
         st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
     }
 
@@ -1356,7 +1475,7 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs<FP16_STATE>(st_ptrs[0], row_off);
+                const float4 sv = load_state4_cs<STATE_FMT>(st_ptrs[0], row_off, hv, dv_n + r, p.HV, dk);
                 st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
             }
         }
@@ -1381,7 +1500,7 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
                                                   fmaf(st_cur[r][1], qv[s_i][1],
                                                        fmaf(st_cur[r][2], qv[s_i][2], st_cur[r][3] * qv[s_i][3]))));
                 if (lane == 0u) s_y[s_i][dv0 + r] = float(bfloat(y_val));
-                store_state4_cs<FP16_STATE>(st_ptrs[s_i], row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+                store_state4_cs<STATE_FMT>(st_ptrs[s_i], row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
             }
         }
         if (ch + 1u < 4u) {
@@ -1434,7 +1553,7 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_native(
     const gdn_detail::GdnParams p
 ) {
     (void)q4_threads_per_grid;
-    gdn_detail::gdn_fused_step_batched_impl<false>(
+    gdn_detail::gdn_fused_step_batched_impl<0>(
         proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p, threadgroup_position_in_grid());
 }
 
@@ -1450,7 +1569,23 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_fp16_native(
     const gdn_detail::GdnParams p
 ) {
     (void)q4_threads_per_grid;
-    gdn_detail::gdn_fused_step_batched_impl<true>(
+    gdn_detail::gdn_fused_step_batched_impl<1>(
+        proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_int8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ proj_all,
+    const gdn_detail::GdnSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const bfloat* __restrict__ dt_bias,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_fused_step_batched_impl<2>(
         proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p, threadgroup_position_in_grid());
 }
 
@@ -1468,7 +1603,25 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_fp16_native(
     const gdn_detail::GdnParams p
 ) {
     (void)q4_threads_per_grid;
-    gdn_detail::gdn_verify2_batched_impl<true>(
+    gdn_detail::gdn_verify2_batched_impl<1>(
+        q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_int8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnVerify2SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_verify2_batched_impl<2>(
         q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
 }
 
@@ -1486,7 +1639,7 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify3_batched_native(
     const gdn_detail::GdnParams p
 ) {
     (void)q4_threads_per_grid;
-    gdn_detail::gdn_verify3_batched_impl<false>(
+    gdn_detail::gdn_verify3_batched_impl<0>(
         q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
 }
 
@@ -1504,6 +1657,24 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify3_batched_fp16_native(
     const gdn_detail::GdnParams p
 ) {
     (void)q4_threads_per_grid;
-    gdn_detail::gdn_verify3_batched_impl<true>(
+    gdn_detail::gdn_verify3_batched_impl<1>(
+        q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify3_batched_int8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnVerify3SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_verify3_batched_impl<2>(
         q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
 }
