@@ -29,6 +29,7 @@ pub struct VaeMetalOps {
     im2col_3d_nhwc_bf16: Pso,
     pixel_norm_silu_nhwc_bf16: Pso,
     depth_to_space_3d_nhwc_bf16: Pso,
+    space_to_depth_3d_nhwc_bf16: Pso,
     upsample_nearest_2x_f32: Pso,
     reshape_stereo_mel_f32: Pso,
     copy_f32: Pso,
@@ -67,6 +68,7 @@ impl VaeMetalOps {
             im2col_3d_nhwc_bf16: ctx.pipeline("im2col_3d_nhwc_bf16")?,
             pixel_norm_silu_nhwc_bf16: ctx.pipeline("pixel_norm_silu_nhwc_bf16")?,
             depth_to_space_3d_nhwc_bf16: ctx.pipeline("depth_to_space_3d_nhwc_bf16")?,
+            space_to_depth_3d_nhwc_bf16: ctx.pipeline("space_to_depth_3d_nhwc_bf16")?,
             upsample_nearest_2x_f32: ctx.pipeline("upsample_nearest_2x_f32")?,
             reshape_stereo_mel_f32: ctx.pipeline("reshape_stereo_mel_f32")?,
             copy_f32: ctx.pipeline("copy_f32")?,
@@ -652,6 +654,69 @@ impl VaeMetalOps {
         batch.dispatch_threads(
             (c_out, w_in * sw, t_out * h_in * sh),
             (c_out.min(32), (w_in * sw).min(8), 1),
+        );
+        Ok(())
+    }
+
+    /// Channels-Last 3D Space-to-Depth downsampling in BF16 (inverse of
+    /// [`Self::depth_to_space_3d_nhwc_bf16`]):
+    /// `[T_in, H_in, W_in, c_in] -> [T_out, H_in/sh, W_in/sw, c_in*st*sh*sw]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions are not divisible by `stride` or overflow `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn space_to_depth_3d_nhwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        c_in: usize,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        stride: (usize, usize, usize),
+        pad_first_t: bool,
+    ) -> Result<(), MetalError> {
+        let (st, sh, sw) = stride;
+        if st == 0 || sh == 0 || sw == 0 || !h_in.is_multiple_of(sh) || !w_in.is_multiple_of(sw) {
+            return Err(MetalError::Shape(format!(
+                "space_to_depth_3d input ({t_in},{h_in},{w_in}) incompatible with stride \
+                 ({st},{sh},{sw})"
+            )));
+        }
+        let t_pad = if pad_first_t && st > 1 { st - 1 } else { 0 };
+        if !(t_in + t_pad).is_multiple_of(st) {
+            return Err(MetalError::Shape(format!(
+                "space_to_depth_3d t_in={t_in} + t_pad={t_pad} not divisible by st={st}"
+            )));
+        }
+        let t_out = (t_in + t_pad) / st;
+        let h_out = h_in / sh;
+        let w_out = w_in / sw;
+        let c_out = c_in * st * sh * sw;
+        let ci_u = u32::try_from(c_in).map_err(|_| MetalError::Shape("ci".to_owned()))?;
+        let ti_u = u32::try_from(t_in).map_err(|_| MetalError::Shape("ti".to_owned()))?;
+        let hi_u = u32::try_from(h_in).map_err(|_| MetalError::Shape("hi".to_owned()))?;
+        let wi_u = u32::try_from(w_in).map_err(|_| MetalError::Shape("wi".to_owned()))?;
+        let st_u = u32::try_from(st).map_err(|_| MetalError::Shape("st".to_owned()))?;
+        let sh_u = u32::try_from(sh).map_err(|_| MetalError::Shape("sh".to_owned()))?;
+        let sw_u = u32::try_from(sw).map_err(|_| MetalError::Shape("sw".to_owned()))?;
+        let pad_u = u32::from(pad_first_t);
+
+        batch.set_pipeline(&self.space_to_depth_3d_nhwc_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &ci_u);
+        batch.set_bytes(3, &ti_u);
+        batch.set_bytes(4, &hi_u);
+        batch.set_bytes(5, &wi_u);
+        batch.set_bytes(6, &st_u);
+        batch.set_bytes(7, &sh_u);
+        batch.set_bytes(8, &sw_u);
+        batch.set_bytes(9, &pad_u);
+        batch.dispatch_threads(
+            (c_out, w_out, t_out * h_out),
+            (c_out.min(32), w_out.min(8), 1),
         );
         Ok(())
     }

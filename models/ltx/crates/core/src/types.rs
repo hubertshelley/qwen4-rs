@@ -223,6 +223,7 @@ impl QualityPreset {
                 enable_audio,
                 text_context_len: 256,
                 fast_stage2: true,
+                conditioning: None,
             },
             Self::Balanced => GenerationConfig {
                 seed,
@@ -234,6 +235,7 @@ impl QualityPreset {
                 enable_audio,
                 text_context_len: 256,
                 fast_stage2: true,
+                conditioning: None,
             },
             Self::Cinema => GenerationConfig {
                 seed,
@@ -245,6 +247,7 @@ impl QualityPreset {
                 enable_audio,
                 text_context_len: 1024,
                 fast_stage2: false,
+                conditioning: None,
             },
         }
     }
@@ -252,6 +255,197 @@ impl QualityPreset {
 
 const fn default_text_context_len() -> usize {
     1024
+}
+
+/// Validated RGB24 keyframe image used for Image-to-Video (I2V) and first/last frame conditioning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameImage {
+    /// Pixel width (non-zero).
+    pub width: usize,
+    /// Pixel height (non-zero).
+    pub height: usize,
+    /// Packed RGB24 bytes (`height * width * 3`).
+    pub rgb24: Vec<u8>,
+}
+
+impl FrameImage {
+    /// Constructs a validated [`FrameImage`].
+    ///
+    /// # Errors
+    /// Returns [`LtfxError::InvalidShape`] if dimensions are zero or `rgb24.len() != width * height
+    /// * 3`.
+    pub fn new(width: usize, height: usize, rgb24: Vec<u8>) -> Result<Self, LtfxError> {
+        let expected = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| LtfxError::InvalidShape("frame image dimensions overflow".to_owned()))?;
+        if width == 0 || height == 0 || rgb24.len() != expected {
+            return Err(LtfxError::InvalidShape(format!(
+                "frame image expected {expected} RGB24 bytes for {width}x{height}, got {}",
+                rgb24.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgb24,
+        })
+    }
+
+    /// Resizes this RGB24 frame to `(target_width, target_height)` using bilinear interpolation.
+    ///
+    /// # Errors
+    /// Returns [`LtfxError::InvalidShape`] if target dimensions are zero.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn resize_rgb24(
+        &self,
+        target_width: usize,
+        target_height: usize,
+    ) -> Result<Self, LtfxError> {
+        if target_width == 0 || target_height == 0 {
+            return Err(LtfxError::InvalidShape(
+                "target resize dimensions must be non-zero".to_owned(),
+            ));
+        }
+        if self.width == target_width && self.height == target_height {
+            return Ok(self.clone());
+        }
+        let mut out = vec![0u8; target_width * target_height * 3];
+        let x_scale = self.width as f32 / target_width as f32;
+        let y_scale = self.height as f32 / target_height as f32;
+        let max_x = self.width - 1;
+        let max_y = self.height - 1;
+
+        for ty in 0..target_height {
+            let sy = ((ty as f32 + 0.5) * y_scale - 0.5).clamp(0.0, max_y as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(max_y);
+            let fy = sy - y0 as f32;
+            let wy0 = 1.0 - fy;
+
+            for tx in 0..target_width {
+                let sx = ((tx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, max_x as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(max_x);
+                let fx = sx - x0 as f32;
+                let wx0 = 1.0 - fx;
+
+                let i00 = (y0 * self.width + x0) * 3;
+                let i10 = (y0 * self.width + x1) * 3;
+                let i01 = (y1 * self.width + x0) * 3;
+                let i11 = (y1 * self.width + x1) * 3;
+                let dst = (ty * target_width + tx) * 3;
+
+                for c in 0..3 {
+                    let top =
+                        f32::from(self.rgb24[i00 + c]) * wx0 + f32::from(self.rgb24[i10 + c]) * fx;
+                    let bot =
+                        f32::from(self.rgb24[i01 + c]) * wx0 + f32::from(self.rgb24[i11 + c]) * fx;
+                    let v = (top * wy0 + bot * fy).round().clamp(0.0, 255.0);
+                    out[dst + c] = v as u8;
+                }
+            }
+        }
+        Ok(Self {
+            width: target_width,
+            height: target_height,
+            rgb24: out,
+        })
+    }
+}
+
+const fn default_conditioning_strength() -> f32 {
+    0.95
+}
+
+/// Optional Image-to-Video (I2V) and first/last frame conditioning configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageConditioning {
+    /// Optional keyframe anchored at temporal index `0` (standard I2V).
+    #[serde(default)]
+    pub first_frame: Option<FrameImage>,
+    /// Optional keyframe anchored at temporal index `frames - 1`.
+    /// Setting `last_frame == first_frame` produces a seamless looping animation clip.
+    #[serde(default)]
+    pub last_frame: Option<FrameImage>,
+    /// Conditioning strength in `(0.0, 1.0]` (default `0.95`; `1.0` locks conditioned latent
+    /// frames).
+    #[serde(default = "default_conditioning_strength")]
+    pub strength: f32,
+}
+
+impl ImageConditioning {
+    /// Creates standard first-frame Image-to-Video conditioning.
+    ///
+    /// # Errors
+    /// Returns [`LtfxError::InvalidConfig`] if `strength` is not finite or outside `(0.0, 1.0]`.
+    pub fn from_first_frame(frame: FrameImage, strength: f32) -> Result<Self, LtfxError> {
+        validate_strength(strength)?;
+        Ok(Self {
+            first_frame: Some(frame),
+            last_frame: None,
+            strength,
+        })
+    }
+
+    /// Creates seamless loop conditioning by anchoring both first and last frames to `frame`.
+    ///
+    /// # Errors
+    /// Returns [`LtfxError::InvalidConfig`] if `strength` is not finite or outside `(0.0, 1.0]`.
+    pub fn from_loop_frame(frame: FrameImage, strength: f32) -> Result<Self, LtfxError> {
+        validate_strength(strength)?;
+        Ok(Self {
+            first_frame: Some(frame.clone()),
+            last_frame: Some(frame),
+            strength,
+        })
+    }
+
+    /// Creates first-and-last keyframe interpolation conditioning.
+    ///
+    /// # Errors
+    /// Returns [`LtfxError::InvalidConfig`] if `strength` is not finite or outside `(0.0, 1.0]`.
+    pub fn from_first_and_last(
+        first_frame: FrameImage,
+        last_frame: FrameImage,
+        strength: f32,
+    ) -> Result<Self, LtfxError> {
+        validate_strength(strength)?;
+        Ok(Self {
+            first_frame: Some(first_frame),
+            last_frame: Some(last_frame),
+            strength,
+        })
+    }
+
+    /// Returns `true` when at least one conditioning frame is present and `strength > 0`.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        (self.first_frame.is_some() || self.last_frame.is_some())
+            && self.strength.is_finite()
+            && self.strength > 0.0
+    }
+
+    /// Validates strength bounds.
+    ///
+    /// # Errors
+    /// Returns [`LtfxError::InvalidConfig`] if `strength` is not in `(0.0, 1.0]`.
+    pub fn validate(&self) -> Result<(), LtfxError> {
+        validate_strength(self.strength)
+    }
+}
+
+fn validate_strength(strength: f32) -> Result<(), LtfxError> {
+    if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+        return Err(LtfxError::InvalidConfig(format!(
+            "conditioning strength must be in (0.0, 1.0], got {strength}"
+        )));
+    }
+    Ok(())
 }
 
 /// Top-level generation configuration matching LTX-2.5 Two-Stage Distilled defaults.
@@ -279,6 +473,9 @@ pub struct GenerationConfig {
     /// schedule (`[0.625, 0.4, 0.0]`) instead of the 3-step schedule (~33% faster Stage 2).
     #[serde(default)]
     pub fast_stage2: bool,
+    /// Optional Image-to-Video (I2V) / first-last frame conditioning.
+    #[serde(default)]
+    pub conditioning: Option<ImageConditioning>,
 }
 
 impl Default for GenerationConfig {
@@ -293,6 +490,7 @@ impl Default for GenerationConfig {
             enable_audio: true,
             text_context_len: 1024,
             fast_stage2: false,
+            conditioning: None,
         }
     }
 }
@@ -382,5 +580,22 @@ mod tests {
         assert!(cinema.two_stage);
         assert!(!cinema.fast_stage2);
         assert_eq!(cinema.text_context_len, 1024);
+    }
+
+    #[test]
+    fn frame_image_validates_and_resizes() {
+        assert!(FrameImage::new(2, 2, vec![0; 11]).is_err());
+        let mut rgb = vec![0u8; 2 * 2 * 3];
+        rgb.fill(120);
+        let img = FrameImage::new(2, 2, rgb).unwrap();
+        let resized = img.resize_rgb24(4, 4).unwrap();
+        assert_eq!((resized.width, resized.height), (4, 4));
+        assert_eq!(resized.rgb24.len(), 4 * 4 * 3);
+        assert!(resized.rgb24.iter().all(|&p| p == 120));
+
+        let cond = ImageConditioning::from_loop_frame(img, 0.95).unwrap();
+        assert!(cond.is_active());
+        assert_eq!(cond.first_frame, cond.last_frame);
+        assert!(ImageConditioning::from_first_frame(resized, 0.0).is_err());
     }
 }

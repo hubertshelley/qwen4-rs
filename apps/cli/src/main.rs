@@ -358,6 +358,18 @@ enum Command {
         /// Disable synchronized 48 kHz stereo audio generation.
         #[arg(long)]
         no_audio: bool,
+        /// Optional first-frame keyframe image path (PNG/JPEG/WebP) for Image-to-Video (I2V).
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Optional last-frame keyframe image path for first-to-last frame interpolation.
+        #[arg(long)]
+        last_image: Option<PathBuf>,
+        /// Anchor both first and last frames to `--image` to produce a seamless loop.
+        #[arg(long)]
+        loop_image: bool,
+        /// Keyframe conditioning strength in `(0.0, 1.0]` (default `0.95`).
+        #[arg(long)]
+        conditioning_strength: Option<f32>,
         /// Model ID override (defaults to the registered video model).
         #[arg(long, short)]
         model: Option<String>,
@@ -629,6 +641,10 @@ async fn main() -> Result<()> {
             fps,
             seed,
             no_audio,
+            image,
+            last_image,
+            loop_image,
+            conditioning_strength,
             model,
             keep_alive,
             output,
@@ -641,6 +657,10 @@ async fn main() -> Result<()> {
                 fps,
                 seed,
                 no_audio,
+                image,
+                last_image,
+                loop_image,
+                conditioning_strength,
                 model,
                 keep_alive,
                 output,

@@ -52,6 +52,8 @@ music = [
     "dep:tensa",
 ]
 video = [
+    "dep:base64",
+    "dep:image",
     "dep:ltx-core",
     "dep:ltx-metal-runtime",
     "dep:ltx-pipeline",
@@ -91,6 +93,7 @@ cohere-transcribe-core = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 futures-util.workspace = true
 governor = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 index-tts-rs-director = { workspace = true, optional = true }
 ltx-core = { workspace = true, optional = true }

@@ -597,6 +597,55 @@ kernel void depth_to_space_3d_nhwc_bf16(
     y[out_idx] = x[in_idx];
 }
 
+/// Channels-Last 3D Space-to-Depth downsampling in BF16 (exact inverse of `depth_to_space_3d_nhwc_bf16`):
+/// `x[T_in, H_in, W_in, c_in]` -> `y[T_out, H_in / sh, W_in / sw, c_in * st * sh * sw]`.
+/// When `pad_first_t != 0 && st > 1`, replicates frame 0 `(st - 1)` times at the start so
+/// `T_out = (T_in + st - 1) / st`.
+/// Grid: `(c_in * st * sh * sw, W_in / sw, T_out * (H_in / sh))` threads.
+kernel void space_to_depth_3d_nhwc_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant uint& c_in [[buffer(2)]],
+    constant uint& t_in [[buffer(3)]],
+    constant uint& h_in [[buffer(4)]],
+    constant uint& w_in [[buffer(5)]],
+    constant uint& st [[buffer(6)]],
+    constant uint& sh [[buffer(7)]],
+    constant uint& sw [[buffer(8)]],
+    constant uint& pad_first_t [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint w_out = w_in / sw;
+    uint h_out = h_in / sh;
+    uint t_pad = (pad_first_t != 0 && st > 1) ? (st - 1u) : 0u;
+    uint t_out = (t_in + t_pad) / st;
+    uint c_out = c_in * st * sh * sw;
+
+    uint oc = gid.x;
+    uint ow = gid.y;
+    uint th = gid.z;
+    if (oc >= c_out || ow >= w_out || th >= t_out * h_out) return;
+
+    uint ot = th / h_out;
+    uint oh = th % h_out;
+
+    uint rw = oc % sw;
+    uint tmp = oc / sw;
+    uint rh = tmp % sh;
+    tmp = tmp / sh;
+    uint rt = tmp % st;
+    uint ic = tmp / st;
+
+    uint full_t = ot * st + rt;
+    uint it = (full_t < t_pad) ? 0u : min(full_t - t_pad, t_in - 1u);
+    uint ih = oh * sh + rh;
+    uint iw = ow * sw + rw;
+
+    ulong in_idx = (((ulong)it * (ulong)h_in + (ulong)ih) * (ulong)w_in + (ulong)iw) * (ulong)c_in + (ulong)ic;
+    ulong out_idx = (((ulong)ot * (ulong)h_out + (ulong)oh) * (ulong)w_out + (ulong)ow) * (ulong)c_out + (ulong)oc;
+    y[out_idx] = x[in_idx];
+}
+
 // ============================================================================
 // High-Throughput GPU Audio VAE / BigVGAN v2 & Video VAE Utility Kernels
 // ============================================================================

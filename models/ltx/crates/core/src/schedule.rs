@@ -138,6 +138,72 @@ pub fn ancestral_euler_step_f32(
     Ok(())
 }
 
+/// Applies Image-to-Video (I2V) and optional last-frame conditioning to packed video latent tokens
+/// `[frames * height * width, channels]` at Flow-Matching noise level `sigma_next`.
+///
+/// For each conditioned latent frame (`t = 0` for `first_frame_tokens`, `t = frames - 1` for
+/// `last_frame_tokens`), blends the current denoised token toward the re-noised clean reference
+/// latent `(1 - sigma_next) * clean + sigma_next * noise` with weight `strength`.
+///
+/// # Errors
+/// Returns [`LtfxError::InvalidShape`] or [`LtfxError::InvalidConfig`] on shape or strength
+/// mismatch.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_frame_conditioning_f32(
+    video_tokens: &mut [f32],
+    noise: &[f32],
+    shape: crate::VideoLatentShape,
+    first_frame_tokens: Option<&[f32]>,
+    last_frame_tokens: Option<&[f32]>,
+    sigma_next: f32,
+    strength: f32,
+) -> Result<(), LtfxError> {
+    if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+        return Err(LtfxError::InvalidConfig(format!(
+            "conditioning strength must be in [0.0, 1.0], got {strength}"
+        )));
+    }
+    if strength == 0.0 || (first_frame_tokens.is_none() && last_frame_tokens.is_none()) {
+        return Ok(());
+    }
+    let expected_total = shape.num_tokens() * shape.channels;
+    if video_tokens.len() != expected_total || noise.len() != expected_total {
+        return Err(LtfxError::InvalidShape(format!(
+            "video_tokens ({}) / noise ({}) mismatch expected {expected_total}",
+            video_tokens.len(),
+            noise.len()
+        )));
+    }
+    let frame_elems = shape.height * shape.width * shape.channels;
+    let one_minus_sigma = 1.0 - sigma_next;
+    let one_minus_strength = 1.0 - strength;
+
+    let mut blend_frame = |frame_idx: usize, clean: &[f32]| -> Result<(), LtfxError> {
+        if clean.len() != frame_elems {
+            return Err(LtfxError::InvalidShape(format!(
+                "conditioned frame len {} != expected {frame_elems}",
+                clean.len()
+            )));
+        }
+        let base = frame_idx * frame_elems;
+        for i in 0..frame_elems {
+            let target = one_minus_sigma * clean[i] + sigma_next * noise[base + i];
+            video_tokens[base + i] =
+                one_minus_strength * video_tokens[base + i] + strength * target;
+        }
+        Ok(())
+    };
+
+    if let Some(first) = first_frame_tokens {
+        blend_frame(0, first)?;
+    }
+    if let Some(last) = last_frame_tokens {
+        let last_idx = shape.frames.saturating_sub(1);
+        blend_frame(last_idx, last)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -183,5 +249,36 @@ mod tests {
         for val in out {
             assert!(val > 1.0);
         }
+    }
+
+    #[test]
+    fn frame_conditioning_blends_first_and_last_frames_only() {
+        let shape = crate::VideoLatentShape {
+            batch: 1,
+            channels: 2,
+            frames: 3,
+            height: 1,
+            width: 2,
+        };
+        let frame_elems = shape.height * shape.width * shape.channels;
+        let mut tokens = vec![0.0_f32; shape.num_tokens() * shape.channels];
+        let noise = vec![2.0_f32; tokens.len()];
+        let first = vec![10.0_f32; frame_elems];
+        let last = vec![-4.0_f32; frame_elems];
+
+        apply_frame_conditioning_f32(
+            &mut tokens,
+            &noise,
+            shape,
+            Some(&first),
+            Some(&last),
+            0.0,
+            1.0,
+        )
+        .unwrap();
+
+        assert_eq!(&tokens[0..frame_elems], &first[..]);
+        assert_eq!(&tokens[frame_elems..2 * frame_elems], &[0.0; 4]);
+        assert_eq!(&tokens[2 * frame_elems..3 * frame_elems], &last[..]);
     }
 }

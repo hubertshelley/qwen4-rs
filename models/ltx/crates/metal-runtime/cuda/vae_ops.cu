@@ -576,6 +576,55 @@ TENSA_KERNEL depth_to_space_3d_nhwc_bf16(
     y[out_idx] = x[in_idx];
 }
 
+TENSA_KERNEL space_to_depth_3d_nhwc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    bf16_t* y,
+    uint c_in,
+    uint t_in,
+    uint h_in,
+    uint w_in,
+    uint st,
+    uint sh,
+    uint sw,
+    uint pad_first_t
+) {
+    const uint w_out = w_in / sw;
+    const uint h_out = h_in / sh;
+    const uint t_pad = (pad_first_t != 0u && st > 1u) ? (st - 1u) : 0u;
+    const uint t_out = (t_in + t_pad) / st;
+    const uint c_out = c_in * st * sh * sw;
+
+    const uint3 gid = thread_position_in_grid();
+    const uint oc = gid.x;
+    const uint ow = gid.y;
+    const uint th = gid.z;
+    if (oc >= c_out || ow >= w_out || th >= t_out * h_out) return;
+
+    const uint ot = th / h_out;
+    const uint oh = th % h_out;
+
+    const uint rw = oc % sw;
+    uint tmp = oc / sw;
+    const uint rh = tmp % sh;
+    tmp = tmp / sh;
+    const uint rt = tmp % st;
+    const uint ic = tmp / st;
+
+    const uint full_t = ot * st + rt;
+    const uint it = (full_t < t_pad) ? 0u : ((full_t - t_pad < t_in) ? (full_t - t_pad) : (t_in - 1u));
+    const uint ih = oh * sh + rh;
+    const uint iw = ow * sw + rw;
+
+    const ulong in_idx = (((static_cast<ulong>(it) * static_cast<ulong>(h_in) + static_cast<ulong>(ih))
+        * static_cast<ulong>(w_in) + static_cast<ulong>(iw))
+        * static_cast<ulong>(c_in) + static_cast<ulong>(ic));
+    const ulong out_idx = (((static_cast<ulong>(ot) * static_cast<ulong>(h_out) + static_cast<ulong>(oh))
+        * static_cast<ulong>(w_out) + static_cast<ulong>(ow))
+        * static_cast<ulong>(c_out) + static_cast<ulong>(oc));
+    y[out_idx] = x[in_idx];
+}
+
 // ============================================================================
 // High-Throughput GPU Audio VAE / BigVGAN v2 & Video VAE Utility Kernels
 // ============================================================================

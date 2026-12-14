@@ -4860,6 +4860,7 @@ dependencies = [
  "flume",
  "futures-util",
  "governor",
+ "image",
  "index-tts-rs-core",
  "index-tts-rs-director",
  "ltx-core",

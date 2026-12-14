@@ -937,3 +937,58 @@ fn test_should_match_vae_tiled_convs_and_gpu_ops() {
         }
     }
 }
+
+#[test]
+fn test_space_to_depth_and_depth_to_space_3d_roundtrip() {
+    let ctx = Arc::new(MetalContext::new().expect("Metal GPU required"));
+    let vae_ops = VaeMetalOps::new(ctx.clone()).expect("vae ops");
+
+    // Verify both single-frame I2V (t=1) and multi-frame video (t=5) with stride (2,2,2).
+    for t_in in [1usize, 5usize] {
+        let (c_in, h_in, w_in) = (8usize, 4usize, 4usize);
+        let stride = (2usize, 2usize, 2usize);
+        let t_out = t_in.div_ceil(2);
+        let h_out = h_in / 2;
+        let w_out = w_in / 2;
+        let c_mid = c_in * 8;
+
+        let input: Vec<bf16> = (0..t_in * h_in * w_in * c_in)
+            .map(|i| bf16::from_f32(((i % 31) as f32 - 15.0) * 0.125))
+            .collect();
+        let x_buf = ctx.buffer_from_slice(&input).unwrap();
+        let mid_buf = ctx.alloc_buffer(t_out * h_out * w_out * c_mid * 2).unwrap();
+        let y_buf = ctx.alloc_buffer(input.len() * 2).unwrap();
+
+        let batch = ctx.begin_batch().unwrap();
+        vae_ops
+            .space_to_depth_3d_nhwc_bf16(
+                &batch,
+                x_buf.as_slice(),
+                mid_buf.as_slice(),
+                c_in,
+                t_in,
+                h_in,
+                w_in,
+                stride,
+                true,
+            )
+            .unwrap();
+        vae_ops
+            .depth_to_space_3d_nhwc_bf16(
+                &batch,
+                mid_buf.as_slice(),
+                y_buf.as_slice(),
+                c_in,
+                t_out,
+                h_out,
+                w_out,
+                stride,
+                true,
+            )
+            .unwrap();
+        batch.commit_and_wait().unwrap();
+
+        let got = y_buf.read_vec::<bf16>(0, input.len()).unwrap();
+        assert_eq!(got, input, "roundtrip mismatch for t_in={t_in}");
+    }
+}
