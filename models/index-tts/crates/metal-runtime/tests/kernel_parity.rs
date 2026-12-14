@@ -80,7 +80,9 @@ fn test_f32_gemv_gemm_and_nax_parity() {
 
         let got: Vec<f32> = y_buf.read_vec(0, m * n).unwrap();
         let err = max_abs_diff(&got, &expected);
-        assert!(err < 1e-4, "m={m} k={k} n={n} max_abs_diff={err}");
+        // CUDA SM80+ `f32_gemm` uses TF32 Tensor Cores (10-bit mantissa, ~1e-3 abs error).
+        let tol = if cfg!(feature = "cuda") { 5e-3 } else { 1e-4 };
+        assert!(err < tol, "m={m} k={k} n={n} max_abs_diff={err}");
     }
 }
 
@@ -551,7 +553,8 @@ fn test_layernorm_and_dw_conv1d_parity() {
             worst_g = worst_g.max((got_g[r * n + col] - acc as f32).abs());
         }
     }
-    assert!(worst_g < 1e-4, "large f32_gemm err={worst_g}");
+    let f32_tol = if cfg!(feature = "cuda") { 5e-3 } else { 1e-4 };
+    assert!(worst_g < f32_tol, "large f32_gemm err={worst_g}");
 
     // 4. conv1d_f32(B=1, T=32, C_in=128, C_out=64, K=7, pad=3) + matmul(M=32, K=8, N=64) +
     //    broadcast_col
