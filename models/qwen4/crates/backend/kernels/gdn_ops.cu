@@ -111,7 +111,7 @@ __device__ __forceinline__ void store_state4_int8_cs(
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
-    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float inv_sc = (amax > 0.0f) ? (__frcp_rn(amax) * 127.0f) : 0.0f;
     auto q_clip = [](float v) -> uint {
         int qi = __float2int_rn(v);
         if (qi > 127) qi = 127;
@@ -128,6 +128,104 @@ __device__ __forceinline__ void store_state4_int8_cs(
         reinterpret_cast<ushort*>(
             reinterpret_cast<uchar*>(base) + scale_byte_off
         )[size_t(hv) * size_t(dk) + dv] = q4_f32_to_f16(sc);
+    }
+}
+
+// Vectorized coalesced INT8 per-row scale preload/flush (`clade:RFC-131` M1):
+// One warp loads or stores all 128 FP16 scales for `(hv, 0..128)` as 32x `uint2` (256 bytes,
+// 2 cache sectors) instead of 128 uncoalesced 2-byte scalar transactions in the hot loop.
+__device__ __forceinline__ void preload_int8_scales_warp(
+    const void* base, uint hv, uint hv_total, uint dk, uint lane, float* s_in_sc
+) {
+    const size_t scale_byte_off = size_t(hv_total) * size_t(dk) * size_t(dk);
+    const ushort* sc_ptr = reinterpret_cast<const ushort*>(
+        reinterpret_cast<const uchar*>(base) + scale_byte_off
+    ) + size_t(hv) * size_t(dk) + size_t(lane * 4u);
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(sc_ptr));
+    s_in_sc[lane * 4u + 0u] = q4_f16_to_f32(static_cast<ushort>(u.x & 0xffffu));
+    s_in_sc[lane * 4u + 1u] = q4_f16_to_f32(static_cast<ushort>(u.x >> 16));
+    s_in_sc[lane * 4u + 2u] = q4_f16_to_f32(static_cast<ushort>(u.y & 0xffffu));
+    s_in_sc[lane * 4u + 3u] = q4_f16_to_f32(static_cast<ushort>(u.y >> 16));
+}
+
+__device__ __forceinline__ void flush_int8_scales_warp(
+    void* base, uint hv, uint hv_total, uint dk, uint lane, const ushort* s_out_sc
+) {
+    const size_t scale_byte_off = size_t(hv_total) * size_t(dk) * size_t(dk);
+    ushort* sc_ptr = reinterpret_cast<ushort*>(
+        reinterpret_cast<uchar*>(base) + scale_byte_off
+    ) + size_t(hv) * size_t(dk) + size_t(lane * 4u);
+    uint2 u;
+    u.x = static_cast<uint>(s_out_sc[lane * 4u + 0u])
+        | (static_cast<uint>(s_out_sc[lane * 4u + 1u]) << 16);
+    u.y = static_cast<uint>(s_out_sc[lane * 4u + 2u])
+        | (static_cast<uint>(s_out_sc[lane * 4u + 3u]) << 16);
+    *reinterpret_cast<uint2*>(sc_ptr) = u;
+}
+
+__device__ __forceinline__ float4 load_state4_int8_cs_sc(
+    const void* base, size_t off, float sc
+) {
+    const uint packed = __ldcs(reinterpret_cast<const uint*>(
+        reinterpret_cast<const int8_t*>(base) + off
+    ));
+    const int8_t q0 = static_cast<int8_t>(packed & 0xffu);
+    const int8_t q1 = static_cast<int8_t>((packed >> 8) & 0xffu);
+    const int8_t q2 = static_cast<int8_t>((packed >> 16) & 0xffu);
+    const int8_t q3 = static_cast<int8_t>((packed >> 24) & 0xffu);
+    return make_float4(float(q0) * sc, float(q1) * sc, float(q2) * sc, float(q3) * sc);
+}
+
+__device__ __forceinline__ void store_state4_int8_cs_sc(
+    void* base, size_t off, uint lane,
+    float a, float b, float c, float d, ushort* out_sc_slot
+) {
+    float amax = fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_sc = (amax > 0.0f) ? (__frcp_rn(amax) * 127.0f) : 0.0f;
+    auto q_clip = [](float v) -> uint {
+        int qi = __float2int_rn(v);
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        return static_cast<uint>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    };
+    const uint packed = q_clip(a * inv_sc)
+        | (q_clip(b * inv_sc) << 8)
+        | (q_clip(c * inv_sc) << 16)
+        | (q_clip(d * inv_sc) << 24);
+    __stcs(reinterpret_cast<uint*>(reinterpret_cast<int8_t*>(base) + off), packed);
+    if (lane == 0u) {
+        *out_sc_slot = q4_f32_to_f16(sc);
+    }
+}
+
+template <int STATE_FMT>
+__device__ __forceinline__ float4 load_state4_cs_sc(const void* base, size_t off, float sc) {
+    if constexpr (STATE_FMT == 2) {
+        return load_state4_int8_cs_sc(base, off, sc);
+    } else if constexpr (STATE_FMT == 1) {
+        return load_state4_fp16_cs(base, off);
+    } else {
+        return load_state4_fp32_cs(base, off);
+    }
+}
+
+template <int STATE_FMT>
+__device__ __forceinline__ void store_state4_cs_sc(
+    void* base, size_t off, uint lane,
+    float a, float b, float c, float d, ushort* out_sc_slot
+) {
+    if constexpr (STATE_FMT == 2) {
+        store_state4_int8_cs_sc(base, off, lane, a, b, c, d, out_sc_slot);
+    } else if constexpr (STATE_FMT == 1) {
+        store_state4_fp16_cs(base, off, a, b, c, d);
+    } else {
+        store_state4_fp32_cs(base, off, a, b, c, d);
     }
 }
 
@@ -1101,6 +1199,8 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
     __shared__ float s_v[128u];
     __shared__ float s_y[128u];
     __shared__ float s_gb[2u];
+    __shared__ float s_in_sc[128u];
+    __shared__ ushort s_out_sc[128u];
 
     const uint hv = tgid.y;
     const uint b = tgid.z;
@@ -1183,6 +1283,10 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
         s_gb[0] = expf(-expf(a_log[hv]) * sp);
         const float bv = float(proj_b[p.b_off + hv]);
         s_gb[1] = 1.0f / (1.0f + expf(-bv));
+    } else if (warp == 4u) {
+        if constexpr (STATE_FMT == 2) {
+            preload_int8_scales_warp(state, hv, p.HV, dk, lane, s_in_sc);
+        }
     }
     threadgroup_barrier_all();
 
@@ -1200,7 +1304,8 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
 #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
-        const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_warp_base + r, p.HV, dk);
+        const float sc = (STATE_FMT == 2) ? s_in_sc[dv_warp_base + r] : 0.0f;
+        const float4 sv = load_state4_cs_sc<STATE_FMT>(state, row_off, sc);
         st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
     }
 
@@ -1213,7 +1318,8 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_n + r, p.HV, dk);
+                const float sc = (STATE_FMT == 2) ? s_in_sc[dv_n + r] : 0.0f;
+                const float4 sv = load_state4_cs_sc<STATE_FMT>(state, row_off, sc);
                 st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
             }
         }
@@ -1230,7 +1336,7 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
             const float y_val = simd_sum(y_part);
             if (lane == 0u) s_y[dv0 + r] = float(bfloat(y_val));
             const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
-            store_state4_cs<STATE_FMT>(state, row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            store_state4_cs_sc<STATE_FMT>(state, row_off, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3], &s_out_sc[dv0 + r]);
         }
         if (ch + 1u < 4u) {
 #pragma unroll
@@ -1263,6 +1369,10 @@ __device__ __forceinline__ void gdn_fused_step_batched_impl(
             res[i] = (x4[i] * inv_rms * n4[i]) * act;
         }
         store_bf4(out + v_head_base + d_lane, res[0], res[1], res[2], res[3]);
+    } else if (warp == 1u) {
+        if constexpr (STATE_FMT == 2) {
+            flush_int8_scales_warp(state, hv, p.HV, dk, lane, s_out_sc);
+        }
     }
 }
 
@@ -1283,6 +1393,11 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
 ) {
     __shared__ float s_y0[128u];
     __shared__ float s_y1[128u];
+    __shared__ float s_v0[128u];
+    __shared__ float s_v1[128u];
+    __shared__ float s_in_sc[128u];
+    __shared__ ushort s_out_sc0[128u];
+    __shared__ ushort s_out_sc1[128u];
 
     const uint hv = tgid.y;
     const uint b = tgid.z;
@@ -1319,13 +1434,31 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
     const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
     const size_t v_head_base0 = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
     const size_t v_head_base1 = (size_t(b1) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+
+    // Parallel coalesced preload of `v0`, `v1`, and INT8 per-row scales (`clade:RFC-131` M1).
+    if (warp == 0u) {
+        const F4 v4 = load_bf4(v + v_head_base0 + d_lane);
+        s_v0[d_lane + 0u] = v4.x; s_v0[d_lane + 1u] = v4.y;
+        s_v0[d_lane + 2u] = v4.z; s_v0[d_lane + 3u] = v4.w;
+    } else if (warp == 1u) {
+        const F4 v4 = load_bf4(v + v_head_base1 + d_lane);
+        s_v1[d_lane + 0u] = v4.x; s_v1[d_lane + 1u] = v4.y;
+        s_v1[d_lane + 2u] = v4.z; s_v1[d_lane + 3u] = v4.w;
+    } else if (warp == 2u) {
+        if constexpr (STATE_FMT == 2) {
+            preload_int8_scales_warp(state, hv, p.HV, dk, lane, s_in_sc);
+        }
+    }
+    threadgroup_barrier_all();
+
     const uint dv_warp_base = warp * 16u;
 
     float st_cur[4][4];
 #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
-        const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_warp_base + r, p.HV, dk);
+        const float sc = (STATE_FMT == 2) ? s_in_sc[dv_warp_base + r] : 0.0f;
+        const float4 sv = load_state4_cs_sc<STATE_FMT>(state, row_off, sc);
         st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
     }
 
@@ -1338,7 +1471,8 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs<STATE_FMT>(state, row_off, hv, dv_n + r, p.HV, dk);
+                const float sc = (STATE_FMT == 2) ? s_in_sc[dv_n + r] : 0.0f;
+                const float4 sv = load_state4_cs_sc<STATE_FMT>(state, row_off, sc);
                 st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
             }
         }
@@ -1347,25 +1481,25 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
             const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
             st_cur[r][0] *= gt0; st_cur[r][1] *= gt0; st_cur[r][2] *= gt0; st_cur[r][3] *= gt0;
             const float kv0_part = fmaf(st_cur[r][0], kv0[0], fmaf(st_cur[r][1], kv0[1], fmaf(st_cur[r][2], kv0[2], st_cur[r][3] * kv0[3])));
-            const float delta0 = (float(v[v_head_base0 + dv0 + r]) - simd_sum(kv0_part)) * bt0;
+            const float delta0 = (s_v0[dv0 + r] - simd_sum(kv0_part)) * bt0;
             st_cur[r][0] = fmaf(kv0[0], delta0, st_cur[r][0]);
             st_cur[r][1] = fmaf(kv0[1], delta0, st_cur[r][1]);
             st_cur[r][2] = fmaf(kv0[2], delta0, st_cur[r][2]);
             st_cur[r][3] = fmaf(kv0[3], delta0, st_cur[r][3]);
             const float y0_val = simd_sum(fmaf(st_cur[r][0], qv0[0], fmaf(st_cur[r][1], qv0[1], fmaf(st_cur[r][2], qv0[2], st_cur[r][3] * qv0[3]))));
             if (lane == 0u) s_y0[dv0 + r] = float(bfloat(y0_val));
-            store_state4_cs<STATE_FMT>(state, row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            store_state4_cs_sc<STATE_FMT>(state, row_off, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3], &s_out_sc0[dv0 + r]);
 
             st_cur[r][0] *= gt1; st_cur[r][1] *= gt1; st_cur[r][2] *= gt1; st_cur[r][3] *= gt1;
             const float kv1_part = fmaf(st_cur[r][0], kv1[0], fmaf(st_cur[r][1], kv1[1], fmaf(st_cur[r][2], kv1[2], st_cur[r][3] * kv1[3])));
-            const float delta1 = (float(v[v_head_base1 + dv0 + r]) - simd_sum(kv1_part)) * bt1;
+            const float delta1 = (s_v1[dv0 + r] - simd_sum(kv1_part)) * bt1;
             st_cur[r][0] = fmaf(kv1[0], delta1, st_cur[r][0]);
             st_cur[r][1] = fmaf(kv1[1], delta1, st_cur[r][1]);
             st_cur[r][2] = fmaf(kv1[2], delta1, st_cur[r][2]);
             st_cur[r][3] = fmaf(kv1[3], delta1, st_cur[r][3]);
             const float y1_val = simd_sum(fmaf(st_cur[r][0], qv1[0], fmaf(st_cur[r][1], qv1[1], fmaf(st_cur[r][2], qv1[2], st_cur[r][3] * qv1[3]))));
             if (lane == 0u) s_y1[dv0 + r] = float(bfloat(y1_val));
-            store_state4_cs<STATE_FMT>(spec_state, row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            store_state4_cs_sc<STATE_FMT>(spec_state, row_off, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3], &s_out_sc1[dv0 + r]);
         }
         if (ch + 1u < 4u) {
 #pragma unroll
@@ -1401,6 +1535,14 @@ __device__ __forceinline__ void gdn_verify2_batched_impl(
             res[i] = (x4[i] * inv_rms * n4[i]) * act;
         }
         store_bf4(out + v_base + d_lane, res[0], res[1], res[2], res[3]);
+    } else if (warp == 2u) {
+        if constexpr (STATE_FMT == 2) {
+            flush_int8_scales_warp(state, hv, p.HV, dk, lane, s_out_sc0);
+        }
+    } else if (warp == 3u) {
+        if constexpr (STATE_FMT == 2) {
+            flush_int8_scales_warp(spec_state, hv, p.HV, dk, lane, s_out_sc1);
+        }
     }
 }
 
@@ -1419,6 +1561,9 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
     uint3 tgid
 ) {
     __shared__ float s_y[3u][128u];
+    __shared__ float s_v[3u][128u];
+    __shared__ float s_in_sc[128u];
+    __shared__ ushort s_out_sc[3u][128u];
 
     const uint hv = tgid.y;
     const uint b = tgid.z;
@@ -1455,6 +1600,18 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
         v_base[s_i] = (size_t(ti) * size_t(p.HV) + size_t(hv)) * size_t(dk);
     }
 
+    // Parallel coalesced preload of `v[0..3]` and INT8 per-row scales (`clade:RFC-131` M1).
+    if (warp < 3u) {
+        const F4 v4 = load_bf4(v + v_base[warp] + d_lane);
+        s_v[warp][d_lane + 0u] = v4.x; s_v[warp][d_lane + 1u] = v4.y;
+        s_v[warp][d_lane + 2u] = v4.z; s_v[warp][d_lane + 3u] = v4.w;
+    } else if (warp == 3u) {
+        if constexpr (STATE_FMT == 2) {
+            preload_int8_scales_warp(st_ptrs[0], hv, p.HV, dk, lane, s_in_sc);
+        }
+    }
+    threadgroup_barrier_all();
+
     const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
     const uint dv_warp_base = warp * 16u;
 
@@ -1462,7 +1619,8 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
 #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
         const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
-        const float4 sv = load_state4_cs<STATE_FMT>(st_ptrs[0], row_off, hv, dv_warp_base + r, p.HV, dk);
+        const float sc = (STATE_FMT == 2) ? s_in_sc[dv_warp_base + r] : 0.0f;
+        const float4 sv = load_state4_cs_sc<STATE_FMT>(st_ptrs[0], row_off, sc);
         st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
     }
 
@@ -1475,7 +1633,8 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
 #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
-                const float4 sv = load_state4_cs<STATE_FMT>(st_ptrs[0], row_off, hv, dv_n + r, p.HV, dk);
+                const float sc = (STATE_FMT == 2) ? s_in_sc[dv_n + r] : 0.0f;
+                const float4 sv = load_state4_cs_sc<STATE_FMT>(st_ptrs[0], row_off, sc);
                 st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
             }
         }
@@ -1491,7 +1650,7 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
                 const float kv_part = fmaf(st_cur[r][0], kv[s_i][0],
                                            fmaf(st_cur[r][1], kv[s_i][1],
                                                 fmaf(st_cur[r][2], kv[s_i][2], st_cur[r][3] * kv[s_i][3])));
-                const float delta = (float(v[v_base[s_i] + dv0 + r]) - simd_sum(kv_part)) * bt[s_i];
+                const float delta = (s_v[s_i][dv0 + r] - simd_sum(kv_part)) * bt[s_i];
                 st_cur[r][0] = fmaf(kv[s_i][0], delta, st_cur[r][0]);
                 st_cur[r][1] = fmaf(kv[s_i][1], delta, st_cur[r][1]);
                 st_cur[r][2] = fmaf(kv[s_i][2], delta, st_cur[r][2]);
@@ -1500,7 +1659,7 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
                                                   fmaf(st_cur[r][1], qv[s_i][1],
                                                        fmaf(st_cur[r][2], qv[s_i][2], st_cur[r][3] * qv[s_i][3]))));
                 if (lane == 0u) s_y[s_i][dv0 + r] = float(bfloat(y_val));
-                store_state4_cs<STATE_FMT>(st_ptrs[s_i], row_off, hv, dv0 + r, p.HV, dk, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+                store_state4_cs_sc<STATE_FMT>(st_ptrs[s_i], row_off, lane, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3], &s_out_sc[s_i][dv0 + r]);
             }
         }
         if (ch + 1u < 4u) {
@@ -1536,6 +1695,10 @@ __device__ __forceinline__ void gdn_verify3_batched_impl(
             res[i] = (x4[i] * inv_rms * n4[i]) * act;
         }
         store_bf4(out + v_base[warp] + d_lane, res[0], res[1], res[2], res[3]);
+    } else if (warp < 6u) {
+        if constexpr (STATE_FMT == 2) {
+            flush_int8_scales_warp(st_ptrs[warp - 3u], hv, p.HV, dk, lane, s_out_sc[warp - 3u]);
+        }
     }
 }
 
