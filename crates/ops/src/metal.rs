@@ -82,6 +82,7 @@ pub struct SharedBf16Ops {
     lib: SharedOpsLibrary,
     dummy_buf: SharedBuffer,
     bf16_gemv: ComputePipeline,
+    bf16_gemv_smallm: ComputePipeline,
     bf16_gemm: ComputePipeline,
     bf16_gemm_nax: Option<ComputePipeline>,
     bf16_gemm_nax_bm64: Option<ComputePipeline>,
@@ -92,6 +93,8 @@ pub struct SharedBf16Ops {
     bf16_gemm_nax_splitk_bm8: Option<ComputePipeline>,
     qmv_affine_8b: ComputePipeline,
     qmv_affine_4b: ComputePipeline,
+    qmv_affine_8b_smallm: ComputePipeline,
+    qmv_affine_4b_smallm: ComputePipeline,
     qmm_affine_8b: ComputePipeline,
     qmm_affine_4b: ComputePipeline,
     qmm_nax_8b: Option<ComputePipeline>,
@@ -158,6 +161,7 @@ impl SharedBf16Ops {
         let use_nax = lib.supports_nax();
         Ok(Self {
             bf16_gemv: lib.pipeline("bf16_gemv")?,
+            bf16_gemv_smallm: lib.pipeline("bf16_gemv_smallm")?,
             bf16_gemm: lib.pipeline("bf16_gemm")?,
             bf16_gemm_nax: if use_nax {
                 Some(lib.pipeline("bf16_gemm_nax")?)
@@ -196,6 +200,8 @@ impl SharedBf16Ops {
             },
             qmv_affine_8b: lib.pipeline("qmv_affine_8b")?,
             qmv_affine_4b: lib.pipeline("qmv_affine_4b")?,
+            qmv_affine_8b_smallm: lib.pipeline("qmv_affine_8b_smallm")?,
+            qmv_affine_4b_smallm: lib.pipeline("qmv_affine_4b_smallm")?,
             qmm_affine_8b: lib.pipeline("qmm_affine_8b")?,
             qmm_affine_4b: lib.pipeline("qmm_affine_4b")?,
             qmm_nax_8b: if use_nax {
@@ -299,6 +305,17 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &n_u);
             batch.set_bytes(6, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        } else if (2..=4).contains(&m) {
+            batch.set_pipeline(&self.bf16_gemv_smallm);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &m_u);
+            batch.set_bytes(5, &k_u);
+            batch.set_bytes(6, &n_u);
+            batch.set_bytes(7, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
         } else if allow_nax && let Some(nax_32) = &self.bf16_gemm_nax {
             let (pso, grid) = if m <= 8
                 && k >= 256
@@ -421,6 +438,30 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &gs_u);
             batch.set_bytes(9, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(16), 1, 1), (128, 1, 1));
+        } else if (2..=4).contains(&m) {
+            let pso = match bits {
+                8 => &self.qmv_affine_8b_smallm,
+                4 => &self.qmv_affine_4b_smallm,
+                other => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "linear_affine_quantized",
+                        reason: format!("unsupported affine bits {other}"),
+                    });
+                }
+            };
+            batch.set_pipeline(pso);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
         } else if m >= 4
             && let Some(nax) = match bits {
                 8 => self.qmm_nax_8b.as_ref(),
@@ -1169,9 +1210,65 @@ mod tests {
             .expect("open Metal runtime");
         let bf16_ops = SharedBf16Ops::for_runtime(&rt).expect("init SharedBf16Ops");
 
+        // Verify bf16_gemv_smallm (m = 2, 3, 4) with bias
+        for &m in &[2usize, 3, 4] {
+            let (k, n) = (256usize, 70usize);
+            let x_bf: Vec<u16> = (0..m * k)
+                .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_bits())
+                .collect();
+            let w_bf: Vec<u16> = (0..n * k)
+                .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.04).to_bits())
+                .collect();
+            let b_bf: Vec<u16> = (0..n)
+                .map(|i| bf16::from_f32(((i % 7) as f32 - 3.0) * 0.03).to_bits())
+                .collect();
+            let x_buf = rt.buffer_from_slice(&x_bf).expect("x");
+            let w_buf = rt.buffer_from_slice(&w_bf).expect("w");
+            let b_buf = rt.buffer_from_slice(&b_bf).expect("b");
+            let y_buf = rt.alloc_buffer(m * n * 2).expect("y");
+
+            let batch = rt.begin_batch().expect("batch");
+            bf16_ops
+                .linear_bf16(
+                    &batch,
+                    x_buf.as_slice(),
+                    &w_buf,
+                    Some(&b_buf),
+                    y_buf.as_slice(),
+                    m,
+                    k,
+                    n,
+                    true,
+                )
+                .expect("linear_bf16 smallm");
+            batch.commit_and_wait().expect("commit");
+
+            let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ref_val = bf16::from_bits(b_bf[c]).to_f32();
+                    for j in 0..k {
+                        ref_val += bf16::from_bits(x_bf[r * k + j]).to_f32()
+                            * bf16::from_bits(w_bf[c * k + j]).to_f32();
+                    }
+                    let got = bf16::from_bits(y_out[r * n + c]).to_f32();
+                    let tol = 0.05 + ref_val.abs() * 0.02;
+                    assert!(
+                        (got - ref_val).abs() <= tol,
+                        "bf16_gemv_smallm m={m} ({r},{c}): got={got} ref={ref_val}"
+                    );
+                }
+            }
+        }
+
         for &bits in &[8u8, 4u8] {
             for &gs in &[32usize, 64, 128] {
-                for &(m, k, n) in &[(1usize, 256usize, 70usize), (22, 256, 70)] {
+                for &(m, k, n) in &[
+                    (1usize, 256usize, 70usize),
+                    (2, 256, 70),
+                    (4, 256, 70),
+                    (22, 256, 70),
+                ] {
                     let num_groups = k / gs;
                     let x_bf: Vec<u16> = (0..m * k)
                         .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_bits())
