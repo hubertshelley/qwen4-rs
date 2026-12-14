@@ -364,7 +364,7 @@ struct MusicGenerationApiRequest {
     /// Musical style prompt / caption (alias `caption`).
     #[serde(default, alias = "caption")]
     prompt: Option<String>,
-    /// Optional built-in preset ID (e.g. `motif-tech`, `lofi-chill`).
+    /// Optional built-in preset ID (e.g. `motif-tech`, `lofi-rain`).
     #[serde(default)]
     preset: Option<String>,
     /// Optional lyrics (empty produces instrumental music).

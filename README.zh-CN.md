@@ -227,7 +227,7 @@ tensa asr hello.wav --dual                 # 单次编码双轨逐字 + 净化 +
 tensa asr hello.wav --align-text "Hello from Tensa."
 
 # 4. 全曲立体声音乐生成（ACE-Music-V1-Flash）
-tensa music --preset lofi-chill --duration 30 -o track.wav
+tensa music --preset lofi-rain --duration 30 -o track.wav
 tensa music "upbeat synthwave with warm analog bass" --lyrics "[verse] ..." -o synth.wav
 
 # 5. 音视频联合生成（LTX-2.5）

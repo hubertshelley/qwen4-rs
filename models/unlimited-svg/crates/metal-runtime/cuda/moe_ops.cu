@@ -718,6 +718,7 @@ __device__ __forceinline__ void mma_tile_32x32x64_cu(
 
 template <int BITS>
 __device__ __forceinline__ void grouped_gate_up_q_cu(
+    const uint3 tgid,
     const bf16_t* x_grouped,
     const uchar* gate_q,
     const bf16_t* gate_s,
@@ -730,7 +731,6 @@ __device__ __forceinline__ void grouped_gate_up_q_cu(
     MoeParams p
 ) {
     constexpr uint BM = 32u, BN = 32u, BK = 64u;
-    const uint3 tgid = threadgroup_position_in_grid();
     const uint tid = thread_index_in_threadgroup();
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
@@ -808,6 +808,7 @@ __device__ __forceinline__ void grouped_gate_up_q_cu(
 
 template <int BITS>
 __device__ __forceinline__ void grouped_down_q_cu(
+    const uint3 tgid,
     const bf16_t* inter_grouped,
     const uchar* down_q,
     const bf16_t* down_s,
@@ -817,7 +818,6 @@ __device__ __forceinline__ void grouped_down_q_cu(
     MoeParams p
 ) {
     constexpr uint BM = 32u, BN = 32u, BK = 64u;
-    const uint3 tgid = threadgroup_position_in_grid();
     const uint tid = thread_index_in_threadgroup();
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
@@ -993,7 +993,8 @@ TENSA_KERNEL moe_grouped_gate_up_swiglu_q8(
     bf16_t* inter_grouped,
     MoeParams p
 ) {
-    usvg_moe_detail::grouped_gate_up_q_cu<8>(x_grouped, gate_q, gate_s, gate_b, up_q, up_s, up_b, expert_offsets, inter_grouped, p);
+    const uint3 tgid = threadgroup_position_in_grid();
+    usvg_moe_detail::grouped_gate_up_q_cu<8>(tgid, x_grouped, gate_q, gate_s, gate_b, up_q, up_s, up_b, expert_offsets, inter_grouped, p);
 }
 
 TENSA_KERNEL moe_grouped_gate_up_swiglu_q4(
@@ -1009,7 +1010,8 @@ TENSA_KERNEL moe_grouped_gate_up_swiglu_q4(
     bf16_t* inter_grouped,
     MoeParams p
 ) {
-    usvg_moe_detail::grouped_gate_up_q_cu<4>(x_grouped, gate_q, gate_s, gate_b, up_q, up_s, up_b, expert_offsets, inter_grouped, p);
+    const uint3 tgid = threadgroup_position_in_grid();
+    usvg_moe_detail::grouped_gate_up_q_cu<4>(tgid, x_grouped, gate_q, gate_s, gate_b, up_q, up_s, up_b, expert_offsets, inter_grouped, p);
 }
 
 TENSA_KERNEL moe_grouped_down_bf16(
@@ -1099,7 +1101,8 @@ TENSA_KERNEL moe_grouped_down_q8(
     bf16_t* down_grouped,
     MoeParams p
 ) {
-    usvg_moe_detail::grouped_down_q_cu<8>(inter_grouped, down_q, down_s, down_b, expert_offsets, down_grouped, p);
+    const uint3 tgid = threadgroup_position_in_grid();
+    usvg_moe_detail::grouped_down_q_cu<8>(tgid, inter_grouped, down_q, down_s, down_b, expert_offsets, down_grouped, p);
 }
 
 TENSA_KERNEL moe_grouped_down_q4(
@@ -1112,5 +1115,6 @@ TENSA_KERNEL moe_grouped_down_q4(
     bf16_t* down_grouped,
     MoeParams p
 ) {
-    usvg_moe_detail::grouped_down_q_cu<4>(inter_grouped, down_q, down_s, down_b, expert_offsets, down_grouped, p);
+    const uint3 tgid = threadgroup_position_in_grid();
+    usvg_moe_detail::grouped_down_q_cu<4>(tgid, inter_grouped, down_q, down_s, down_b, expert_offsets, down_grouped, p);
 }

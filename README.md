@@ -227,7 +227,7 @@ tensa asr hello.wav --dual                 # Single-encode verbatim + clean + fi
 tensa asr hello.wav --align-text "Hello from Tensa."
 
 # 4. Music Generation (ACE-Music-V1-Flash)
-tensa music --preset lofi-chill --duration 30 -o track.wav
+tensa music --preset lofi-rain --duration 30 -o track.wav
 tensa music "upbeat synthwave with warm analog bass" --lyrics "[verse] ..." -o synth.wav
 
 # 5. Joint Audio-Video Generation (LTX-2.5)

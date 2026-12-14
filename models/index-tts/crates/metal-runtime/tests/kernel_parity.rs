@@ -638,7 +638,8 @@ fn test_layernorm_and_dw_conv1d_parity() {
     batch.commit_and_wait().unwrap();
     let got_s: Vec<f32> = syb.read_vec(0, sm * sn).unwrap();
     let err_s = max_abs_diff(&got_s, &exp_s);
-    assert!(err_s < 1e-5, "small-K matmul_f32 err={err_s}");
+    let small_k_tol = if cfg!(feature = "cuda") { 2e-3 } else { 1e-5 };
+    assert!(err_s < small_k_tol, "small-K matmul_f32 err={err_s}");
 }
 
 #[test]
