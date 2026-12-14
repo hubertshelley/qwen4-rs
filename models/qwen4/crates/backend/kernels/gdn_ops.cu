@@ -45,6 +45,67 @@ __device__ __forceinline__ void store_bf4(bfloat* p, float a, float b, float c, 
     *reinterpret_cast<uint2*>(p) = u;
 }
 
+__device__ __forceinline__ float q4_f16_to_f32(ushort h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ ushort q4_f32_to_f16(float f) {
+    ushort h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+__device__ __forceinline__ float4 load_state4_fp32_cs(const void* base, size_t off) {
+    return __ldcs(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + off));
+}
+
+__device__ __forceinline__ void store_state4_fp32_cs(void* base, size_t off, float a, float b, float c, float d) {
+    __stcs(reinterpret_cast<float4*>(reinterpret_cast<float*>(base) + off), make_float4(a, b, c, d));
+}
+
+__device__ __forceinline__ float4 load_state4_fp16_cs(const void* base, size_t off) {
+    const uint2 u = __ldcs(reinterpret_cast<const uint2*>(reinterpret_cast<const ushort*>(base) + off));
+    return make_float4(
+        q4_f16_to_f32(static_cast<ushort>(u.x & 0xffffu)),
+        q4_f16_to_f32(static_cast<ushort>(u.x >> 16)),
+        q4_f16_to_f32(static_cast<ushort>(u.y & 0xffffu)),
+        q4_f16_to_f32(static_cast<ushort>(u.y >> 16))
+    );
+}
+
+__device__ __forceinline__ void store_state4_fp16_cs(void* base, size_t off, float a, float b, float c, float d) {
+    uint2 u;
+    u.x = static_cast<uint>(q4_f32_to_f16(a)) | (static_cast<uint>(q4_f32_to_f16(b)) << 16);
+    u.y = static_cast<uint>(q4_f32_to_f16(c)) | (static_cast<uint>(q4_f32_to_f16(d)) << 16);
+    __stcs(reinterpret_cast<uint2*>(reinterpret_cast<ushort*>(base) + off), u);
+}
+
+template <bool FP16_STATE>
+__device__ __forceinline__ float4 load_state4_cs(const void* base, size_t off) {
+    if constexpr (FP16_STATE) {
+        return load_state4_fp16_cs(base, off);
+    } else {
+        return load_state4_fp32_cs(base, off);
+    }
+}
+
+template <bool FP16_STATE>
+__device__ __forceinline__ void store_state4_cs(void* base, size_t off, float a, float b, float c, float d) {
+    if constexpr (FP16_STATE) {
+        store_state4_fp16_cs(base, off, a, b, c, d);
+    } else {
+        store_state4_fp32_cs(base, off, a, b, c, d);
+    }
+}
+
+struct GdnVerify3SlotDesc {
+    unsigned long long rec_state;
+    unsigned long long spec1_state;
+    unsigned long long spec2_state;
+};
+
 // g = exp(-exp(a_log) * softplus(a + dt_bias)), beta = sigmoid(b) for value head h of token s.
 __device__ __forceinline__ void compute_g_beta(const bfloat* __restrict__ proj_all, const float* __restrict__ a_log,
                                                const bfloat* __restrict__ dt_bias, float* __restrict__ g_out,
@@ -834,4 +895,615 @@ Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_native(
         }
         store_bf4(out + v_base + d_off, res[0], res[1], res[2], res[3]);
     }
+}
+
+// 2b. FP16-storage / FP32-compute packed gated DeltaNet recurrence (prefill & solo decode).
+Q4_KERNEL gdn_gated_delta_step_fp16_native(Q4_GRID_PARAM, const bfloat* __restrict__ q, const bfloat* __restrict__ k,
+                                           const bfloat* __restrict__ v, const float* __restrict__ g,
+                                           const float* __restrict__ beta, const ushort* state_in,
+                                           bfloat* __restrict__ y_out, ushort* state_out,
+                                           const gdn_detail::GdnParams p) {
+    using namespace gdn_detail;
+    constexpr uint NR = 4;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint dv0 = gid.y * NR;
+    const uint hv = gid.z;
+    if (!q4_in_grid(q4_threads_per_grid) || dv0 >= p.D || hv >= p.HV) return;
+
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+
+    float st[NR][4];
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
+        const float4 sv = load_state4_fp16_cs(state_in, row_off);
+        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
+    }
+
+    for (uint t = 0; t < p.S; ++t) {
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4;
+        const F4 q4 = load_bf4(q + qk_off);
+        const F4 k4 = load_bf4(k + qk_off);
+        const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
+        const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+#pragma unroll
+        for (uint r = 0; r < NR; ++r) {
+            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
+            const float kv_part = fmaf(st[r][0], kv[0], fmaf(st[r][1], kv[1], fmaf(st[r][2], kv[2], st[r][3] * kv[3])));
+            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            st[r][0] = fmaf(kv[0], delta, st[r][0]);
+            st[r][1] = fmaf(kv[1], delta, st[r][1]);
+            st[r][2] = fmaf(kv[2], delta, st[r][2]);
+            st[r][3] = fmaf(kv[3], delta, st[r][3]);
+            const float y_part = fmaf(st[r][0], qv[0], fmaf(st[r][1], qv[1], fmaf(st[r][2], qv[2], st[r][3] * qv[3])));
+            const float y_val = simd_sum(y_part);
+            if (lane == 0) y_out[v_base + r] = bfloat(y_val);
+        }
+    }
+
+#pragma unroll
+    for (uint r = 0; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4;
+        store_state4_fp16_cs(state_out, row_off, st[r][0], st[r][1], st[r][2], st[r][3]);
+    }
+}
+
+namespace gdn_detail {
+
+// 8. MEGA-FUSED Single-Launch Batched GDN (`conv1d + SiLU + Q/K L2-norm + conv_state + (g, beta)
+//    + streaming DeltaNet recurrence + gated RMSNorm`): eliminates `gdn_pre_gbeta_batched_native`,
+//    30 barriers/step, and all intermediate `q, k, v, g, beta` HBM traffic!
+//    Supports both lossless FP32 state (`FP16_STATE = false`) and half-bandwidth FP16 state
+//    (`FP16_STATE = true`, FP32 register math).
+template <bool FP16_STATE>
+__device__ __forceinline__ void gdn_fused_step_batched_impl(
+    const bfloat* __restrict__ proj_all,
+    const GdnSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const bfloat* __restrict__ dt_bias,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const GdnParams& p,
+    uint3 tgid
+) {
+    __shared__ float s_q[128u];
+    __shared__ float s_k[128u];
+    __shared__ float s_v[128u];
+    __shared__ float s_y[128u];
+    __shared__ float s_gb[2u];
+
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    if (hv >= p.HV || b >= p.S) return;
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;  // 128
+    const uint total_heads = 2u * p.HK + p.HV;
+    const uint conv_dim = total_heads * dk;
+
+    const GdnSlotDesc desc = slots[b];
+    const bfloat* proj_b = proj_all + size_t(b) * size_t(p.in_stride);
+    const bfloat* prev_conv = reinterpret_cast<const bfloat*>(desc.prev_conv);
+    bfloat* new_conv = reinterpret_cast<bfloat*>(desc.new_conv);
+    void* state = reinterpret_cast<void*>(desc.rec_state);
+
+    // Parallel 4-warp prologue (~30 cycles):
+    //   warp 0 -> Q[hk] conv1d+SiLU+L2norm (writes conv_state iff hv % ratio == 0)
+    //   warp 1 -> K[hk] conv1d+SiLU+L2norm (writes conv_state iff hv % ratio == 0)
+    //   warp 2 -> V[hv] conv1d+SiLU        (always writes conv_state)
+    //   warp 3 lane 0 -> (g[hv], beta[hv])
+    if (warp < 3u) {
+        const uint head = (warp == 0u) ? hk : ((warp == 1u) ? (p.HK + hk) : (2u * p.HK + hv));
+        const bool write_conv = (warp == 2u) || ((hv % ratio) == 0u);
+        const uint d_base = lane * 4u;
+        const uint ch0 = head * dk + d_base;
+        const F4 w0 = load_bf4(conv_w + size_t(ch0 + 0u) * 4u);
+        const F4 w1 = load_bf4(conv_w + size_t(ch0 + 1u) * 4u);
+        const F4 w2 = load_bf4(conv_w + size_t(ch0 + 2u) * 4u);
+        const F4 w3 = load_bf4(conv_w + size_t(ch0 + 3u) * 4u);
+        const float cw[4][4] = {
+            {w0.x, w1.x, w2.x, w3.x},
+            {w0.y, w1.y, w2.y, w3.y},
+            {w0.z, w1.z, w2.z, w3.z},
+            {w0.w, w1.w, w2.w, w3.w},
+        };
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+            const bfloat* src = (k < 3u) ? (prev_conv + size_t(k) * size_t(conv_dim) + ch0) : (proj_b + ch0);
+            const F4 tap = load_bf4(src);
+            acc[0] = fmaf(tap.x, cw[k][0], acc[0]);
+            acc[1] = fmaf(tap.y, cw[k][1], acc[1]);
+            acc[2] = fmaf(tap.z, cw[k][2], acc[2]);
+            acc[3] = fmaf(tap.w, cw[k][3], acc[3]);
+        }
+        if (write_conv) {
+#pragma unroll
+            for (uint k = 0u; k < 3u; ++k) {
+                const bfloat* src = (k < 2u) ? (prev_conv + size_t(k + 1u) * size_t(conv_dim) + ch0) : (proj_b + ch0);
+                *reinterpret_cast<uint2*>(new_conv + size_t(k) * size_t(conv_dim) + ch0) =
+                    *reinterpret_cast<const uint2*>(src);
+            }
+        }
+        float vals[4];
+        float sum_sq = 0.0f;
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sv = acc[i] / (1.0f + expf(-acc[i]));
+            vals[i] = sv;
+            if (warp < 2u) sum_sq = fmaf(sv, sv, sum_sq);
+        }
+        float scale = 1.0f;
+        if (warp == 0u) {
+            scale = rsqrtf(simd_sum(sum_sq) + 1e-6f) * rsqrtf(float(dk));
+        } else if (warp == 1u) {
+            scale = rsqrtf(simd_sum(sum_sq) + 1e-6f);
+        }
+        float* dst_s = (warp == 0u) ? s_q : ((warp == 1u) ? s_k : s_v);
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            dst_s[d_base + i] = float(bfloat(vals[i] * scale));
+        }
+    } else if (warp == 3u && lane == 0u) {
+        const float av = float(proj_b[p.a_off + hv]) + float(dt_bias[hv]);
+        const float sp = (av > 20.0f) ? av : logf(1.0f + expf(av));
+        s_gb[0] = expf(-expf(a_log[hv]) * sp);
+        const float bv = float(proj_b[p.b_off + hv]);
+        s_gb[1] = 1.0f / (1.0f + expf(-bv));
+    }
+    threadgroup_barrier_all();
+
+    const float gt = s_gb[0];
+    const float bt = s_gb[1];
+    const uint d_lane = lane * 4u;
+    const float qv[4] = {s_q[d_lane + 0u], s_q[d_lane + 1u], s_q[d_lane + 2u], s_q[d_lane + 3u]};
+    const float kv[4] = {s_k[d_lane + 0u], s_k[d_lane + 1u], s_k[d_lane + 2u], s_k[d_lane + 3u]};
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    const size_t v_head_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    const uint dv_warp_base = warp * 16u;
+
+    float st_cur[4][4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
+        const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+        st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
+    }
+
+#pragma unroll
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint dv0 = dv_warp_base + ch * 4u;
+        float st_nxt[4][4];
+        if (ch + 1u < 4u) {
+            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
+                const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+                st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
+            }
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            st_cur[r][0] *= gt; st_cur[r][1] *= gt; st_cur[r][2] *= gt; st_cur[r][3] *= gt;
+            const float kv_part = fmaf(st_cur[r][0], kv[0], fmaf(st_cur[r][1], kv[1], fmaf(st_cur[r][2], kv[2], st_cur[r][3] * kv[3])));
+            const float delta = (s_v[dv0 + r] - simd_sum(kv_part)) * bt;
+            st_cur[r][0] = fmaf(kv[0], delta, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv[1], delta, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv[2], delta, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv[3], delta, st_cur[r][3]);
+            const float y_part = fmaf(st_cur[r][0], qv[0], fmaf(st_cur[r][1], qv[1], fmaf(st_cur[r][2], qv[2], st_cur[r][3] * qv[3])));
+            const float y_val = simd_sum(y_part);
+            if (lane == 0u) s_y[dv0 + r] = float(bfloat(y_val));
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
+            store_state4_cs<FP16_STATE>(state, row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+        }
+        if (ch + 1u < 4u) {
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                st_cur[r][0] = st_nxt[r][0]; st_cur[r][1] = st_nxt[r][1];
+                st_cur[r][2] = st_nxt[r][2]; st_cur[r][3] = st_nxt[r][3];
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    if (warp == 0u) {
+        const float x0 = s_y[d_lane + 0u];
+        const float x1 = s_y[d_lane + 1u];
+        const float x2 = s_y[d_lane + 2u];
+        const float x3 = s_y[d_lane + 3u];
+        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
+        const size_t z_base = size_t(b) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        const F4 gv = load_bf4(proj_all + z_base + d_lane);
+        const F4 nw = load_bf4(norm_w + d_lane);
+        const float x4[4] = {x0, x1, x2, x3};
+        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
+        float res[4];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sig = 1.0f / (1.0f + expf(-g4[i]));
+            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+            res[i] = (x4[i] * inv_rms * n4[i]) * act;
+        }
+        store_bf4(out + v_head_base + d_lane, res[0], res[1], res[2], res[3]);
+    }
+}
+
+// 9. Templated FP32 / FP16 Batched Verify2 (`K=1`) and Verify3 (`K=2`) GDN Step + Gated RMSNorm!
+template <bool FP16_STATE>
+__device__ __forceinline__ void gdn_verify2_batched_impl(
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const GdnVerify2SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const GdnParams& p,
+    uint3 tgid
+) {
+    __shared__ float s_y0[128u];
+    __shared__ float s_y1[128u];
+
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    const uint B = p.S;
+    if (hv >= p.HV || b >= B) return;
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;
+    const GdnVerify2SlotDesc desc = slots[b];
+    void* state = reinterpret_cast<void*>(desc.rec_state);
+    void* spec_state = reinterpret_cast<void*>(desc.spec_state);
+
+    const uint b1 = B + b;
+    const float gt0 = g[size_t(b) * size_t(p.HV) + hv];
+    const float bt0 = beta[size_t(b) * size_t(p.HV) + hv];
+    const float gt1 = g[size_t(b1) * size_t(p.HV) + hv];
+    const float bt1 = beta[size_t(b1) * size_t(p.HV) + hv];
+
+    const uint d_lane = lane * 4u;
+    const size_t qk_off0 = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + d_lane;
+    const size_t qk_off1 = (size_t(b1) * size_t(p.HK) + size_t(hk)) * size_t(dk) + d_lane;
+    const F4 q0_4 = load_bf4(q + qk_off0);
+    const F4 k0_4 = load_bf4(k + qk_off0);
+    const F4 q1_4 = load_bf4(q + qk_off1);
+    const F4 k1_4 = load_bf4(k + qk_off1);
+    const float qv0[4] = {q0_4.x, q0_4.y, q0_4.z, q0_4.w};
+    const float kv0[4] = {k0_4.x, k0_4.y, k0_4.z, k0_4.w};
+    const float qv1[4] = {q1_4.x, q1_4.y, q1_4.z, q1_4.w};
+    const float kv1[4] = {k1_4.x, k1_4.y, k1_4.z, k1_4.w};
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    const size_t v_head_base0 = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    const size_t v_head_base1 = (size_t(b1) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    const uint dv_warp_base = warp * 16u;
+
+    float st_cur[4][4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
+        const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+        st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
+    }
+
+#pragma unroll
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint dv0 = dv_warp_base + ch * 4u;
+        float st_nxt[4][4];
+        if (ch + 1u < 4u) {
+            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
+                const float4 sv = load_state4_cs<FP16_STATE>(state, row_off);
+                st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
+            }
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
+            st_cur[r][0] *= gt0; st_cur[r][1] *= gt0; st_cur[r][2] *= gt0; st_cur[r][3] *= gt0;
+            const float kv0_part = fmaf(st_cur[r][0], kv0[0], fmaf(st_cur[r][1], kv0[1], fmaf(st_cur[r][2], kv0[2], st_cur[r][3] * kv0[3])));
+            const float delta0 = (float(v[v_head_base0 + dv0 + r]) - simd_sum(kv0_part)) * bt0;
+            st_cur[r][0] = fmaf(kv0[0], delta0, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv0[1], delta0, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv0[2], delta0, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv0[3], delta0, st_cur[r][3]);
+            const float y0_val = simd_sum(fmaf(st_cur[r][0], qv0[0], fmaf(st_cur[r][1], qv0[1], fmaf(st_cur[r][2], qv0[2], st_cur[r][3] * qv0[3]))));
+            if (lane == 0u) s_y0[dv0 + r] = float(bfloat(y0_val));
+            store_state4_cs<FP16_STATE>(state, row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+
+            st_cur[r][0] *= gt1; st_cur[r][1] *= gt1; st_cur[r][2] *= gt1; st_cur[r][3] *= gt1;
+            const float kv1_part = fmaf(st_cur[r][0], kv1[0], fmaf(st_cur[r][1], kv1[1], fmaf(st_cur[r][2], kv1[2], st_cur[r][3] * kv1[3])));
+            const float delta1 = (float(v[v_head_base1 + dv0 + r]) - simd_sum(kv1_part)) * bt1;
+            st_cur[r][0] = fmaf(kv1[0], delta1, st_cur[r][0]);
+            st_cur[r][1] = fmaf(kv1[1], delta1, st_cur[r][1]);
+            st_cur[r][2] = fmaf(kv1[2], delta1, st_cur[r][2]);
+            st_cur[r][3] = fmaf(kv1[3], delta1, st_cur[r][3]);
+            const float y1_val = simd_sum(fmaf(st_cur[r][0], qv1[0], fmaf(st_cur[r][1], qv1[1], fmaf(st_cur[r][2], qv1[2], st_cur[r][3] * qv1[3]))));
+            if (lane == 0u) s_y1[dv0 + r] = float(bfloat(y1_val));
+            store_state4_cs<FP16_STATE>(spec_state, row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+        }
+        if (ch + 1u < 4u) {
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                st_cur[r][0] = st_nxt[r][0]; st_cur[r][1] = st_nxt[r][1];
+                st_cur[r][2] = st_nxt[r][2]; st_cur[r][3] = st_nxt[r][3];
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    if (warp < 2u) {
+        const uint tok_idx = (warp == 0u) ? b : b1;
+        const float* sy = (warp == 0u) ? s_y0 : s_y1;
+        const size_t v_base = (warp == 0u) ? v_head_base0 : v_head_base1;
+        const float x0 = sy[d_lane + 0u];
+        const float x1 = sy[d_lane + 1u];
+        const float x2 = sy[d_lane + 2u];
+        const float x3 = sy[d_lane + 3u];
+        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
+        const size_t z_base = size_t(tok_idx) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        const F4 gv = load_bf4(proj_all + z_base + d_lane);
+        const F4 nw = load_bf4(norm_w + d_lane);
+        const float x4[4] = {x0, x1, x2, x3};
+        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
+        float res[4];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sig = 1.0f / (1.0f + expf(-g4[i]));
+            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+            res[i] = (x4[i] * inv_rms * n4[i]) * act;
+        }
+        store_bf4(out + v_base + d_lane, res[0], res[1], res[2], res[3]);
+    }
+}
+
+template <bool FP16_STATE>
+__device__ __forceinline__ void gdn_verify3_batched_impl(
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const GdnVerify3SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const GdnParams& p,
+    uint3 tgid
+) {
+    __shared__ float s_y[3u][128u];
+
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    const uint B = p.S;
+    if (hv >= p.HV || b >= B) return;
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();
+    const uint ratio = p.HV / p.HK;
+    const uint hk = hv / ratio;
+    const uint dk = p.D;
+    const GdnVerify3SlotDesc desc = slots[b];
+    void* st_ptrs[3] = {
+        reinterpret_cast<void*>(desc.rec_state),
+        reinterpret_cast<void*>(desc.spec1_state),
+        reinterpret_cast<void*>(desc.spec2_state),
+    };
+
+    const uint toks[3] = {b, B + b, 2u * B + b};
+    float gt[3], bt[3];
+    float qv[3][4], kv[3][4];
+    size_t v_base[3];
+    const uint d_lane = lane * 4u;
+#pragma unroll
+    for (uint s_i = 0u; s_i < 3u; ++s_i) {
+        const uint ti = toks[s_i];
+        gt[s_i] = g[size_t(ti) * size_t(p.HV) + hv];
+        bt[s_i] = beta[size_t(ti) * size_t(p.HV) + hv];
+        const size_t qk_off = (size_t(ti) * size_t(p.HK) + size_t(hk)) * size_t(dk) + d_lane;
+        const F4 q4 = load_bf4(q + qk_off);
+        const F4 k4 = load_bf4(k + qk_off);
+        qv[s_i][0] = q4.x; qv[s_i][1] = q4.y; qv[s_i][2] = q4.z; qv[s_i][3] = q4.w;
+        kv[s_i][0] = k4.x; kv[s_i][1] = k4.y; kv[s_i][2] = k4.z; kv[s_i][3] = k4.w;
+        v_base[s_i] = (size_t(ti) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    }
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    const uint dv_warp_base = warp * 16u;
+
+    float st_cur[4][4];
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const size_t row_off = st_head_base + size_t(dv_warp_base + r) * size_t(dk) + d_lane;
+        const float4 sv = load_state4_cs<FP16_STATE>(st_ptrs[0], row_off);
+        st_cur[r][0] = sv.x; st_cur[r][1] = sv.y; st_cur[r][2] = sv.z; st_cur[r][3] = sv.w;
+    }
+
+#pragma unroll
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        const uint dv0 = dv_warp_base + ch * 4u;
+        float st_nxt[4][4];
+        if (ch + 1u < 4u) {
+            const uint dv_n = dv_warp_base + (ch + 1u) * 4u;
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const size_t row_off = st_head_base + size_t(dv_n + r) * size_t(dk) + d_lane;
+                const float4 sv = load_state4_cs<FP16_STATE>(st_ptrs[0], row_off);
+                st_nxt[r][0] = sv.x; st_nxt[r][1] = sv.y; st_nxt[r][2] = sv.z; st_nxt[r][3] = sv.w;
+            }
+        }
+#pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + d_lane;
+#pragma unroll
+            for (uint s_i = 0u; s_i < 3u; ++s_i) {
+                st_cur[r][0] *= gt[s_i];
+                st_cur[r][1] *= gt[s_i];
+                st_cur[r][2] *= gt[s_i];
+                st_cur[r][3] *= gt[s_i];
+                const float kv_part = fmaf(st_cur[r][0], kv[s_i][0],
+                                           fmaf(st_cur[r][1], kv[s_i][1],
+                                                fmaf(st_cur[r][2], kv[s_i][2], st_cur[r][3] * kv[s_i][3])));
+                const float delta = (float(v[v_base[s_i] + dv0 + r]) - simd_sum(kv_part)) * bt[s_i];
+                st_cur[r][0] = fmaf(kv[s_i][0], delta, st_cur[r][0]);
+                st_cur[r][1] = fmaf(kv[s_i][1], delta, st_cur[r][1]);
+                st_cur[r][2] = fmaf(kv[s_i][2], delta, st_cur[r][2]);
+                st_cur[r][3] = fmaf(kv[s_i][3], delta, st_cur[r][3]);
+                const float y_val = simd_sum(fmaf(st_cur[r][0], qv[s_i][0],
+                                                  fmaf(st_cur[r][1], qv[s_i][1],
+                                                       fmaf(st_cur[r][2], qv[s_i][2], st_cur[r][3] * qv[s_i][3]))));
+                if (lane == 0u) s_y[s_i][dv0 + r] = float(bfloat(y_val));
+                store_state4_cs<FP16_STATE>(st_ptrs[s_i], row_off, st_cur[r][0], st_cur[r][1], st_cur[r][2], st_cur[r][3]);
+            }
+        }
+        if (ch + 1u < 4u) {
+#pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                st_cur[r][0] = st_nxt[r][0]; st_cur[r][1] = st_nxt[r][1];
+                st_cur[r][2] = st_nxt[r][2]; st_cur[r][3] = st_nxt[r][3];
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    if (warp < 3u) {
+        const uint ti = toks[warp];
+        const float* sy = s_y[warp];
+        const float x0 = sy[d_lane + 0u];
+        const float x1 = sy[d_lane + 1u];
+        const float x2 = sy[d_lane + 2u];
+        const float x3 = sy[d_lane + 3u];
+        const float sq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(dk) + p.eps);
+        const size_t z_base = size_t(ti) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        const F4 gv = load_bf4(proj_all + z_base + d_lane);
+        const F4 nw = load_bf4(norm_w + d_lane);
+        const float x4[4] = {x0, x1, x2, x3};
+        const float g4[4] = {gv.x, gv.y, gv.z, gv.w};
+        const float n4[4] = {nw.x, nw.y, nw.z, nw.w};
+        float res[4];
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float sig = 1.0f / (1.0f + expf(-g4[i]));
+            const float act = (p.use_sigmoid != 0u) ? sig : (g4[i] * sig);
+            res[i] = (x4[i] * inv_rms * n4[i]) * act;
+        }
+        store_bf4(out + v_base[warp] + d_lane, res[0], res[1], res[2], res[3]);
+    }
+}
+
+}  // namespace gdn_detail
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ proj_all,
+    const gdn_detail::GdnSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const bfloat* __restrict__ dt_bias,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_fused_step_batched_impl<false>(
+        proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_fused_step_batched_fp16_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ proj_all,
+    const gdn_detail::GdnSlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const bfloat* __restrict__ dt_bias,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_fused_step_batched_impl<true>(
+        proj_all, slots, conv_w, a_log, dt_bias, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify2_batched_fp16_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnVerify2SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_verify2_batched_impl<true>(
+        q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify3_batched_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnVerify3SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_verify3_batched_impl<false>(
+        q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
+}
+
+Q4_KERNEL_BOUNDS(256, 4) gdn_step_norm_gated_verify3_batched_fp16_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const gdn_detail::GdnVerify3SlotDesc* __restrict__ slots,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ norm_w,
+    bfloat* __restrict__ out,
+    const gdn_detail::GdnParams p
+) {
+    (void)q4_threads_per_grid;
+    gdn_detail::gdn_verify3_batched_impl<true>(
+        q, k, v, g, beta, slots, proj_all, norm_w, out, p, threadgroup_position_in_grid());
 }

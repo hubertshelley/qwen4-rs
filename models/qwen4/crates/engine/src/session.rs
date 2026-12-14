@@ -412,6 +412,114 @@ impl<B: Backend> StreamSession<B> {
         })
     }
 
+    /// Constructs a [`StreamSession`] directly in the post-prefill decode phase after
+    /// [`Qwen4Model::prefill_batched_greedy`] has already populated `cache` (including `last_h` and
+    /// `mtp_layer`) and produced `first_tok`.
+    ///
+    /// Emits `first_tok` through `on_token` (unless it is EOS or `max_tokens == 0`) and returns
+    /// `(session, StreamStepOutcome)` so callers can immediately push continuing sessions into
+    /// continuous-batching decode (`K = 1` or `K = 2` Batched MTP) on step 1!
+    ///
+    /// # Errors
+    ///
+    /// Propagates tiny host-buffer allocation errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_batched_prefill(
+        model: &Qwen4Model<B>,
+        prompt_ids: &[u32],
+        first_tok: u32,
+        ttft_secs: f64,
+        params: &SamplingParams,
+        eos_ids: &[u32],
+        mtp_enabled: bool,
+        mtp_draft_depth: usize,
+        cancel: &AtomicBool,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Self, StreamStepOutcome)> {
+        let total_prompt = prompt_ids.len();
+        let max_new_tokens = params.max_tokens;
+        let sampling = SamplingConfig::from_sampling_params(params);
+        let use_mtp = mtp_enabled && model.mtp.is_some() && mtp_draft_depth > 0;
+        let k_depth = mtp_draft_depth.clamp(1, 4);
+        let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
+        let rng_counter: u64 = sampling
+            .seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(1);
+        let tok_out_buf = model.ctx.alloc_buffer(
+            4_usize.saturating_mul((m_verify as usize).max(2)),
+            Placement::Host,
+        )?;
+        let prob_out_buf = model.ctx.alloc_buffer(
+            4_usize.saturating_mul((m_verify as usize).max(2)),
+            Placement::Host,
+        )?;
+        let mut session = Self {
+            eos_ids: eos_ids.to_vec(),
+            new_prompt_ids: prompt_ids.to_vec(),
+            cached_prefix_tokens: 0,
+            total_prompt,
+            max_new_tokens,
+            sampling,
+            use_mtp,
+            k_depth,
+            m_verify,
+            tok_out_buf,
+            prob_out_buf,
+            freq_map: HashMap::new(),
+            rng_counter,
+            generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
+            cached_generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
+            ttft_secs,
+            loop_detector: DegenerateLoopDetector::new(),
+            phase: StreamPhase::Finished,
+        };
+
+        if max_new_tokens == 0 {
+            let stats = session.make_stats(0.0, FinishReason::Length, false, 0, 0, 0);
+            return Ok((session, StreamStepOutcome::Finished(stats)));
+        }
+        if session.eos_ids.contains(&first_tok) {
+            let stats = session.make_stats(0.0, FinishReason::Stop, false, 0, 0, 0);
+            return Ok((session, StreamStepOutcome::Finished(stats)));
+        }
+        session.generated_ids.push(first_tok);
+        let _ = session.loop_detector.push(first_tok);
+        if !on_token(first_tok) {
+            let reason = if cancel.load(Ordering::Relaxed) {
+                FinishReason::Cancelled
+            } else {
+                FinishReason::Stop
+            };
+            let stats = session.make_stats(0.0, reason, false, 0, 0, 0);
+            return Ok((session, StreamStepOutcome::Finished(stats)));
+        }
+        if session.generated_ids.len() >= max_new_tokens {
+            let stats = session.make_stats(0.0, FinishReason::Length, false, 0, 0, 0);
+            return Ok((session, StreamStepOutcome::Finished(stats)));
+        }
+        let decode_start = Instant::now();
+        session.phase = if use_mtp {
+            StreamPhase::DecodeMtpPending {
+                last_tok: first_tok,
+                decode_start,
+            }
+        } else {
+            let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
+            StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
+                decode_scratch: None,
+                in_buf,
+                last_tok: first_tok,
+                decode_start,
+                prior_mtp_used: false,
+                prior_drafted: 0,
+                prior_accepted: 0,
+                prior_verify_cycles: 0,
+            }))
+        };
+        Ok((session, StreamStepOutcome::Continue))
+    }
+
     fn next_seed(&mut self) -> u32 {
         self.rng_counter = self
             .rng_counter
@@ -1661,17 +1769,15 @@ impl<B: Backend> StreamSession<B> {
         };
 
         st.prior_mtp_used = true;
-        st.prior_drafted += 1;
+        st.prior_drafted += usize::from(outcome.drafted);
         st.prior_verify_cycles += 1;
-        if outcome.accepted_draft {
-            st.prior_accepted += 1;
-        }
+        st.prior_accepted += usize::from(outcome.accepted_drafts);
 
-        // Exact cache alignment: `st.last_tok` was fed into `cache`, and if accepted, `emitted[0]`
-        // (the accepted draft token) was ALSO fed into `cache`!
+        // Exact cache alignment: `st.last_tok` was fed into `cache`, and every accepted draft
+        // token (`emitted[..accepted_drafts]`) was ALSO fed into `cache`!
         self.cached_generated_ids.push(st.last_tok);
-        if outcome.accepted_draft {
-            self.cached_generated_ids.push(outcome.emitted[0]);
+        for &tok in &outcome.emitted[..usize::from(outcome.accepted_drafts).min(2)] {
+            self.cached_generated_ids.push(tok);
         }
 
         let mut finish_reason: Option<FinishReason> = None;

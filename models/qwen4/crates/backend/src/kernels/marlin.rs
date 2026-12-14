@@ -12,20 +12,20 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, QuantWeight,
-    Result,
+    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    QuantWeight, Result,
 };
 
 use crate::{params::MoeParams, qwen4_backend::LaunchTuning};
 
 /// Maximum number of `(tile_id, split)` FP32 accumulators backed by `marlin_partial`
-/// (`1024 * 32 * 64 * 4 = 8 MiB`).
-const MARLIN_SPLIT_K_MAX_TILE_SPLITS: usize = 1024;
-/// Maximum number of output tiles tracked by `marlin_done` (`256` tiles).
-const MARLIN_SPLIT_K_MAX_TILES: usize = 256;
-/// Maximum number of `BM=16` MoE tasks stored in `moe_tasks` (`256 + 512*8/16 = 512` tasks ->
-/// `4096` bytes; we allocate `1024` entries = `8 KiB` for headroom up to `S = 1024`).
-const MARLIN_MOE_MAX_TASKS: usize = 1024;
+/// (`2048 * 32 * 64 * 4 = 16 MiB`).
+const MARLIN_SPLIT_K_MAX_TILE_SPLITS: usize = 2048;
+/// Maximum number of output tiles tracked by `marlin_done` (`512` tiles, covering `S <= 192`).
+const MARLIN_SPLIT_K_MAX_TILES: usize = 512;
+/// Maximum number of MoE tasks stored in `moe_tasks` (`[0..1024]` TC tasks + `[1024..2048]`
+/// small GEMV tasks -> `16 KiB` covering up to `S = 1024`).
+const MARLIN_MOE_MAX_TASKS: usize = 2048;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -162,12 +162,18 @@ pub(crate) struct MarlinKernels<B: Backend> {
     swiglu16_8b: B::Kernel,
     swiglu32_8b: B::Kernel,
     hc_up16_4b: B::Kernel,
+    hc_up32_4b: B::Kernel,
     hc_up16_8b: B::Kernel,
+    hc_up32_8b: B::Kernel,
     hc_up_gemv_4b: B::Kernel,
     hc_up_gemv_8b: B::Kernel,
     moe_build_tasks: B::Kernel,
     moe_gate_up_4b: B::Kernel,
+    moe_gate_up_small_4b: B::Kernel,
     moe_down_4b: B::Kernel,
+    moe_down_f32_4b: B::Kernel,
+    moe_down_small_f32_4b: B::Kernel,
+    moe_seed_accum_f32: B::Kernel,
     moe_gemv_gate_up_4b: B::Kernel,
     moe_gemv_down_combine_4b: B::Kernel,
     partial: B::Buffer,
@@ -218,12 +224,18 @@ impl<B: Backend> MarlinKernels<B> {
             swiglu16_8b: lib.kernel("qmm_marlin_swiglu16_8b")?,
             swiglu32_8b: lib.kernel("qmm_marlin_swiglu32_8b")?,
             hc_up16_4b: lib.kernel("hc_up_post_mix_marlin16_4b")?,
+            hc_up32_4b: lib.kernel("hc_up_post_mix_marlin32_4b")?,
             hc_up16_8b: lib.kernel("hc_up_post_mix_marlin16_8b")?,
+            hc_up32_8b: lib.kernel("hc_up_post_mix_marlin32_8b")?,
             hc_up_gemv_4b: lib.kernel("hc_up_post_mix_marlin_gemv_4b")?,
             hc_up_gemv_8b: lib.kernel("hc_up_post_mix_marlin_gemv_8b")?,
             moe_build_tasks: lib.kernel("moe_build_marlin_tasks_native")?,
             moe_gate_up_4b: lib.kernel("moe_marlin_gate_up_swiglu_4b")?,
+            moe_gate_up_small_4b: lib.kernel("moe_marlin_gate_up_small_4b")?,
             moe_down_4b: lib.kernel("moe_marlin_down_4b")?,
+            moe_down_f32_4b: lib.kernel("moe_marlin_down_f32_4b")?,
+            moe_down_small_f32_4b: lib.kernel("moe_marlin_down_small_f32_4b")?,
+            moe_seed_accum_f32: lib.kernel("moe_seed_accum_f32_native")?,
             moe_gemv_gate_up_4b: lib.kernel("moe_marlin_gemv_gate_up_swiglu_4b")?,
             moe_gemv_down_combine_4b: lib.kernel("moe_marlin_gemv_down_combine_4b")?,
             partial,
@@ -671,9 +683,11 @@ impl<B: Backend> MarlinKernels<B> {
             batch.set_bytes(6, &params)?;
             return batch.dispatch_threadgroups((tg_x, 1, 1), (32, 4, 1));
         }
-        let kernel = match up.bits {
-            4 => &self.hc_up16_4b,
-            8 => &self.hc_up16_8b,
+        let (bm, kernel) = match (s <= 16, up.bits) {
+            (true, 4) => (16_usize, &self.hc_up16_4b),
+            (false, 4) => (32_usize, &self.hc_up32_4b),
+            (true, 8) => (16_usize, &self.hc_up16_8b),
+            (false, 8) => (32_usize, &self.hc_up32_8b),
             _ => {
                 return Err(BackendError::InvalidArgs {
                     kernel: "hc_up_post_mix_marlin",
@@ -681,7 +695,7 @@ impl<B: Backend> MarlinKernels<B> {
                 });
             }
         };
-        let tg_y = (s as usize).div_ceil(16);
+        let tg_y = (s as usize).div_ceil(bm);
         batch.set_kernel(kernel)?;
         batch.set_buffer(0, down)?;
         batch.set_buffer(1, normed)?;
@@ -744,10 +758,10 @@ impl<B: Backend> MarlinKernels<B> {
     ) -> Result<()> {
         let max_tasks = (params.s as usize)
             .saturating_mul(params.top_k as usize)
-            .min(MARLIN_MOE_MAX_TASKS);
-        let n_blocks = (params.i as usize).div_ceil(16);
+            .min(MARLIN_MOE_MAX_TASKS / 2);
+        let n_blocks = (params.i as usize).div_ceil(32);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(8);
+        let persistent = (self.sm_count as usize).saturating_mul(6);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
@@ -766,7 +780,7 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(5, gu_marlin.sb_marlin)?;
         batch.set_buffer(6, inter_out)?;
         batch.set_bytes(7, &mp)?;
-        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 2, 1))
+        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 4, 1))
     }
 
     /// Step 3 of Dynamic Marlin MoE: persistent `8 * sm_count` 2-warp CTA grid executing weighted
@@ -788,10 +802,10 @@ impl<B: Backend> MarlinKernels<B> {
     ) -> Result<()> {
         let max_tasks = (params.s as usize)
             .saturating_mul(params.top_k as usize)
-            .min(MARLIN_MOE_MAX_TASKS);
-        let n_blocks = (params.d as usize).div_ceil(32);
+            .min(MARLIN_MOE_MAX_TASKS / 2);
+        let n_blocks = (params.d as usize).div_ceil(64);
         let max_work = max_tasks.saturating_mul(n_blocks);
-        let persistent = (self.sm_count as usize).saturating_mul(8);
+        let persistent = (self.sm_count as usize).saturating_mul(6);
         let grid_x = max_work.min(persistent).max(1);
         let mp = MarlinMoeParams {
             s: params.s,
@@ -811,7 +825,159 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(6, down_marlin.sb_marlin)?;
         batch.set_buffer(7, expert_out)?;
         batch.set_bytes(8, &mp)?;
-        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 2, 1))
+        batch.dispatch_threadgroups((grid_x, 1, 1), (32, 4, 1))
+    }
+
+    /// Split-queue hybrid persistent Marlin MoE with L2-hot FP32 `atomicAdd` accumulation:
+    /// - Stage A (concurrent): `moe_seed_accum_f32` || `moe_gate_up_small_4b` (`m_cnt in {1, 2}`,
+    ///   zero-SMEM 4-warp GEMV) || `moe_gate_up_4b` (`m_cnt >= 3`, 3-stage `cp.async` TC MMA)
+    /// - Barrier
+    /// - Stage B (concurrent): `moe_down_small_f32_4b` || `moe_down_f32_4b` -> `accum_f32 [S, D]`
+    ///   (eliminates `expert_out` HBM traffic and all 40 `moe_combine_shared` launches!).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_exec_f32_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_out: B::View<'_>,
+        accum_f32: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let max_tasks = (params.s as usize)
+            .saturating_mul(params.top_k as usize)
+            .min(MARLIN_MOE_MAX_TASKS / 2);
+
+        // Stage A1: seed L2-hot FP32 accumulator with `sigmoid(shared_gate) * shared_out`.
+        let seed_p = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: 1,
+        };
+        batch.set_kernel(&self.moe_seed_accum_f32)?;
+        batch.set_buffer(0, shared_out)?;
+        batch.set_buffer(1, shared_gate_logit)?;
+        batch.set_buffer(2, accum_f32)?;
+        batch.set_bytes(3, &seed_p)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (32, 4, 1))?;
+
+        // Stage A2: zero-SMEM, zero-barrier warp-per-tile streaming GEMV for `m_cnt in {1, 2}`.
+        let small_gu_warps = max_tasks.saturating_mul((params.i as usize).div_ceil(8));
+        let small_gu_grid = small_gu_warps
+            .div_ceil(4)
+            .min((self.sm_count as usize).saturating_mul(8))
+            .max(1);
+        let small_gu_p = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: u32::try_from(small_gu_grid).unwrap_or(u32::MAX),
+        };
+        batch.set_kernel(&self.moe_gate_up_small_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, sorted_slots)?;
+        batch.set_buffer(2, self.moe_tasks.view())?;
+        batch.set_buffer(3, self.moe_tasks_meta.view())?;
+        batch.set_buffer(4, gu_marlin.w_marlin)?;
+        batch.set_buffer(5, gu_marlin.sb_marlin)?;
+        batch.set_buffer(6, inter_out)?;
+        batch.set_bytes(7, &small_gu_p)?;
+        batch.dispatch_threadgroups((small_gu_grid, 1, 1), (32, 4, 1))?;
+
+        // Stage A3: 4-warp 3-stage cp.async TC MMA for `m_cnt >= 3` tasks (BN_OUT=32, 24 warps/SM).
+        let tc_gu_blocks = (params.i as usize).div_ceil(32);
+        let tc_gu_grid = max_tasks
+            .saturating_mul(tc_gu_blocks)
+            .min((self.sm_count as usize).saturating_mul(6))
+            .max(1);
+        let tc_gu_p = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: u32::try_from(tc_gu_grid).unwrap_or(u32::MAX),
+        };
+        batch.set_kernel(&self.moe_gate_up_4b)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, sorted_slots)?;
+        batch.set_buffer(2, self.moe_tasks.view())?;
+        batch.set_buffer(3, self.moe_tasks_meta.view())?;
+        batch.set_buffer(4, gu_marlin.w_marlin)?;
+        batch.set_buffer(5, gu_marlin.sb_marlin)?;
+        batch.set_buffer(6, inter_out)?;
+        batch.set_bytes(7, &tc_gu_p)?;
+        batch.dispatch_threadgroups((tc_gu_grid, 1, 1), (32, 4, 1))?;
+
+        batch.barrier()?;
+
+        // Stage B1: zero-SMEM, zero-barrier warp-per-tile streaming GEMV Down (`m_cnt in {1, 2}`).
+        let small_dn_warps = max_tasks.saturating_mul((params.d as usize).div_ceil(16));
+        let small_dn_grid = small_dn_warps
+            .div_ceil(4)
+            .min((self.sm_count as usize).saturating_mul(8))
+            .max(1);
+        let small_dn_p = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: u32::try_from(small_dn_grid).unwrap_or(u32::MAX),
+        };
+        batch.set_kernel(&self.moe_down_small_f32_4b)?;
+        batch.set_buffer(0, inter_out)?;
+        batch.set_buffer(1, sorted_slots)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, self.moe_tasks.view())?;
+        batch.set_buffer(4, self.moe_tasks_meta.view())?;
+        batch.set_buffer(5, down_marlin.w_marlin)?;
+        batch.set_buffer(6, down_marlin.sb_marlin)?;
+        batch.set_buffer(7, accum_f32)?;
+        batch.set_bytes(8, &small_dn_p)?;
+        batch.dispatch_threadgroups((small_dn_grid, 1, 1), (32, 4, 1))?;
+
+        // Stage B2: 4-warp 3-stage cp.async TC MMA Down + L2-hot FP32 atomicAdd (`m_cnt >= 3`,
+        // BN=64).
+        let tc_dn_blocks = (params.d as usize).div_ceil(64);
+        let tc_dn_grid = max_tasks
+            .saturating_mul(tc_dn_blocks)
+            .min((self.sm_count as usize).saturating_mul(6))
+            .max(1);
+        let tc_dn_p = MarlinMoeParams {
+            s: params.s,
+            d: params.d,
+            i: params.i,
+            e: params.e,
+            top_k: params.top_k,
+            grid_x: u32::try_from(tc_dn_grid).unwrap_or(u32::MAX),
+        };
+        batch.set_kernel(&self.moe_down_f32_4b)?;
+        batch.set_buffer(0, inter_out)?;
+        batch.set_buffer(1, sorted_slots)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, self.moe_tasks.view())?;
+        batch.set_buffer(4, self.moe_tasks_meta.view())?;
+        batch.set_buffer(5, down_marlin.w_marlin)?;
+        batch.set_buffer(6, down_marlin.sb_marlin)?;
+        batch.set_buffer(7, accum_f32)?;
+        batch.set_bytes(8, &tc_dn_p)?;
+        batch.dispatch_threadgroups((tc_dn_grid, 1, 1), (32, 4, 1))
     }
 
     /// Small-S (`S <= 2`) direct Marlin MoE Gate+Up+SwiGLU GEMV (`(I/8, top_k, S)` CTAs, zero task

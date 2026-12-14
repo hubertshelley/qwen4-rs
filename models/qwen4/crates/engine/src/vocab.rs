@@ -15,7 +15,10 @@ use qwen4_rs_backend::Backend;
 use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
 use serde_json::Value;
 
-use crate::error::{EngineError, Result};
+use crate::{
+    cache::GdnStateDtype,
+    error::{EngineError, Result},
+};
 
 /// Complete load-time optimization and pruning configuration for [`crate::Qwen4Model`]
 /// (`clade:DES-399`).
@@ -35,6 +38,9 @@ pub struct ModelLoadOptions {
     pub tokenizer_path: Option<PathBuf>,
     /// Whether to load the embedded 1-layer Lightning MTP head when present (default: `true`).
     pub include_mtp: bool,
+    /// Storage precision for Gated DeltaNet recurrent states (`Fp32` lossless default; `Fp16`
+    /// opt-in half-bandwidth mode on CUDA SM80+).
+    pub gdn_state_dtype: GdnStateDtype,
 }
 
 impl Default for ModelLoadOptions {
@@ -47,6 +53,7 @@ impl Default for ModelLoadOptions {
             ple_resident: true,
             tokenizer_path: None,
             include_mtp: true,
+            gdn_state_dtype: GdnStateDtype::Fp32,
         }
     }
 }

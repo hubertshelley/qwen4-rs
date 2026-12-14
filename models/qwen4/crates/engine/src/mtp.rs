@@ -15,8 +15,9 @@ use crate::{
     config::TextConfig,
     error::Result,
     model::{
-        GatedResidual, Layer, LinearWeight, Mixer, MoeRoutedWeights, encode_hc_block,
-        encode_moe_block, encode_qsa_block, load_hc, load_moe, load_qsa, load_quant_linear,
+        GatedResidual, Layer, LinearWeight, Mixer, MoeRoutedWeights, PendingInject,
+        encode_hc_block, encode_moe_block, encode_qsa_block, load_hc, load_moe, load_qsa,
+        load_quant_linear,
     },
     vocab::VocabProjectionMap,
 };
@@ -890,7 +891,7 @@ impl<B: Backend> MtpHead<B> {
             &self.layer.mlp_hc,
             h_view,
             h_alt_view,
-            Some((block_out_v, inj_a_v)),
+            Some(PendingInject::Bf16(block_out_v, inj_a_v)),
             normed_v,
             hc_down_v,
             hc_w_v,
@@ -903,20 +904,37 @@ impl<B: Backend> MtpHead<B> {
         if next_h == h_alt_view {
             std::mem::swap(&mut h_view, &mut h_alt_view);
         }
-        encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
+        let moe_f32 = encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
 
         // 5. Final MTP `hyper_connection_mixer` on the last position (`proj_s = 1`) -> updates
         //    `h_tail` with the deferred MLP residual AND computes `mixed_v[1, D]`!
-        let (h_tail, h_alt_tail, bo_tail, inj_tail) = if s > 1 {
+        let moe_accum_v = a.view(scratch.moe_accum_f32)?;
+        let (h_tail, h_alt_tail, pending_tail) = if s > 1 {
             let last = (s - 1) as usize;
+            let inj_tail = inj_b_v.subslice(last * hc as usize * 2, hc as usize * 2)?;
+            let pend = if moe_f32 {
+                PendingInject::F32(
+                    moe_accum_v.subslice(last * d as usize * 4, d as usize * 4)?,
+                    inj_tail,
+                )
+            } else {
+                PendingInject::Bf16(
+                    block_out_v.subslice(last * d as usize * 2, d as usize * 2)?,
+                    inj_tail,
+                )
+            };
             (
                 h_view.subslice(last * (hc * d) as usize * 2, (hc * d) as usize * 2)?,
                 h_alt_view.subslice(last * (hc * d) as usize * 2, (hc * d) as usize * 2)?,
-                block_out_v.subslice(last * d as usize * 2, d as usize * 2)?,
-                inj_b_v.subslice(last * hc as usize * 2, hc as usize * 2)?,
+                pend,
             )
         } else {
-            (h_view, h_alt_view, block_out_v, inj_b_v)
+            let pend = if moe_f32 {
+                PendingInject::F32(moe_accum_v, inj_b_v)
+            } else {
+                PendingInject::Bf16(block_out_v, inj_b_v)
+            };
+            (h_view, h_alt_view, pend)
         };
         let final_h_tail = encode_hc_block(
             batch,
@@ -924,7 +942,7 @@ impl<B: Backend> MtpHead<B> {
             &self.final_hc,
             h_tail,
             h_alt_tail,
-            Some((bo_tail, inj_tail)),
+            Some(pending_tail),
             normed_v,
             hc_down_v,
             hc_w_v,
@@ -1017,6 +1035,7 @@ impl<B: Backend> MtpHead<B> {
         mtp_qsa_slots: B::View<'_>,
         scratch: &Scratch<B>,
         out_draft_toks: Option<B::View<'_>>,
+        out_h: Option<B::View<'_>>,
     ) -> Result<()> {
         let d = tc.hidden_size;
         let hc = tc.hc_count;
@@ -1181,7 +1200,7 @@ impl<B: Backend> MtpHead<B> {
             &self.layer.mlp_hc,
             h_view,
             h_alt_view,
-            Some((block_out_v, inj_a_v)),
+            Some(PendingInject::Bf16(block_out_v, inj_a_v)),
             normed_v,
             hc_down_v,
             hc_w_v,
@@ -1194,16 +1213,21 @@ impl<B: Backend> MtpHead<B> {
         if next_h == h_alt_view {
             std::mem::swap(&mut h_view, &mut h_alt_view);
         }
-        encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
+        let moe_f32 = encode_moe_block(batch, pipes, tc, &self.layer.mlp, scratch, s)?;
+        let moe_accum_v = a.view(scratch.moe_accum_f32)?;
 
         // 5. Final MTP HC (`s = B`) + 4-bit Marlin Shortlist `draft_lm_head` + Argmax
-        let _ = encode_hc_block(
+        let final_h = encode_hc_block(
             batch,
             pipes,
             &self.final_hc,
             h_view,
             h_alt_view,
-            Some((block_out_v, inj_b_v)),
+            Some(if moe_f32 {
+                PendingInject::F32(moe_accum_v, inj_b_v)
+            } else {
+                PendingInject::Bf16(block_out_v, inj_b_v)
+            }),
             normed_v,
             hc_down_v,
             hc_w_v,
@@ -1213,6 +1237,9 @@ impl<B: Backend> MtpHead<B> {
             norm_p,
             lr,
         )?;
+        if let Some(h_dst) = out_h {
+            pipes.copy_bf16_slice(batch, final_h, h_dst, 0, 0, s * hc * d)?;
+        }
         let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
         self.draft_lm_head
             .encode_matmul(pipes, batch, mixed_v, logits_v, s)?;

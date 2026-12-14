@@ -397,9 +397,9 @@
             <div class="kpi-sub" data-i18n="kpi1_sub">3.86× mlx-vlm (M5) · Beats vLLM 1.24–2.03× across B=1..16 (A100)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val"><span class="metal">370.6</span> / <span class="cuda">2,812</span></div>
-            <div class="kpi-label" data-i18n="kpi2_label">Continuous Batching Peak (M5 B=8 / A100 B=32)</div>
-            <div class="kpi-sub" data-i18n="kpi2_sub">M5 HTTP B=8: 240.8 / 338.6 · A100 HTTP B=32: 2,260.8 tok/s</div>
+            <div class="kpi-val"><span class="metal">370.6</span> / <span class="cuda">3,295</span></div>
+            <div class="kpi-label" data-i18n="kpi2_label">Continuous Batching Peak (M5 B=8 / A100 B=64)</div>
+            <div class="kpi-sub" data-i18n="kpi2_sub">A100-40GB Roofline v2: 1,648 / 2,275 HTTP B=32 · 3,295 Eng · 84.6% HBM2e</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span>7 / 7</span> Models</div>
@@ -422,7 +422,7 @@
               <div class="eyebrow" data-i18n="cmp_eyebrow">100% Same-Machine Verified Benchmarks · Zero Estimates</div>
               <h2 class="serif" data-i18n="cmp_title">tensa vs vLLM, Ollama, mlx-vlm, mlx-audio, whisper.cpp, faster-whisper &amp; PyTorch.</h2>
               <p class="sec-desc" data-i18n="cmp_desc">
-                Every single bar below is directly measured on our Apple M5 Pro 64 GB and NVIDIA A100-SXM4-80GB / 40GB hosts on 2026-12-13. Raw JSON logs and reproducible scripts are archived in <a href="https://github.com/tyrchen/tensa/tree/master/benchmarks">benchmarks/results/</a>.
+                Every single bar below is directly measured on our Apple M5 Pro 64 GB and NVIDIA A100-SXM4-80GB / 40GB hosts (2026-12-13 / 2026-12-14). Raw JSON logs and reproducible scripts are archived in <a href="https://github.com/tyrchen/tensa/tree/master/benchmarks">benchmarks/results/</a>.
               </p>
             </div>
             <div class="legend">
@@ -518,8 +518,8 @@
                 <text x="1190" y="278" text-anchor="middle" class="svg-label">tensa B = 32 Peak</text>
                 <text x="1190" y="294" text-anchor="middle" class="svg-sub">HTTP Same / Eng MTP</text>
 
-                <text x="328" y="330" text-anchor="middle" class="svg-sub">tensa beats vLLM at every batch size (B=1..16) with lossless 8b dense &amp; 0.00 GiB unload · B=32 Distinct: 1,428.2 HTTP / 1,951.3 Eng</text>
-                <text x="992" y="330" text-anchor="middle" class="svg-sub">3-stage cp.async Marlin MoE + Fused 1-Graph Batched MTP (K=1) + CUDA async mempool · Non-MTP Engine B=32: 1,725.5 / 2,419.0 tok/s</text>
+                <text x="328" y="330" text-anchor="middle" class="svg-sub">Roofline v2 on A100-40GB (1,555 GB/s) pushes HTTP/SSE further: 1,185.1 (B=16) · 1,648.1 / 2,275.1 (B=32) · 0.00 GiB unload</text>
+                <text x="992" y="330" text-anchor="middle" class="svg-sub">Roofline v2 Engine Peak (A100-40GB): 2,102.4 / 3,061.9 (B=32 Native+FP16) · 2,365.5 / 3,295.2 tok/s (B=64 4b, 84.6% HBM2e)</text>
               </svg>
             </div>
           </div>
@@ -1341,15 +1341,15 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           cta_benchmarks: "Metal & CUDA 双端深潜",
           kpi1_label: "Qwen4-35B-A3B HTTP/SSE 单路（M5 / A100）",
           kpi1_sub: "3.86× mlx-vlm（M5）· A100 全档位（B=1..16）领先 vLLM 1.24–2.03×",
-          kpi2_label: "连续批处理峰值（M5 B=8 / A100 B=32）",
-          kpi2_sub: "M5 HTTP B=8: 240.8 / 338.6 · A100 HTTP B=32: 2,260.8 tok/s",
+          kpi2_label: "连续批处理峰值（M5 B=8 / A100 B=64）",
+          kpi2_sub: "A100-40GB Roofline v2: HTTP B=32 达 1,648 / 2,275 · 引擎 3,295 tok/s · 84.6% HBM 带宽",
           kpi3_label: "全部 7 大模态在 A100-80GB 与 Metal 真机通关",
           kpi3_sub: "LLM · ASR 39.8× · TTS 3.96× · 克隆 1.06× · 音乐 · 视频 14.9 s · SVG",
           kpi4_label: "零显存冷启动与彻底回收",
           kpi4_sub: "146.2 TFLOPS tensa-ops GEMM · 内嵌 7 标签页 Studio",
           cmp_eyebrow: "100% 同机真机实测 · 零估算",
           cmp_title: "tensa 同机实测对比 vLLM、Ollama、mlx-vlm、mlx-audio、whisper.cpp、faster-whisper 与 PyTorch。",
-          cmp_desc: "下方每一根柱子均为 2026-12-13 在 Apple M5 Pro 64 GB 与 NVIDIA A100-SXM4-80GB / 40GB 上亲自实测所得，完整原始 JSON 与一键复测脚本已归档在仓库 benchmarks/results/。",
+          cmp_desc: "下方每一根柱子均为 2026-12-13 / 2026-12-14 在 Apple M5 Pro 64 GB 与 NVIDIA A100-SXM4-80GB / 40GB 上亲自实测所得，完整原始 JSON 与一键复测脚本已归档在仓库 benchmarks/results/。",
           leg_m5: "tensa（M5 Pro Metal 4 实测）",
           leg_a100: "tensa（A100 CUDA 实测）",
           leg_vllm: "vLLM 0.35.0（同机实测）",

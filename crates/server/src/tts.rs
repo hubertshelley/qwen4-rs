@@ -765,15 +765,16 @@ async fn handle_audio_speech(
                 }
                 _ => Some(preset.instruct.to_owned()),
             };
-        } else if let Ok(vname) = VoiceName::parse(voice_id) {
-            let store = VoiceStore::open(VoiceStore::default_dir());
-            if let Ok(store) = store
-                && let Ok((vp, default_inst)) = store.load_for_synthesis(&vname)
-            {
-                voice_prompt = vp;
-                if resolved_instruct.is_none() {
-                    resolved_instruct = default_inst;
-                }
+        } else if let Ok(vname) = VoiceName::parse(voice_id)
+            && let Ok(Ok(Ok((vp, default_inst)))) = tokio::task::spawn_blocking(move || {
+                VoiceStore::open(VoiceStore::default_dir())
+                    .map(|store| store.load_for_synthesis(&vname))
+            })
+            .await
+        {
+            voice_prompt = vp;
+            if resolved_instruct.is_none() {
+                resolved_instruct = default_inst;
             }
         }
     }
@@ -969,19 +970,30 @@ async fn handle_get_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
             );
         }
     };
-    let store = match VoiceStore::open(VoiceStore::default_dir()) {
-        Ok(s) => s,
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "voice_store_error",
-                err.to_string(),
-            );
-        }
-    };
-    match store.get(&name) {
-        Ok(meta) => Json(meta).into_response(),
-        Err(err) => api_error(StatusCode::NOT_FOUND, "voice_not_found", err.to_string()),
+    match tokio::task::spawn_blocking(move || {
+        VoiceStore::open(VoiceStore::default_dir())
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "voice_store_error",
+                    e.to_string(),
+                )
+            })
+            .and_then(|store| {
+                store
+                    .get(&name)
+                    .map_err(|e| (StatusCode::NOT_FOUND, "voice_not_found", e.to_string()))
+            })
+    })
+    .await
+    {
+        Ok(Ok(meta)) => Json(meta).into_response(),
+        Ok(Err((status, code, msg))) => api_error(status, code, msg),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
+            err.to_string(),
+        ),
     }
 }
 
@@ -1010,21 +1022,32 @@ async fn handle_get_voice_audio(
             );
         }
     };
-    let store = match VoiceStore::open(VoiceStore::default_dir()) {
-        Ok(s) => s,
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "voice_store_error",
-                err.to_string(),
-            );
-        }
-    };
-    match store.read_audio_bytes(&name, kind) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        VoiceStore::open(VoiceStore::default_dir())
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "voice_store_error",
+                    e.to_string(),
+                )
+            })
+            .and_then(|store| {
+                store.read_audio_bytes(&name, kind).map_err(|e| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "voice_audio_not_found",
+                        e.to_string(),
+                    )
+                })
+            })
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response(),
+        Ok(Err((status, code, msg))) => api_error(status, code, msg),
         Err(err) => api_error(
-            StatusCode::NOT_FOUND,
-            "voice_audio_not_found",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
             err.to_string(),
         ),
     }
@@ -1034,14 +1057,35 @@ async fn handle_get_voice_audio(
 // VoxCPM2 LoRA Recording Studio Dataset endpoints (`/v1/audio/datasets*`)
 // ---------------------------------------------------------------------------
 
-fn open_dataset_store() -> Result<DatasetStore, Response> {
+fn open_dataset_store_sync() -> Result<DatasetStore, (StatusCode, &'static str, String)> {
     DatasetStore::open(DatasetStore::default_dir()).map_err(|err| {
-        api_error(
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
             "dataset_store_error",
             err.to_string(),
         )
     })
+}
+
+async fn run_dataset_blocking<T, F>(f: F) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce(DatasetStore) -> Result<T, (StatusCode, &'static str, String)> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        let store = open_dataset_store_sync()?;
+        f(store)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err((status, code, msg))) => Err(api_error(status, code, msg)),
+        Err(err) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset_worker_panicked",
+            err.to_string(),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1096,17 +1140,19 @@ fn parse_recording_style(raw: &str) -> Result<RecordingStyle, Response> {
 }
 
 async fn handle_list_datasets() -> Response {
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.list() {
+    match run_dataset_blocking(|store| {
+        store.list().map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset_list_failed",
+                err.to_string(),
+            )
+        })
+    })
+    .await
+    {
         Ok(list) => Json(serde_json::json!({ "datasets": list })).into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "dataset_list_failed",
-            err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1121,17 +1167,23 @@ async fn handle_create_dataset(Json(req): Json<CreateDatasetRequest>) -> Respons
             );
         }
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.create(name, req.description, req.seed_default_prompts) {
+    let description = req.description;
+    let seed_default_prompts = req.seed_default_prompts;
+    match run_dataset_blocking(move |store| {
+        store
+            .create(name, description, seed_default_prompts)
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "dataset_create_failed",
+                    err.to_string(),
+                )
+            })
+    })
+    .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
-        Err(err) => api_error(
-            StatusCode::BAD_REQUEST,
-            "dataset_create_failed",
-            err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1146,13 +1198,15 @@ async fn handle_get_dataset(AxumPath(raw_name): AxumPath<String>) -> Response {
             );
         }
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.get(&name) {
+    match run_dataset_blocking(move |store| {
+        store
+            .get(&name)
+            .map_err(|err| (StatusCode::NOT_FOUND, "dataset_not_found", err.to_string()))
+    })
+    .await
+    {
         Ok(record) => Json(record).into_response(),
-        Err(err) => api_error(StatusCode::NOT_FOUND, "dataset_not_found", err.to_string()),
+        Err(resp) => resp,
     }
 }
 
@@ -1167,13 +1221,15 @@ async fn handle_delete_dataset(AxumPath(raw_name): AxumPath<String>) -> Response
             );
         }
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.delete(&name) {
+    match run_dataset_blocking(move |store| {
+        store
+            .delete(&name)
+            .map_err(|err| (StatusCode::NOT_FOUND, "dataset_not_found", err.to_string()))
+    })
+    .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => api_error(StatusCode::NOT_FOUND, "dataset_not_found", err.to_string()),
+        Err(resp) => resp,
     }
 }
 
@@ -1195,17 +1251,21 @@ async fn handle_add_dataset_clips(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.add_clips(&name, style, &req.text, req.auto_split) {
+    let text = req.text;
+    let auto_split = req.auto_split;
+    match run_dataset_blocking(move |store| {
+        store
+            .add_clips(&name, style, &text, auto_split)
+            .map_err(|err| (StatusCode::BAD_REQUEST, "add_clips_failed", err.to_string()))
+    })
+    .await
+    {
         Ok(clips) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "clips": clips })),
         )
             .into_response(),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, "add_clips_failed", err.to_string()),
+        Err(resp) => resp,
     }
 }
 
@@ -1234,17 +1294,22 @@ async fn handle_update_dataset_clip(
         },
         None => None,
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.update_clip(&name, &clip_id, req.text, style) {
+    let text = req.text;
+    match run_dataset_blocking(move |store| {
+        store
+            .update_clip(&name, &clip_id, text, style)
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "update_clip_failed",
+                    err.to_string(),
+                )
+            })
+    })
+    .await
+    {
         Ok(clip) => Json(clip).into_response(),
-        Err(err) => api_error(
-            StatusCode::BAD_REQUEST,
-            "update_clip_failed",
-            err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1265,13 +1330,15 @@ async fn handle_delete_dataset_clip(
         Ok(c) => c,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.delete_clip(&name, &clip_id) {
+    match run_dataset_blocking(move |store| {
+        store
+            .delete_clip(&name, &clip_id)
+            .map_err(|err| (StatusCode::NOT_FOUND, "clip_not_found", err.to_string()))
+    })
+    .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => api_error(StatusCode::NOT_FOUND, "clip_not_found", err.to_string()),
+        Err(resp) => resp,
     }
 }
 
@@ -1292,17 +1359,19 @@ async fn handle_get_dataset_clip_audio(
         Ok(c) => c,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.read_clip_audio(&name, &clip_id) {
+    match run_dataset_blocking(move |store| {
+        store.read_clip_audio(&name, &clip_id).map_err(|err| {
+            (
+                StatusCode::NOT_FOUND,
+                "clip_audio_not_found",
+                err.to_string(),
+            )
+        })
+    })
+    .await
+    {
         Ok(bytes) => ([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response(),
-        Err(err) => api_error(
-            StatusCode::NOT_FOUND,
-            "clip_audio_not_found",
-            err.to_string(),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -1324,26 +1393,44 @@ async fn handle_save_dataset_clip_audio(
         Ok(c) => c,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
     };
-    let wav_bytes = match decode_optional_audio_b64(Some(&req.audio_wav_base64)) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return api_error(
+    let audio_b64 = req.audio_wav_base64;
+    match tokio::task::spawn_blocking(move || {
+        let trimmed = audio_b64.trim();
+        if trimmed.is_empty() {
+            return Err((
                 StatusCode::BAD_REQUEST,
                 "missing_audio",
-                "audioWavBase64 must not be empty",
-            );
+                "audioWavBase64 must not be empty".to_owned(),
+            ));
         }
-        Err(resp) => return resp,
-    };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.save_clip_audio(&name, &clip_id, &wav_bytes) {
-        Ok(clip) => Json(clip).into_response(),
+        let payload = trimmed
+            .split_once(',')
+            .map_or(trimmed, |(_, rhs)| rhs.trim());
+        let wav_bytes = BASE64.decode(payload).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_base64",
+                "failed to decode base64 audio payload".to_owned(),
+            )
+        })?;
+        let store = open_dataset_store_sync()?;
+        store
+            .save_clip_audio(&name, &clip_id, &wav_bytes)
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "save_clip_audio_failed",
+                    err.to_string(),
+                )
+            })
+    })
+    .await
+    {
+        Ok(Ok(clip)) => Json(clip).into_response(),
+        Ok(Err((status, code, msg))) => api_error(status, code, msg),
         Err(err) => api_error(
-            StatusCode::BAD_REQUEST,
-            "save_clip_audio_failed",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset_worker_panicked",
             err.to_string(),
         ),
     }
@@ -1366,13 +1453,15 @@ async fn handle_clear_dataset_clip_audio(
         Ok(c) => c,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match store.clear_clip_audio(&name, &clip_id) {
+    match run_dataset_blocking(move |store| {
+        store
+            .clear_clip_audio(&name, &clip_id)
+            .map_err(|err| (StatusCode::NOT_FOUND, "clip_not_found", err.to_string()))
+    })
+    .await
+    {
         Ok(clip) => Json(clip).into_response(),
-        Err(err) => api_error(StatusCode::NOT_FOUND, "clip_not_found", err.to_string()),
+        Err(resp) => resp,
     }
 }
 
@@ -1387,22 +1476,19 @@ async fn handle_export_dataset(AxumPath(raw_name): AxumPath<String>) -> Response
             );
         }
     };
-    let store = match open_dataset_store() {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-    match tokio::task::spawn_blocking(move || store.export_voxcpm2(&name)).await {
-        Ok(Ok(summary)) => Json(summary).into_response(),
-        Ok(Err(err)) => api_error(
-            StatusCode::BAD_REQUEST,
-            "dataset_export_failed",
-            err.to_string(),
-        ),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "dataset_export_panicked",
-            err.to_string(),
-        ),
+    match run_dataset_blocking(move |store| {
+        store.export_voxcpm2(&name).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                "dataset_export_failed",
+                err.to_string(),
+            )
+        })
+    })
+    .await
+    {
+        Ok(summary) => Json(summary).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -1598,7 +1684,8 @@ struct PresetVoiceDto {
     sample_text_zh: &'static str,
 }
 
-/// `GET /v1/audio/voices` — list built-in presets and saved cloned voice profiles.
+/// `GET /v1/audio/voices` — list built-in presets and saved cloned voice profiles in parallel
+/// without blocking Tokio worker threads.
 async fn handle_list_voices() -> impl IntoResponse {
     let presets: Vec<PresetVoiceDto> = BUILTIN_PRESETS
         .iter()
@@ -1613,13 +1700,17 @@ async fn handle_list_voices() -> impl IntoResponse {
             sample_text_zh: p.sample_text_zh,
         })
         .collect();
-    let saved = VoiceStore::open(VoiceStore::default_dir())
-        .and_then(|store| store.list())
-        .unwrap_or_default();
+    let saved_fut = tokio::task::spawn_blocking(|| {
+        VoiceStore::open(VoiceStore::default_dir())
+            .and_then(|store| store.list())
+            .unwrap_or_default()
+    });
     #[cfg(feature = "indextts")]
-    let indextts_voices = crate::indextts::list_indextts_voices().await;
+    let (saved_res, indextts_voices) =
+        tokio::join!(saved_fut, crate::indextts::list_indextts_voices());
     #[cfg(not(feature = "indextts"))]
-    let indextts_voices: Vec<serde_json::Value> = Vec::new();
+    let (saved_res, indextts_voices): (_, Vec<serde_json::Value>) = (saved_fut.await, Vec::new());
+    let saved = saved_res.unwrap_or_default();
     Json(serde_json::json!({
         "presets": presets,
         "voices": saved,
@@ -1657,37 +1748,55 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
             );
         }
     };
-    let ref_wav_bytes = match decode_optional_audio_b64(req.ref_audio_base64.as_deref()) {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let prompt_wav_bytes = match decode_optional_audio_b64(req.prompt_audio_base64.as_deref()) {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let store = match VoiceStore::open(VoiceStore::default_dir()) {
-        Ok(s) => s,
-        Err(err) => {
-            return api_error(
+    match tokio::task::spawn_blocking(move || {
+        let decode_opt =
+            |raw: Option<&str>| -> Result<Option<Vec<u8>>, (StatusCode, &'static str, String)> {
+                let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                let payload = s.split_once(',').map_or(s, |(_, rhs)| rhs.trim());
+                BASE64.decode(payload).map(Some).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_base64",
+                        "failed to decode base64 audio payload".to_owned(),
+                    )
+                })
+            };
+        let ref_wav_bytes = decode_opt(req.ref_audio_base64.as_deref())?;
+        let prompt_wav_bytes = decode_opt(req.prompt_audio_base64.as_deref())?;
+        let store = VoiceStore::open(VoiceStore::default_dir()).map_err(|err| {
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "voice_store_error",
                 err.to_string(),
-            );
-        }
-    };
-    match store.save(SaveVoiceInput {
-        name,
-        description: req.description,
-        instruct: req.instruct,
-        ref_wav_bytes,
-        prompt_wav_bytes,
-        prompt_text: req.prompt_text,
-        trim_silence_vad: req.trim_silence_vad,
-    }) {
-        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
+            )
+        })?;
+        store
+            .save(SaveVoiceInput {
+                name,
+                description: req.description,
+                instruct: req.instruct,
+                ref_wav_bytes,
+                prompt_wav_bytes,
+                prompt_text: req.prompt_text,
+                trim_silence_vad: req.trim_silence_vad,
+            })
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "voice_save_failed",
+                    err.to_string(),
+                )
+            })
+    })
+    .await
+    {
+        Ok(Ok(meta)) => (StatusCode::CREATED, Json(meta)).into_response(),
+        Ok(Err((status, code, msg))) => api_error(status, code, msg),
         Err(err) => api_error(
-            StatusCode::BAD_REQUEST,
-            "voice_save_failed",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
             err.to_string(),
         ),
     }
@@ -1705,20 +1814,29 @@ async fn handle_delete_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
             );
         }
     };
-    let store = match VoiceStore::open(VoiceStore::default_dir()) {
-        Ok(s) => s,
-        Err(err) => {
-            return api_error(
+    let name_str = name.as_str().to_owned();
+    match tokio::task::spawn_blocking(move || {
+        let store = VoiceStore::open(VoiceStore::default_dir()).map_err(|err| {
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "voice_store_error",
                 err.to_string(),
-            );
+            )
+        })?;
+        store
+            .delete(&name)
+            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            Json(serde_json::json!({ "deleted": true, "name": name_str })).into_response()
         }
-    };
-    match store.delete(&name) {
-        Ok(()) => {
-            Json(serde_json::json!({ "deleted": true, "name": name.as_str() })).into_response()
-        }
-        Err(err) => api_error(StatusCode::NOT_FOUND, "voice_not_found", err.to_string()),
+        Ok(Err((status, code, msg))) => api_error(status, code, msg),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
+            err.to_string(),
+        ),
     }
 }

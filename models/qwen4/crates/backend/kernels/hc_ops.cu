@@ -946,6 +946,118 @@ Q4_KERNEL hc_inject_and_norm_native(Q4_GRID_PARAM, bfloat* __restrict__ h, const
     }
 }
 
+// 3b. Fused HC deferred inject from FP32 L2-hot MoE accumulator (`h += inject * prev_x_f32`)
+//     + next grouped RMSNorm (eliminates `moe_combine_shared_native` & `expert_out` HBM traffic!).
+//     dispatch_threadgroups (1, HC, S), threadgroup (256, 1, 1).
+Q4_KERNEL hc_inject_and_norm_f32_native(Q4_GRID_PARAM, bfloat* __restrict__ h, const float* __restrict__ prev_x,
+                                        const bfloat* __restrict__ inject, const bfloat* __restrict__ w,
+                                        bfloat* __restrict__ normed, const hc_detail::HcNormParams p) {
+    using namespace hc_detail;
+    const uint tid = thread_index_in_threadgroup();
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint c = tgid.y;
+    const uint s = tgid.z;
+    if (c >= p.HC || s >= p.S) return;
+
+    const size_t h_base = (size_t(s) * size_t(p.HC) + size_t(c)) * size_t(p.D);
+    const size_t x_base = size_t(s) * size_t(p.D);
+    const size_t w_base = size_t(c) * size_t(p.D);
+    const float inj = float(inject[size_t(s) * size_t(p.HC) + size_t(c)]);
+
+    bfloat* h_row = h + h_base;
+    const float* x_row = prev_x + x_base;
+    const bfloat* w_row = w + w_base;
+    bfloat* n_row = normed + h_base;
+
+    if (p.D == 2048u) {
+        const uint off = tid * 8u;
+        const float4 xf0 = __ldg(reinterpret_cast<const float4*>(x_row + off));
+        const float4 xf1 = __ldg(reinterpret_cast<const float4*>(x_row + off + 4u));
+        const float xv[8] = {xf0.x, xf0.y, xf0.z, xf0.w, xf1.x, xf1.y, xf1.z, xf1.w};
+        const uint4 hq = *reinterpret_cast<const uint4*>(h_row + off);
+        const uint4 wq = __ldg(reinterpret_cast<const uint4*>(w_row + off));
+        const uint hw[4] = {hq.x, hq.y, hq.z, hq.w};
+        const uint ww[4] = {wq.x, wq.y, wq.z, wq.w};
+        uint uw[4];
+        float uf[8];
+        float sq = 0.0f;
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float x0 = round_bf16(xv[2u * j]);
+            const float x1 = round_bf16(xv[2u * j + 1u]);
+            const float h0 = __uint_as_float(hw[j] << 16);
+            const float h1 = __uint_as_float(hw[j] & 0xffff0000u);
+            const ushort b0 = q4_f32_to_bf16(fmaf(inj, x0, h0));
+            const ushort b1 = q4_f32_to_bf16(fmaf(inj, x1, h1));
+            uw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+            const float u0 = q4_bf16_to_f32(b0);
+            const float u1 = q4_bf16_to_f32(b1);
+            uf[2u * j] = u0;
+            uf[2u * j + 1u] = u1;
+            sq = fmaf(u0, u0, fmaf(u1, u1, sq));
+        }
+        *reinterpret_cast<uint4*>(h_row + off) = make_uint4(uw[0], uw[1], uw[2], uw[3]);
+        const float inv_rms = block256_inv_rms(sq, 2048.0f, p.eps);
+        uint nw[4];
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float w0 = __uint_as_float(ww[j] << 16);
+            const float w1 = __uint_as_float(ww[j] & 0xffff0000u);
+            const ushort b0 = q4_f32_to_bf16(uf[2u * j] * inv_rms * w0);
+            const ushort b1 = q4_f32_to_bf16(uf[2u * j + 1u] * inv_rms * w1);
+            nw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+        }
+        *reinterpret_cast<uint4*>(n_row + off) = make_uint4(nw[0], nw[1], nw[2], nw[3]);
+        return;
+    }
+
+    const uint d4 = p.D >> 2;
+    F4 regs[4];
+    float sq = 0.0f;
+    uint r = 0;
+    for (uint i = tid; i < d4; i += 256) {
+        const float4 xf = __ldg(reinterpret_cast<const float4*>(x_row + 4 * i));
+        const F4 hv = load_bf4(h_row + 4 * i);
+        const F4 u{
+            fmaf(inj, round_bf16(xf.x), hv.x),
+            fmaf(inj, round_bf16(xf.y), hv.y),
+            fmaf(inj, round_bf16(xf.z), hv.z),
+            fmaf(inj, round_bf16(xf.w), hv.w)
+        };
+        store_bf4(h_row + 4 * i, u);
+        const F4 uf{round_bf16(u.x), round_bf16(u.y), round_bf16(u.z), round_bf16(u.w)};
+        if (r < 4) regs[r] = uf;
+        ++r;
+        sq = sum_sq4(uf, sq);
+    }
+    const float inv_rms = block256_inv_rms(sq, float(p.D), p.eps);
+
+    r = 0;
+    for (uint i = tid; i < d4; i += 256) {
+        const F4 uf = (r < 4) ? regs[r] : load_bf4(h_row + 4 * i);
+        ++r;
+        const F4 wv = load_bf4(w_row + 4 * i);
+        store_bf4(n_row + 4 * i, F4{uf.x * inv_rms * wv.x, uf.y * inv_rms * wv.y, uf.z * inv_rms * wv.z,
+                                    uf.w * inv_rms * wv.w});
+    }
+}
+
+// 6b. HC standalone in-place inject add from FP32 L2-hot MoE accumulator.
+//     dispatch_threads grid (D, HC, S), threadgroup (min(D, 256), 1, 1).
+Q4_KERNEL hc_inject_add_f32_native(Q4_GRID_PARAM, bfloat* __restrict__ h, const float* __restrict__ x,
+                                   const bfloat* __restrict__ inject, const hc_detail::HcMixParams p) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint3 gid = thread_position_in_grid();
+    const uint d = gid.x;
+    const uint c = gid.y;
+    const uint s = gid.z;
+    if (d >= p.D || c >= p.HC || s >= p.S) return;
+    const size_t h_idx = (size_t(s) * size_t(p.HC) + size_t(c)) * size_t(p.D) + d;
+    const float inj = float(inject[size_t(s) * size_t(p.HC) + c]);
+    const float xv = hc_detail::round_bf16(x[size_t(s) * size_t(p.D) + d]);
+    h[h_idx] = bfloat(fmaf(inj, xv, float(h[h_idx])));
+}
+
 // 4. HC scale + SiLU (down[S, down_dim] -> w[S, lowrank]).
 //    dispatch_threads grid (lowrank, S, 1), threadgroup (min(lowrank, 256), 1, 1).
 Q4_KERNEL hc_scale_silu_native(Q4_GRID_PARAM, const bfloat* __restrict__ down, bfloat* __restrict__ w_out,

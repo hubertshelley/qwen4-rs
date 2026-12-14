@@ -90,7 +90,7 @@ impl Allocation {
         };
         allocated.fetch_add(alloc_len, Ordering::Relaxed);
         if placement == Placement::Host {
-            if alloc_len <= 64 * 1024 {
+            if alloc_len <= 512 * 1024 {
                 alloc.keep_on_host()?;
             } else {
                 alloc.prefer_device()?;

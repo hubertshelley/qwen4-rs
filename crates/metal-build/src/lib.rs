@@ -184,6 +184,7 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
         )));
     }
 
+    const SHARED_BF16_COMPAT_HEADER: &str = include_str!("../include/tensa_bf16_compat.h");
     let shared_include_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
     let mut include_dirs = Vec::with_capacity(2 + config.extra_include_dirs.len());
     include_dirs.push(config.shaders_dir.clone());
@@ -195,6 +196,22 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
             }
         }
         include_dirs.push(shared_include_dir);
+    } else {
+        // Fallback for shared CARGO_TARGET_DIR caches across removed git worktrees: materialize the
+        // embedded shared compatibility header into OUT_DIR.
+        let fallback_dir = out_dir.join("tensa-metal-include");
+        fs::create_dir_all(&fallback_dir).map_err(|e| {
+            BuildError(format!(
+                "failed to create fallback include dir {}: {e}",
+                fallback_dir.display()
+            ))
+        })?;
+        fs::write(
+            fallback_dir.join("tensa_bf16_compat.h"),
+            SHARED_BF16_COMPAT_HEADER,
+        )
+        .map_err(|e| BuildError(format!("failed to write fallback tensa_bf16_compat.h: {e}")))?;
+        include_dirs.push(fallback_dir);
     }
     include_dirs.extend(config.extra_include_dirs.iter().cloned());
 

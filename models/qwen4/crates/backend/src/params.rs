@@ -101,6 +101,19 @@ pub struct GdnVerify2SlotDesc {
     pub spec_state: u64,
 }
 
+/// Per-slot device pointer descriptor for fused K=2 Batched MTP verify Gated DeltaNet (`24` bytes,
+/// 8-byte aligned; matches CUDA `gdn_detail::GdnVerify3SlotDesc`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnVerify3SlotDesc {
+    /// Device pointer to in-place accepted post-token-0 `recurrent_state`.
+    pub rec_state: u64,
+    /// Device pointer to speculative post-token-1 `recurrent_state` (swapped on accept >= 1).
+    pub spec1_state: u64,
+    /// Device pointer to speculative post-token-2 `recurrent_state` (swapped on accept == 2).
+    pub spec2_state: u64,
+}
+
 /// Per-slot device pointer and position descriptor for batched QSA decode (`48` bytes, 8-byte
 /// aligned; matches CUDA `qsa_ops_detail::QsaSlotDesc`).
 #[repr(C)]
