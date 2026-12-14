@@ -178,6 +178,23 @@ struct ArgmaxParams {
     num_blocks: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SwigluSplitParams {
+    rows: u32,
+    inter_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TopPParams {
+    vocab_size: u32,
+    num_blocks: u32,
+    temperature: f32,
+    top_p: f32,
+    rand_u: f32,
+}
+
 /// Dispatches `Y[M, N] = X[M, K] @ W[N, K]^T (+ bias[N])` for `BF16` weights.
 /// Automatically selects `bf16_gemv` for `M <= 4` and Metal 4 NAX `bf16_gemm` for `M > 4`.
 ///
@@ -238,14 +255,25 @@ pub fn linear_bf16(
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let pipe = ctx.pipeline("bf16_gemm")?;
-            batch.set_kernel(&pipe)?;
-            batch.set_buffer(0, x)?;
-            batch.set_buffer(1, w)?;
-            batch.set_buffer(2, bias_view)?;
-            batch.set_buffer(3, y)?;
-            batch.set_bytes(4, &params)?;
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (32, 4, 1))?;
+            if ctx.has_nax() && m >= 64 && n >= 64 {
+                let pipe = ctx.pipeline("bf16_gemm_nax64")?;
+                batch.set_kernel(&pipe)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w)?;
+                batch.set_buffer(2, bias_view)?;
+                batch.set_buffer(3, y)?;
+                batch.set_bytes(4, &params)?;
+                batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))?;
+            } else {
+                let pipe = ctx.pipeline("bf16_gemm")?;
+                batch.set_kernel(&pipe)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w)?;
+                batch.set_buffer(2, bias_view)?;
+                batch.set_buffer(3, y)?;
+                batch.set_bytes(4, &params)?;
+                batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
+            }
         }
     }
     Ok(())
@@ -317,6 +345,24 @@ pub fn linear_weight(
                     (rows.div_ceil(64), m.div_ceil(tile_m), 1),
                     (block_x, 1, 1),
                 )?;
+                return Ok(());
+            }
+            #[cfg(not(feature = "cuda"))]
+            if m > 4 {
+                let kernel = if *bits == 8 {
+                    "qmm_affine_8b"
+                } else {
+                    "qmm_affine_4b"
+                };
+                let pipe = ctx.pipeline(kernel)?;
+                batch.set_kernel(&pipe)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, q_buf.view())?;
+                batch.set_buffer(2, scales.view())?;
+                batch.set_buffer(3, biases.view())?;
+                batch.set_buffer(4, y)?;
+                batch.set_bytes(5, &params)?;
+                batch.dispatch_threadgroups((rows.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
                 return Ok(());
             }
             let kernel = if *bits == 8 {
@@ -513,7 +559,52 @@ pub fn sam_flash_attn_relpos(
     batch.set_buffer(2, rel_pos_w)?;
     batch.set_buffer(3, out)?;
     batch.set_bytes(4, &params)?;
-    batch.dispatch_threadgroups((h * w, num_heads, b), (32, 1, 1))?;
+    batch.dispatch_threadgroups(((h * w).div_ceil(32), num_heads, b), (128, 1, 1))?;
+    Ok(())
+}
+
+/// NHWC 2D `im2col` (`[in_h, in_w, in_c] -> [out_h * out_w, k * k * in_c]` `BF16`).
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn im2col_2d_bf16(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    col: BufferView<'_>,
+    in_h: usize,
+    in_w: usize,
+    in_c: usize,
+    out_h: usize,
+    out_w: usize,
+    k: usize,
+    stride: usize,
+    pad: usize,
+) -> Result<()> {
+    let params = Conv2dParams {
+        in_h: in_h as u32,
+        in_w: in_w as u32,
+        in_c: in_c as u32,
+        out_h: out_h as u32,
+        out_w: out_w as u32,
+        out_c: 0,
+        k: k as u32,
+        stride: stride as u32,
+        pad: pad as u32,
+    };
+    let pipe = ctx.pipeline("im2col_2d_bf16")?;
+    batch.set_kernel(&pipe)?;
+    batch.set_buffer(0, x)?;
+    batch.set_buffer(1, col)?;
+    batch.set_bytes(2, &params)?;
+    let kk_c = k * k * in_c;
+    let out_hw = out_h * out_w;
+    batch.dispatch_threads(
+        (kk_c, out_hw, 1),
+        (64.min(kk_c.max(1)), 4.min(out_hw.max(1)), 1),
+    )?;
     Ok(())
 }
 
@@ -616,7 +707,7 @@ pub fn clip_flash_attn(
     batch.set_buffer(0, qkv)?;
     batch.set_buffer(1, out)?;
     batch.set_bytes(2, &params)?;
-    batch.dispatch_threadgroups((seq, num_heads, 1), (32, 1, 1))?;
+    batch.dispatch_threadgroups((seq.div_ceil(32), num_heads, 1), (128, 1, 1))?;
     Ok(())
 }
 
@@ -769,6 +860,39 @@ pub fn rms_norm_bf16(
     Ok(())
 }
 
+/// Fused Residual Add + RMSNorm (`hidden += delta; out = rmsnorm(hidden, weight)`).
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn add_rms_norm_bf16(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    hidden: BufferView<'_>,
+    delta: BufferView<'_>,
+    weight: BufferView<'_>,
+    out: BufferView<'_>,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<()> {
+    let params = RmsNormParams {
+        rows: rows as u32,
+        dim: dim as u32,
+        eps,
+    };
+    let pipe = ctx.pipeline("add_rms_norm_bf16")?;
+    batch.set_kernel(&pipe)?;
+    batch.set_buffer(0, hidden)?;
+    batch.set_buffer(1, delta)?;
+    batch.set_buffer(2, weight)?;
+    batch.set_buffer(3, out)?;
+    batch.set_bytes(4, &params)?;
+    batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
+    Ok(())
+}
+
 /// Token embedding table lookup (`u32[S]` -> `bf16[S, dim]`).
 ///
 /// # Errors
@@ -860,6 +984,43 @@ pub fn rope_and_kv_write(
     batch.set_buffer(3, k_cache)?;
     batch.set_buffer(4, v_cache)?;
     batch.set_bytes(5, &params)?;
+    batch.dispatch_threads((head_dim / 2, num_heads, s), (64, 1, 1))?;
+    Ok(())
+}
+
+/// Fused QKV split + half-split RoPE + static KV cache write from fused `qkv[S, 3*D]`.
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_and_kv_write_qkv(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    qkv: BufferView<'_>,
+    q_out: BufferView<'_>,
+    k_cache: BufferView<'_>,
+    v_cache: BufferView<'_>,
+    s: usize,
+    pos_offset: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) -> Result<()> {
+    let params = RopeKvParams {
+        s: s as u32,
+        pos_offset: pos_offset as u32,
+        num_heads: num_heads as u32,
+        head_dim: head_dim as u32,
+        rope_theta,
+    };
+    let pipe = ctx.pipeline("rope_and_kv_write_qkv_bf16")?;
+    batch.set_kernel(&pipe)?;
+    batch.set_buffer(0, qkv)?;
+    batch.set_buffer(1, q_out)?;
+    batch.set_buffer(2, k_cache)?;
+    batch.set_buffer(3, v_cache)?;
+    batch.set_bytes(4, &params)?;
     batch.dispatch_threads((head_dim / 2, num_heads, s), (64, 1, 1))?;
     Ok(())
 }
@@ -971,6 +1132,35 @@ pub fn swiglu_bf16(
     batch.set_buffer(2, out)?;
     batch.set_bytes(3, &count)?;
     batch.dispatch_threads((n, 1, 1), (256, 1, 1))?;
+    Ok(())
+}
+
+/// Fused split `SwiGLU`: `gate_up[rows, 2 * inter_dim] -> out[rows, inter_dim]`.
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+pub fn swiglu_split_bf16(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    gate_up: BufferView<'_>,
+    out: BufferView<'_>,
+    rows: usize,
+    inter_dim: usize,
+) -> Result<()> {
+    let params = SwigluSplitParams {
+        rows: rows as u32,
+        inter_dim: inter_dim as u32,
+    };
+    let pipe = ctx.pipeline("swiglu_split_bf16")?;
+    batch.set_kernel(&pipe)?;
+    batch.set_buffer(0, gate_up)?;
+    batch.set_buffer(1, out)?;
+    batch.set_bytes(2, &params)?;
+    batch.dispatch_threads(
+        (inter_dim, rows, 1),
+        (64.min(inter_dim.max(1)), 4.min(rows.max(1)), 1),
+    )?;
     Ok(())
 }
 
@@ -1170,6 +1360,170 @@ pub fn moe_down_combine(
     }
 }
 
+/// GPU Grouped-GEMM MoE prefill (`S > 4`): groups `S * top_k` routed tokens by expert on GPU,
+/// runs 32x-weight-reuse tiled NAX/SM80-TC Gate+Up+SwiGLU and Down projections, and scatters the
+/// weighted sum + `shared_out` into `hidden` (in-place residual).
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_prefill(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    x: BufferView<'_>,
+    gate_w: &WeightMatrix,
+    up_w: &WeightMatrix,
+    down_w: &WeightMatrix,
+    topk_idx: BufferView<'_>,
+    topk_w: BufferView<'_>,
+    shared_out: BufferView<'_>,
+    hidden: BufferView<'_>,
+    expert_offsets: BufferView<'_>,
+    sorted_tokens: BufferView<'_>,
+    inv_map: BufferView<'_>,
+    x_or_down_grouped: BufferView<'_>,
+    inter_grouped: BufferView<'_>,
+    s: usize,
+    d: usize,
+    inter_dim: usize,
+    e: usize,
+    top_k: usize,
+) -> Result<()> {
+    let params = MoeParams {
+        s: s as u32,
+        d: d as u32,
+        i: inter_dim as u32,
+        e: e as u32,
+        top_k: top_k as u32,
+        g: QUANT_GROUP_SIZE as u32,
+    };
+
+    // 1. Group tokens by expert (deterministic, zero atomics)
+    let p_grp = ctx.pipeline("moe_group_tokens")?;
+    batch.set_kernel(&p_grp)?;
+    batch.set_buffer(0, topk_idx)?;
+    batch.set_buffer(1, expert_offsets)?;
+    batch.set_buffer(2, sorted_tokens)?;
+    batch.set_buffer(3, inv_map)?;
+    batch.set_bytes(4, &params)?;
+    batch.dispatch_threadgroups((1, 1, 1), (e.max(64), 1, 1))?;
+
+    // 2. Gather x[sorted_tokens] -> x_grouped[S * top_k, D]
+    let p_gath = ctx.pipeline("moe_gather_bf16")?;
+    batch.set_kernel(&p_gath)?;
+    batch.set_buffer(0, x)?;
+    batch.set_buffer(1, sorted_tokens)?;
+    batch.set_buffer(2, x_or_down_grouped)?;
+    batch.set_bytes(3, &params)?;
+    batch.dispatch_threads((d, s * top_k, 1), (64.min(d.max(1)), 4, 1))?;
+
+    // 3. Grouped Gate + Up + SwiGLU (32x weight reuse)
+    let max_m_tiles = s.div_ceil(32);
+    match (gate_w, up_w) {
+        (WeightMatrix::Bf16 { buf: gw, .. }, WeightMatrix::Bf16 { buf: uw, .. }) => {
+            let p_gu = ctx.pipeline("moe_grouped_gate_up_swiglu_bf16")?;
+            batch.set_kernel(&p_gu)?;
+            batch.set_buffer(0, x_or_down_grouped)?;
+            batch.set_buffer(1, gw.view())?;
+            batch.set_buffer(2, uw.view())?;
+            batch.set_buffer(3, expert_offsets)?;
+            batch.set_buffer(4, inter_grouped)?;
+            batch.set_bytes(5, &params)?;
+            batch.dispatch_threadgroups((inter_dim.div_ceil(32), max_m_tiles, e), (128, 1, 1))?;
+        }
+        (
+            WeightMatrix::Affine {
+                q_buf: gq,
+                scales: gs,
+                biases: gb,
+                bits,
+                ..
+            },
+            WeightMatrix::Affine {
+                q_buf: uq,
+                scales: us,
+                biases: ub,
+                ..
+            },
+        ) => {
+            let kernel = if *bits == 8 {
+                "moe_grouped_gate_up_swiglu_q8"
+            } else {
+                "moe_grouped_gate_up_swiglu_q4"
+            };
+            let p_gu = ctx.pipeline(kernel)?;
+            batch.set_kernel(&p_gu)?;
+            batch.set_buffer(0, x_or_down_grouped)?;
+            batch.set_buffer(1, gq.view())?;
+            batch.set_buffer(2, gs.view())?;
+            batch.set_buffer(3, gb.view())?;
+            batch.set_buffer(4, uq.view())?;
+            batch.set_buffer(5, us.view())?;
+            batch.set_buffer(6, ub.view())?;
+            batch.set_buffer(7, expert_offsets)?;
+            batch.set_buffer(8, inter_grouped)?;
+            batch.set_bytes(9, &params)?;
+            batch.dispatch_threadgroups((inter_dim.div_ceil(32), max_m_tiles, e), (128, 1, 1))?;
+        }
+        _ => {
+            return Err(crate::error::MetalError::InvalidArgs {
+                kernel: "moe_grouped_gate_up_swiglu",
+                reason: "gate_w and up_w must share the same precision".to_owned(),
+            });
+        }
+    }
+
+    // 4. Grouped Down projection (reuses x_or_down_grouped as down_grouped!)
+    match down_w {
+        WeightMatrix::Bf16 { buf: dw, .. } => {
+            let p_dn = ctx.pipeline("moe_grouped_down_bf16")?;
+            batch.set_kernel(&p_dn)?;
+            batch.set_buffer(0, inter_grouped)?;
+            batch.set_buffer(1, dw.view())?;
+            batch.set_buffer(2, expert_offsets)?;
+            batch.set_buffer(3, x_or_down_grouped)?;
+            batch.set_bytes(4, &params)?;
+            batch.dispatch_threadgroups((d.div_ceil(32), max_m_tiles, e), (128, 1, 1))?;
+        }
+        WeightMatrix::Affine {
+            q_buf: dq,
+            scales: ds,
+            biases: db,
+            bits,
+            ..
+        } => {
+            let kernel = if *bits == 8 {
+                "moe_grouped_down_q8"
+            } else {
+                "moe_grouped_down_q4"
+            };
+            let p_dn = ctx.pipeline(kernel)?;
+            batch.set_kernel(&p_dn)?;
+            batch.set_buffer(0, inter_grouped)?;
+            batch.set_buffer(1, dq.view())?;
+            batch.set_buffer(2, ds.view())?;
+            batch.set_buffer(3, db.view())?;
+            batch.set_buffer(4, expert_offsets)?;
+            batch.set_buffer(5, x_or_down_grouped)?;
+            batch.set_bytes(6, &params)?;
+            batch.dispatch_threadgroups((d.div_ceil(32), max_m_tiles, e), (128, 1, 1))?;
+        }
+    }
+
+    // 5. Scatter + weighted combine + shared_out + residual add
+    let p_sc = ctx.pipeline("moe_scatter_combine_bf16")?;
+    batch.set_kernel(&p_sc)?;
+    batch.set_buffer(0, x_or_down_grouped)?;
+    batch.set_buffer(1, inv_map)?;
+    batch.set_buffer(2, topk_w)?;
+    batch.set_buffer(3, shared_out)?;
+    batch.set_buffer(4, hidden)?;
+    batch.set_bytes(5, &params)?;
+    batch.dispatch_threads((d, s, 1), (64.min(d.max(1)), 4.min(s.max(1)), 1))?;
+    Ok(())
+}
+
 /// GPU two-pass argmax over `vocab_size` BF16 logits (writes single `u32` token ID to `out_token`).
 ///
 /// # Errors
@@ -1226,5 +1580,54 @@ pub fn logits_bf16_to_f32(
     batch.set_buffer(1, dst)?;
     batch.set_bytes(2, &count)?;
     batch.dispatch_threads((n, 1, 1), (256, 1, 1))?;
+    Ok(())
+}
+
+/// GPU two-pass Top-P nucleus sampler over `vocab_size` BF16 logits (writes 4-byte `u32` token ID).
+///
+/// # Errors
+///
+/// Propagates pipeline or encoder errors.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_top_p_bf16(
+    ctx: &MetalContext,
+    batch: &mut CommandBatch,
+    logits: BufferView<'_>,
+    block_vals: BufferView<'_>,
+    block_ids: BufferView<'_>,
+    out_token: BufferView<'_>,
+    vocab_size: usize,
+    temperature: f32,
+    top_p: f32,
+    rand_u: f32,
+) -> Result<()> {
+    let num_blocks = 256usize;
+    let a_params = ArgmaxParams {
+        vocab_size: vocab_size as u32,
+        num_blocks: num_blocks as u32,
+    };
+    let p1 = ctx.pipeline("argmax_pass1_bf16")?;
+    batch.set_kernel(&p1)?;
+    batch.set_buffer(0, logits)?;
+    batch.set_buffer(1, block_vals)?;
+    batch.set_buffer(2, block_ids)?;
+    batch.set_bytes(3, &a_params)?;
+    batch.dispatch_threadgroups((num_blocks, 1, 1), (256, 1, 1))?;
+
+    let t_params = TopPParams {
+        vocab_size: vocab_size as u32,
+        num_blocks: num_blocks as u32,
+        temperature,
+        top_p,
+        rand_u,
+    };
+    let p2 = ctx.pipeline("topp_sample_bf16")?;
+    batch.set_kernel(&p2)?;
+    batch.set_buffer(0, logits)?;
+    batch.set_buffer(1, block_vals)?;
+    batch.set_buffer(2, block_ids)?;
+    batch.set_buffer(3, out_token)?;
+    batch.set_bytes(4, &t_params)?;
+    batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
     Ok(())
 }

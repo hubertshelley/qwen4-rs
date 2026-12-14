@@ -61,6 +61,54 @@ kernel void rms_norm_bf16(
     }
 }
 
+/// Fused Residual Add + RMSNorm: `hidden[r, d] += delta[r, d]`, `out[r, d] = rmsnorm(hidden[r], weight)`.
+/// Grid (threadgroups): `(rows, 1, 1)`, TG: `(256, 1, 1)`.
+kernel void add_rms_norm_bf16(
+    device bfloat* hidden [[buffer(0)]],
+    const device bfloat* delta [[buffer(1)]],
+    const device bfloat* weight [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant RmsNormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= p.rows) {
+        return;
+    }
+    device bfloat* hr = hidden + size_t(tgid) * size_t(p.dim);
+    const device bfloat* dr = delta + size_t(tgid) * size_t(p.dim);
+    device bfloat* yr = out + size_t(tgid) * size_t(p.dim);
+
+    float ss = 0.0f;
+    for (uint d = tid; d < p.dim; d += 256) {
+        float v = float(hr[d]) + float(dr[d]);
+        hr[d] = bfloat(v);
+        ss = fma(v, v, ss);
+    }
+    float sg_ss = simd_sum(ss);
+    threadgroup float s_buf[8];
+    if (lane == 0) {
+        s_buf[sgitg] = sg_ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        float v = (lane < 8) ? s_buf[lane] : 0.0f;
+        float tot = simd_sum(v);
+        if (lane == 0) {
+            s_buf[0] = rsqrt(tot / float(p.dim) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = s_buf[0];
+
+    for (uint d = tid; d < p.dim; d += 256) {
+        yr[d] = bfloat(float(hr[d]) * inv_rms * float(weight[d]));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Token Embedding Lookup & Visual Token Scatter
 // ---------------------------------------------------------------------------
@@ -162,6 +210,53 @@ kernel void rope_and_kv_write_bf16(
     k_cache[dst_h + i + half_d] = bfloat(fma(k2, c, k1 * sn));
     v_cache[dst_h + i] = v[tok_h + i];
     v_cache[dst_h + i + half_d] = v[tok_h + i + half_d];
+}
+
+/// Fused QKV split + half-split RoPE + static KV cache write from fused `qkv[S, 3*D]`.
+/// Grid: `(head_dim / 2, num_heads, S)`.
+kernel void rope_and_kv_write_qkv_bf16(
+    const device bfloat* qkv [[buffer(0)]],
+    device bfloat* q_out [[buffer(1)]],
+    device bfloat* k_cache [[buffer(2)]],
+    device bfloat* v_cache [[buffer(3)]],
+    constant RopeKvParams& p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint h = gid.y;
+    uint s = gid.z;
+    uint half_d = p.head_dim / 2;
+    if (i >= half_d || h >= p.num_heads || s >= p.S) {
+        return;
+    }
+
+    uint pos = p.pos_offset + s;
+    float inv_freq = pow(p.rope_theta, -float(2 * i) / float(p.head_dim));
+    float angle = float(pos) * inv_freq;
+    float c = cos(angle);
+    float sn = sin(angle);
+
+    uint dim = p.num_heads * p.head_dim;
+    size_t qkv_base = size_t(s) * size_t(3u * dim);
+    size_t h_off = size_t(h * p.head_dim);
+
+    const device bfloat* q_src = qkv + qkv_base + h_off;
+    const device bfloat* k_src = qkv + qkv_base + size_t(dim) + h_off;
+    const device bfloat* v_src = qkv + qkv_base + size_t(2u * dim) + h_off;
+
+    size_t q_dst = size_t(s) * size_t(dim) + h_off;
+    float q1 = float(q_src[i]);
+    float q2 = float(q_src[i + half_d]);
+    q_out[q_dst + i] = bfloat(fma(q1, c, -q2 * sn));
+    q_out[q_dst + i + half_d] = bfloat(fma(q2, c, q1 * sn));
+
+    float k1 = float(k_src[i]);
+    float k2 = float(k_src[i + half_d]);
+    size_t dst_h = size_t(pos) * size_t(dim) + h_off;
+    k_cache[dst_h + i] = bfloat(fma(k1, c, -k2 * sn));
+    k_cache[dst_h + i + half_d] = bfloat(fma(k2, c, k1 * sn));
+    v_cache[dst_h + i] = v_src[i];
+    v_cache[dst_h + i + half_d] = v_src[i + half_d];
 }
 
 // ---------------------------------------------------------------------------

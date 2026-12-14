@@ -3,8 +3,42 @@
 //! -> neck + net_2 + net_3 -> CLIP-L-14 (24 layers, QuickGELU) -> Projector -> 1,057 visual tokens.
 
 use unlimited_svg_metal_runtime::{
-    CommandList, DeviceBuffer, MetalBuffer, MetalContext, SafetensorsReader, StorageMode, ops,
+    CommandList, DeviceBuffer, MetalBuffer, MetalContext, SafetensorsReader, ScratchArena,
+    StorageMode, ops,
 };
+
+/// Reorders a PyTorch `OIHW` `[out_c, in_c, k, k]` BF16 Conv2d weight into `[out_c, k * k * in_c]`
+/// (`OHWI` / `O(KK)I`) row-major layout so 2D convolutions execute through `im2col_2d_bf16` +
+/// NAX/TC `linear_bf16`.
+fn load_conv2d_okki_bf16(
+    ctx: &MetalContext,
+    reader: &SafetensorsReader,
+    name: &str,
+    out_c: usize,
+    in_c: usize,
+    k: usize,
+) -> Result<MetalBuffer> {
+    let (_, raw) = reader.read_raw_bytes(name)?;
+    let kk = k * k;
+    let src_u16: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let mut dst_u16 = vec![0u16; out_c * kk * in_c];
+    for oc in 0..out_c {
+        let src_oc = oc * in_c * kk;
+        let dst_oc = oc * kk * in_c;
+        for ic in 0..in_c {
+            let src_ic = src_oc + ic * kk;
+            for k_idx in 0..kk {
+                dst_u16[dst_oc + k_idx * in_c + ic] = src_u16[src_ic + k_idx];
+            }
+        }
+    }
+    Ok(ctx.buffer_from_slice(&dst_u16)?)
+}
 
 use crate::{
     bicubic::{f32_to_bf16_vec, interpolate_1d_linear, interpolate_2d_bicubic_hwc},
@@ -209,21 +243,18 @@ impl DeepEncoder {
         let neck1_b = reader
             .load_bf16_buffer(ctx, "model.sam_model.neck.1.bias")?
             .1;
-        let neck2_w = reader
-            .load_bf16_buffer(ctx, "model.sam_model.neck.2.weight")?
-            .1;
+        let neck2_w =
+            load_conv2d_okki_bf16(ctx, reader, "model.sam_model.neck.2.weight", 256, 256, 3)?;
         let neck3_w = reader
             .load_bf16_buffer(ctx, "model.sam_model.neck.3.weight")?
             .1;
         let neck3_b = reader
             .load_bf16_buffer(ctx, "model.sam_model.neck.3.bias")?
             .1;
-        let net2_w = reader
-            .load_bf16_buffer(ctx, "model.sam_model.net_2.weight")?
-            .1;
-        let net3_w = reader
-            .load_bf16_buffer(ctx, "model.sam_model.net_3.weight")?
-            .1;
+        let net2_w =
+            load_conv2d_okki_bf16(ctx, reader, "model.sam_model.net_2.weight", 512, 256, 3)?;
+        let net3_w =
+            load_conv2d_okki_bf16(ctx, reader, "model.sam_model.net_3.weight", 1024, 512, 3)?;
 
         // CLIP-L-14
         let clip_cls = reader
@@ -387,16 +418,24 @@ impl DeepEncoder {
     ///
     /// Propagates Metal execution or allocation errors.
     pub fn encode_stages(&self, ctx: &MetalContext, chw_f32: &[f32]) -> Result<VisionStages> {
-        let img_buf = ctx.buffer_from_slice(chw_f32)?;
-
-        // Static scratch arena (~240 MiB, freed when encode_stages finishes or reused):
-        // Peak SAM slots:
-        //   x [16384, 768] = 25.2 MB
-        //   normed [16384, 768] = 25.2 MB
-        //   win_buf [19600, 768] = 30.1 MB
-        //   qkv [19600, 2304] = 90.3 MB
-        //   attn_out [19600, 768] = 30.1 MB (or mlp_mid [16384, 3072] = 100.7 MB overlaid!)
         let mut arena = ctx.alloc_arena(240 * 1024 * 1024, StorageMode::Private)?;
+        self.encode_stages_with_arena(ctx, chw_f32, &mut arena)
+    }
+
+    /// Runs the full DeepEncoder pipeline reusing a caller-owned `>= 240 MiB` [`ScratchArena`]
+    /// to eliminate per-image arena allocation overhead.
+    ///
+    /// # Errors
+    ///
+    /// Propagates Metal execution or allocation errors.
+    pub fn encode_stages_with_arena(
+        &self,
+        ctx: &MetalContext,
+        chw_f32: &[f32],
+        arena: &mut ScratchArena,
+    ) -> Result<VisionStages> {
+        let img_buf = ctx.buffer_from_slice(chw_f32)?;
+        arena.reset();
 
         let sam_tokens = SAM_GRID * SAM_GRID; // 16384
         let win_tokens = SAM_PAD_GRID * SAM_PAD_GRID; // 19600 (100 windows x 196)
@@ -429,205 +468,201 @@ impl DeepEncoder {
         let slot_qkv = arena.reserve(win_tokens * (3 * SAM_DIM) * 2)?;
         let slot_attn = arena.reserve(win_tokens * SAM_DIM * 2)?;
 
-        // Phase 2: 12 SAM-ViT-B blocks (commit per block to stay responsive and avoid watchdog)
-        for blk in &self.sam_blocks {
-            let mut batch = ctx.begin_batch()?;
-            ops::layer_norm_bf16(
-                ctx,
-                &mut batch,
-                arena.view(slot_x)?,
-                blk.norm1_w.view(),
-                blk.norm1_b.view(),
-                arena.view(slot_norm)?,
-                sam_tokens,
-                SAM_DIM,
-                SAM_LN_EPS,
-            )?;
+        // Phase 2: 12 SAM-ViT-B blocks batched in 2 command buffers (6 blocks each)
+        for chunk in self.sam_blocks.chunks(6) {
+            let mut batch = ctx.begin_unretained_batch()?;
+            for blk in chunk {
+                ops::layer_norm_bf16(
+                    ctx,
+                    &mut batch,
+                    arena.view(slot_x)?,
+                    blk.norm1_w.view(),
+                    blk.norm1_b.view(),
+                    arena.view(slot_norm)?,
+                    sam_tokens,
+                    SAM_DIM,
+                    SAM_LN_EPS,
+                )?;
 
-            if blk.is_global {
-                ops::linear_bf16(
+                if blk.is_global {
+                    ops::linear_bf16(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_norm)?,
+                        blk.qkv_w.view(),
+                        Some(blk.qkv_b.view()),
+                        arena.view(slot_qkv)?,
+                        sam_tokens,
+                        3 * SAM_DIM,
+                        SAM_DIM,
+                    )?;
+                    ops::sam_flash_attn_relpos(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_qkv)?,
+                        blk.rel_pos_h.view(),
+                        blk.rel_pos_w.view(),
+                        arena.view(slot_attn)?,
+                        1,
+                        SAM_GRID,
+                        SAM_GRID,
+                        SAM_HEADS,
+                        SAM_HEAD_DIM,
+                    )?;
+                    ops::linear_bf16(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_attn)?,
+                        blk.proj_w.view(),
+                        Some(blk.proj_b.view()),
+                        arena.view(slot_norm)?,
+                        sam_tokens,
+                        SAM_DIM,
+                        SAM_DIM,
+                    )?;
+                } else {
+                    ops::window_partition_bf16(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_norm)?,
+                        arena.view(slot_win)?,
+                        SAM_GRID,
+                        SAM_GRID,
+                        SAM_PAD_GRID,
+                        SAM_PAD_GRID,
+                        SAM_WINDOW,
+                        SAM_DIM,
+                    )?;
+                    ops::linear_bf16(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_win)?,
+                        blk.qkv_w.view(),
+                        Some(blk.qkv_b.view()),
+                        arena.view(slot_qkv)?,
+                        win_tokens,
+                        3 * SAM_DIM,
+                        SAM_DIM,
+                    )?;
+                    let num_windows = (SAM_PAD_GRID / SAM_WINDOW) * (SAM_PAD_GRID / SAM_WINDOW); // 100
+                    ops::sam_flash_attn_relpos(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_qkv)?,
+                        blk.rel_pos_h.view(),
+                        blk.rel_pos_w.view(),
+                        arena.view(slot_attn)?,
+                        num_windows,
+                        SAM_WINDOW,
+                        SAM_WINDOW,
+                        SAM_HEADS,
+                        SAM_HEAD_DIM,
+                    )?;
+                    ops::linear_bf16(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_attn)?,
+                        blk.proj_w.view(),
+                        Some(blk.proj_b.view()),
+                        arena.view(slot_win)?,
+                        win_tokens,
+                        SAM_DIM,
+                        SAM_DIM,
+                    )?;
+                    ops::window_unpartition_bf16(
+                        ctx,
+                        &mut batch,
+                        arena.view(slot_win)?,
+                        arena.view(slot_norm)?,
+                        SAM_GRID,
+                        SAM_GRID,
+                        SAM_PAD_GRID,
+                        SAM_PAD_GRID,
+                        SAM_WINDOW,
+                        SAM_DIM,
+                    )?;
+                }
+
+                // Residual 1: x += attn_proj
+                ops::residual_add_bf16(
                     ctx,
                     &mut batch,
+                    arena.view(slot_x)?,
                     arena.view(slot_norm)?,
-                    blk.qkv_w.view(),
-                    Some(blk.qkv_b.view()),
-                    arena.view(slot_qkv)?,
+                    sam_tokens * SAM_DIM,
+                )?;
+
+                // MLP: norm2 -> lin1 (768->3072) -> GELU -> lin2 (3072->768) -> residual
+                let mlp_mid_view = arena
+                    .buffer()
+                    .slice(slot_win.offset, sam_tokens * SAM_MLP_DIM * 2)?;
+
+                ops::layer_norm_bf16(
+                    ctx,
+                    &mut batch,
+                    arena.view(slot_x)?,
+                    blk.norm2_w.view(),
+                    blk.norm2_b.view(),
+                    arena.view(slot_norm)?,
                     sam_tokens,
-                    3 * SAM_DIM,
                     SAM_DIM,
-                )?;
-                ops::sam_flash_attn_relpos(
-                    ctx,
-                    &mut batch,
-                    arena.view(slot_qkv)?,
-                    blk.rel_pos_h.view(),
-                    blk.rel_pos_w.view(),
-                    arena.view(slot_attn)?,
-                    1,
-                    SAM_GRID,
-                    SAM_GRID,
-                    SAM_HEADS,
-                    SAM_HEAD_DIM,
+                    SAM_LN_EPS,
                 )?;
                 ops::linear_bf16(
                     ctx,
                     &mut batch,
-                    arena.view(slot_attn)?,
-                    blk.proj_w.view(),
-                    Some(blk.proj_b.view()),
+                    arena.view(slot_norm)?,
+                    blk.lin1_w.view(),
+                    Some(blk.lin1_b.view()),
+                    mlp_mid_view,
+                    sam_tokens,
+                    SAM_MLP_DIM,
+                    SAM_DIM,
+                )?;
+                ops::gelu_exact_bf16(ctx, &mut batch, mlp_mid_view, sam_tokens * SAM_MLP_DIM)?;
+                ops::linear_bf16(
+                    ctx,
+                    &mut batch,
+                    mlp_mid_view,
+                    blk.lin2_w.view(),
+                    Some(blk.lin2_b.view()),
                     arena.view(slot_norm)?,
                     sam_tokens,
                     SAM_DIM,
-                    SAM_DIM,
+                    SAM_MLP_DIM,
                 )?;
-            } else {
-                ops::window_partition_bf16(
+                ops::residual_add_bf16(
                     ctx,
                     &mut batch,
+                    arena.view(slot_x)?,
                     arena.view(slot_norm)?,
-                    arena.view(slot_win)?,
-                    SAM_GRID,
-                    SAM_GRID,
-                    SAM_PAD_GRID,
-                    SAM_PAD_GRID,
-                    SAM_WINDOW,
-                    SAM_DIM,
-                )?;
-                ops::linear_bf16(
-                    ctx,
-                    &mut batch,
-                    arena.view(slot_win)?,
-                    blk.qkv_w.view(),
-                    Some(blk.qkv_b.view()),
-                    arena.view(slot_qkv)?,
-                    win_tokens,
-                    3 * SAM_DIM,
-                    SAM_DIM,
-                )?;
-                let num_windows = (SAM_PAD_GRID / SAM_WINDOW) * (SAM_PAD_GRID / SAM_WINDOW); // 100
-                ops::sam_flash_attn_relpos(
-                    ctx,
-                    &mut batch,
-                    arena.view(slot_qkv)?,
-                    blk.rel_pos_h.view(),
-                    blk.rel_pos_w.view(),
-                    arena.view(slot_attn)?,
-                    num_windows,
-                    SAM_WINDOW,
-                    SAM_WINDOW,
-                    SAM_HEADS,
-                    SAM_HEAD_DIM,
-                )?;
-                ops::linear_bf16(
-                    ctx,
-                    &mut batch,
-                    arena.view(slot_attn)?,
-                    blk.proj_w.view(),
-                    Some(blk.proj_b.view()),
-                    arena.view(slot_win)?,
-                    win_tokens,
-                    SAM_DIM,
-                    SAM_DIM,
-                )?;
-                ops::window_unpartition_bf16(
-                    ctx,
-                    &mut batch,
-                    arena.view(slot_win)?,
-                    arena.view(slot_norm)?,
-                    SAM_GRID,
-                    SAM_GRID,
-                    SAM_PAD_GRID,
-                    SAM_PAD_GRID,
-                    SAM_WINDOW,
-                    SAM_DIM,
+                    sam_tokens * SAM_DIM,
                 )?;
             }
-
-            // Residual 1: x += attn_proj
-            ops::residual_add_bf16(
-                ctx,
-                &mut batch,
-                arena.view(slot_x)?,
-                arena.view(slot_norm)?,
-                sam_tokens * SAM_DIM,
-            )?;
-
-            // MLP: norm2 -> lin1 (768->3072) -> GELU -> lin2 (3072->768) -> residual
-            // Note: slot_qkv (90.3 MB) + slot_attn (30.1 MB) >= 100.7 MB needed for [16384, 3072];
-            // slice from slot_win (30.1 + 90.3 = 120.4 MB contiguous!)
-            let mlp_mid_view = arena
-                .buffer()
-                .slice(slot_win.offset, sam_tokens * SAM_MLP_DIM * 2)?;
-
-            ops::layer_norm_bf16(
-                ctx,
-                &mut batch,
-                arena.view(slot_x)?,
-                blk.norm2_w.view(),
-                blk.norm2_b.view(),
-                arena.view(slot_norm)?,
-                sam_tokens,
-                SAM_DIM,
-                SAM_LN_EPS,
-            )?;
-            ops::linear_bf16(
-                ctx,
-                &mut batch,
-                arena.view(slot_norm)?,
-                blk.lin1_w.view(),
-                Some(blk.lin1_b.view()),
-                mlp_mid_view,
-                sam_tokens,
-                SAM_MLP_DIM,
-                SAM_DIM,
-            )?;
-            ops::gelu_exact_bf16(ctx, &mut batch, mlp_mid_view, sam_tokens * SAM_MLP_DIM)?;
-            ops::linear_bf16(
-                ctx,
-                &mut batch,
-                mlp_mid_view,
-                blk.lin2_w.view(),
-                Some(blk.lin2_b.view()),
-                arena.view(slot_norm)?,
-                sam_tokens,
-                SAM_DIM,
-                SAM_MLP_DIM,
-            )?;
-            ops::residual_add_bf16(
-                ctx,
-                &mut batch,
-                arena.view(slot_x)?,
-                arena.view(slot_norm)?,
-                sam_tokens * SAM_DIM,
-            )?;
-
             batch.commit_and_wait()?;
         }
 
-        // Phase 3: SAM neck + net_2 + net_3 -> sam_hwc [32, 32, 1024]
+        // Phase 3: SAM neck + net_2 + net_3 via NAX/TC GEMM (`linear_bf16` + `im2col_2d_bf16`)
         arena.rewind_to(phase_mark);
         let slot_neck_a = arena.reserve(128 * 128 * 256 * 2)?;
         let slot_neck_b = arena.reserve(128 * 128 * 256 * 2)?;
         let slot_net2 = arena.reserve(64 * 64 * 512 * 2)?;
+        let slot_im2col = arena.reserve(128 * 128 * 9 * 256 * 2)?;
         let sam_hwc = ctx.alloc_buffer(32 * 32 * 1024 * 2, StorageMode::Shared)?;
 
         {
-            let mut batch = ctx.begin_batch()?;
-            ops::conv2d_nhwc_bf16(
+            let mut batch = ctx.begin_unretained_batch()?;
+            // neck0: 1x1 conv (768 -> 256) is an exact BF16 GEMM!
+            ops::linear_bf16(
                 ctx,
                 &mut batch,
                 arena.view(slot_x)?,
                 self.neck0_w.view(),
+                None,
                 arena.view(slot_neck_a)?,
-                128,
-                128,
-                768,
-                128,
-                128,
+                128 * 128,
                 256,
-                1,
-                1,
-                0,
+                768,
             )?;
             ops::layer_norm_bf16(
                 ctx,
@@ -640,21 +675,31 @@ impl DeepEncoder {
                 256,
                 SAM_LN_EPS,
             )?;
-            ops::conv2d_nhwc_bf16(
+            // neck2: 3x3 s1 p1 (256 -> 256) via im2col + BF16 GEMM
+            ops::im2col_2d_bf16(
                 ctx,
                 &mut batch,
                 arena.view(slot_neck_b)?,
-                self.neck2_w.view(),
-                arena.view(slot_neck_a)?,
+                arena.view(slot_im2col)?,
                 128,
                 128,
                 256,
                 128,
                 128,
-                256,
                 3,
                 1,
                 1,
+            )?;
+            ops::linear_bf16(
+                ctx,
+                &mut batch,
+                arena.view(slot_im2col)?,
+                self.neck2_w.view(),
+                None,
+                arena.view(slot_neck_a)?,
+                128 * 128,
+                256,
+                9 * 256,
             )?;
             ops::layer_norm_bf16(
                 ctx,
@@ -667,37 +712,57 @@ impl DeepEncoder {
                 256,
                 SAM_LN_EPS,
             )?;
-            ops::conv2d_nhwc_bf16(
+            // net2: 3x3 s2 p1 (256 -> 512) via im2col + BF16 GEMM
+            ops::im2col_2d_bf16(
                 ctx,
                 &mut batch,
                 arena.view(slot_neck_b)?,
-                self.net2_w.view(),
-                arena.view(slot_net2)?,
+                arena.view(slot_im2col)?,
                 128,
                 128,
                 256,
                 64,
                 64,
-                512,
                 3,
                 2,
                 1,
             )?;
-            ops::conv2d_nhwc_bf16(
+            ops::linear_bf16(
+                ctx,
+                &mut batch,
+                arena.view(slot_im2col)?,
+                self.net2_w.view(),
+                None,
+                arena.view(slot_net2)?,
+                64 * 64,
+                512,
+                9 * 256,
+            )?;
+            // net3: 3x3 s2 p1 (512 -> 1024) via im2col + BF16 GEMM
+            ops::im2col_2d_bf16(
                 ctx,
                 &mut batch,
                 arena.view(slot_net2)?,
-                self.net3_w.view(),
-                sam_hwc.view(),
+                arena.view(slot_im2col)?,
                 64,
                 64,
                 512,
                 32,
                 32,
-                1024,
                 3,
                 2,
                 1,
+            )?;
+            ops::linear_bf16(
+                ctx,
+                &mut batch,
+                arena.view(slot_im2col)?,
+                self.net3_w.view(),
+                None,
+                sam_hwc.view(),
+                32 * 32,
+                1024,
+                9 * 512,
             )?;
             batch.commit_and_wait()?;
         }

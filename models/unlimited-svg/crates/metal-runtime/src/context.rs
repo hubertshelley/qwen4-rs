@@ -181,6 +181,19 @@ impl MetalContext {
         )?)
     }
 
+    /// Returns `true` when Apple Silicon Metal 4 NAX tensor ops are available.
+    #[must_use]
+    pub fn has_nax(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            false
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.library.tier() == MetalTier::Metal4
+        }
+    }
+
     /// Opens a single-encoder serial [`CommandBatch`].
     ///
     /// # Errors
@@ -188,6 +201,18 @@ impl MetalContext {
     /// Returns [`crate::MetalError::CreationFailed`] on command batch allocation failure.
     pub fn begin_batch(&self) -> Result<CommandBatch> {
         Ok(self.inner.begin(BatchOptions::default())?)
+    }
+
+    /// Opens an unretained serial [`CommandBatch`] (zero Metal reference-counting overhead).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::MetalError::CreationFailed`] on command batch allocation failure.
+    pub fn begin_unretained_batch(&self) -> Result<CommandBatch> {
+        Ok(self.inner.begin(BatchOptions {
+            concurrent: false,
+            caller_keeps_alive: true,
+        })?)
     }
 
     /// Opens a single-encoder concurrent [`CommandBatch`] with optional unretained references.

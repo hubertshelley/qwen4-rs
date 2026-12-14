@@ -133,3 +133,127 @@ TENSA_KERNEL logits_bf16_to_f32(
     if (gid >= n) return;
     dst[gid] = bf16_to_f32(src[gid]);
 }
+
+struct TopPParams {
+    uint vocab_size;
+    uint num_blocks;
+    float temperature;
+    float top_p;
+    float rand_u;
+};
+
+TENSA_KERNEL topp_sample_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* logits,
+    const float* block_vals,
+    const uint* block_ids,
+    uint* out_token,
+    TopPParams p
+) {
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    float v = (tid < p.num_blocks) ? block_vals[tid] : -1e30f;
+    uint id = (tid < p.num_blocks) ? block_ids[tid] : 0u;
+#pragma unroll
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        const float ov = simd_shuffle_down(v, offset);
+        const uint oi = simd_shuffle_down(id, offset);
+        if (ov > v || (ov == v && oi < id)) {
+            v = ov;
+            id = oi;
+        }
+    }
+    __shared__ float s_max_vals[8];
+    __shared__ uint s_max_ids[8];
+    if (lane == 0u) {
+        s_max_vals[sgitg] = v;
+        s_max_ids[sgitg] = id;
+    }
+    __syncthreads();
+    if (sgitg == 0u) {
+        float bv = (lane < 8u) ? s_max_vals[lane] : -1e30f;
+        uint bid = (lane < 8u) ? s_max_ids[lane] : 0u;
+#pragma unroll
+        for (uint offset = 4u; offset > 0u; offset >>= 1) {
+            const float ov = simd_shuffle_down(bv, offset);
+            const uint oi = simd_shuffle_down(bid, offset);
+            if (ov > bv || (ov == bv && oi < bid)) {
+                bv = ov;
+                bid = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_max_vals[0] = bv;
+            s_max_ids[0] = bid;
+        }
+    }
+    __syncthreads();
+
+    const float max_l = s_max_vals[0];
+    const uint fallback_id = s_max_ids[0];
+    const float temp = fmaxf(p.temperature, 1e-5f);
+    const float inv_t = 1.0f / temp;
+    const float threshold = max_l - 20.0f * temp;
+
+    __shared__ uint s_count;
+    __shared__ float s_cand_p[256];
+    __shared__ uint s_cand_id[256];
+    if (tid == 0u) s_count = 0u;
+    __syncthreads();
+
+    for (uint i = tid; i < p.vocab_size; i += 256u) {
+        const float lv = bf16_to_f32(__ldg(logits + i));
+        if (lv >= threshold) {
+            const uint slot = atomicAdd(&s_count, 1u);
+            if (slot < 256u) {
+                s_cand_p[slot] = expf((lv - max_l) * inv_t);
+                s_cand_id[slot] = i;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const uint n = min(s_count, 256u);
+        if (n == 0u) {
+            out_token[0] = fallback_id;
+            return;
+        }
+        for (uint i = 1u; i < n; ++i) {
+            const float kp = s_cand_p[i];
+            const uint ki = s_cand_id[i];
+            int j = static_cast<int>(i) - 1;
+            while (j >= 0 && (s_cand_p[j] < kp || (s_cand_p[j] == kp && s_cand_id[j] > ki))) {
+                s_cand_p[j + 1] = s_cand_p[j];
+                s_cand_id[j + 1] = s_cand_id[j];
+                --j;
+            }
+            s_cand_p[j + 1] = kp;
+            s_cand_id[j + 1] = ki;
+        }
+        float total = 0.0f;
+        for (uint i = 0u; i < n; ++i) total += s_cand_p[i];
+        const float cutoff = total * p.top_p;
+        float cum = 0.0f;
+        uint kept = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            cum += s_cand_p[i];
+            kept = i + 1u;
+            if (cum >= cutoff) break;
+        }
+        float norm = 0.0f;
+        for (uint i = 0u; i < kept; ++i) norm += s_cand_p[i];
+        float r = p.rand_u * norm;
+        uint chosen = s_cand_id[0];
+        for (uint i = 0u; i < kept; ++i) {
+            r -= s_cand_p[i];
+            if (r <= 0.0f) {
+                chosen = s_cand_id[i];
+                break;
+            }
+        }
+        out_token[0] = chosen;
+    }
+}
