@@ -37,7 +37,7 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
 - **Single `tensa` CLI & Zero-Idle On-Demand Model Lifecycle**: Start `tensa serve` with **0.00 GiB** allocated. Models load automatically on first request (`singleflight` coalesced), stay warm with configurable TTL (`--keep-alive-s`), and unload explicitly (`tensa unload --all`) or via LRU eviction under your GPU memory budget — verified on both Apple M5 Pro and NVIDIA A100 to reclaim back to `0.00 GiB`. Non-`serve` CLI commands stay clean and quiet by default (`--verbose` or `RUST_LOG=info` enables diagnostic logs).
 - **Dual-GPU Native Kernels (`tensa-metal` + `tensa-cuda` + `tensa-ops`)**:
   - **Apple Silicon**: AOT-compiled Metal 4.0 NAX (`mpp::tensor_ops::matmul2d`) + Metal 3.2 portable fallback, tight `BM=8/16` batched kernels, `MTLResidencySet` weight wiring, direct-`pread` safetensors loading.
-  - **NVIDIA CUDA**: Runtime NVRTC compilation (zero CUDA toolkit needed to build), **249+ CUDA kernels** across `tensa-ops` and all 7 models featuring SM80+ `lop3.b32 + fma.rn.bf16x2` vectorized 4-bit dequant, split-queue hybrid persistent Marlin MoE (`12.16 ms` = **84.6% A100-40GB HBM2e peak**), 3-stage `cp.async` pipelining, `ldmatrix.x4` double buffering, `mma.sync.aligned.m16n8k16`, implicit-GEMM tiled `Conv1d`/`ConvTranspose1d`, and 100% constant indirect slot-table **CUDA Graph DAG replay**.
+  - **NVIDIA CUDA**: Runtime NVRTC compilation (zero CUDA toolkit needed to build), **249+ CUDA kernels** across `tensa-ops` and all 7 models featuring SM80+ `lop3.b32 + fma.rn.bf16x2` vectorized 4-bit dequant, split-queue hybrid persistent Marlin MoE + Fork/Join dual-branch CUDA Graph (**90.2% A100-80GB HBM2e peak** on `bf16_gemv`, up to **4,392 tok/s** pure engine at `B=128`), 3-stage `cp.async` pipelining, `ldmatrix.x4` double buffering, `mma.sync.aligned.m16n8k16`, implicit-GEMM tiled `Conv1d`/`ConvTranspose1d`, and 100% constant indirect slot-table **CUDA Graph DAG replay**.
 - **Open-Closed Plugin Architecture**: Every modality registers as a self-contained `CapabilityPlugin` (`crates/server/src/plugin.rs`) on top of the backend-neutral `ModelRuntime<B>` (`crates/core/src/model_runtime.rs`), so adding a new model family requires zero changes to `tensa-core`, `tensa-runtime`, or `tensa-server`.
 - **Embedded 7-Tab Tensa Studio UI**: Single-binary React 19 + Tailwind CSS v4 studio (`apps/studio`, embedded via `rust-embed`) with dedicated workspaces for **Chat**, **Speech (TTS)**, **Transcribe (ASR)**, **Music**, **Video**, **SVG**, and **Models** (live GPU residency & unload controls), plus light/dark theme toggle.
 - **Drop-In API Compatibility** (default bind `127.0.0.1:8420`):
@@ -52,73 +52,59 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
 Browse per-model interactive charts and usage guides on the **[Multi-Tab Tensa GitHub Pages](https://tyrchen.github.io/tensa/#models-hub)**. Every figure below is **directly measured on real hardware** and archived in [`benchmarks/results/`](benchmarks/README.md).
 
 > **How to read our benchmark cohorts (zero mixed methodologies):**
-> - **Hardware never mixes:** `A100-SXM4-80GB` (`2,039 GB/s`), `A100-SXM4-40GB` (`1,555 GB/s`), and `Apple M5 Pro 64 GB` (`307 GB/s`) are always reported separately.
+> - **Single unified hardware cohorts:** Every CUDA figure across all 7 models and all competitors is measured strictly on **NVIDIA A100-SXM4-80GB (`2,039 GB/s`)**; every Apple Silicon figure is measured strictly on **Apple M5 Pro 64 GB (`307 GB/s`)**. Zero GPU SKU mixing anywhere.
 > - **Protocol never mixes:** End-to-end **HTTP/SSE** (`tensa serve`, including tokenization, prefill, scheduling, and streaming) is always kept separate from **Pure Engine** (128-step decode-loop ceiling).
-> - **Workload never mixes:** **Distinct** means `B` independent prompts hitting diverse MoE experts (realistic multi-user serving); **SamePrompt** means `B` concurrent copies of one prompt (shared-prefix burst). Competitor baselines always match the exact same workload type.
+> - **Workload never mixes:** **Distinct** means `B` independent prompts hitting diverse MoE experts (realistic multi-user serving); **SamePrompt** means `B` concurrent copies of one prompt (shared-prefix burst). Competitor baselines use the exact same 32 prompts and workload type.
 
 ### 1. All 7 Model Families — Verified End-to-End Real-Hardware Overview
 
 All 7 models ran end-to-end through the single unified Rust binary and verified zero-leak GPU memory reclamation (`-> 0.00 GiB`) via `tensa unload --all`:
 
-| Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-40GB (CUDA SM80+) | Resident → Unload VRAM |
+| Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80+) | Resident → Unload VRAM |
 | :--- | :--- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent Distinct | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`261.5`** (`B=1`, `2.23×` vLLM) · **`1,197.1`** (`B=16`) · **`1,668.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
-| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`125.3 ms`** eng (`39.8×`, 40GB) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI (`80GB`) | `1.17–1.57 GiB -> 0.00 GiB` |
-| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`4.40× RT`** (`4.404×` on 40GB · `1.17–1.56 s` on 80GB) | `3.06–3.58 GiB -> 0.00 GiB` |
-| **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`3.66× RT`** (`1.18 s` / `4.32 s`, 40GB) · `3.65×` (`1.40 s`, `80GB`, `3.44×`) | `2.15–3.59 GiB -> 0.00 GiB` |
-| **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | **`6.21–6.47 s`** / `10 s` stereo (**`1.55–1.61× RT`**, `4.0×` speedup) | **`1.49× RT`** (`20.11 s` / `30 s`, `80GB`) · `7.25 s` (`10 s`) · `12.07 s` (`15 s`, `4.06×`) | `7.10–7.26 GiB -> 0.00 GiB` |
-| **`LTX-2.5`** (`22B INT8`) | Joint video + 48 kHz stereo AAC | Metal 4 NAX (23/23 GPU kernel & DiT/VAE tests verified) | **`14.9 s`** (`draft 25f`) · **`29.7 s`** (`balanced 49f`, `80GB`) | `37.1 GiB -> 0.00 GiB` |
-| **`Unlimited-SVG`** (`Q8` / `Q4`) | DeepEncoder + 64-expert MoE SVG | **`2.60 s`** Q8 (`276.4 tok/s`) · **`2.18 s`** Q4 (`368.4 tok/s`) | **`303.8 tok/s`** Q8 dec (`40GB`) · **`1.66 s`** Q8 CLI e2e (`80GB`, `1.94×`) | `5.03–5.74 GiB -> 0.00 GiB` |
+| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`294.2`** (`B=1`, `2.32×` vLLM) · **`1,770.7`** Distinct · **`2,338.5`** Same (`B=32`) | `32.9 GiB -> 0.00 GiB` |
+| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`74.8 ms`** dual (`77.0× RT`, `2.09×` `faster-whisper`) · `77.1 ms` single (`5.76 s` WAV) | `1.17–1.57 GiB -> 0.00 GiB` |
+| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`4.40× RT`** (`1.17 s` / `5.12 s` audio, `+11%` vs prior `3.96×`) | `3.06–3.57 GiB -> 0.00 GiB` |
+| **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`3.65× RT`** (`1.40 s` / `5.12 s` audio, **`3.44×`** speedup vs prior `5.19 s`) | `2.15–3.59 GiB -> 0.00 GiB` |
+| **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | **`6.21–6.47 s`** / `10 s` stereo (**`1.55–1.61× RT`**, `4.0×` speedup) | **`1.49× RT`** (`20.11 s` / `30 s`) · `7.25 s` (`10 s`) · `12.07 s` (`15 s`, **`4.06×`**) | `7.10–7.26 GiB -> 0.00 GiB` |
+| **`LTX-2.5`** (`22B INT8`) | Joint video + 48 kHz stereo AAC | Metal 4 NAX (23/23 GPU kernel & DiT/VAE tests verified) | **`14.9 s`** (`draft 25f`) · **`29.7 s`** (`balanced 49f`) | `37.1 GiB -> 0.00 GiB` |
+| **`Unlimited-SVG`** (`Q8` / `Q4`) | DeepEncoder + 64-expert MoE SVG | **`2.60 s`** Q8 (`276.4 tok/s`) · **`2.18 s`** Q4 (`368.4 tok/s`) | **`1.66 s`** Q8 CLI e2e (**`1.94×`** speedup vs prior `3.22 s`) | `5.03–5.74 GiB -> 0.00 GiB` |
 
 ---
 
-### 2. Cohort A — Latest NVIDIA A100-SXM4-40GB (`1,555 GB/s`): RFC-129 M0–M3 & CUDA Roofline
+### 2. Cohort A — Unified NVIDIA A100-SXM4-80GB (`2,039 GB/s`): Single-Host Head-to-Head vs `vLLM 0.35.0` & `Ollama 0.40.22`
 
-Sources: [`2026-12-14-a100-40gb-qwen4-rfc129.json`](benchmarks/results/2026-12-14-a100-40gb-qwen4-rfc129.json), [`2026-12-14-a100-40gb-roofline-v2.json`](benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json), and same-host baselines in [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json). End-to-end **HTTP/SSE** and **Pure Engine** are strictly separated below, and both **Greedy (`temp=0`)** and **Stochastic (`temp=0.7, top_p=0.95`)** lossless Batched MTP are reported explicitly.
+Source: [`2026-12-14-a100-80gb-unified-shootout.json`](benchmarks/results/2026-12-14-a100-80gb-unified-shootout.json). Every row below ran on the **exact same NVIDIA A100-SXM4-80GB** using the **exact same 32 distinct prompts** and same-prompt burst over live OpenAI `/v1/chat/completions` HTTP/SSE (`256 tokens`, thinking disabled), comparing both **Greedy (`temp=0`)** and **Stochastic (`temp=0.7, top_p=0.95`)** sampling.
 
-#### A1. End-to-End HTTP/SSE (`256t` streaming, `tensa serve` vs same-host `vLLM 0.35.0` & `Ollama 0.40.22`)
+#### A1. Full OpenAI HTTP/SSE Matrix (`tensa serve` vs `vllm serve 0.35.0` & `Ollama 0.40.22`)
 
-| Workload (A100-40GB HTTP/SSE) | `tensa` Native 8b + FP32 GDN *(default)* | `tensa` Native 8b + INT8 GDN (`TENSA_GDN_STATE_DTYPE=int8`, Greedy / `temp=0.7`) | Same-Host Competitor (Exact Same Workload) |
+| Exact Same-Workload Comparison (A100-80GB HTTP/SSE, `256t`) | **`tensa serve`** Lossless 8b + INT8 GDN *(Greedy / `temp=0.7`)* | **`vllm serve 0.35.0`** `AWQ-INT4` *(Greedy / `temp=0.7`)* | Same-Host Speedup |
 | :--- | ---: | ---: | :--- |
-| **Solo `B = 1`** | **`261.5 tok/s`** (`22.8 ms` TTFT, MTP `K=2`) | `235.3 tok/s` (`22.5 ms` TTFT) | `vLLM 0.35.0`: `117.1` (**2.23×**) · `Ollama 0.40.22`: `96.2` (**2.72×**) |
-| **Distinct `B = 4`** | **`574.1`** / `533.5` (`temp=0.7`) | `533.9` / **`554.5 tok/s`** (`58.4 ms` TTFT) | *(Auto single-graph Batched MTP, lossless greedy & stochastic)* |
-| **Distinct `B = 8`** | `797.5` / `698.3` (`temp=0.7`) | **`805.4`** (`119.8 ms`) / **`753.5 tok/s`** (`132.6 ms`) | Beats same-host `vLLM` SamePrompt `B=8` (`697.7`) on Distinct prompts |
-| **Distinct `B = 16`** | `1,169.3` / `1,040.6` (`temp=0.7`) | **`1,197.1`** (`181.1 ms`) / **`1,156.8 tok/s`** (`184.4 ms`) | Native 8b Distinct beats same-host `vLLM` 4b AWQ SamePrompt (`1,174.4`) |
-| **SamePrompt `B = 16`** | **`1,589.3 tok/s`** *(Roofline v2; `1,495.1` w/ M0–M3)* | **`1,522.8`** (`138.0 ms`) / **`1,425.5 tok/s`** (`112.7 ms`) | `vLLM 0.35.0` SamePrompt `B=16`: `1,174.4` (**`tensa` 1.30–1.35×**) |
-| **Distinct `B = 32`** | — *(FP16 GDN: `1,648.1`)* | **`1,668.2`** (`353.5 ms`) / **`1,595.1 tok/s`** (`355.4 ms`) | `0.00 GiB` unload verified via API & `nvidia-smi` (`0 MiB`) |
-| **SamePrompt `B = 32`** | — *(FP16 GDN: **`2,275.1`**)* | **`2,166.4`** (`185.9 ms`) / **`2,000.0 tok/s`** (`191.8 ms`) | Real stochastic `temp=0.7` serving hits **2,000 tok/s** over HTTP/SSE |
+| **Warm-Cache Startup Time** | **`20.1 s`** (incl. Marlin repack) | `141.1 s` (weights + graph capture) | **`tensa` 7.0× faster** |
+| **Resident VRAM → After Unload** | **`32.9 GiB -> 0.00 GiB`** (`0` alloc) | `70.2 GiB` (permanently locked) | **`tensa` saves 37.3 GiB & frees 100%** |
+| **Solo `B = 1`** *(Ollama `0.40.22`: `98.0 tok/s`)* | **`294.2`** / **`245.5 tok/s`** *(4b dense: `297.1 / 248.6`)* | `126.8` / `124.9 tok/s` | **`tensa` 2.32× / 1.97×** (`3.00×` Ollama) |
+| **Distinct `B = 4`** | **`651.2`** / **`575.3 tok/s`** | `430.1` / `423.4 tok/s` | **`tensa` 1.51× / 1.36×** |
+| **Distinct `B = 8`** | **`934.1`** / **`891.3 tok/s`** | `706.8` / `699.2 tok/s` | **`tensa` 1.32× / 1.27×** |
+| **Distinct `B = 16`** | **`1,274.7`** / **`1,220.6 tok/s`** *(4b: `1,293.0 / 1,235.1`)* | `1,201.1` / `1,182.1 tok/s` | **`tensa` 1.06× / 1.03×** |
+| **Distinct `B = 32`** | `1,770.7` / `1,667.0 tok/s` | **`1,972.8`** / **`1,945.0 tok/s`** | `vLLM` 4b AWQ `+11%` *(8b vs 4b)* |
+| **SamePrompt `B = 8`** | **`1,235.5`** / **`1,152.6 tok/s`** | `742.4` / `725.7 tok/s` | **`tensa` 1.66× / 1.59×** |
+| **SamePrompt `B = 16`** | **`1,695.3`** / **`1,573.2 tok/s`** | `1,302.8` / `1,258.6 tok/s` | **`tensa` 1.30× / 1.25×** |
+| **SamePrompt `B = 32`** | **`2,338.5`** / **`2,142.1 tok/s`** *(4b: `2,400.7 / 2,170.6`)* | `2,195.8` / `2,096.2 tok/s` | **`tensa` 1.06–1.09× / 1.02–1.04×** |
 
-#### A2. Pure Engine Decode Ceiling (`m5_batched_decode_bench`, 128 steps, no HTTP/prefill)
+#### A2. Pure Engine Decode Ceiling (`m5_batched_decode_bench`, Lossless 8b + INT8 GDN + 1-Step Overlap, `B = 1..128`)
 
-| Engine Config (A100-40GB, `1,555 GB/s`) | Batch | Non-MTP Distinct | MTP Distinct Greedy / `temp=0.7` | MTP SamePrompt Greedy / `temp=0.7` | Roofline Highlights |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **Native 8b + INT8 GDN** | `B = 1 / 4 / 8` | **`176.6` / `423.3` / `745.3`** | `B=8 K=2`: **`1,002.1`** / **`965.9`** | — | `B=1` `5.66 ms` (`EXACT`), `B=8` breaks 1k Distinct |
-| **Native 8b + INT8 GDN** | `B = 16` | **`1,154.3 tok/s`** (`13.86 ms`) | `K=1`: **`1,425.9`** / **`1,403.1`** · `K=2`: **`1,406.7`** / `1,381.0` | `K=1`: **`2,261.6`** · `K=2`: **`2,197.3`** (`EXACT`) | Stochastic `temp=0.7` within 1.6% of greedy |
-| **Native 8b + INT8 GDN** | `B = 32` | **`1,808.6 tok/s`** (`17.69 ms`) | `K=1`: **`2,130.0`** / **`2,068.1 tok/s`** | `K=1`: **`3,285.3 tok/s`** (`18.52 ms/cyc`) | `-74.6%` GDN state (`15.23 MiB/session`), +7.3% over FP16 |
-| **4-bit Dense Marlin + INT8 GDN** | `B = 64` | **`2,651.6 tok/s`** (`24.14 ms`) | `K=1`: **`3,013.4 tok/s`** (`37.29 ms/cyc`) | `K=1`: **`3,743.8`** / **`3,378.1 tok/s`** (`temp=0.7`) | **3,013 tok/s Distinct** · **3,744 tok/s Peak** (+13.6% vs v2) |
-
----
-
-### 3. Cohort B — Earlier NVIDIA A100-SXM4-80GB (`2,039 GB/s`, Dec 13 Pre-RFC-129): Full-Matrix vs `vLLM 0.35.0`
-
-Retained for exact `B=1..16` Distinct & SamePrompt head-to-head parity against `vllm serve 0.35.0` on the same 80 GB host (`max_tokens=256`, `temperature=0.0`). Note that our latest RFC-129 build on A100-40GB (Cohort A above) already outperforms every Distinct row below despite 31% less memory bandwidth. Source: [`2026-12-13-a100-80gb-marlin-batched-mtp.json`](benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json).
-
-| Exact Same-Workload Comparison (HTTP/SSE, Dec 13 Pre-RFC-129) | **`tensa serve 0.1.0`** (Lossless 8b dense + Marlin MoE + Batched MTP) | **`vllm serve 0.35.0`** (`AWQ-INT4` Marlin) | Same-Cohort Ratio |
-| :--- | ---: | ---: | :--- |
-| **Warm Startup / Load Time** | **`19.8 s`** (incl. `4.79 s` Marlin repack) | `176.8 s` (`131.9 s` repack + `44.9 s` init) | **`tensa` 8.9× faster** |
-| **Resident VRAM → After Unload** | **`33.0 GiB -> 0.00 GiB`** | `77.0 GiB` (permanently locked) | **`tensa` frees 100%** |
-| **Distinct `B = 1` Solo** | **`231.8–257.5 tok/s`** (`16.1–23.4 ms` TTFT) | `127.0 tok/s` (`62.5 ms` TTFT) | **`tensa` 1.83–2.03×** |
-| **Distinct `B = 4` Concurrent** | **`495.6 tok/s`** (`123.9 /user`, `63.0 ms` TTFT) | `268.4 tok/s` (`67.1 /user`) | **`tensa` 1.85×** |
-| **Distinct `B = 8` Concurrent** | **`745.5 tok/s`** (`93.2 /user`, `99.1 ms` TTFT) | `501.7 tok/s` (`62.7 /user`) | **`tensa` 1.49×** |
-| **Distinct `B = 16` Concurrent** | **`1,075.0 tok/s`** (`67.2 /user`, `203.6 ms` TTFT) | `867.3 tok/s` (`54.2 /user`) | **`tensa` 1.24×** |
-| **Distinct `B = 32` Concurrent** | **`1,428.2 tok/s`** (`44.6 /user`, `378.6 ms` TTFT) | — | Scales past 1.4k HTTP |
-| **SamePrompt `B = 8` Burst** | **`1,161.0 tok/s`** (`145.1 /user`, `52.3 ms` TTFT) | `782.4 tok/s` (`97.8 /user`) | **`tensa` 1.48×** |
-| **SamePrompt `B = 16` Burst** | **`1,760.6 tok/s`** (`110.0 /user`, `96.8 ms` TTFT) | `1,417.5 tok/s` (`88.6 /user`) | **`tensa` 1.24×** |
-| **SamePrompt `B = 32` Burst** | **`2,260.8 tok/s`** (`70.7 /user`, `184.2 ms` TTFT) | — | Scales past 2.26k HTTP |
+| Batch Size (A100-80GB, `2,039 GB/s`) | Non-MTP Distinct | MTP `K=1` Distinct *(Greedy / `temp=0.7`)* | MTP `K=1` SamePrompt *(Greedy / `temp=0.7`)* | Roofline Highlights |
+| :--- | ---: | ---: | ---: | :--- |
+| **`B = 1 / 2 / 4`** | **`187.4` / `301.5` / `435.4`** | `B=2`: **`357.9 / 339.2`** · `B=4`: **`605.1 / 571.3`** | — | `B=1` `5.34 ms/step` (`step1=EXACT`) |
+| **`B = 8`** | **`755.9 tok/s`** (`10.58 ms`) | **`946.5`** / **`913.2 tok/s`** | **`1,366.7 tok/s`** (`11.11 ms/cyc`, `EXACT`) | Stochastic `temp=0.7` within 3.5% of greedy |
+| **`B = 16`** | **`1,139.4 tok/s`** (`14.04 ms`) | **`1,479.6`** / **`1,431.1 tok/s`** | **`1,971.1`** / **`1,766.6 tok/s`** | `81.3%` Distinct / `90.8%` SamePrompt accept |
+| **`B = 32`** | **`1,782.1 tok/s`** (`17.96 ms`) | **`2,156.3`** / **`2,085.4 tok/s`** | **`3,049.6`** / **`2,555.7 tok/s`** | Breaks **3,000 tok/s** on lossless 8b dense |
+| **`B = 64`** | **`2,699.4 tok/s`** (`23.71 ms`) | **`3,088.5`** / **`2,935.2 tok/s`** | **`3,912.0`** / **`3,484.9 tok/s`** | Breaks **3,088 tok/s Distinct** on lossless 8b |
+| **`B = 128`** | **`3,662.0 tok/s`** (`34.95 ms`) | **`3,794.0`** / **`3,598.0 tok/s`** | **`4,392.2`** / **`4,101.4 tok/s`** | **4,392 tok/s Peak** (`15.23 MiB/session` INT8 GDN) |
 
 ---
 
-### 4. Cohort C — Apple M5 Pro 64 GB (`307 GB/s`, Metal 4 NAX): Exact Same-Weight Benchmarks
+### 3. Cohort B — Apple M5 Pro 64 GB (`307 GB/s`, Metal 4 NAX): Exact Same-Weight Benchmarks
 
 Sources: [`2026-12-14-m5-pro-qwen4-rfc129.json`](benchmarks/results/2026-12-14-m5-pro-qwen4-rfc129.json) and [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json). All LLM rows use the **exact same `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` weights**:
 
@@ -132,27 +118,27 @@ Sources: [`2026-12-14-m5-pro-qwen4-rfc129.json`](benchmarks/results/2026-12-14-m
 
 ---
 
-### 5. Same-Machine Multimodal Shootouts & Deep-Optimization Gains
+### 4. Same-Host Multimodal Shootouts & Deep-Optimization Gains
 
-Sources: [`2026-12-14-a100-80gb-multimodal-opt.json`](benchmarks/results/2026-12-14-a100-80gb-multimodal-opt.json), [`2026-12-14-m5-pro-metal-multimodal-opt.json`](benchmarks/results/2026-12-14-m5-pro-metal-multimodal-opt.json), [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json), and [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json).
+Sources: [`2026-12-14-a100-80gb-unified-shootout.json`](benchmarks/results/2026-12-14-a100-80gb-unified-shootout.json), [`2026-12-14-a100-80gb-multimodal-opt.json`](benchmarks/results/2026-12-14-a100-80gb-multimodal-opt.json), [`2026-12-14-m5-pro-metal-multimodal-opt.json`](benchmarks/results/2026-12-14-m5-pro-metal-multimodal-opt.json), and [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json).
 
-| Modality & Hardware Cohort | `tensa 0.1.0` (Optimized) | Same-Machine Baseline(s) / Prior | Notes |
+| Modality & Hardware Cohort | `tensa 0.1.0` (Optimized) | Same-Host Baseline(s) / Prior | Notes |
 | :--- | :--- | :--- | :--- |
+| **ASR — NVIDIA A100-80GB (Exact `5.76 s` WAV)** | **`74.8 ms` (`77.0× RT`)** Dual · **`77.1 ms` (`74.7×`)** Single | `faster-whisper 1.2.1`: `156.1 ms` (`beam=1`), `204.9 ms` (`beam=5`) · PyTorch Whisper bf16: `181.2 ms` | **`2.09×` faster than `faster-whisper` (`2.74×` beam=5)** & **`2.42×` faster than PyTorch** |
 | **ASR — Apple M5 Pro (`5.0 s` / `9.97 s` engine)** | **`48.4–50.5 ms` (`99–103× RT`)** BF16 Dual · **`43.2 ms` (`116×`)** Q4 Dual | Prior `tensa` BF16 Dual: `128.1 ms` (`39×`) · `whisper.cpp` Metal (`5.76 s`): `262.8 ms` (`21.9×`) | `2,116 tok/s` decoder (`3.65×`); `9.97 s` `filler_en.wav` in **`76.3 ms` (`130.7× RT`)** |
-| **ASR — NVIDIA A100 (`5.12–5.76 s` WAV)** | **`125.3 ms` (`39.8× RT`)** eng (40GB) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI (80GB) | `faster-whisper 1.2.1`: `158.1 ms` (`beam=1`), `218.9 ms` (`beam=5`); prior A100 CLI: `390.0 ms` | Single-encode dual-track verbatim + clean + filler diff (`-21%` CLI e2e) |
-| **48 kHz TTS — Apple M5 Pro & A100 (`VoxCPM2-8bit`)** | M5 Pro: **`4.36–4.42× RT`** (`0.65 s` cold+1st) · A100: **`4.40× RT`** (80GB & 40GB) | M5 `mlx-audio 0.6.10`: `2.36–3.08× RT` (`2.00 s` load) · prior A100: `3.96× RT` | **`tensa` beats `mlx-audio` by 1.44×** (`2.15×` vs prior M5); `0.00 GiB` unload |
-| **Voice Clone — M5 Pro & A100 (`IndexTTS-2.5`)** | M5 Pro: **`1.99 s` (`3.21× RT`)** · A100-80GB: **`1.40 s` (`3.65× RT`)** · 40GB: **`1.18 s` (`3.66×`)** | Prior M5: `7.01 s` (`0.91×`) · Prior A100-80GB: `5.19 s` (`1.06×`) | **`3.52×` on M5 Pro & `3.44×` on A100** — CFM DiT `5.21×`, BigVGANv2 `7.05×` |
-| **48 kHz Music — M5 Pro & A100 (`ACE-Music-V1-Flash`)** | M5 Pro `10 s`: **`6.21 s` (`1.61× RT`)** · A100-80GB `15 s` / `30 s`: **`12.07 s` (`1.24×`)** / **`20.11 s` (`1.49× RT`)** | Prior M5 `10 s`: `25.00 s` (`0.40×`) · Prior A100 `15 s` / `30 s`: `49.02 s` / `79.56 s` (`0.31–0.38×`) | **`4.03×` on M5 Pro & `3.96–4.06×` on A100-80GB** — faster than realtime on both! |
-| **Image→SVG — M5 Pro & A100 (`Unlimited-SVG`)** | M5 Pro: **`2.60 s` (Q8)** / **`2.18 s` (Q4)** · A100-80GB Q8: **`1.66 s`** (CLI e2e) | Prior M5 Q8: `8.14 s` · Prior A100-80GB Q8: `3.22 s` (exact same `364 B` output) | **`3.13–3.73×` on M5 Pro & `1.94×` on A100-80GB** — Vision Tower `6.46×`, Prefill `7.49×` |
+| **48 kHz TTS — M5 Pro & A100-80GB (`VoxCPM2-8bit`)** | M5 Pro: **`4.36–4.42× RT`** (`0.65 s` cold+1st) · A100-80GB: **`4.40× RT`** (`1.17 s` / `5.12 s`) | M5 `mlx-audio 0.6.10`: `2.36–3.08× RT` (`2.00 s` load) · prior A100-80GB: `3.96× RT` | **`tensa` beats `mlx-audio` by 1.44×** (`2.15×` vs prior M5); `0.00 GiB` unload |
+| **Voice Clone — M5 Pro & A100-80GB (`IndexTTS-2.5`)** | M5 Pro: **`1.99 s` (`3.21× RT`)** · A100-80GB: **`1.40 s` (`3.65× RT`)** | Prior M5: `7.01 s` (`0.91×`) · Prior A100-80GB: `5.19 s` (`1.06×`) | **`3.52×` on M5 Pro & `3.44×` on A100-80GB** — CFM DiT `5.21×`, BigVGANv2 `7.05×` |
+| **48 kHz Music — M5 Pro & A100-80GB (`ACE-Music-V1-Flash`)** | M5 Pro `10 s`: **`6.21 s` (`1.61× RT`)** · A100-80GB `15 s` / `30 s`: **`12.07 s` (`1.24×`)** / **`20.11 s` (`1.49× RT`)** | Prior M5 `10 s`: `25.00 s` (`0.40×`) · Prior A100-80GB `15 s` / `30 s`: `49.02 s` / `79.56 s` (`0.31–0.38×`) | **`4.03×` on M5 Pro & `3.96–4.06×` on A100-80GB** — faster than realtime on both! |
+| **Image→SVG — M5 Pro & A100-80GB (`Unlimited-SVG`)** | M5 Pro: **`2.60 s` (Q8)** / **`2.18 s` (Q4)** · A100-80GB Q8: **`1.66 s`** (CLI e2e) | Prior M5 Q8: `8.14 s` · Prior A100-80GB Q8: `3.22 s` (exact same `364 B` output) | **`3.13–3.73×` on M5 Pro & `1.94×` on A100-80GB** — Vision Tower `6.46×`, Prefill `7.49×` |
 
-**Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB / A100-SXM4-80GB):**
+**Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, NVIDIA A100-SXM4-80GB, `2,039 GB/s` HBM2e):**
 
-| Kernel | Shape | A100-40GB R1 | A100-40GB Final | A100-80GB Final | Speedup | Key Optimization |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`bf16_gemm`** | `2048×4096×4096` | `30.47 TFLOPS` | **`147.10 TFLOPS`** | **`154.38 TFLOPS`** | **4.83–5.07×** | `128×128×32`, 3-stage `cp.async`, `ldmatrix.x4` double-buffer, L2 swizzle |
-| **`qmm_4b` / `qmm_8b`** | `512×4096×4096` | `19.07` / `11.55` | **`60.55`** / **`50.97 TFLOPS`** | **`53.69`** / **`50.01 TFLOPS`** | **3.18–4.41×** | Vectorized nibble/byte dequant + 3-stage `cp.async` + Tensor Core MMA |
-| **`qmv_8b`** | `1×4096×4096` | `357.9 GB/s` | **`978.9 GB/s`** | **`1,006.2 GB/s`** | **2.73–2.81×** | Parallel-across-groups `uint4+uint2` loads |
-| **`f32_gemv` / `bf16_gemv`** | `1×1024×4096` / `1×4096×4096` | `803.1 GB/s` | **`1,712.6`** / **`1,598.5 GB/s`** | **`1,763.1`** / **`1,723.3 GB/s`** | **Sat. HBM+L2** | 128-bit `uint4` vectorized loads/stores |
+| Kernel | Shape | Measured (A100-80GB) | Key Optimization |
+| :--- | :--- | ---: | :--- |
+| **`bf16_gemm`** | `2048×4096×4096` | **`154.25 TFLOPS`** (`445.5 µs`) | `128×128×32`, 3-stage `cp.async`, `ldmatrix.x4` double-buffer, L2 swizzle |
+| **`qmm_4b` / `qmm_8b`** | `512×4096×4096` | **`53.67`** / **`50.29 TFLOPS`** | Vectorized nibble/byte dequant + 3-stage `cp.async` + Tensor Core MMA |
+| **`bf16_gemv`** | `1×4096×4096` | **`1,838.3 GB/s`** (**90.2% HBM2e**) | 128-bit `uint4` vectorized loads/stores (`18.26 µs`) |
+| **`f32_gemv` / `rmsnorm` / `qmv_8b`** | `1×1024×4096` / `1024×4096` / `1×4096×4096` | **`1,744.6`** / **`1,369.4`** / **`1,017.0 GB/s`** | Vectorized `uint4` + parallel-across-groups 8-bit QMV |
 
 ---
 

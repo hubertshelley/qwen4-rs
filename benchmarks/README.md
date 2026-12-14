@@ -4,6 +4,25 @@ Every number published in `README.md`, `README.zh-CN.md`, and GitHub Pages (`doc
 
 ## Archived Hardware Runs
 
+- **[`results/2026-12-14-a100-80gb-unified-shootout.json`](results/2026-12-14-a100-80gb-unified-shootout.json)** — **Primary Unified CUDA Cohort: NVIDIA A100-SXM4-80GB (`SM 8.0`, `2,039 GB/s` HBM2e, CUDA `13.0`, Driver `580.82.07`, RFC-129 M0–M3 `master`)** — single-host head-to-head comparison using the exact same 32 distinct prompts & same-prompt burst over OpenAI `/v1/chat/completions` HTTP/SSE (`256 tokens`, thinking disabled) and exact same `5.76 s` 16 kHz WAV for ASR:
+  - **Same-Host LLM HTTP/SSE (`tensa serve` vs `vLLM 0.35.0` AWQ-INT4 vs `Ollama 0.40.22`)**:
+    - Startup & VRAM: `tensa` warm load **`20.1 s`** (`32.9 GiB -> 0.00 GiB` verified `deviceAllocatedBytes: 0`) vs `vLLM 0.35.0` **`141.1 s`** (**7.0× slower**, **`70.2 GiB`** locked).
+    - **Distinct Greedy / `temp=0.7` (`tensa` lossless 8b vs `vLLM 0.35.0`)**:
+      - `B=1`: **`294.2 / 245.5`** (`297.1 / 248.6` w/ 4b dense) vs `vLLM` `126.8 / 124.9` (**2.32× / 1.97×**) · `Ollama 0.40.22` `98.0` (**3.00×**)
+      - `B=4`: **`651.2 / 575.3`** vs `vLLM` `430.1 / 423.4` (**1.51× / 1.36×**)
+      - `B=8`: **`934.1 / 891.3`** vs `vLLM` `706.8 / 699.2` (**1.32× / 1.27×**)
+      - `B=16`: **`1,274.7 / 1,220.6`** (`1,293.0 / 1,235.1` w/ 4b dense) vs `vLLM` `1,201.1 / 1,182.1` (**1.06× / 1.03×**)
+      - `B=32`: `1,770.7 / 1,667.0` vs `vLLM` **`1,972.8 / 1,945.0`** (`vLLM` 4-bit AWQ +11% on Distinct B=32)
+    - **SamePrompt Burst Greedy / `temp=0.7` (`tensa` lossless 8b vs `vLLM 0.35.0`)**:
+      - `B=8`: **`1,235.5 / 1,152.6`** vs `vLLM` `742.4 / 725.7` (**1.66× / 1.59×**)
+      - `B=16`: **`1,695.3 / 1,573.2`** vs `vLLM` `1,302.8 / 1,258.6` (**1.30× / 1.25×**)
+      - `B=32`: **`2,338.5 / 2,142.1`** (`2,400.7 / 2,170.6` w/ 4b dense) vs `vLLM` `2,195.8 / 2,096.2` (**1.06–1.09× / 1.02–1.04×**)
+  - **Qwen4 Pure Engine Ceiling (`m5_batched_decode_bench`, lossless 8b + INT8 GDN + 1-Step Overlap)**:
+    - Non-MTP Distinct `B=1..128`: `187.4` -> `301.5` -> `435.4` -> `755.9` -> `1,139.4` -> `1,782.1` -> `2,699.4` -> **`3,662.0 tok/s`**
+    - MTP `K=1` Distinct Greedy / `temp=0.7`: `B=16` `1,479.6 / 1,431.1` -> `B=32` `2,156.3 / 2,085.4` -> `B=64` `3,088.5 / 2,935.2` -> **`B=128` `3,794.0 / 3,598.0 tok/s`**
+    - MTP `K=1` SamePrompt Greedy / `temp=0.7`: `B=32` `3,049.6 / 2,555.7` -> `B=64` `3,912.0 / 3,484.9` -> **`B=128` `4,392.2 / 4,101.4 tok/s`**
+  - **Same-Audio ASR Shootout (`5.76 s` 16 kHz WAV)**: `tensa asr --dual` **`74.8 ms` (`77.01× RT`)**, `tensa asr` **`77.1 ms` (`74.71× RT`)** vs `faster-whisper 1.2.1` `156.1 ms` (`36.90× RT`, beam=1; **2.09×**) / `204.9 ms` (`28.11× RT`, beam=5; **2.74×**) vs `PyTorch + Transformers` Whisper bf16 `181.2 ms` (`31.79× RT`; **2.42×**).
+  - **`tensa-ops` `cuda_bench` (A100-SXM4-80GB)**: `bf16_gemm` **`154.25 TFLOPS`**, `qmm_4b / qmm_8b` **`53.67 / 50.29 TFLOPS`**, `bf16_gemv` **`1,838.3 GB/s` (90.2% HBM2e peak)**, `f32_gemv` **`1,744.6 GB/s`**, `rmsnorm` **`1,369.4 GB/s`**, `qmv_8b` **`1,017.0 GB/s`**.
 - **[`results/2026-12-14-a100-40gb-qwen4-rfc129.json`](results/2026-12-14-a100-40gb-qwen4-rfc129.json)** — NVIDIA A100-SXM4-40GB (`SM 8.0`, `1,555 GB/s` HBM2e, CUDA `13.0`, **Qwen4 RFC-129 M0–M3**: Inline Per-Row INT8 GDN state `-74.6%`, CUDA Graph explicit Fork/Join dual-branch MoE overlap + `S>=3` fused Marlin HC, lossless GPU-resident stochastic Batched MTP `K∈{0,1,2}`, 1-step CPU-GPU async overlap + async MTP Prime; all 3 new CUDA parity tests verified `PASS` on A100):
   - **End-to-End `tensa serve` HTTP/SSE (`256t` streaming, Native 8-bit Dense, `0 MiB` unload verified via API + `nvidia-smi`)**:
     - `B=1` Solo Greedy (FP32 GDN): **`261.5 tok/s`** (`22.8 ms` TTFT — **2.23×** same-host `vLLM 0.35.0` `117.1`, **+9.6%** vs Roofline v2 `238.7`)
