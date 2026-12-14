@@ -4757,6 +4757,7 @@ dependencies = [
  "serde_json",
  "tensa",
  "tensa-core",
+ "tensa-kids",
  "tensa-runtime",
  "tensa-server",
  "tokio",
@@ -4797,6 +4798,25 @@ dependencies = [
  "tensa-conformance",
  "tensa-core",
  "tracing",
+]
+
+[[package]]
+name = "tensa-kids"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hound",
+ "image",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+ "validator",
 ]
 
 [[package]]
