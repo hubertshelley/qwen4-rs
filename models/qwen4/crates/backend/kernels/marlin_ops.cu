@@ -42,6 +42,15 @@ struct MarlinHcUpParams {
     uint emit_inject;
 };
 
+struct MarlinHcInjectNormDownParams {
+    uint S;
+    uint HC;
+    uint D;
+    uint N;
+    uint inject_mode;  // 0 = none, 1 = bf16 prev_x, 2 = f32 prev_x
+    float eps;
+};
+
 struct MarlinMoeParams {
     uint S;
     uint D;
@@ -2758,6 +2767,164 @@ __device__ __forceinline__ void hc_up_post_mix_marlin_gemv_impl(
     }
 }
 
+// Fused SM80+ HC [none | bf16 | f32 inject] + grouped RMSNorm -> normed_out + Marlin down_proj
+// (`clade:RFC-129` M1 Fusion A). Grid: (ceil(N/16), S, 1), block: (32, 8, 1), 1.5 KiB SMEM.
+// Eliminates 81 launches/barriers and 81x `normed_out` HBM re-reads for S <= 4.
+template <int BITS>
+__device__ __forceinline__ void hc_inject_norm_down_marlin_impl(
+    const bfloat* __restrict__ h_in,
+    bfloat* __restrict__ h_out,
+    const void* __restrict__ prev_x_raw,
+    const bfloat* __restrict__ inject,
+    const bfloat* __restrict__ w_norm,
+    bfloat* __restrict__ normed_out,
+    const uint4* __restrict__ down_marlin,
+    const uint* __restrict__ down_sb,
+    bfloat* __restrict__ down_out,
+    const MarlinHcInjectNormDownParams& p,
+    uint3 tgid
+) {
+    constexpr uint W_STRIDE_U4 = (BITS == 4) ? 32u : 64u;
+    __shared__ float s_sq[8u];
+    __shared__ __align__(16) bfloat s_normed[8u][64u];
+    __shared__ float s_partial[8u][16u];
+
+    const uint n_tile = tgid.x;
+    const uint s = tgid.y;
+    const uint row0 = n_tile * 16u;
+    if (row0 >= p.N || s >= p.S) {
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup();
+    const uint warp = simdgroup_index_in_threadgroup();  // 0..7
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint c = warp >> 1;          // 0..3 (HC == 4)
+    const uint half_c = warp & 1u;     // 0..1
+    const uint k_len = p.D >> 1;       // <= 1024, multiple of 64
+    const uint k_tiles_warp = k_len >> 6;  // <= 16
+    const uint k_tiles_total = (p.HC * p.D) >> 6;
+    const uint kt_base = warp * k_tiles_warp;
+    const bool write_global = (n_tile == 0u);
+
+    const size_t h_base =
+        (static_cast<size_t>(s) * static_cast<size_t>(p.HC) + static_cast<size_t>(c)) * static_cast<size_t>(p.D) +
+        static_cast<size_t>(half_c) * static_cast<size_t>(k_len);
+    const size_t x_base =
+        static_cast<size_t>(s) * static_cast<size_t>(p.D) + static_cast<size_t>(half_c) * static_cast<size_t>(k_len);
+    const size_t w_base =
+        static_cast<size_t>(c) * static_cast<size_t>(p.D) + static_cast<size_t>(half_c) * static_cast<size_t>(k_len);
+    const float inj =
+        (p.inject_mode != 0u) ? static_cast<float>(inject[static_cast<size_t>(s) * static_cast<size_t>(p.HC) + c]) : 0.0f;
+
+    const bfloat* h_row = h_in + h_base;
+    bfloat* ho_row = h_out + h_base;
+    const bfloat* x_bf16_row = reinterpret_cast<const bfloat*>(prev_x_raw) + x_base;
+    const float* x_f32_row = reinterpret_cast<const float*>(prev_x_raw) + x_base;
+    const bfloat* w_row = w_norm + w_base;
+    bfloat* n_row = normed_out + h_base;
+
+    // Pass 1: compute injected `u` into registers (16 uint pairs = 32 bf16 elements per lane).
+    uint u_pairs[16u];
+    float sq = 0.0f;
+#pragma unroll
+    for (uint kt = 0u; kt < 16u; ++kt) {
+        if (kt < k_tiles_warp) {
+            const uint k_rel = kt * 64u + lane * 2u;
+            const uint hp = __ldg(reinterpret_cast<const uint*>(h_row + k_rel));
+            uint up = hp;
+            if (p.inject_mode == 1u) {
+                const uint xp = __ldg(reinterpret_cast<const uint*>(x_bf16_row + k_rel));
+                const float h0 = __uint_as_float(hp << 16);
+                const float h1 = __uint_as_float(hp & 0xffff0000u);
+                const float x0 = __uint_as_float(xp << 16);
+                const float x1 = __uint_as_float(xp & 0xffff0000u);
+                up = q4_f32x2_to_bf16x2(fmaf(inj, x0, h0), fmaf(inj, x1, h1));
+                if (write_global) {
+                    *reinterpret_cast<uint*>(ho_row + k_rel) = up;
+                }
+            } else if (p.inject_mode == 2u) {
+                const float2 xf = __ldg(reinterpret_cast<const float2*>(x_f32_row + k_rel));
+                const float h0 = __uint_as_float(hp << 16);
+                const float h1 = __uint_as_float(hp & 0xffff0000u);
+                const uint xr = q4_f32x2_to_bf16x2(xf.x, xf.y);
+                const float x0 = __uint_as_float(xr << 16);
+                const float x1 = __uint_as_float(xr & 0xffff0000u);
+                up = q4_f32x2_to_bf16x2(fmaf(inj, x0, h0), fmaf(inj, x1, h1));
+                if (write_global) {
+                    *reinterpret_cast<uint*>(ho_row + k_rel) = up;
+                }
+            }
+            const float u0 = __uint_as_float(up << 16);
+            const float u1 = __uint_as_float(up & 0xffff0000u);
+            sq = fmaf(u0, u0, fmaf(u1, u1, sq));
+            u_pairs[kt] = up;
+        }
+    }
+
+    const float w_sq = simd_sum(sq);
+    if (lane == 0u) {
+        s_sq[warp] = w_sq;
+    }
+    threadgroup_barrier_all();
+
+    const float inv_rms = rsqrtf((s_sq[2u * c] + s_sq[2u * c + 1u]) / static_cast<float>(p.D) + p.eps);
+
+    // Pass 2: normalize tile-by-tile directly into warp-private s_normed[warp][64] and run
+    // marlin_dot_k64_1row with zero block barriers!
+    const size_t n_tile_base = static_cast<size_t>(n_tile) * static_cast<size_t>(k_tiles_total);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+#pragma unroll
+    for (uint kt = 0u; kt < 16u; ++kt) {
+        if (kt < k_tiles_warp) {
+            const uint k_rel = kt * 64u + lane * 2u;
+            const uint up = u_pairs[kt];
+            const uint wp = __ldg(reinterpret_cast<const uint*>(w_row + k_rel));
+            const float u0 = __uint_as_float(up << 16);
+            const float u1 = __uint_as_float(up & 0xffff0000u);
+            const float w0 = __uint_as_float(wp << 16);
+            const float w1 = __uint_as_float(wp & 0xffff0000u);
+            const uint np = q4_f32x2_to_bf16x2(u0 * inv_rms * w0, u1 * inv_rms * w1);
+            reinterpret_cast<uint*>(s_normed[warp])[lane] = np;
+            if (write_global) {
+                *reinterpret_cast<uint*>(n_row + k_rel) = np;
+            }
+            __syncwarp(Q4_FULL_MASK);
+            const size_t tile_idx = n_tile_base + static_cast<size_t>(kt_base + kt);
+            marlin_dot_k64_1row<BITS, false>(
+                s_normed[warp],
+                0u,
+                down_marlin + tile_idx * W_STRIDE_U4,
+                down_sb + tile_idx * 16u,
+                lane,
+                acc0,
+                acc1
+            );
+            __syncwarp(Q4_FULL_MASK);
+        }
+    }
+
+    // Pass 3: reduce across the 8 warps and store BF16 down_out[s, row0..row0+16].
+    acc0 = reduce_tid4(acc0);
+    acc1 = reduce_tid4(acc1);
+    if (tid4 == 0u) {
+        s_partial[warp][gid] = acc0;
+        s_partial[warp][8u + gid] = acc1;
+    }
+    threadgroup_barrier_all();
+
+    if (warp == 0u && lane < 16u) {
+        const uint gr = row0 + lane;
+        if (gr < p.N) {
+            float tot = (s_partial[0u][lane] + s_partial[1u][lane]) + (s_partial[2u][lane] + s_partial[3u][lane]);
+            tot += (s_partial[4u][lane] + s_partial[5u][lane]) + (s_partial[6u][lane] + s_partial[7u][lane]);
+            down_out[static_cast<size_t>(s) * static_cast<size_t>(p.N) + gr] = bfloat(tot);
+        }
+    }
+}
+
 // Small-S (S = 1..2) Direct Marlin MoE Gate+Up+SwiGLU GEMV (zero sW SMEM -> 16 CTAs/SM!):
 __device__ __forceinline__ void moe_marlin_gemv_gate_up_swiglu_4b_impl(
     const bfloat* __restrict__ x,
@@ -3204,6 +3371,42 @@ Q4_KERNEL_BOUNDS(128, 6) hc_up_post_mix_marlin_gemv_8b(MARLIN_HC_UP_ARGS) {
     marlin_detail::hc_up_post_mix_marlin_gemv_impl<8>(down, normed, up_marlin, up_sb, mixed_out, inject_out, p,
                                                       threadgroup_position_in_grid());
 }
+Q4_KERNEL_BOUNDS(256, 4) hc_inject_norm_down_marlin_4b(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ h_in,
+    bfloat* __restrict__ h_out,
+    const void* __restrict__ prev_x,
+    const bfloat* __restrict__ inject,
+    const bfloat* __restrict__ w_norm,
+    bfloat* __restrict__ normed_out,
+    const uint4* __restrict__ down_marlin,
+    const uint* __restrict__ down_sb,
+    bfloat* __restrict__ down_out,
+    const marlin_detail::MarlinHcInjectNormDownParams p
+) {
+    (void)q4_threads_per_grid;
+    marlin_detail::hc_inject_norm_down_marlin_impl<4>(
+        h_in, h_out, prev_x, inject, w_norm, normed_out, down_marlin, down_sb, down_out, p,
+        threadgroup_position_in_grid());
+}
+Q4_KERNEL_BOUNDS(256, 4) hc_inject_norm_down_marlin_8b(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ h_in,
+    bfloat* __restrict__ h_out,
+    const void* __restrict__ prev_x,
+    const bfloat* __restrict__ inject,
+    const bfloat* __restrict__ w_norm,
+    bfloat* __restrict__ normed_out,
+    const uint4* __restrict__ down_marlin,
+    const uint* __restrict__ down_sb,
+    bfloat* __restrict__ down_out,
+    const marlin_detail::MarlinHcInjectNormDownParams p
+) {
+    (void)q4_threads_per_grid;
+    marlin_detail::hc_inject_norm_down_marlin_impl<8>(
+        h_in, h_out, prev_x, inject, w_norm, normed_out, down_marlin, down_sb, down_out, p,
+        threadgroup_position_in_grid());
+}
 Q4_KERNEL_BOUNDS(128, 6) moe_marlin_gemv_gate_up_swiglu_4b(
     Q4_GRID_PARAM,
     const bfloat* __restrict__ x,
@@ -3263,6 +3466,20 @@ MARLIN_STUB_GEMM(qmv_marlin_swiglu_4b)
 MARLIN_STUB_GEMM(qmv_marlin_swiglu_8b)
 MARLIN_STUB_HC(hc_up_post_mix_marlin_gemv_4b)
 MARLIN_STUB_HC(hc_up_post_mix_marlin_gemv_8b)
+
+Q4_KERNEL hc_inject_norm_down_marlin_4b(
+    Q4_GRID_PARAM, const bfloat* __restrict__ a, bfloat* __restrict__ b, const void* __restrict__ c,
+    const bfloat* __restrict__ d, const bfloat* __restrict__ e, bfloat* __restrict__ f,
+    const uint4* __restrict__ g, const uint* __restrict__ h, bfloat* __restrict__ i,
+    const marlin_detail::MarlinHcInjectNormDownParams p
+) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)p; }
+
+Q4_KERNEL hc_inject_norm_down_marlin_8b(
+    Q4_GRID_PARAM, const bfloat* __restrict__ a, bfloat* __restrict__ b, const void* __restrict__ c,
+    const bfloat* __restrict__ d, const bfloat* __restrict__ e, bfloat* __restrict__ f,
+    const uint4* __restrict__ g, const uint* __restrict__ h, bfloat* __restrict__ i,
+    const marlin_detail::MarlinHcInjectNormDownParams p
+) { (void)q4_threads_per_grid; (void)q4_block_offset; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)p; }
 
 Q4_KERNEL moe_marlin_gemv_gate_up_swiglu_4b(
     Q4_GRID_PARAM, const bfloat* __restrict__ a, const int* __restrict__ b, const uint4* __restrict__ c,

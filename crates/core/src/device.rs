@@ -432,6 +432,35 @@ pub trait CommandList: fmt::Debug + Sized {
     /// Returns an error when the recorder is no longer open.
     fn barrier(&mut self) -> Result<()>;
 
+    /// Opens a fork/join parallel DAG region so sibling branches encoded between
+    /// [`Self::parallel_branch_next`] and [`Self::parallel_branch_join`] execute concurrently
+    /// without lockstep barriers between independent subgraphs (e.g., CUDA Graph DAG).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn parallel_branch_begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Ends the current parallel branch and starts the next sibling branch from the fork point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn parallel_branch_next(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Joins all sibling branches opened by [`Self::parallel_branch_begin`] into a single barrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn parallel_branch_join(&mut self) -> Result<()> {
+        self.barrier()
+    }
+
     /// Number of kernel launches recorded so far.
     fn dispatch_count(&self) -> usize;
 

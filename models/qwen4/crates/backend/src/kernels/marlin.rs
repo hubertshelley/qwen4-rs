@@ -167,6 +167,8 @@ pub(crate) struct MarlinKernels<B: Backend> {
     hc_up32_8b: B::Kernel,
     hc_up_gemv_4b: B::Kernel,
     hc_up_gemv_8b: B::Kernel,
+    hc_inject_norm_down_4b: B::Kernel,
+    hc_inject_norm_down_8b: B::Kernel,
     moe_build_tasks: B::Kernel,
     moe_gate_up_4b: B::Kernel,
     moe_gate_up_small_4b: B::Kernel,
@@ -229,6 +231,8 @@ impl<B: Backend> MarlinKernels<B> {
             hc_up32_8b: lib.kernel("hc_up_post_mix_marlin32_8b")?,
             hc_up_gemv_4b: lib.kernel("hc_up_post_mix_marlin_gemv_4b")?,
             hc_up_gemv_8b: lib.kernel("hc_up_post_mix_marlin_gemv_8b")?,
+            hc_inject_norm_down_4b: lib.kernel("hc_inject_norm_down_marlin_4b")?,
+            hc_inject_norm_down_8b: lib.kernel("hc_inject_norm_down_marlin_8b")?,
             moe_build_tasks: lib.kernel("moe_build_marlin_tasks_native")?,
             moe_gate_up_4b: lib.kernel("moe_marlin_gate_up_swiglu_4b")?,
             moe_gate_up_small_4b: lib.kernel("moe_marlin_gate_up_small_4b")?,
@@ -828,36 +832,80 @@ impl<B: Backend> MarlinKernels<B> {
         batch.dispatch_threadgroups((grid_x, 1, 1), (32, 4, 1))
     }
 
-    /// Split-queue hybrid persistent Marlin MoE with L2-hot FP32 `atomicAdd` accumulation:
-    /// - Stage A (concurrent): `moe_seed_accum_f32` || `moe_gate_up_small_4b` (`m_cnt in {1, 2}`,
-    ///   zero-SMEM 4-warp GEMV) || `moe_gate_up_4b` (`m_cnt >= 3`, 3-stage `cp.async` TC MMA)
-    /// - Barrier
-    /// - Stage B (concurrent): `moe_down_small_f32_4b` || `moe_down_f32_4b` -> `accum_f32 [S, D]`
-    ///   (eliminates `expert_out` HBM traffic and all 40 `moe_combine_shared` launches!).
-    ///
-    /// # Errors
-    ///
-    /// Propagates encoder errors.
+    /// Fused SM80+ HC `[none | bf16 | f32 inject] + grouped RMSNorm -> normed_out + Marlin
+    /// down_proj` (`S <= 4`, `HC == 4`, `D <= 2048 && D % 128 == 0`, `bits in {4, 8}`,
+    /// `clade:RFC-129` M1 Fusion A).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn moe_exec_f32_4b(
+    pub(crate) fn hc_inject_norm_down_marlin(
         &self,
         batch: &mut B::Batch,
-        x: B::View<'_>,
-        sorted_slots: B::View<'_>,
-        top_weights: B::View<'_>,
-        gu_marlin: MarlinView<'_, B>,
+        h_in: B::View<'_>,
+        h_out: B::View<'_>,
+        prev_x: B::View<'_>,
+        inject: B::View<'_>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
         down_marlin: MarlinView<'_, B>,
+        down_out: B::View<'_>,
+        s: u32,
+        hc: u32,
+        d: u32,
+        inject_mode: u32,
+        eps: f32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MarlinHcInjectNormDownParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            inject_mode: u32,
+            eps: f32,
+        }
+        let kernel = match down_marlin.bits {
+            4 => &self.hc_inject_norm_down_4b,
+            8 => &self.hc_inject_norm_down_8b,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_inject_norm_down_marlin",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        let p = MarlinHcInjectNormDownParams {
+            s,
+            hc,
+            d,
+            n: down_marlin.out_dim,
+            inject_mode,
+            eps,
+        };
+        batch.set_kernel(kernel)?;
+        batch.set_buffer(0, h_in)?;
+        batch.set_buffer(1, h_out)?;
+        batch.set_buffer(2, prev_x)?;
+        batch.set_buffer(3, inject)?;
+        batch.set_buffer(4, w_norm)?;
+        batch.set_buffer(5, normed_out)?;
+        batch.set_buffer(6, down_marlin.w_marlin)?;
+        batch.set_buffer(7, down_marlin.sb_marlin)?;
+        batch.set_buffer(8, down_out)?;
+        batch.set_bytes(9, &p)?;
+        let n_tiles = (down_marlin.out_dim as usize).div_ceil(16);
+        batch.dispatch_threadgroups((n_tiles, s as usize, 1), (32, 8, 1))
+    }
+
+    /// Seeds the L2-hot FP32 MoE accumulator `accum_f32 [S, D]` with
+    /// `sigmoid(shared_gate_logit) * shared_out` (`clade:RFC-129` M1 Branch 1 tail).
+    pub(crate) fn moe_seed_accum_f32(
+        &self,
+        batch: &mut B::Batch,
         shared_out: B::View<'_>,
         shared_gate_logit: B::View<'_>,
-        inter_out: B::View<'_>,
         accum_f32: B::View<'_>,
         params: MoeParams,
     ) -> Result<()> {
-        let max_tasks = (params.s as usize)
-            .saturating_mul(params.top_k as usize)
-            .min(MARLIN_MOE_MAX_TASKS / 2);
-
-        // Stage A1: seed L2-hot FP32 accumulator with `sigmoid(shared_gate) * shared_out`.
         let seed_p = MarlinMoeParams {
             s: params.s,
             d: params.d,
@@ -872,9 +920,25 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(2, accum_f32)?;
         batch.set_bytes(3, &seed_p)?;
         let d4 = (params.d as usize) / 4;
-        batch.dispatch_threads((d4, params.s as usize, 1), (32, 4, 1))?;
+        batch.dispatch_threads((d4, params.s as usize, 1), (32, 4, 1))
+    }
 
-        // Stage A2: zero-SMEM, zero-barrier warp-per-tile streaming GEMV for `m_cnt in {1, 2}`.
+    /// Split-queue hybrid persistent Marlin MoE Gate+Up+SwiGLU (`moe_gate_up_small_4b` ||
+    /// `moe_gate_up_4b`, `clade:RFC-129` M1 Branch 0 tail).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_gate_up_f32_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let max_tasks = (params.s as usize)
+            .saturating_mul(params.top_k as usize)
+            .min(MARLIN_MOE_MAX_TASKS / 2);
+
         let small_gu_warps = max_tasks.saturating_mul((params.i as usize).div_ceil(8));
         let small_gu_grid = small_gu_warps
             .div_ceil(4)
@@ -899,7 +963,6 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_bytes(7, &small_gu_p)?;
         batch.dispatch_threadgroups((small_gu_grid, 1, 1), (32, 4, 1))?;
 
-        // Stage A3: 4-warp 3-stage cp.async TC MMA for `m_cnt >= 3` tasks (BN_OUT=32, 24 warps/SM).
         let tc_gu_blocks = (params.i as usize).div_ceil(32);
         let tc_gu_grid = max_tasks
             .saturating_mul(tc_gu_blocks)
@@ -922,11 +985,26 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(5, gu_marlin.sb_marlin)?;
         batch.set_buffer(6, inter_out)?;
         batch.set_bytes(7, &tc_gu_p)?;
-        batch.dispatch_threadgroups((tc_gu_grid, 1, 1), (32, 4, 1))?;
+        batch.dispatch_threadgroups((tc_gu_grid, 1, 1), (32, 4, 1))
+    }
 
-        batch.barrier()?;
+    /// Split-queue hybrid persistent Marlin MoE Down + L2-hot FP32 `atomicAdd` into pre-seeded
+    /// `accum_f32` (`moe_down_small_f32_4b` || `moe_down_f32_4b`, `clade:RFC-129` M1 post-join).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_down_f32_4b(
+        &self,
+        batch: &mut B::Batch,
+        inter_out: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_marlin: MarlinView<'_, B>,
+        accum_f32: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let max_tasks = (params.s as usize)
+            .saturating_mul(params.top_k as usize)
+            .min(MARLIN_MOE_MAX_TASKS / 2);
 
-        // Stage B1: zero-SMEM, zero-barrier warp-per-tile streaming GEMV Down (`m_cnt in {1, 2}`).
         let small_dn_warps = max_tasks.saturating_mul((params.d as usize).div_ceil(16));
         let small_dn_grid = small_dn_warps
             .div_ceil(4)
@@ -952,8 +1030,6 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_bytes(8, &small_dn_p)?;
         batch.dispatch_threadgroups((small_dn_grid, 1, 1), (32, 4, 1))?;
 
-        // Stage B2: 4-warp 3-stage cp.async TC MMA Down + L2-hot FP32 atomicAdd (`m_cnt >= 3`,
-        // BN=64).
         let tc_dn_blocks = (params.d as usize).div_ceil(64);
         let tc_dn_grid = max_tasks
             .saturating_mul(tc_dn_blocks)
@@ -978,6 +1054,43 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(7, accum_f32)?;
         batch.set_bytes(8, &tc_dn_p)?;
         batch.dispatch_threadgroups((tc_dn_grid, 1, 1), (32, 4, 1))
+    }
+
+    /// Split-queue hybrid persistent Marlin MoE with L2-hot FP32 `atomicAdd` accumulation:
+    /// - Stage A (concurrent): `moe_seed_accum_f32` || `moe_gate_up_small_4b` || `moe_gate_up_4b`
+    /// - Barrier
+    /// - Stage B (concurrent): `moe_down_small_f32_4b` || `moe_down_f32_4b` -> `accum_f32 [S, D]`
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_exec_f32_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_out: B::View<'_>,
+        accum_f32: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        self.moe_seed_accum_f32(batch, shared_out, shared_gate_logit, accum_f32, params)?;
+        self.moe_gate_up_f32_4b(batch, x, sorted_slots, gu_marlin, inter_out, params)?;
+        batch.barrier()?;
+        self.moe_down_f32_4b(
+            batch,
+            inter_out,
+            sorted_slots,
+            top_weights,
+            down_marlin,
+            accum_f32,
+            params,
+        )
     }
 
     /// Small-S (`S <= 2`) direct Marlin MoE Gate+Up+SwiGLU GEMV (`(I/8, top_k, S)` CTAs, zero task

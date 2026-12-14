@@ -162,6 +162,9 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional fused HC `inject + norm + down_proj + pre-SiLU` (`[8b/6b/4b]`), loaded when
     /// `LaunchTuning::fuse_hc_inject_norm_down` is set.
     pub hc_inject_norm_down: Option<[B::Kernel; 3]>,
+    /// Optional fused HC FP32-inject `inject_f32 + norm + down_proj + pre-SiLU` (`[8b/6b/4b]`,
+    /// `clade:RFC-129` M1 Fusion A).
+    pub hc_inject_norm_f32_down: Option<[B::Kernel; 3]>,
     /// Optional pre-SiLU HC `up_proj + post_mix` (`[s-1][8b/6b/4b]`), paired with
     /// [`Self::hc_inject_norm_down`].
     pub hc_up_post_mix_presilu: Option<[[B::Kernel; 3]; 4]>,
@@ -225,39 +228,45 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let lib = dev.load_qwen4_library()?;
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
-        let (hc_inject_norm_down, hc_up_post_mix_presilu) = if tuning.fuse_hc_inject_norm_down {
-            (
-                Some([
-                    lib.kernel("hc_inject_norm_down_8b")?,
-                    lib.kernel("hc_inject_norm_down_6b")?,
-                    lib.kernel("hc_inject_norm_down_4b")?,
-                ]),
-                Some([
-                    [
-                        lib.kernel("hc_up_post_mix_presilu_m1_8b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m1_6b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m1_4b")?,
-                    ],
-                    [
-                        lib.kernel("hc_up_post_mix_presilu_m2_8b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m2_6b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m2_4b")?,
-                    ],
-                    [
-                        lib.kernel("hc_up_post_mix_presilu_m3_8b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m3_6b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m3_4b")?,
-                    ],
-                    [
-                        lib.kernel("hc_up_post_mix_presilu_m4_8b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m4_6b")?,
-                        lib.kernel("hc_up_post_mix_presilu_m4_4b")?,
-                    ],
-                ]),
-            )
-        } else {
-            (None, None)
-        };
+        let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
+            if tuning.fuse_hc_inject_norm_down {
+                (
+                    Some([
+                        lib.kernel("hc_inject_norm_down_8b")?,
+                        lib.kernel("hc_inject_norm_down_6b")?,
+                        lib.kernel("hc_inject_norm_down_4b")?,
+                    ]),
+                    Some([
+                        lib.kernel("hc_inject_norm_f32_down_8b")?,
+                        lib.kernel("hc_inject_norm_f32_down_6b")?,
+                        lib.kernel("hc_inject_norm_f32_down_4b")?,
+                    ]),
+                    Some([
+                        [
+                            lib.kernel("hc_up_post_mix_presilu_m1_8b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m1_6b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m1_4b")?,
+                        ],
+                        [
+                            lib.kernel("hc_up_post_mix_presilu_m2_8b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m2_6b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m2_4b")?,
+                        ],
+                        [
+                            lib.kernel("hc_up_post_mix_presilu_m3_8b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m3_6b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m3_4b")?,
+                        ],
+                        [
+                            lib.kernel("hc_up_post_mix_presilu_m4_8b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m4_6b")?,
+                            lib.kernel("hc_up_post_mix_presilu_m4_4b")?,
+                        ],
+                    ]),
+                )
+            } else {
+                (None, None, None)
+            };
         let hc_up_post_mix_tc = if tuning.tc_cb_qmm {
             Some([
                 lib.kernel("hc_up_post_mix_tc_8b")?,
@@ -491,6 +500,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             qsa_indexer_topk: lib.kernel("qsa_indexer_select_topk_native")?,
             requantize: lib.kernel("requantize_affine_g64")?,
             hc_inject_norm_down,
+            hc_inject_norm_f32_down,
             hc_up_post_mix_presilu,
             hc_up_post_mix_tc,
             moe_router_topk_fused,
@@ -851,6 +861,204 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threadgroups(
             ((down.out_dim as usize).div_ceil(3), params.s as usize, 1),
             (32, 8, 1),
+        )
+    }
+
+    /// Encodes fused HC FP32-inject (`prev_x` is `[S, D]` FP32 from MoE accumulator) + grouped
+    /// RMSNorm -> `normed_out` + `down_proj` + pre-SiLU (`clade:RFC-129` M1 Fusion A).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the backend did not enable the fused kernel or
+    /// the shape/bit-width is unsupported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_inject_norm_f32_down<'h, 'i>(
+        &self,
+        batch: &mut B::Batch,
+        h_in: B::View<'h>,
+        h_out: B::View<'h>,
+        prev_x_f32: B::View<'_>,
+        inject: B::View<'i>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
+        down: QuantView<'_, B>,
+        w_silu_out: B::View<'_>,
+        inject_out: B::View<'i>,
+        params: HcNormParams,
+        lowrank: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcInjectNormDownParams {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let Some(kernels) = &self.hc_inject_norm_f32_down else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_f32_down",
+                reason: "fused HC FP32 inject+norm+down kernel not loaded on this backend"
+                    .to_owned(),
+            });
+        };
+        if !self.can_fuse_hc_inject_norm_down(
+            params.s,
+            params.hc,
+            params.d,
+            down.bits,
+            down.group_size,
+        ) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_f32_down",
+                reason: format!(
+                    "unsupported shape s={} hc={} d={} bits={} g={}",
+                    params.s, params.hc, params.d, down.bits, down.group_size
+                ),
+            });
+        }
+        if h_in == h_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_f32_down",
+                reason: "h_in and h_out must not alias".to_owned(),
+            });
+        }
+        if emit_inject && inject == inject_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_f32_down",
+                reason: "inject and inject_out must not alias when both are active".to_owned(),
+            });
+        }
+        let slot = match down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_inject_norm_f32_down",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, h_in)?;
+        batch.set_buffer(1, h_out)?;
+        batch.set_buffer(2, prev_x_f32)?;
+        batch.set_buffer(3, inject)?;
+        batch.set_buffer(4, w_norm)?;
+        batch.set_buffer(5, normed_out)?;
+        batch.set_buffer(6, down.w_q)?;
+        batch.set_buffer(7, down.scales)?;
+        batch.set_buffer(8, down.biases)?;
+        batch.set_buffer(9, w_silu_out)?;
+        batch.set_buffer(10, inject_out)?;
+        batch.set_bytes(
+            11,
+            &HcInjectNormDownParams {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down.out_dim,
+                lowrank,
+                g: down.group_size,
+                has_inject: 1,
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            ((down.out_dim as usize).div_ceil(3), params.s as usize, 1),
+            (32, 8, 1),
+        )
+    }
+
+    /// Whether the fused SM80+ Marlin HC `[none | bf16 | f32 inject] + norm + down_proj` kernel
+    /// supports this shape and bit-width (`clade:RFC-129` M1 Fusion A).
+    #[must_use]
+    pub const fn can_fuse_hc_inject_norm_down_marlin(
+        &self,
+        s: u32,
+        hc: u32,
+        d: u32,
+        bits: u32,
+    ) -> bool {
+        self.marlin.is_some()
+            && matches!(s, 1..=4)
+            && hc == 4
+            && d > 0
+            && d <= 2048
+            && d.is_multiple_of(128)
+            && matches!(bits, 4 | 8)
+    }
+
+    /// Encodes fused SM80+ Marlin HC `[none | bf16 | f32 inject] + grouped RMSNorm -> normed_out
+    /// + Marlin down_proj` (`inject_mode`: `0=none`, `1=bf16`, `2=f32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Marlin is unavailable or buffers alias illegally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_inject_norm_down_marlin<'h>(
+        &self,
+        batch: &mut B::Batch,
+        h_in: B::View<'h>,
+        h_out: B::View<'h>,
+        prev_x: B::View<'_>,
+        inject: B::View<'_>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
+        down_marlin: MarlinView<'_, B>,
+        down_out: B::View<'_>,
+        params: HcNormParams,
+        inject_mode: u32,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down_marlin",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if !self.can_fuse_hc_inject_norm_down_marlin(
+            params.s,
+            params.hc,
+            params.d,
+            down_marlin.bits,
+        ) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down_marlin",
+                reason: format!(
+                    "unsupported shape s={} hc={} d={} bits={}",
+                    params.s, params.hc, params.d, down_marlin.bits
+                ),
+            });
+        }
+        if inject_mode != 0 && h_in == h_out {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_inject_norm_down_marlin",
+                reason: "h_in and h_out must not alias when inject_mode != 0".to_owned(),
+            });
+        }
+        mk.hc_inject_norm_down_marlin(
+            batch,
+            h_in,
+            h_out,
+            prev_x,
+            inject,
+            w_norm,
+            normed_out,
+            down_marlin,
+            down_out,
+            params.s,
+            params.hc,
+            params.d,
+            inject_mode,
+            params.eps,
         )
     }
 
@@ -4035,6 +4243,150 @@ impl<B: Backend> Qwen4Kernels<B> {
             shared_gate_logit,
             inter_buf,
             accum_f32,
+            params,
+        )
+    }
+
+    /// Seeds the L2-hot FP32 MoE accumulator `accum_f32 [S, D]` with
+    /// `sigmoid(shared_gate_logit) * shared_out` (used in dual-branch DAG overlap, `clade:RFC-129`
+    /// M1).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_seed_accum_f32(
+        &self,
+        batch: &mut B::Batch,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        accum_f32: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_seed_accum_f32",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_seed_accum_f32(batch, shared_out, shared_gate_logit, accum_f32, params)
+    }
+
+    /// Split-queue hybrid persistent Marlin MoE Gate+Up+SwiGLU stage (`clade:RFC-129` M1 Branch 0).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_marlin_gate_up_f32_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        inter_buf: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_gate_up_f32_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_gate_up_f32_4b(batch, x, sorted_slots, gu_marlin, inter_buf, params)
+    }
+
+    /// Split-queue hybrid persistent Marlin MoE Down + L2-hot FP32 `atomicAdd` into pre-seeded
+    /// `accum_f32` (`clade:RFC-129` M1 post-join).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_marlin_down_f32_4b(
+        &self,
+        batch: &mut B::Batch,
+        inter_buf: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_marlin: MarlinView<'_, B>,
+        accum_f32: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_down_f32_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_down_f32_4b(
+            batch,
+            inter_buf,
+            sorted_slots,
+            top_weights,
+            down_marlin,
+            accum_f32,
+            params,
+        )
+    }
+
+    /// Small-S (`S <= 2`) direct Marlin MoE Gate+Up+SwiGLU GEMV stage (`clade:RFC-129` M1 Branch
+    /// 0).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_marlin_gemv_gate_up_swiglu_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        gu_marlin: MarlinView<'_, B>,
+        inter_buf: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_gemv_gate_up_swiglu_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_gemv_gate_up_swiglu_4b(batch, x, top_idx, gu_marlin, inter_buf, params)
+    }
+
+    /// Small-S (`S <= 2`) direct Marlin MoE Down + shared combine GEMV stage (`clade:RFC-129` M1
+    /// post-join).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_marlin_gemv_down_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        inter_buf: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_gemv_down_combine_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_gemv_down_combine_4b(
+            batch,
+            inter_buf,
+            top_idx,
+            top_weights,
+            down_marlin,
+            shared_out,
+            shared_gate_logit,
+            out,
             params,
         )
     }

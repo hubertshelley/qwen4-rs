@@ -32,6 +32,15 @@ const GRAPH_CAPACITY: usize = 128;
 /// Batch signatures remembered after one sighting.
 const SEEN_CAPACITY: usize = 256;
 
+/// DAG synchronization event placed between recorded launches (`clade:RFC-129` M1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DagEvent {
+    Barrier,
+    BranchBegin,
+    BranchNext,
+    BranchJoin,
+}
+
 /// One recorded kernel launch; its parameters are `param_offsets[params]` words of the batch's
 /// argument arena.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +58,8 @@ pub(crate) struct Recorded<'a> {
     pub(crate) param_offsets: &'a [usize],
     /// Kernel parameter words of every launch.
     pub(crate) args: &'a mut [u64],
-    /// Launch indices at which a barrier was placed (sorted, deduplicated).
-    pub(crate) barriers: &'a [usize],
+    /// Ordered DAG synchronization events `(launch_index, event)`.
+    pub(crate) dag_events: &'a [(usize, DagEvent)],
     pub(crate) concurrent: bool,
 }
 
@@ -74,7 +83,7 @@ impl Recorded<'_> {
     fn key(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.concurrent.hash(&mut h);
-        self.barriers.hash(&mut h);
+        self.dag_events.hash(&mut h);
         self.param_offsets.hash(&mut h);
         self.args.len().hash(&mut h);
         for l in self.launches {
@@ -144,7 +153,7 @@ fn driver(op: &'static str) -> impl FnOnce(result::DriverError) -> BackendError 
 struct CachedGraph {
     key: u64,
     concurrent: bool,
-    barriers: Vec<usize>,
+    dag_events: Vec<(usize, DagEvent)>,
     param_offsets: Vec<usize>,
     launches: Vec<Launch>,
     /// Parameter words the executable graph currently holds.
@@ -159,7 +168,7 @@ impl CachedGraph {
     fn matches(&self, rec: &Recorded<'_>) -> bool {
         self.concurrent == rec.concurrent
             && self.words.len() == rec.args.len()
-            && self.barriers == rec.barriers
+            && self.dag_events == rec.dag_events
             && self.param_offsets == rec.param_offsets
             && self.launches == rec.launches
     }
@@ -175,7 +184,7 @@ impl CachedGraph {
         let mut cached = Self {
             key,
             concurrent: rec.concurrent,
-            barriers: rec.barriers.to_vec(),
+            dag_events: rec.dag_events.to_vec(),
             param_offsets: rec.param_offsets.to_vec(),
             launches: rec.launches.to_vec(),
             words: rec.args.to_vec(),
@@ -192,26 +201,65 @@ impl CachedGraph {
         Ok(cached)
     }
 
-    /// Adds one kernel node per launch, wired as a chain or as barrier-separated segments.
+    /// Adds one kernel node per launch, wired as a chain or as a barrier/fork-join DAG.
     fn add_nodes(&mut self, rec: &mut Recorded<'_>) -> Result<()> {
         let mut stack_params = [ptr::null_mut::<c_void>(); 32];
         let mut overflow_params: Vec<*mut c_void> = Vec::new();
         // Nodes every launch of the current segment depends on, and the segment's own nodes.
         let mut frontier: Vec<sys::CUgraphNode> = Vec::new();
         let mut segment: Vec<sys::CUgraphNode> = Vec::new();
-        let mut barriers = rec.barriers.iter().copied().peekable();
+        // Stack of active parallel fork/join regions: `(fork_frontier, accumulated_branch_tails)`.
+        let mut branch_stack: Vec<(Vec<sys::CUgraphNode>, Vec<sys::CUgraphNode>)> = Vec::new();
+        let mut events = rec.dag_events.iter().copied().peekable();
         let launches = rec.launches;
         for (index, launch) in launches.iter().enumerate() {
             if self.concurrent {
-                let mut crossed = false;
-                while barriers.next_if(|&b| b <= index).is_some() {
-                    crossed = true;
-                }
-                if crossed && !segment.is_empty() {
-                    frontier = std::mem::take(&mut segment);
-                    if frontier.len() > 1 {
-                        // Join the previous segment once instead of adding m * n edges.
-                        frontier = vec![self.add_empty(&frontier)?];
+                while let Some((_, ev)) = events.next_if(|&(at, _)| at <= index) {
+                    match ev {
+                        DagEvent::Barrier => {
+                            if !segment.is_empty() {
+                                frontier = std::mem::take(&mut segment);
+                                if frontier.len() > 1 {
+                                    // Join the previous segment once instead of adding m * n edges.
+                                    frontier = vec![self.add_empty(&frontier)?];
+                                }
+                            }
+                        }
+                        DagEvent::BranchBegin => {
+                            if !segment.is_empty() {
+                                frontier = std::mem::take(&mut segment);
+                                if frontier.len() > 1 {
+                                    frontier = vec![self.add_empty(&frontier)?];
+                                }
+                            }
+                            branch_stack.push((frontier.clone(), Vec::new()));
+                        }
+                        DagEvent::BranchNext => {
+                            if let Some((fork_f, tails)) = branch_stack.last_mut() {
+                                if !segment.is_empty() {
+                                    tails.append(&mut segment);
+                                } else if !frontier.is_empty() && frontier != *fork_f {
+                                    tails.extend_from_slice(&frontier);
+                                }
+                                frontier.clone_from(fork_f);
+                            }
+                        }
+                        DagEvent::BranchJoin => {
+                            if let Some((fork_f, mut tails)) = branch_stack.pop() {
+                                if !segment.is_empty() {
+                                    tails.append(&mut segment);
+                                } else if !frontier.is_empty() && frontier != fork_f {
+                                    tails.extend_from_slice(&frontier);
+                                }
+                                tails.sort_unstable();
+                                tails.dedup();
+                                frontier = match tails.len() {
+                                    0 => fork_f,
+                                    1 => tails,
+                                    _ => vec![self.add_empty(&tails)?],
+                                };
+                            }
+                        }
                     }
                 }
             }
