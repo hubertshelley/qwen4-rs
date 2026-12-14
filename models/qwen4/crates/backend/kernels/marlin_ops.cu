@@ -1451,9 +1451,9 @@ __device__ __forceinline__ void build_marlin_tasks_impl(
     }
     threadgroup_barrier_all();
 
-    // 8-warp parallel exclusive prefix sum splitting experts into:
-    //   - TC tasks (`m_cnt >= 3`) -> `tasks[0..n_tc]`, `tasks_meta[0] = n_tc`
-    //   - Small GEMV tasks (`m_cnt in {1, 2}`) -> `tasks[1024..1024+n_sm]`, `tasks_meta[1] = n_sm`
+    // 8-warp parallel exclusive prefix sum splitting experts into (`clade:RFC-131` M2):
+    //   - TC tasks (`m_cnt >= 5`) -> `tasks[0..n_tc]`, `tasks_meta[0] = n_tc`
+    //   - Small GEMV tasks (`m_cnt in {1..4}`) -> `tasks[1024..1024+n_sm]`, `tasks_meta[1] = n_sm`
     __shared__ uint warp_s_sum[8u];
     __shared__ uint warp_tc_sum[8u];
     __shared__ uint warp_sm_sum[8u];
@@ -1463,8 +1463,8 @@ __device__ __forceinline__ void build_marlin_tasks_impl(
         const uint c = (tid < p.E) ? counts[tid] : 0u;
         const uint full = c >> 4;
         const uint rem = c & 15u;
-        const uint tc = full + ((rem >= 3u) ? 1u : 0u);
-        const uint sm = (rem == 1u || rem == 2u) ? 1u : 0u;
+        const uint tc = full + ((rem >= 5u) ? 1u : 0u);
+        const uint sm = (rem >= 1u && rem <= 4u) ? 1u : 0u;
         uint ps = c;
         uint pt = tc;
         uint pm = sm;
@@ -1535,8 +1535,8 @@ __device__ __forceinline__ void build_marlin_tasks_impl(
             running_s += c;
             const uint full = c >> 4;
             const uint rem = c & 15u;
-            const uint tc = full + ((rem >= 3u) ? 1u : 0u);
-            const uint sm = (rem == 1u || rem == 2u) ? 1u : 0u;
+            const uint tc = full + ((rem >= 5u) ? 1u : 0u);
+            const uint sm = (rem >= 1u && rem <= 4u) ? 1u : 0u;
             tc_cnt[e] = tc;
             tc_off[e] = running_t;
             running_t += tc;
@@ -1661,16 +1661,18 @@ __device__ __forceinline__ void moe_marlin_gate_up_swiglu_4b_impl(
 
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
-            if (x_aligned16) {
-                const bool pred = (a_ptr != nullptr);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r, a_c4)], pred ? (a_ptr + gk_a) : x, pred);
-            } else {
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (a_ptr != nullptr) {
-                    const uint* up = reinterpret_cast<const uint*>(a_ptr + gk_a);
-                    v = make_uint4(up[0], up[1], up[2], up[3]);
+            if (a_r < 8u || m_cnt > 8u) {
+                if (x_aligned16) {
+                    const bool pred = (a_ptr != nullptr);
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r, a_c4)], pred ? (a_ptr + gk_a) : x, pred);
+                } else {
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (a_ptr != nullptr) {
+                        const uint* up = reinterpret_cast<const uint*>(a_ptr + gk_a);
+                        v = make_uint4(up[0], up[1], up[2], up[3]);
+                    }
+                    sA[stage][a_ks][swizzle_c4(a_r, a_c4)] = v;
                 }
-                sA[stage][a_ks][swizzle_c4(a_r, a_c4)] = v;
             }
             const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt);
             cp_async_compressed_w_sb<4>(
@@ -1796,7 +1798,12 @@ __device__ __forceinline__ void moe_marlin_down_4b_impl(
 
     for (uint wid = tgid_x; wid < total_work; wid += p.grid_x) {
         const uint task_idx = (n_blocks == 32u) ? (wid >> 5) : (wid / n_blocks);
-        const uint n_blk = (n_blocks == 32u) ? (wid & 31u) : (wid - task_idx * n_blocks);
+        const uint raw_n_blk = (n_blocks == 32u) ? (wid & 31u) : (wid - task_idx * n_blocks);
+        // Expert-staggered n_blk permutation (`clade:RFC-131` M2) breaks FP32 atomicAdd L2
+        // cacheline contention when multiple experts accumulate into the same token row.
+        const uint n_blk = (n_blocks == 32u)
+            ? ((raw_n_blk + task_idx * 5u) & 31u)
+            : ((raw_n_blk + task_idx * 5u) % n_blocks);
         const uint2 tk = tasks[task_idx];
         const uint expert = tk.x;
         const uint m_start = tk.y >> 16;
@@ -1823,16 +1830,18 @@ __device__ __forceinline__ void moe_marlin_down_4b_impl(
 
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
-            if (inter_aligned16) {
-                const bool pred = (a_ptr != nullptr);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r, a_c4)], pred ? (a_ptr + gk_a) : inter, pred);
-            } else {
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (a_ptr != nullptr) {
-                    const uint* up = reinterpret_cast<const uint*>(a_ptr + gk_a);
-                    v = make_uint4(up[0], up[1], up[2], up[3]);
+            if (a_r < 8u || m_cnt > 8u) {
+                if (inter_aligned16) {
+                    const bool pred = (a_ptr != nullptr);
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r, a_c4)], pred ? (a_ptr + gk_a) : inter, pred);
+                } else {
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (a_ptr != nullptr) {
+                        const uint* up = reinterpret_cast<const uint*>(a_ptr + gk_a);
+                        v = make_uint4(up[0], up[1], up[2], up[3]);
+                    }
+                    sA[stage][a_ks][swizzle_c4(a_r, a_c4)] = v;
                 }
-                sA[stage][a_ks][swizzle_c4(a_r, a_c4)] = v;
             }
             const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt);
             cp_async_compressed_w_sb<4>(
@@ -1958,7 +1967,12 @@ __device__ __forceinline__ void moe_marlin_down_f32_4b_impl(
 
     for (uint wid = tgid_x; wid < total_work; wid += p.grid_x) {
         const uint task_idx = (n_blocks == 32u) ? (wid >> 5) : (wid / n_blocks);
-        const uint n_blk = (n_blocks == 32u) ? (wid & 31u) : (wid - task_idx * n_blocks);
+        const uint raw_n_blk = (n_blocks == 32u) ? (wid & 31u) : (wid - task_idx * n_blocks);
+        // Expert-staggered n_blk permutation (`clade:RFC-131` M2) breaks FP32 atomicAdd L2
+        // cacheline contention when multiple experts accumulate into the same token row.
+        const uint n_blk = (n_blocks == 32u)
+            ? ((raw_n_blk + task_idx * 5u) & 31u)
+            : ((raw_n_blk + task_idx * 5u) % n_blocks);
         const uint2 tk = tasks[task_idx];
         const uint expert = tk.x;
         const uint m_start = tk.y >> 16;
@@ -1986,16 +2000,18 @@ __device__ __forceinline__ void moe_marlin_down_f32_4b_impl(
 
         auto issue_stage = [&](uint stage, uint kt) {
             const uint gk_a = kt * BK + (a_c8 << 3);
-            if (inter_aligned16) {
-                const bool pred = (a_ptr != nullptr);
-                q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r, a_c4)], pred ? (a_ptr + gk_a) : inter, pred);
-            } else {
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (a_ptr != nullptr) {
-                    const uint* up = reinterpret_cast<const uint*>(a_ptr + gk_a);
-                    v = make_uint4(up[0], up[1], up[2], up[3]);
+            if (a_r < 8u || m_cnt > 8u) {
+                if (inter_aligned16) {
+                    const bool pred = (a_ptr != nullptr);
+                    q4_cp_async_16(&sA[stage][a_ks][swizzle_c4(a_r, a_c4)], pred ? (a_ptr + gk_a) : inter, pred);
+                } else {
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (a_ptr != nullptr) {
+                        const uint* up = reinterpret_cast<const uint*>(a_ptr + gk_a);
+                        v = make_uint4(up[0], up[1], up[2], up[3]);
+                    }
+                    sA[stage][a_ks][swizzle_c4(a_r, a_c4)] = v;
                 }
-                sA[stage][a_ks][swizzle_c4(a_r, a_c4)] = v;
             }
             const size_t tile_idx = warp_tile_base + static_cast<size_t>(kt);
             cp_async_compressed_w_sb<4>(
@@ -2189,12 +2205,23 @@ __device__ __forceinline__ void moe_marlin_gate_up_small_4b_impl(
             (static_cast<size_t>(expert) * static_cast<size_t>(pair_per_expert) + static_cast<size_t>(pair_tile)) *
             static_cast<size_t>(k_tiles);
 
-        if (m_cnt == 1u) {
-            moe_gate_up_small_warp_m<1u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin, inter_out,
-                                         pair_tile, lane, p);
-        } else {
-            moe_gate_up_small_warp_m<2u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin, inter_out,
-                                         pair_tile, lane, p);
+        switch (m_cnt) {
+            case 1u:
+                moe_gate_up_small_warp_m<1u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
+                                             inter_out, pair_tile, lane, p);
+                break;
+            case 2u:
+                moe_gate_up_small_warp_m<2u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
+                                             inter_out, pair_tile, lane, p);
+                break;
+            case 3u:
+                moe_gate_up_small_warp_m<3u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
+                                             inter_out, pair_tile, lane, p);
+                break;
+            default:
+                moe_gate_up_small_warp_m<4u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
+                                             inter_out, pair_tile, lane, p);
+                break;
         }
     }
 }
@@ -2277,7 +2304,12 @@ __device__ __forceinline__ void moe_marlin_down_small_f32_4b_impl(
 
     for (uint wid = warp_id0; wid < total_work; wid += warp_stride) {
         const uint task_idx = (n_tiles_expert == 128u) ? (wid >> 7) : (wid / n_tiles_expert);
-        const uint n_tile = (n_tiles_expert == 128u) ? (wid & 127u) : (wid - task_idx * n_tiles_expert);
+        const uint raw_n_tile = (n_tiles_expert == 128u) ? (wid & 127u) : (wid - task_idx * n_tiles_expert);
+        // Expert-staggered n_tile permutation (`clade:RFC-131` M2) spreads concurrent FP32
+        // atomicAdd traffic across disjoint L2 cachelines when 8 experts share a token.
+        const uint n_tile = (n_tiles_expert == 128u)
+            ? ((raw_n_tile + task_idx * 17u) & 127u)
+            : ((raw_n_tile + task_idx * 17u) % n_tiles_expert);
         const uint2 tk = tasks[MARLIN_SMALL_TASK_OFF + task_idx];
         const uint expert = tk.x;
         const uint m_start = tk.y >> 16;
@@ -2286,12 +2318,23 @@ __device__ __forceinline__ void moe_marlin_down_small_f32_4b_impl(
             (static_cast<size_t>(expert) * static_cast<size_t>(n_tiles_expert) + static_cast<size_t>(n_tile)) *
             static_cast<size_t>(k_tiles);
 
-        if (m_cnt == 1u) {
-            moe_down_small_warp_m<1u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
-                                      sb_marlin, accum_f32, n_tile, lane, p);
-        } else {
-            moe_down_small_warp_m<2u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
-                                      sb_marlin, accum_f32, n_tile, lane, p);
+        switch (m_cnt) {
+            case 1u:
+                moe_down_small_warp_m<1u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
+                                          sb_marlin, accum_f32, n_tile, lane, p);
+                break;
+            case 2u:
+                moe_down_small_warp_m<2u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
+                                          sb_marlin, accum_f32, n_tile, lane, p);
+                break;
+            case 3u:
+                moe_down_small_warp_m<3u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
+                                          sb_marlin, accum_f32, n_tile, lane, p);
+                break;
+            default:
+                moe_down_small_warp_m<4u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
+                                          sb_marlin, accum_f32, n_tile, lane, p);
+                break;
         }
     }
 }
