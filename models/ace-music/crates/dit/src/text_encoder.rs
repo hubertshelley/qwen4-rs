@@ -10,12 +10,12 @@ use ace_music_metal_runtime::{
     LinearWeight, MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader, ScratchArena,
     gdn_attn::{
         CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
-        encode_gdn_recurrent_scan_f32, encode_partial_rope_bf16, encode_sdpa_gqa_gated_bf16,
-        encode_split_q_gate_bf16,
+        encode_gdn_chunkwise_wy_f32, encode_partial_rope_bf16, encode_sdpa_gqa_gated_bf16,
+        encode_split_q_gate_bf16, gdn_wy_scratch_bytes,
     },
     ops::{
-        encode_add_bf16, encode_embed_lookup_bf16, encode_linear, encode_rmsnorm_gated_bf16,
-        encode_rmsnorm_offset_bf16, encode_swiglu_bf16,
+        encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_embed_lookup_bf16, encode_linear,
+        encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_swiglu_bf16,
     },
 };
 use ace_music_rs_core::WeightPrecision;
@@ -479,8 +479,15 @@ impl TextEncoder {
                 * cfg.gdn_head_dim
         ])?;
 
+        let wy_bytes = gdn_wy_scratch_bytes(
+            seq_len,
+            cfg.gdn_num_v_heads,
+            cfg.gdn_head_dim,
+            cfg.gdn_head_dim,
+        );
         let scratch_bytes = (seq_len
             * (h * 8 + inter * 8 + qkv_dim * 6 + v_dim * 8 + q_gate_dim * 6 + kv_dim * 6)
+            + wy_bytes
             + 2 * 1024 * 1024)
             .max(8 * 1024 * 1024);
         let arena = ScratchArena::new(&self.ctx, scratch_bytes)?;
@@ -494,6 +501,11 @@ impl TextEncoder {
         let b_buf = arena.alloc_elems::<bf16>(seq_len * cfg.gdn_num_v_heads)?;
         let y_scan_f32 = arena.alloc_elems::<f32>(seq_len * v_dim)?;
         let y_norm = arena.alloc_elems::<bf16>(seq_len * v_dim)?;
+        let wy_scratch = if seq_len >= 32 {
+            arena.alloc(wy_bytes).ok()
+        } else {
+            None
+        };
         let q_gate = arena.alloc_elems::<bf16>(seq_len * q_gate_dim)?;
         let q_only = arena.alloc_elems::<bf16>(seq_len * q_dim)?;
         let gate = arena.alloc_elems::<bf16>(seq_len * q_dim)?;
@@ -508,7 +520,7 @@ impl TextEncoder {
         let swiglu_out = arena.alloc_elems::<bf16>(seq_len * inter)?;
         let mlp_out = arena.alloc_elems::<bf16>(seq_len * h)?;
 
-        let batch = self.ctx.begin_batch()?;
+        let batch = self.ctx.begin_unretained_batch()?;
         encode_embed_lookup_bf16(
             &self.ctx,
             &batch,
@@ -519,7 +531,6 @@ impl TextEncoder {
             h,
             cfg.vocab_size,
         )?;
-        batch.memory_barrier();
 
         #[allow(clippy::cast_precision_loss)]
         let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
@@ -535,7 +546,6 @@ impl TextEncoder {
                 h,
                 cfg.rms_norm_eps,
             )?;
-            batch.memory_barrier();
 
             match &layer.mixer {
                 TextLayerMixer::Gdn(g) => {
@@ -543,7 +553,6 @@ impl TextEncoder {
                     encode_linear(&self.ctx, &batch, normed, &g.in_proj_z, z_buf, seq_len)?;
                     encode_linear(&self.ctx, &batch, normed, &g.in_proj_a, a_buf, seq_len)?;
                     encode_linear(&self.ctx, &batch, normed, &g.in_proj_b, b_buf, seq_len)?;
-                    batch.memory_barrier();
 
                     encode_causal_conv1d_silu_bf16(
                         &self.ctx,
@@ -561,9 +570,8 @@ impl TextEncoder {
                             reverse: false,
                         },
                     )?;
-                    batch.memory_barrier();
 
-                    encode_gdn_recurrent_scan_f32(
+                    encode_gdn_chunkwise_wy_f32(
                         &self.ctx,
                         &batch,
                         qkv_conv,
@@ -573,6 +581,7 @@ impl TextEncoder {
                         g.dt_bias.as_slice(),
                         zero_rec_state.as_slice(),
                         y_scan_f32,
+                        wy_scratch,
                         GdnScanParams {
                             seq_len,
                             commit_len: 0,
@@ -582,7 +591,6 @@ impl TextEncoder {
                             head_v_dim: cfg.gdn_head_dim,
                         },
                     )?;
-                    batch.memory_barrier();
 
                     encode_rmsnorm_gated_bf16(
                         &self.ctx,
@@ -595,7 +603,6 @@ impl TextEncoder {
                         cfg.gdn_head_dim,
                         cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(&self.ctx, &batch, y_norm, &g.out_proj, mixer_out, seq_len)?;
                 }
@@ -603,7 +610,6 @@ impl TextEncoder {
                     encode_linear(&self.ctx, &batch, normed, &a.q_proj, q_gate, seq_len)?;
                     encode_linear(&self.ctx, &batch, normed, &a.k_proj, k_raw, seq_len)?;
                     encode_linear(&self.ctx, &batch, normed, &a.v_proj, v_raw, seq_len)?;
-                    batch.memory_barrier();
 
                     encode_split_q_gate_bf16(
                         &self.ctx,
@@ -615,7 +621,6 @@ impl TextEncoder {
                         cfg.num_heads,
                         cfg.head_dim,
                     )?;
-                    batch.memory_barrier();
                     encode_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
@@ -636,7 +641,6 @@ impl TextEncoder {
                         cfg.head_dim,
                         cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
                     encode_partial_rope_bf16(
                         &self.ctx,
                         &batch,
@@ -659,7 +663,6 @@ impl TextEncoder {
                         0,
                         cfg.rope_theta,
                     )?;
-                    batch.memory_barrier();
                     encode_sdpa_gqa_gated_bf16(
                         &self.ctx,
                         &batch,
@@ -679,33 +682,22 @@ impl TextEncoder {
                             q_offset: 0,
                         },
                     )?;
-                    batch.memory_barrier();
                     encode_linear(&self.ctx, &batch, attn_out, &a.o_proj, mixer_out, seq_len)?;
                 }
             }
-            batch.memory_barrier();
 
-            encode_add_bf16(
+            encode_add_rmsnorm_offset_bf16(
                 &self.ctx,
                 &batch,
                 hidden.as_slice(),
                 mixer_out,
-                hidden_next.as_slice(),
-                seq_len * h,
-            )?;
-            batch.memory_barrier();
-
-            encode_rmsnorm_offset_bf16(
-                &self.ctx,
-                &batch,
-                hidden_next.as_slice(),
                 layer.post_attention_layernorm.as_slice(),
+                hidden_next.as_slice(),
                 mlp_norm,
                 seq_len,
                 h,
                 cfg.rms_norm_eps,
             )?;
-            batch.memory_barrier();
             encode_linear(
                 &self.ctx,
                 &batch,
@@ -715,7 +707,6 @@ impl TextEncoder {
                 seq_len,
             )?;
             encode_linear(&self.ctx, &batch, mlp_norm, &layer.up_proj, up_out, seq_len)?;
-            batch.memory_barrier();
             encode_swiglu_bf16(
                 &self.ctx,
                 &batch,
@@ -724,7 +715,6 @@ impl TextEncoder {
                 swiglu_out,
                 seq_len * inter,
             )?;
-            batch.memory_barrier();
             encode_linear(
                 &self.ctx,
                 &batch,
@@ -733,7 +723,6 @@ impl TextEncoder {
                 mlp_out,
                 seq_len,
             )?;
-            batch.memory_barrier();
             encode_add_bf16(
                 &self.ctx,
                 &batch,
@@ -742,7 +731,6 @@ impl TextEncoder {
                 hidden.as_slice(),
                 seq_len * h,
             )?;
-            batch.memory_barrier();
         }
 
         encode_rmsnorm_offset_bf16(

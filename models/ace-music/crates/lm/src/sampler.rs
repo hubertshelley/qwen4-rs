@@ -222,10 +222,15 @@ pub fn truncated_distribution(
         ));
     }
 
-    // Exact Top-K with deterministic lowest-ID tie-breaking.
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Exact Top-K with deterministic lowest-ID tie-breaking in O(V + K log K) instead of O(V log
+    // V).
+    let cmp_pair = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let keep_k = params.top_k.max(1).min(pairs.len());
-    pairs.truncate(keep_k);
+    if keep_k < pairs.len() {
+        pairs.select_nth_unstable_by(keep_k - 1, cmp_pair);
+        pairs.truncate(keep_k);
+    }
+    pairs.sort_unstable_by(cmp_pair);
 
     let top_k_sum: f64 = pairs.iter().map(|&(_, e)| f64::from(e)).sum();
     if top_k_sum <= 0.0 {

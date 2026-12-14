@@ -370,7 +370,6 @@ pub fn encode_conv2d_direct_f16(
         check_aligned(b, params.c_out.saturating_mul(4), 4, "bias_f32")?;
     }
 
-    let pso = ctx.pipeline("conv2d_direct_f16")?;
     let time_u32 = checked_u32(params.time_len, "time_len")?;
     let freq_u32 = checked_u32(params.freq_bins, "freq_bins")?;
     let cin_u32 = checked_u32(params.c_in, "c_in")?;
@@ -381,7 +380,100 @@ pub fn encode_conv2d_direct_f16(
     let pad_freq = checked_u32(params.pad_f, "pad_f")?;
     let has_bias: u32 = u32::from(bias_f32.is_some());
     let bias_slice = bias_f32.unwrap_or(input);
+    let m_dim = params.time_len.saturating_mul(params.freq_bins);
 
+    // High-throughput Implicit-GEMM / NAX / Tensor Core fast path when channel dims are large
+    // enough
+    if params.c_in >= 32 && params.c_out >= 32 {
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        {
+            if ctx.supports_nax() {
+                if params.k_t == 1 && params.k_f == 1 && params.pad_t == 0 && params.pad_f == 0 {
+                    let pso = ctx.pipeline("conv2d_k1_nax_f16")?;
+                    let m_u32 = checked_u32(m_dim, "m_dim")?;
+                    batch.set_pipeline(&pso);
+                    batch.set_slice(0, input);
+                    batch.set_slice(1, weight);
+                    batch.set_slice(2, bias_slice);
+                    batch.set_slice(3, output);
+                    batch.set_bytes(4, &m_u32);
+                    batch.set_bytes(5, &cin_u32);
+                    batch.set_bytes(6, &cout_u32);
+                    batch.set_bytes(7, &has_bias);
+                    batch.dispatch_threadgroups(
+                        (params.c_out.div_ceil(64), m_dim.div_ceil(64), 1),
+                        (128, 1, 1),
+                    );
+                    return Ok(());
+                }
+                let pso = ctx.pipeline("conv2d_im2col_nax_f16")?;
+                batch.set_pipeline(&pso);
+                batch.set_slice(0, input);
+                batch.set_slice(1, weight);
+                batch.set_slice(2, bias_slice);
+                batch.set_slice(3, output);
+                batch.set_bytes(4, &time_u32);
+                batch.set_bytes(5, &freq_u32);
+                batch.set_bytes(6, &cin_u32);
+                batch.set_bytes(7, &cout_u32);
+                batch.set_bytes(8, &kernel_time);
+                batch.set_bytes(9, &kernel_freq);
+                batch.set_bytes(10, &pad_time);
+                batch.set_bytes(11, &pad_freq);
+                batch.set_bytes(12, &has_bias);
+                batch.dispatch_threadgroups(
+                    (params.c_out.div_ceil(64), m_dim.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+                return Ok(());
+            }
+            let pso = ctx.pipeline("conv2d_im2col_m3_f16")?;
+            batch.set_pipeline(&pso);
+            batch.set_slice(0, input);
+            batch.set_slice(1, weight);
+            batch.set_slice(2, bias_slice);
+            batch.set_slice(3, output);
+            batch.set_bytes(4, &time_u32);
+            batch.set_bytes(5, &freq_u32);
+            batch.set_bytes(6, &cin_u32);
+            batch.set_bytes(7, &cout_u32);
+            batch.set_bytes(8, &kernel_time);
+            batch.set_bytes(9, &kernel_freq);
+            batch.set_bytes(10, &pad_time);
+            batch.set_bytes(11, &pad_freq);
+            batch.set_bytes(12, &has_bias);
+            batch.dispatch_threadgroups(
+                (params.c_out.div_ceil(32), m_dim.div_ceil(32), 1),
+                (128, 1, 1),
+            );
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let pso = ctx.pipeline("conv2d_im2col_tc_f16")?;
+            batch.set_pipeline(&pso);
+            batch.set_slice(0, input);
+            batch.set_slice(1, weight);
+            batch.set_slice(2, bias_slice);
+            batch.set_slice(3, output);
+            batch.set_bytes(4, &time_u32);
+            batch.set_bytes(5, &freq_u32);
+            batch.set_bytes(6, &cin_u32);
+            batch.set_bytes(7, &cout_u32);
+            batch.set_bytes(8, &kernel_time);
+            batch.set_bytes(9, &kernel_freq);
+            batch.set_bytes(10, &pad_time);
+            batch.set_bytes(11, &pad_freq);
+            batch.set_bytes(12, &has_bias);
+            batch.dispatch_threadgroups(
+                (params.c_out.div_ceil(64), m_dim.div_ceil(32), 1),
+                (128, 1, 1),
+            );
+            return Ok(());
+        }
+    }
+
+    let pso = ctx.pipeline("conv2d_direct_f16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);
     batch.set_slice(1, weight);
@@ -505,7 +597,6 @@ pub fn encode_conv_transpose2d_phase_f16(
         )?;
     }
 
-    let pso = ctx.pipeline("conv_transpose2d_phase_f16")?;
     let in_time = checked_u32(params.in_t, "in_t")?;
     let in_freq = checked_u32(params.in_f, "in_f")?;
     let cin_u32 = checked_u32(params.c_in, "c_in")?;
@@ -521,6 +612,49 @@ pub fn encode_conv_transpose2d_phase_f16(
     let bias_slice = bias_f32.unwrap_or(input);
     let sc_slice = shortcut.unwrap_or(input);
 
+    // Phase-grouped Implicit-GEMM on Metal 4 NAX / Metal 3 simdgroup / CUDA SM80 FP16 TC
+    if params.c_in >= 32 && params.c_out >= 32 {
+        let in_spatial = params.in_t.saturating_mul(params.in_f);
+        let num_phases = params.stride_t.saturating_mul(params.stride_f);
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let (pso, bn) = if ctx.supports_nax() {
+            (ctx.pipeline("conv_transpose2d_phase_nax_f16")?, 64usize)
+        } else {
+            (ctx.pipeline("conv_transpose2d_phase_m3_f16")?, 32usize)
+        };
+        #[cfg(feature = "cuda")]
+        let (pso, bn) = (ctx.pipeline("conv_transpose2d_phase_tc_f16")?, 64usize);
+
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_slice(1, weight);
+        batch.set_slice(2, bias_slice);
+        batch.set_slice(3, sc_slice);
+        batch.set_slice(4, output);
+        batch.set_bytes(5, &in_time);
+        batch.set_bytes(6, &in_freq);
+        batch.set_bytes(7, &cin_u32);
+        batch.set_bytes(8, &cout_u32);
+        batch.set_bytes(9, &kernel_time);
+        batch.set_bytes(10, &kernel_freq);
+        batch.set_bytes(11, &stride_time);
+        batch.set_bytes(12, &stride_freq);
+        batch.set_bytes(13, &pad_time);
+        batch.set_bytes(14, &pad_freq);
+        batch.set_bytes(15, &has_bias);
+        batch.set_bytes(16, &has_sc);
+        batch.dispatch_threadgroups(
+            (
+                params.c_out.div_ceil(bn),
+                in_spatial.div_ceil(32),
+                num_phases,
+            ),
+            (128, 1, 1),
+        );
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("conv_transpose2d_phase_f16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);
     batch.set_slice(1, weight);
@@ -542,6 +676,45 @@ pub fn encode_conv_transpose2d_phase_f16(
     batch.dispatch_threads(
         (params.c_out, out_f, out_t),
         (params.c_out.min(32), out_f.min(8), 1),
+    );
+    Ok(())
+}
+
+/// Splits interleaved stereo `[T, F, 2 * split_ch]` NHWC FP16 into contiguous `left` and `right`
+/// `[T, F, split_ch]` buffers on GPU (zero CPU roundtrip).
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_split_stereo_nhwc_f16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    src: BufferSlice<'_>,
+    left_out: BufferSlice<'_>,
+    right_out: BufferSlice<'_>,
+    spatial_len: usize,
+    split_ch: usize,
+) -> MetalResult<()> {
+    if spatial_len == 0 || split_ch == 0 {
+        return Ok(());
+    }
+    let half_bytes = spatial_len.saturating_mul(split_ch).saturating_mul(2);
+    check_aligned(src, half_bytes.saturating_mul(2), 2, "src")?;
+    check_aligned(left_out, half_bytes, 2, "left_out")?;
+    check_aligned(right_out, half_bytes, 2, "right_out")?;
+
+    let pso = ctx.pipeline("split_stereo_nhwc_f16")?;
+    let m_u32 = checked_u32(spatial_len, "spatial_len")?;
+    let c_u32 = checked_u32(split_ch, "split_ch")?;
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, src);
+    batch.set_slice(1, left_out);
+    batch.set_slice(2, right_out);
+    batch.set_bytes(3, &m_u32);
+    batch.set_bytes(4, &c_u32);
+    batch.dispatch_threads(
+        (split_ch, spatial_len, 1),
+        (split_ch.min(32), spatial_len.min(8), 1),
     );
     Ok(())
 }
@@ -664,6 +837,180 @@ mod tests {
                     assert!(max_err < 2e-3, "phase ConvTranspose2d max_err={max_err}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_should_match_reference_for_tiled_nax_conv2d_and_conv_transpose2d() {
+        for force_m3 in [false, true] {
+            let ctx = if force_m3 {
+                MetalContext::new_metal3()
+            } else {
+                MetalContext::new()
+            };
+            let Ok(ctx) = ctx else {
+                return;
+            };
+
+            // 1. 3x3 Conv2d with C_in = 64, C_out = 64 (hits NAX / M3 Implicit-GEMM!)
+            let (t_len, f_len, c_in, c_out) = (5usize, 7usize, 64usize, 64usize);
+            let x: Vec<f16> = (0..t_len * f_len * c_in)
+                .map(|i| f16::from_f32(((i % 13) as f32 - 6.0) * 0.04))
+                .collect();
+            let w: Vec<f16> = (0..c_out * 3 * 3 * c_in)
+                .map(|i| f16::from_f32((((i * 7) % 11) as f32 - 5.0) * 0.02))
+                .collect();
+            let bias: Vec<f32> = (0..c_out).map(|i| i as f32 * 0.01 - 0.3).collect();
+
+            let xb = ctx.buffer_from_slice(&x).expect("x");
+            let wb = ctx.buffer_from_slice(&w).expect("w");
+            let bb = ctx.buffer_from_slice(&bias).expect("b");
+            let ob_fast = ctx
+                .alloc_buffer(t_len * f_len * c_out * 2)
+                .expect("ob_fast");
+            let ob_ref = ctx.alloc_buffer(t_len * f_len * c_out * 2).expect("ob_ref");
+
+            let batch = ctx.begin_batch().expect("batch");
+            encode_conv2d_direct_f16(
+                &ctx,
+                &batch,
+                xb.as_slice(),
+                wb.as_slice(),
+                Some(bb.as_slice()),
+                ob_fast.as_slice(),
+                Conv2dParams {
+                    time_len: t_len,
+                    freq_bins: f_len,
+                    c_in,
+                    c_out,
+                    k_t: 3,
+                    k_f: 3,
+                    pad_t: 1,
+                    pad_f: 1,
+                },
+            )
+            .expect("fast conv2d");
+            let pso_ref = ctx.pipeline("conv2d_direct_f16").expect("ref conv2d");
+            batch.set_pipeline(&pso_ref);
+            batch.set_slice(0, xb.as_slice());
+            batch.set_slice(1, wb.as_slice());
+            batch.set_slice(2, bb.as_slice());
+            batch.set_slice(3, ob_ref.as_slice());
+            batch.set_bytes(4, &(t_len as u32));
+            batch.set_bytes(5, &(f_len as u32));
+            batch.set_bytes(6, &(c_in as u32));
+            batch.set_bytes(7, &(c_out as u32));
+            batch.set_bytes(8, &3u32);
+            batch.set_bytes(9, &3u32);
+            batch.set_bytes(10, &1u32);
+            batch.set_bytes(11, &1u32);
+            batch.set_bytes(12, &1u32);
+            batch.dispatch_threads((c_out, f_len, t_len), (32, 7, 1));
+            batch.commit_and_wait().expect("commit conv2d");
+
+            let gf = ob_fast
+                .read_vec::<f16>(0, t_len * f_len * c_out)
+                .expect("gf");
+            let gr = ob_ref
+                .read_vec::<f16>(0, t_len * f_len * c_out)
+                .expect("gr");
+            let err_c2d = gf
+                .iter()
+                .zip(gr.iter())
+                .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err_c2d < 5e-3,
+                "force_m3={force_m3} tiled conv2d err={err_c2d}"
+            );
+
+            // 2. Phase-grouped ConvTranspose2d (stride_t=1, stride_f=4, k_t=3, k_f=8, pad_t=1,
+            //    pad_f=2)
+            let p = ConvTranspose2dParams {
+                in_t: 4,
+                in_f: 9,
+                c_in: 64,
+                c_out: 64,
+                k_t: 3,
+                k_f: 8,
+                stride_t: 1,
+                stride_f: 4,
+                pad_t: 1,
+                pad_f: 2,
+            };
+            let out_t = p.in_t * p.stride_t;
+            let out_f = p.in_f * p.stride_f;
+            let tx: Vec<f16> = (0..p.in_t * p.in_f * p.c_in)
+                .map(|i| f16::from_f32(((i % 11) as f32 - 5.0) * 0.04))
+                .collect();
+            let tw: Vec<f16> = (0..p.c_out * p.k_t * p.k_f * p.c_in)
+                .map(|i| f16::from_f32((((i * 3) % 13) as f32 - 6.0) * 0.02))
+                .collect();
+            let tsc: Vec<f16> = (0..p.in_t * p.in_f * p.c_out)
+                .map(|i| f16::from_f32(((i % 9) as f32 - 4.0) * 0.05))
+                .collect();
+
+            let txb = ctx.buffer_from_slice(&tx).expect("tx");
+            let twb = ctx.buffer_from_slice(&tw).expect("tw");
+            let tscb = ctx.buffer_from_slice(&tsc).expect("tsc");
+            let to_fast = ctx
+                .alloc_buffer(out_t * out_f * p.c_out * 2)
+                .expect("to_fast");
+            let to_ref = ctx
+                .alloc_buffer(out_t * out_f * p.c_out * 2)
+                .expect("to_ref");
+
+            let batch = ctx.begin_batch().expect("batch tconv");
+            encode_conv_transpose2d_phase_f16(
+                &ctx,
+                &batch,
+                txb.as_slice(),
+                twb.as_slice(),
+                Some(bb.as_slice()),
+                Some(tscb.as_slice()),
+                to_fast.as_slice(),
+                p,
+            )
+            .expect("fast tconv");
+            let pso_tref = ctx
+                .pipeline("conv_transpose2d_phase_f16")
+                .expect("ref tconv");
+            batch.set_pipeline(&pso_tref);
+            batch.set_slice(0, txb.as_slice());
+            batch.set_slice(1, twb.as_slice());
+            batch.set_slice(2, bb.as_slice());
+            batch.set_slice(3, tscb.as_slice());
+            batch.set_slice(4, to_ref.as_slice());
+            batch.set_bytes(5, &(p.in_t as u32));
+            batch.set_bytes(6, &(p.in_f as u32));
+            batch.set_bytes(7, &(p.c_in as u32));
+            batch.set_bytes(8, &(p.c_out as u32));
+            batch.set_bytes(9, &(p.k_t as u32));
+            batch.set_bytes(10, &(p.k_f as u32));
+            batch.set_bytes(11, &(p.stride_t as u32));
+            batch.set_bytes(12, &(p.stride_f as u32));
+            batch.set_bytes(13, &(p.pad_t as u32));
+            batch.set_bytes(14, &(p.pad_f as u32));
+            batch.set_bytes(15, &1u32);
+            batch.set_bytes(16, &1u32);
+            batch.dispatch_threads((p.c_out, out_f, out_t), (32, 8, 1));
+            batch.commit_and_wait().expect("commit tconv");
+
+            let tf = to_fast
+                .read_vec::<f16>(0, out_t * out_f * p.c_out)
+                .expect("tf");
+            let tr = to_ref
+                .read_vec::<f16>(0, out_t * out_f * p.c_out)
+                .expect("tr");
+            let err_tc = tf
+                .iter()
+                .zip(tr.iter())
+                .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err_tc < 5e-3,
+                "force_m3={force_m3} tiled conv_transpose2d err={err_tc}"
+            );
         }
     }
 
