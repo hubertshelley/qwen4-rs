@@ -22,7 +22,7 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
 
 | Model Family | Capability | Default Checkpoint | Key Features |
 | :--- | :--- | :--- | :--- |
-| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, single-graph Batched MTP (`K=1/K=2`), packed multi-prompt prefill, `llguidance` GPU JSON Schema, 6.51 ms `/v1/state/fork`, load-time pruning (`--profile fast/compact`) |
+| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, lossless greedy & stochastic (`temp>0`) single-graph Batched MTP (`K∈{0,1,2}`), Per-Row INT8 GDN state (`-74.6%`), Fork/Join dual-branch MoE CUDA Graph, 1-step CPU-GPU overlap, packed prefill, `llguidance` GPU JSON Schema, 6.51 ms `/v1/state/fork` |
 | **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, single-encode dual-track verbatim/clean filler diff |
 | **`voxcpm`** | **Zero-Shot TTS (48 kHz)** | `mlx-community/VoxCPM2-8bit` | Streaming 48 kHz neural speech synthesis, natural-language voice design (`--instruct`), zero-shot & continuation voice cloning |
 | **`index-tts`** | **Expressive TTS + Cloning** | `yunfengwang/IndexTTS-2.5-mlx` | 8-class emotion control (`[[emo=...]]` director scripts), `.itts_voice` profiles, GPT + CFM DiT + implicit-GEMM BigVGANv2 vocoder |
@@ -62,7 +62,7 @@ All 7 models ran end-to-end through the single unified Rust binary and verified 
 
 | Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80) | Resident → Unload VRAM |
 | :--- | :--- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / `B=16` Distinct | **`132.2`** (`B=1` MTP) · **`240.8`** (`B=8` HTTP) | **`257.5`** (`B=1`) · **`1,075.0`** (`B=16`) · **`1,428.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
+| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent Distinct | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`261.5`** (`B=1`, 40GB) · **`1,197.1`** (`B=16`) · **`1,668.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
 | **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`125.3 ms`** eng (40GB, `39.8×`) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI e2e (80GB) | `1.17–1.57 GiB -> 0.00 GiB` |
 | **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`1.17–1.56 s`** (**`4.30–4.40× RT`** on 80GB & 40GB) | `3.06–3.58 GiB -> 0.00 GiB` |
 | **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`1.40 s`** / `5.12 s` audio (**`3.65× RT`**, `3.44×` speedup · `3.66×` on 40GB) | `2.15–3.59 GiB -> 0.00 GiB` |
@@ -91,42 +91,44 @@ Identical host (`NVIDIA A100-SXM4-80GB`, CUDA `13.0`), identical OpenAI streamin
 
 ---
 
-### 3. Cohort B — NVIDIA A100-SXM4-40GB (`1,555 GB/s`): CUDA Roofline v2
+### 3. Cohort B — NVIDIA A100-SXM4-40GB (`1,555 GB/s`): RFC-129 M0–M3 & CUDA Roofline
 
-Source: [`2026-12-14-a100-40gb-roofline-v2.json`](benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json) and same-host baselines in [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json). End-to-end **HTTP/SSE** and **Pure Engine** are strictly separated below.
+Sources: [`2026-12-14-a100-40gb-qwen4-rfc129.json`](benchmarks/results/2026-12-14-a100-40gb-qwen4-rfc129.json), [`2026-12-14-a100-40gb-roofline-v2.json`](benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json), and same-host baselines in [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json). End-to-end **HTTP/SSE** and **Pure Engine** are strictly separated below, and both **Greedy (`temp=0`)** and **Stochastic (`temp=0.7, top_p=0.95`)** lossless Batched MTP are reported explicitly.
 
-#### B1. End-to-End HTTP/SSE (`256t`, Greedy, `tensa serve` vs same-host `vLLM 0.35.0` & `Ollama 0.40.22`)
+#### B1. End-to-End HTTP/SSE (`256t` streaming, `tensa serve` vs same-host `vLLM 0.35.0` & `Ollama 0.40.22`)
 
-| Workload (A100-40GB HTTP/SSE) | `tensa` Native 8b + FP32 GDN *(default)* | `tensa` Native 8b + FP16 GDN (`TENSA_GDN_STATE_DTYPE=fp16`) | Same-Host Competitor (Exact Same Workload) |
+| Workload (A100-40GB HTTP/SSE) | `tensa` Native 8b + FP32 GDN *(default)* | `tensa` Native 8b + INT8 GDN (`TENSA_GDN_STATE_DTYPE=int8`, Greedy / `temp=0.7`) | Same-Host Competitor (Exact Same Workload) |
 | :--- | ---: | ---: | :--- |
-| **Solo `B = 1`** | **`238.7 tok/s`** (`29.3 ms` TTFT, MTP `K=2`) | — | `vLLM 0.35.0`: `117.1` (**2.04×**) · `Ollama 0.40.22`: `96.2` (**2.48×**) |
-| **Distinct `B = 4` / `B = 8`** | **`504.5`** (`68.5 ms`) / **`775.7 tok/s`** (`146.0 ms`) | — | *(Auto single-graph Batched MTP `K=2`)* |
-| **Distinct `B = 16`** | **`1,132.7 tok/s`** (`192.7 ms` TTFT) | **`1,185.1 tok/s`** (`211.5 ms` TTFT) | Packed prefill `B=16` (443 tok): **`103.5 ms`** (`6.47 ms/req`) |
-| **SamePrompt `B = 16`** | **`1,589.3 tok/s`** (`165.6 ms` TTFT) | — | `vLLM 0.35.0` SamePrompt `B=16`: `1,174.4` (**`tensa` 1.35×**) |
-| **Distinct `B = 32`** | — | **`1,648.1 tok/s`** (`356.7 ms` TTFT) | `tensa` unloads to `0.00 GiB` (`565 ms` SIGINT drain) |
-| **SamePrompt `B = 32`** | — | **`2,275.1 tok/s`** (`267.3 ms` TTFT) | Surpasses prior 80GB A100 on 31% less bandwidth |
+| **Solo `B = 1`** | **`261.5 tok/s`** (`22.8 ms` TTFT, MTP `K=2`) | `235.3 tok/s` (`22.5 ms` TTFT) | `vLLM 0.35.0`: `117.1` (**2.23×**) · `Ollama 0.40.22`: `96.2` (**2.72×**) |
+| **Distinct `B = 4`** | **`574.1`** / `533.5` (`temp=0.7`) | `533.9` / **`554.5 tok/s`** (`58.4 ms` TTFT) | *(Auto single-graph Batched MTP, lossless greedy & stochastic)* |
+| **Distinct `B = 8`** | `797.5` / `698.3` (`temp=0.7`) | **`805.4`** (`119.8 ms`) / **`753.5 tok/s`** (`132.6 ms`) | Beats same-host `vLLM` SamePrompt `B=8` (`697.7`) on Distinct prompts |
+| **Distinct `B = 16`** | `1,169.3` / `1,040.6` (`temp=0.7`) | **`1,197.1`** (`181.1 ms`) / **`1,156.8 tok/s`** (`184.4 ms`) | Native 8b Distinct beats same-host `vLLM` 4b AWQ SamePrompt (`1,174.4`) |
+| **SamePrompt `B = 16`** | **`1,589.3 tok/s`** *(Roofline v2; `1,495.1` w/ M0–M3)* | **`1,522.8`** (`138.0 ms`) / **`1,425.5 tok/s`** (`112.7 ms`) | `vLLM 0.35.0` SamePrompt `B=16`: `1,174.4` (**`tensa` 1.30–1.35×**) |
+| **Distinct `B = 32`** | — *(FP16 GDN: `1,648.1`)* | **`1,668.2`** (`353.5 ms`) / **`1,595.1 tok/s`** (`355.4 ms`) | `0.00 GiB` unload verified via API & `nvidia-smi` (`0 MiB`) |
+| **SamePrompt `B = 32`** | — *(FP16 GDN: **`2,275.1`**)* | **`2,166.4`** (`185.9 ms`) / **`2,000.0 tok/s`** (`191.8 ms`) | Real stochastic `temp=0.7` serving hits **2,000 tok/s** over HTTP/SSE |
 
 #### B2. Pure Engine Decode Ceiling (`m5_batched_decode_bench`, 128 steps, no HTTP/prefill)
 
-| Engine Config (A100-40GB, `1,555 GB/s`) | Batch | Non-MTP Distinct | MTP Distinct (`K=1` / `K=2`) | MTP SamePrompt (`K=1` / `K=2`) | Roofline Highlights |
+| Engine Config (A100-40GB, `1,555 GB/s`) | Batch | Non-MTP Distinct | MTP Distinct Greedy / `temp=0.7` | MTP SamePrompt Greedy / `temp=0.7` | Roofline Highlights |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **Lossless Native 8b + FP32 GDN** | `B = 16` | `1,019.9 tok/s` (`15.69 ms`) | **`1,361.0`** / `1,287.4` | `1,922.0` / **`2,122.7`** | `B=4 K=2` `606.7 tok/s` (`EXACT`), 40L MoE `7.85 ms` |
-| **Native 8b + FP16 GDN** | `B = 32` | `1,680.0 tok/s` (`19.05 ms`) | **`2,099.0 tok/s`** (`K=1`) | **`3,061.9 tok/s`** (`K=1`) | 40L MoE `10.01 ms`, GDN core `2.07 ms` |
-| **4-bit Dense Marlin + FP16 GDN** | `B = 64` | **`2,365.5 tok/s`** (`27.06 ms`) | — | **`3,295.2 tok/s`** (`K=1`, `EXACT`) | 40L cold MoE **`12.16 ms` = `1,316 GB/s` (84.6% HBM2e peak!)** |
+| **Native 8b + INT8 GDN** | `B = 1 / 4 / 8` | **`176.6` / `423.3` / `745.3`** | `B=8 K=2`: **`1,002.1`** / **`965.9`** | — | `B=1` `5.66 ms` (`EXACT`), `B=8` breaks 1k Distinct |
+| **Native 8b + INT8 GDN** | `B = 16` | **`1,154.3 tok/s`** (`13.86 ms`) | `K=1`: **`1,425.9`** / **`1,403.1`** · `K=2`: **`1,406.7`** / `1,381.0` | `K=1`: **`2,261.6`** · `K=2`: **`2,197.3`** (`EXACT`) | Stochastic `temp=0.7` within 1.6% of greedy |
+| **Native 8b + INT8 GDN** | `B = 32` | **`1,808.6 tok/s`** (`17.69 ms`) | `K=1`: **`2,130.0`** / **`2,068.1 tok/s`** | `K=1`: **`3,285.3 tok/s`** (`18.52 ms/cyc`) | `-74.6%` GDN state (`15.23 MiB/session`), +7.3% over FP16 |
+| **4-bit Dense Marlin + INT8 GDN** | `B = 64` | **`2,651.6 tok/s`** (`24.14 ms`) | `K=1`: **`3,013.4 tok/s`** (`37.29 ms/cyc`) | `K=1`: **`3,743.8`** / **`3,378.1 tok/s`** (`temp=0.7`) | **3,013 tok/s Distinct** · **3,744 tok/s Peak** (+13.6% vs v2) |
 
 ---
 
 ### 4. Cohort C — Apple M5 Pro 64 GB (`307 GB/s`, Metal 4 NAX): Exact Same-Weight Benchmarks
 
-Source: [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json). All LLM rows use the **exact same `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` weights**:
+Sources: [`2026-12-14-m5-pro-qwen4-rfc129.json`](benchmarks/results/2026-12-14-m5-pro-qwen4-rfc129.json) and [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json). All LLM rows use the **exact same `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` weights**:
 
 | Protocol & Workload (Apple M5 Pro 64 GB) | Engine / Configuration | Measured Throughput | Notes |
 | :--- | :--- | ---: | :--- |
-| **HTTP/SSE `B = 1` Solo** | **`tensa 0.1.0`** (Metal 4 NAX, MTP `K=2`) | **`132.2 tok/s`** (`122.2` `<think>`) | **3.86× faster** than `mlx-vlm`; `5.22 s` load; `19.6 GiB` compact |
-| **HTTP/SSE `B = 1` Solo** | **`tensa 0.1.0`** (Metal 4 NAX, Greedy no-MTP) | **`89.5 tok/s`** | **2.62× faster** than `mlx-vlm` without speculative decoding |
-| **HTTP/SSE `B = 1` Solo** | **Prior Rust+MLX 0.32.5** / **`mlx-vlm 0.8.4`** | `99.4 tok/s` / `31.9–34.2 tok/s` | `mlx-vlm`: `7.07 s` load, `34.92 GiB` peak RAM |
-| **HTTP/SSE `B = 2 / 4 / 8` Concurrent** | **`tensa serve`** (lossless 8b dense, `32.2 -> 0.00 GiB`) | **`139.3 / 166.7 / 240.8 tok/s`** *(Distinct)* | SamePrompt: **`209.8`** (`B=4`) / **`338.6 tok/s`** (`B=8`) |
-| **Pure Engine `B = 2 / 4 / 8` MTP `K=1`** | **`tensa`** (Metal 4 NAX tight tiles, `dense_bits=4`) | **`176.0 / 221.4 / 310.0 tok/s`** *(Distinct)* | SamePrompt: **`203.4 / 270.7 / 370.6 tok/s`** (**4.33×** vs `B=1` no-MTP) |
+| **HTTP/SSE `B = 1` Solo (`256t`)** | **`tensa 0.1.0`** (Metal 4 NAX, MTP `K=2` / no-MTP) | **`132.2`** / **`89.5 tok/s`** | **3.86× / 2.62× faster** than `mlx-vlm`; `5.22 s` load; `19.6 GiB` compact |
+| **HTTP/SSE `B = 1` Solo (`256t`)** | **Prior Rust+MLX 0.32.5** / **`mlx-vlm 0.8.4`** | `99.4 tok/s` / `31.9–34.2 tok/s` | `mlx-vlm`: `7.07 s` load, `34.92 GiB` peak RAM |
+| **HTTP/SSE `B = 4 / 8` Distinct (`128t`)** | **`tensa serve`** (lossless 8b + INT8 GDN, Greedy / `temp=0.7`) | **`190.5 / 258.9`** · `temp=0.7`: **`178.2 / 254.4 tok/s`** | Lossless stochastic Batched MTP within `1.7%` of greedy at `B=8` (`0.00 GiB` unload) |
+| **Pure Engine `B = 1 / 4 / 8` Non-MTP** | **`tensa`** (lossless 8b + INT8 GDN + 1-Step Overlap) | **`78.1 / 194.1 / 251.6 tok/s`** *(Distinct)* | Lossless 8b dense surpasses prior 4-bit dense (`237.3`) by `+6.0%` |
+| **Pure Engine `B = 2 / 4 / 8` MTP `K=1`** | **`tensa`** (lossless 8b + INT8 GDN, Greedy / `temp=0.7`) | **`164.1 / 213.8 / 315.2`** · `temp=0.7`: **`167.3 / 214.6 / 310.1`** | SamePrompt (`dense_bits=4`): **`203.4 / 270.7 / 370.6 tok/s`** (**4.33×** vs `B=1`) |
 
 ---
 
