@@ -3190,7 +3190,7 @@ Q4_KERNEL_BOUNDS(128, 4) hc_up_post_mix_marlin16_4b(MARLIN_HC_UP_ARGS) {
     marlin_detail::hc_up_post_mix_marlin_impl<4, 16u>(down, normed, up_marlin, up_sb, mixed_out, inject_out, p,
                                                       threadgroup_position_in_grid());
 }
-Q4_KERNEL_BOUNDS(128, 3) hc_up_post_mix_marlin32_4b(MARLIN_HC_UP_ARGS) {
+Q4_KERNEL_BOUNDS(128, 4) hc_up_post_mix_marlin32_4b(MARLIN_HC_UP_ARGS) {
     (void)q4_threads_per_grid;
     marlin_detail::hc_up_post_mix_marlin_impl<4, 32u>(down, normed, up_marlin, up_sb, mixed_out, inject_out, p,
                                                       threadgroup_position_in_grid());
@@ -3200,7 +3200,7 @@ Q4_KERNEL_BOUNDS(128, 4) hc_up_post_mix_marlin16_8b(MARLIN_HC_UP_ARGS) {
     marlin_detail::hc_up_post_mix_marlin_impl<8, 16u>(down, normed, up_marlin, up_sb, mixed_out, inject_out, p,
                                                       threadgroup_position_in_grid());
 }
-Q4_KERNEL_BOUNDS(128, 2) hc_up_post_mix_marlin32_8b(MARLIN_HC_UP_ARGS) {
+Q4_KERNEL_BOUNDS(128, 4) hc_up_post_mix_marlin32_8b(MARLIN_HC_UP_ARGS) {
     (void)q4_threads_per_grid;
     marlin_detail::hc_up_post_mix_marlin_impl<8, 32u>(down, normed, up_marlin, up_sb, mixed_out, inject_out, p,
                                                       threadgroup_position_in_grid());

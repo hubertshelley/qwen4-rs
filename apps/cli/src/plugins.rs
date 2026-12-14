@@ -46,6 +46,7 @@ pub struct ModelServeOptions {
     pub qwen4_model_dir: Option<PathBuf>,
     pub tokenizer: Option<PathBuf>,
     pub qwen4_model_id: String,
+    pub dense_bits: Option<String>,
     pub asr_model_dir: Option<PathBuf>,
     pub asr_model_id: String,
     pub tts_model: Option<String>,
@@ -79,6 +80,7 @@ pub async fn build_default_registry(
             bind: opts.bind,
             config_path: opts.config,
             model_id: opts.qwen4_model_id,
+            dense_bits: opts.dense_bits,
             resolved,
         }));
     }
@@ -153,6 +155,7 @@ struct Qwen4Plugin {
     bind: SocketAddr,
     config_path: Option<PathBuf>,
     model_id: String,
+    dense_bits: Option<String>,
     resolved: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
@@ -177,6 +180,12 @@ impl CapabilityPlugin for Qwen4Plugin {
         server_cfg.tokenizer_path = Some(tok_path.clone());
         server_cfg.chat_template_path = chat_tmpl.or(server_cfg.chat_template_path);
         server_cfg.listen_addr = self.bind;
+        if let Some(ref raw_bits) = self.dense_bits {
+            let parsed: qwen4_rs_core::DenseBits = raw_bits
+                .parse()
+                .map_err(|err| format!("invalid --dense-bits `{raw_bits}`: {err}"))?;
+            server_cfg.dense_bits = parsed;
+        }
 
         let tokenizer = qwen4_rs_tokenizer::Qwen4Tokenizer::from_files(
             &tok_path,

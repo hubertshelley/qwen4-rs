@@ -99,6 +99,11 @@ struct ServeArgs {
     /// Model ID exposed in `/v1/runtime/models` for Qwen4.
     #[arg(long, default_value = "qwen4-35b-a3b")]
     qwen4_model_id: String,
+    /// Optional load-time bit-width override for Qwen4 dense weights (`native`, `6`, or `4`).
+    /// Default (`native`) keeps lossless 8-bit dense weights; `4` enables AWQ-INT4-parity
+    /// high-batch throughput (`clade:RFC-131` M1).
+    #[arg(long, env = "TENSA_DENSE_BITS")]
+    dense_bits: Option<String>,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -870,6 +875,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             qwen4_model_dir: args.qwen4_model_dir,
             tokenizer: args.tokenizer,
             qwen4_model_id: args.qwen4_model_id,
+            dense_bits: args.dense_bits,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
             tts_model: args.tts_model,

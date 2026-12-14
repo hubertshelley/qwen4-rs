@@ -492,7 +492,11 @@ impl<B: Backend> MarlinKernels<B> {
         }
 
         if w.out_dim <= 512 {
-            let (bm, kernel) = match (m <= 16, w.bits) {
+            // Keep BM=16 up to M<=32 (`clade:RFC-131` M1): for narrow-N projections such as
+            // `hc.down` (`N=260, K=8192`) at `M=32`, BM=16 doubles `tg_y` (1->2) so `split_k`
+            // halves (12->6) with higher SM occupancy (8 vs 6 CTAs/SM) and half the atomic
+            // partial-reduction traffic.
+            let (bm, kernel) = match (m <= 32, w.bits) {
                 (true, 4) => (16_usize, &self.gemm_bn32_16_4b),
                 (false, 4) => (32_usize, &self.gemm_bn32_32_4b),
                 (true, 8) => (16_usize, &self.gemm_bn32_16_8b),
@@ -687,7 +691,12 @@ impl<B: Backend> MarlinKernels<B> {
             batch.set_bytes(6, &params)?;
             return batch.dispatch_threadgroups((tg_x, 1, 1), (32, 4, 1));
         }
-        let (bm, kernel) = match (s <= 16, up.bits) {
+        // Use BM=16 (`hc_up16_*`, 4 CTAs/SM -> 432 CTAs/wave) through `S<=32` (`clade:RFC-131` M1):
+        // at `S=32` (`256` CTAs), BM=16 finishes in ONE wave (0 wave tail!) and the second M-tile
+        // hits A100's 40 MB L2 cache for `hc.up` (`2.16 MB`), whereas BM=32 (`128` CTAs on 108 SMs)
+        // suffers a 1.18-wave tail across all 81 HC layers! For `S>=33` (`S=64, 96`), BM=32 with
+        // 4 CTAs/SM launches `256`/`384` CTAs in a single wave.
+        let (bm, kernel) = match (s <= 32, up.bits) {
             (true, 4) => (16_usize, &self.hc_up16_4b),
             (false, 4) => (32_usize, &self.hc_up32_4b),
             (true, 8) => (16_usize, &self.hc_up16_8b),
