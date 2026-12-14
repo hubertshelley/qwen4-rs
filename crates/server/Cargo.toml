@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "kids", "svg"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -64,6 +64,10 @@ image = [
     "dep:base64",
     "dep:flux-schnell-core",
     "dep:tensa",
+]
+kids = [
+    "dep:tempfile",
+    "dep:tensa-kids",
 ]
 svg = [
     "dep:base64",
@@ -116,6 +120,7 @@ serde.workspace = true
 serde_json.workspace = true
 tensa = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-kids = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true

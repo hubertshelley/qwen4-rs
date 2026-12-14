@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "kids", "svg"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -48,6 +48,9 @@ video = [
 ]
 image = [
     "tensa-server/image",
+]
+kids = [
+    "tensa-server/kids",
 ]
 svg = [
     "dep:unlimited-svg-core",

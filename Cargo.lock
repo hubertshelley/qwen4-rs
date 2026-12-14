@@ -4913,6 +4913,7 @@ dependencies = [
  "tempfile",
  "tensa",
  "tensa-core",
+ "tensa-kids",
  "tensa-runtime",
  "thiserror",
  "tokenizers 0.23.2",
