@@ -442,10 +442,14 @@ impl<B: Backend> StreamSession<B> {
         let use_mtp = mtp_enabled && model.mtp.is_some() && mtp_draft_depth > 0;
         let k_depth = mtp_draft_depth.clamp(1, 4);
         let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
+        // Advance the LCG once to match the first-token sampling step already performed by
+        // `Qwen4Model::prefill_batched_sampled` (`clade:RFC-131` M0).
         let rng_counter: u64 = sampling
             .seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(1);
+            .wrapping_add(1)
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         let tok_out_buf = model.ctx.alloc_buffer(
             4_usize.saturating_mul((m_verify as usize).max(2)),
             Placement::Host,

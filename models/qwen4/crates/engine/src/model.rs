@@ -483,6 +483,14 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     /// Enables async MTP Prime submission when the caller guarantees [`Self::drain_pending`]
     /// before retiring/cloning caches.
     async_prime: bool,
+    /// Lazily cached reusable prefill scratch arena `(cap_total_s, cap_max_ctx, scratch)` so
+    /// burst `prefill_batched_sampled` avoids allocating a ~250 MiB arena per burst
+    /// (`clade:RFC-131` M0).
+    prefill_scratch: Option<(u32, u32, Scratch<B>)>,
+    /// Lazily cached device buffer for MTP prefill hidden-state capture `(cap_bytes, buf)`.
+    prefill_h_save: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible flat token-ID buffer for packed prefill `(cap_tokens, buf)`.
+    prefill_ids_buf: Option<(usize, B::Buffer)>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -1627,6 +1635,9 @@ impl<B: Backend> Qwen4Model<B> {
             mtp_k2: None,
             pending_prime: None,
             async_prime: false,
+            prefill_scratch: None,
+            prefill_h_save: None,
+            prefill_ids_buf: None,
             max_batch: cap,
             max_ctx,
         })
@@ -4707,10 +4718,33 @@ impl<B: Backend> Qwen4Model<B> {
         caches: &mut [&mut ModelCache<B>],
         ws: &mut BatchedDecodeWorkspace<B>,
     ) -> Result<Vec<u32>> {
+        self.prefill_batched_sampled(prompts, caches, None, ws)
+    }
+
+    /// Packed multi-prompt batch prefill with full per-slot greedy or stochastic sampling
+    /// (`clade:RFC-131` M0).
+    ///
+    /// Runs ONE 40-layer forward pass across all `prompts` concatenated along the sequence axis
+    /// (amortizing weight reads across the entire burst), reuses `ws.prefill_scratch` across
+    /// bursts (zero per-burst arena churn), samples each prompt's first token via `slots` (or
+    /// greedy argmax when `slots` is `None`), and primes each slot's MTP QSA cache when MTP is
+    /// active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] on empty/mismatched prompts or propagates GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn prefill_batched_sampled(
+        &self,
+        prompts: &[&[i32]],
+        caches: &mut [&mut ModelCache<B>],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<u32>> {
         let b = prompts.len();
-        if b == 0 || caches.len() != b {
+        if b == 0 || caches.len() != b || slots.is_some_and(|sl| sl.len() != b) {
             return Err(EngineError::InvalidInput(format!(
-                "prefill_batched_greedy mismatch: prompts={b}, caches={}",
+                "prefill_batched_sampled mismatch: prompts={b}, caches={}",
                 caches.len()
             )));
         }
@@ -4734,7 +4768,7 @@ impl<B: Backend> Qwen4Model<B> {
         for (p, cache) in prompts.iter().zip(caches.iter_mut()) {
             if p.is_empty() {
                 return Err(EngineError::InvalidInput(
-                    "empty prompt in prefill_batched_greedy".to_owned(),
+                    "empty prompt in prefill_batched_sampled".to_owned(),
                 ));
             }
             let p_len = u32::try_from(p.len()).map_err(|_| {
@@ -4759,19 +4793,59 @@ impl<B: Backend> Qwen4Model<B> {
         })?;
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
 
-        let prefill_scratch = Scratch::with_max_ctx_and_vocab(
-            &*self.ctx,
-            tc,
-            total_s,
-            max_ctx_needed,
-            self.active_vocab(),
-        )?;
-        let ids_buf = self.ctx.buffer_from_slice(&flat_ids)?;
+        let need_scratch_realloc = match &ws.prefill_scratch {
+            Some((cap_s, cap_ctx, _)) => total_s > *cap_s || max_ctx_needed > *cap_ctx,
+            None => true,
+        };
+        if need_scratch_realloc {
+            let cap_s = total_s.next_power_of_two().max(512);
+            let cap_ctx = max_ctx_needed.next_power_of_two().clamp(4096, 131_072);
+            let sc = Scratch::with_max_ctx_and_vocab(
+                &*self.ctx,
+                tc,
+                cap_s,
+                cap_ctx,
+                self.active_vocab(),
+            )?;
+            ws.prefill_scratch = Some((cap_s, cap_ctx, sc));
+        }
+        let ids_need = flat_ids.len();
+        if ws
+            .prefill_ids_buf
+            .as_ref()
+            .is_none_or(|(cap, _)| ids_need > *cap)
+        {
+            let cap_ids = ids_need.next_power_of_two().max(512);
+            let buf = self.ctx.alloc_buffer(cap_ids * 4, Placement::Host)?;
+            ws.prefill_ids_buf = Some((cap_ids, buf));
+        }
+        let h_save_bytes = (total_s as usize) * hc_d_bytes;
+        if self.mtp.is_some()
+            && ws
+                .prefill_h_save
+                .as_ref()
+                .is_none_or(|(cap, _)| h_save_bytes > *cap)
+        {
+            let cap_bytes = h_save_bytes.next_power_of_two().max(512 * hc_d_bytes);
+            let buf = self.ctx.alloc_buffer(cap_bytes, Placement::Device)?;
+            ws.prefill_h_save = Some((cap_bytes, buf));
+        }
+
+        if let Some((_, ref mut ids_buf)) = ws.prefill_ids_buf {
+            ids_buf.write_slice(&flat_ids)?;
+        }
+        let Some((_, _, ref prefill_scratch)) = ws.prefill_scratch else {
+            return Err(EngineError::InvalidInput(
+                "missing cached prefill scratch".to_owned(),
+            ));
+        };
+        let Some((_, ref ids_buf)) = ws.prefill_ids_buf else {
+            return Err(EngineError::InvalidInput(
+                "missing cached prefill ids buffer".to_owned(),
+            ));
+        };
         let h_save = if self.mtp.is_some() {
-            Some(
-                self.ctx
-                    .alloc_buffer((total_s as usize) * hc_d_bytes, Placement::Device)?,
-            )
+            ws.prefill_h_save.as_ref().map(|(_, b)| b)
         } else {
             None
         };
@@ -5278,7 +5352,7 @@ impl<B: Backend> Qwen4Model<B> {
                 &self.pipes,
                 tc,
                 &layer.mlp,
-                &prefill_scratch,
+                prefill_scratch,
                 total_s,
             )?;
         }
@@ -5320,7 +5394,7 @@ impl<B: Backend> Qwen4Model<B> {
         let ws_inj_a_v = wa.view(ws.scratch.inject_a)?;
         let ws_logits_v = wa.view(ws.scratch.logits)?;
 
-        if let Some(ref hs) = h_save {
+        if let Some(hs) = h_save {
             self.pipes
                 .copy_bf16_slice(&mut batch, h_view, hs.view(), 0, 0, total_s * hc_d)?;
         }
@@ -5374,15 +5448,26 @@ impl<B: Backend> Qwen4Model<B> {
         self.lm_head
             .encode_matmul(&self.pipes, &mut batch, ws_mixed_v, ws_logits_v, b_u32)?;
         batch.barrier()?;
-        self.pipes.argmax_bf16_mapped(
-            &mut batch,
-            ws_logits_v,
-            ws.out_tok_buf.view(),
-            self.vocab_c2o(),
-            b_u32,
-            self.active_vocab(),
-        )?;
-        batch.barrier()?;
+        if let Some(slot_views) = slots {
+            self.encode_batched_logits_sampling(
+                &mut batch,
+                &ws.scratch,
+                ws_logits_v,
+                ws.out_tok_buf.view(),
+                None,
+                slot_views,
+            )?;
+        } else {
+            self.pipes.argmax_bf16_mapped(
+                &mut batch,
+                ws_logits_v,
+                ws.out_tok_buf.view(),
+                self.vocab_c2o(),
+                b_u32,
+                self.active_vocab(),
+            )?;
+            batch.barrier()?;
+        }
 
         // Prime each prompt's 1-layer MTP QSA cache (`prompt_len - 1` tokens) using `h_save`!
         if let (Some(mtp), Some(hs)) = (self.mtp.as_ref(), h_save.as_ref()) {
@@ -5405,7 +5490,7 @@ impl<B: Backend> Qwen4Model<B> {
                         ids_shift,
                         prefix_len,
                         mtp_c,
-                        &prefill_scratch,
+                        prefill_scratch,
                         None,
                         None,
                     )?;
@@ -6617,6 +6702,27 @@ impl<B: Backend> Qwen4Model<B> {
             .encode_matmul(&self.pipes, batch, mixed_v, logits_v, s)?;
         batch.barrier()?;
 
+        self.encode_batched_logits_sampling(batch, scratch, logits_v, out_tok_ids, out_probs, slots)
+    }
+
+    /// Encodes batched GPU sampling over `logits_v [B, active_vocab]` (shared by
+    /// `encode_batched_decode_step_inner` and `prefill_batched_sampled`).
+    fn encode_batched_logits_sampling(
+        &self,
+        batch: &mut B::Batch,
+        scratch: &Scratch<B>,
+        logits_v: B::View<'_>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        slots: &[BatchedSlotSampling<'_, B>],
+    ) -> Result<()> {
+        let b_usize = slots.len();
+        let s = u32::try_from(b_usize).map_err(|_| {
+            EngineError::InvalidInput(format!("batch size {b_usize} overflows u32"))
+        })?;
+        let tc = &self.config.text_config;
+        let a = &scratch.arena;
+
         // 4. Batched GPU Sampling:
         //    - Fast path: all slots greedy with no penalties/grammar -> ONE `argmax_bf16_mapped`!
         //    - General path: concurrent per-slot BF16->F32/grammar/penalties + per-slot argmax or
@@ -6665,7 +6771,7 @@ impl<B: Backend> Qwen4Model<B> {
                 let lf = logits_f32_v.subslice(b * logits_f32_row_bytes, logits_f32_row_bytes)?;
                 let (mask_v, has_mask, mask_words) = match slot.grammar_mask.as_ref() {
                     Some((mv, mw)) => (B::reborrow(*mv), true, *mw),
-                    None => (lb, false, 0),
+                    None => (B::reborrow(lb), false, 0),
                 };
                 self.pipes.logits_bf16_to_f32_mask_mapped(
                     batch, lb, mask_v, lf, c2o, 1, active_v, has_mask, mask_words,
