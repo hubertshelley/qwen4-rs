@@ -72,30 +72,11 @@ All 7 models ran end-to-end through the single unified Rust binary and verified 
 
 ---
 
-### 2. Cohort A — NVIDIA A100-SXM4-80GB (`2,039 GB/s`): Same-Machine HTTP/SSE vs `vLLM 0.35.0`
-
-Identical host (`NVIDIA A100-SXM4-80GB`, CUDA `13.0`), identical OpenAI streaming HTTP/SSE client (`max_tokens=256`, `temperature=0.0`). Source: [`2026-12-13-a100-80gb-marlin-batched-mtp.json`](benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json).
-
-| Exact Same-Workload Comparison (HTTP/SSE) | **`tensa serve 0.1.0`** (Lossless 8b dense + Marlin MoE + Batched MTP) | **`vllm serve 0.35.0`** (`AWQ-INT4` Marlin) | Same-Cohort Ratio |
-| :--- | ---: | ---: | :--- |
-| **Warm Startup / Load Time** | **`19.8 s`** (incl. `4.79 s` Marlin repack) | `176.8 s` (`131.9 s` repack + `44.9 s` init) | **`tensa` 8.9× faster** |
-| **Resident VRAM → After Unload** | **`33.0 GiB -> 0.00 GiB`** | `77.0 GiB` (permanently locked) | **`tensa` frees 100%** |
-| **Distinct `B = 1` Solo** | **`231.8–257.5 tok/s`** (`16.1–23.4 ms` TTFT) | `127.0 tok/s` (`62.5 ms` TTFT) | **`tensa` 1.83–2.03×** |
-| **Distinct `B = 4` Concurrent** | **`495.6 tok/s`** (`123.9 /user`, `63.0 ms` TTFT) | `268.4 tok/s` (`67.1 /user`) | **`tensa` 1.85×** |
-| **Distinct `B = 8` Concurrent** | **`745.5 tok/s`** (`93.2 /user`, `99.1 ms` TTFT) | `501.7 tok/s` (`62.7 /user`) | **`tensa` 1.49×** |
-| **Distinct `B = 16` Concurrent** | **`1,075.0 tok/s`** (`67.2 /user`, `203.6 ms` TTFT) | `867.3 tok/s` (`54.2 /user`) | **`tensa` 1.24×** |
-| **Distinct `B = 32` Concurrent** | **`1,428.2 tok/s`** (`44.6 /user`, `378.6 ms` TTFT) | — | Scales past 1.4k HTTP |
-| **SamePrompt `B = 8` Burst** | **`1,161.0 tok/s`** (`145.1 /user`, `52.3 ms` TTFT) | `782.4 tok/s` (`97.8 /user`) | **`tensa` 1.48×** |
-| **SamePrompt `B = 16` Burst** | **`1,760.6 tok/s`** (`110.0 /user`, `96.8 ms` TTFT) | `1,417.5 tok/s` (`88.6 /user`) | **`tensa` 1.24×** |
-| **SamePrompt `B = 32` Burst** | **`2,260.8 tok/s`** (`70.7 /user`, `184.2 ms` TTFT) | — | Scales past 2.26k HTTP |
-
----
-
-### 3. Cohort B — NVIDIA A100-SXM4-40GB (`1,555 GB/s`): RFC-129 M0–M3 & CUDA Roofline
+### 2. Cohort A — Latest NVIDIA A100-SXM4-40GB (`1,555 GB/s`): RFC-129 M0–M3 & CUDA Roofline
 
 Sources: [`2026-12-14-a100-40gb-qwen4-rfc129.json`](benchmarks/results/2026-12-14-a100-40gb-qwen4-rfc129.json), [`2026-12-14-a100-40gb-roofline-v2.json`](benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json), and same-host baselines in [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json). End-to-end **HTTP/SSE** and **Pure Engine** are strictly separated below, and both **Greedy (`temp=0`)** and **Stochastic (`temp=0.7, top_p=0.95`)** lossless Batched MTP are reported explicitly.
 
-#### B1. End-to-End HTTP/SSE (`256t` streaming, `tensa serve` vs same-host `vLLM 0.35.0` & `Ollama 0.40.22`)
+#### A1. End-to-End HTTP/SSE (`256t` streaming, `tensa serve` vs same-host `vLLM 0.35.0` & `Ollama 0.40.22`)
 
 | Workload (A100-40GB HTTP/SSE) | `tensa` Native 8b + FP32 GDN *(default)* | `tensa` Native 8b + INT8 GDN (`TENSA_GDN_STATE_DTYPE=int8`, Greedy / `temp=0.7`) | Same-Host Competitor (Exact Same Workload) |
 | :--- | ---: | ---: | :--- |
@@ -107,7 +88,7 @@ Sources: [`2026-12-14-a100-40gb-qwen4-rfc129.json`](benchmarks/results/2026-12-1
 | **Distinct `B = 32`** | — *(FP16 GDN: `1,648.1`)* | **`1,668.2`** (`353.5 ms`) / **`1,595.1 tok/s`** (`355.4 ms`) | `0.00 GiB` unload verified via API & `nvidia-smi` (`0 MiB`) |
 | **SamePrompt `B = 32`** | — *(FP16 GDN: **`2,275.1`**)* | **`2,166.4`** (`185.9 ms`) / **`2,000.0 tok/s`** (`191.8 ms`) | Real stochastic `temp=0.7` serving hits **2,000 tok/s** over HTTP/SSE |
 
-#### B2. Pure Engine Decode Ceiling (`m5_batched_decode_bench`, 128 steps, no HTTP/prefill)
+#### A2. Pure Engine Decode Ceiling (`m5_batched_decode_bench`, 128 steps, no HTTP/prefill)
 
 | Engine Config (A100-40GB, `1,555 GB/s`) | Batch | Non-MTP Distinct | MTP Distinct Greedy / `temp=0.7` | MTP SamePrompt Greedy / `temp=0.7` | Roofline Highlights |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -115,6 +96,25 @@ Sources: [`2026-12-14-a100-40gb-qwen4-rfc129.json`](benchmarks/results/2026-12-1
 | **Native 8b + INT8 GDN** | `B = 16` | **`1,154.3 tok/s`** (`13.86 ms`) | `K=1`: **`1,425.9`** / **`1,403.1`** · `K=2`: **`1,406.7`** / `1,381.0` | `K=1`: **`2,261.6`** · `K=2`: **`2,197.3`** (`EXACT`) | Stochastic `temp=0.7` within 1.6% of greedy |
 | **Native 8b + INT8 GDN** | `B = 32` | **`1,808.6 tok/s`** (`17.69 ms`) | `K=1`: **`2,130.0`** / **`2,068.1 tok/s`** | `K=1`: **`3,285.3 tok/s`** (`18.52 ms/cyc`) | `-74.6%` GDN state (`15.23 MiB/session`), +7.3% over FP16 |
 | **4-bit Dense Marlin + INT8 GDN** | `B = 64` | **`2,651.6 tok/s`** (`24.14 ms`) | `K=1`: **`3,013.4 tok/s`** (`37.29 ms/cyc`) | `K=1`: **`3,743.8`** / **`3,378.1 tok/s`** (`temp=0.7`) | **3,013 tok/s Distinct** · **3,744 tok/s Peak** (+13.6% vs v2) |
+
+---
+
+### 3. Cohort B — Earlier NVIDIA A100-SXM4-80GB (`2,039 GB/s`, Dec 13 Pre-RFC-129): Full-Matrix vs `vLLM 0.35.0`
+
+Retained for exact `B=1..16` Distinct & SamePrompt head-to-head parity against `vllm serve 0.35.0` on the same 80 GB host (`max_tokens=256`, `temperature=0.0`). Note that our latest RFC-129 build on A100-40GB (Cohort A above) already outperforms every Distinct row below despite 31% less memory bandwidth. Source: [`2026-12-13-a100-80gb-marlin-batched-mtp.json`](benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json).
+
+| Exact Same-Workload Comparison (HTTP/SSE, Dec 13 Pre-RFC-129) | **`tensa serve 0.1.0`** (Lossless 8b dense + Marlin MoE + Batched MTP) | **`vllm serve 0.35.0`** (`AWQ-INT4` Marlin) | Same-Cohort Ratio |
+| :--- | ---: | ---: | :--- |
+| **Warm Startup / Load Time** | **`19.8 s`** (incl. `4.79 s` Marlin repack) | `176.8 s` (`131.9 s` repack + `44.9 s` init) | **`tensa` 8.9× faster** |
+| **Resident VRAM → After Unload** | **`33.0 GiB -> 0.00 GiB`** | `77.0 GiB` (permanently locked) | **`tensa` frees 100%** |
+| **Distinct `B = 1` Solo** | **`231.8–257.5 tok/s`** (`16.1–23.4 ms` TTFT) | `127.0 tok/s` (`62.5 ms` TTFT) | **`tensa` 1.83–2.03×** |
+| **Distinct `B = 4` Concurrent** | **`495.6 tok/s`** (`123.9 /user`, `63.0 ms` TTFT) | `268.4 tok/s` (`67.1 /user`) | **`tensa` 1.85×** |
+| **Distinct `B = 8` Concurrent** | **`745.5 tok/s`** (`93.2 /user`, `99.1 ms` TTFT) | `501.7 tok/s` (`62.7 /user`) | **`tensa` 1.49×** |
+| **Distinct `B = 16` Concurrent** | **`1,075.0 tok/s`** (`67.2 /user`, `203.6 ms` TTFT) | `867.3 tok/s` (`54.2 /user`) | **`tensa` 1.24×** |
+| **Distinct `B = 32` Concurrent** | **`1,428.2 tok/s`** (`44.6 /user`, `378.6 ms` TTFT) | — | Scales past 1.4k HTTP |
+| **SamePrompt `B = 8` Burst** | **`1,161.0 tok/s`** (`145.1 /user`, `52.3 ms` TTFT) | `782.4 tok/s` (`97.8 /user`) | **`tensa` 1.48×** |
+| **SamePrompt `B = 16` Burst** | **`1,760.6 tok/s`** (`110.0 /user`, `96.8 ms` TTFT) | `1,417.5 tok/s` (`88.6 /user`) | **`tensa` 1.24×** |
+| **SamePrompt `B = 32` Burst** | **`2,260.8 tok/s`** (`70.7 /user`, `184.2 ms` TTFT) | — | Scales past 2.26k HTTP |
 
 ---
 
