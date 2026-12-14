@@ -18,7 +18,7 @@ use tensa_core::{BackendError, BatchOptions, CommandList, KernelEncoder, Pending
 use crate::{
     buffer::{Allocation, CudaView},
     context::{CudaContext, CudaKernel},
-    graph::{GraphCache, Launch, Recorded},
+    graph::{DagEvent, GraphCache, Launch, Recorded},
 };
 
 /// Largest uniform accepted by [`KernelEncoder::set_bytes`] (CUDA's kernel parameter space is
@@ -55,8 +55,9 @@ pub(crate) struct BatchStorage {
     /// Word offset of each kernel parameter, indexed by `Launch::params`.
     param_offsets: Vec<usize>,
     launches: Vec<Launch>,
-    /// Launch indices at which a barrier was placed (sorted, deduplicated).
-    barriers: Vec<usize>,
+    /// Ordered DAG synchronization events `(launch_index, event)` (barriers and parallel
+    /// fork/join branches).
+    dag_events: Vec<(usize, DagEvent)>,
 }
 
 impl BatchStorage {
@@ -67,7 +68,7 @@ impl BatchStorage {
             args: Vec::with_capacity(16_384),
             param_offsets: Vec::with_capacity(8_192),
             launches: Vec::with_capacity(640),
-            barriers: Vec::with_capacity(640),
+            dag_events: Vec::with_capacity(768),
         }
     }
 
@@ -77,7 +78,7 @@ impl BatchStorage {
         self.args.clear();
         self.param_offsets.clear();
         self.launches.clear();
-        self.barriers.clear();
+        self.dag_events.clear();
     }
 }
 
@@ -309,7 +310,7 @@ impl CommandBatch {
             launches: &self.storage.launches,
             param_offsets: &self.storage.param_offsets,
             args: &mut self.storage.args,
-            barriers: &self.storage.barriers,
+            dag_events: &self.storage.dag_events,
             concurrent: self.concurrent,
         };
         if self
@@ -467,11 +468,29 @@ impl CommandList for CommandBatch {
 
     fn barrier(&mut self) -> Result<()> {
         // Direct submission runs launches in recording order anyway; graph replay of a concurrent
-        // batch turns the barriers into dependencies.
+        // batch turns the barriers into DAG dependencies.
         let at = self.storage.launches.len();
-        if at > 0 && self.storage.barriers.last() != Some(&at) {
-            self.storage.barriers.push(at);
+        if at > 0 && self.storage.dag_events.last() != Some(&(at, DagEvent::Barrier)) {
+            self.storage.dag_events.push((at, DagEvent::Barrier));
         }
+        Ok(())
+    }
+
+    fn parallel_branch_begin(&mut self) -> Result<()> {
+        let at = self.storage.launches.len();
+        self.storage.dag_events.push((at, DagEvent::BranchBegin));
+        Ok(())
+    }
+
+    fn parallel_branch_next(&mut self) -> Result<()> {
+        let at = self.storage.launches.len();
+        self.storage.dag_events.push((at, DagEvent::BranchNext));
+        Ok(())
+    }
+
+    fn parallel_branch_join(&mut self) -> Result<()> {
+        let at = self.storage.launches.len();
+        self.storage.dag_events.push((at, DagEvent::BranchJoin));
         Ok(())
     }
 

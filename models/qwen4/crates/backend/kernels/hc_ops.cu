@@ -308,9 +308,9 @@ __device__ __forceinline__ void hc_up_post_mix_presilu_impl(
 //   and ZERO second barrier!
 // - Pass 2+3 issues all down_proj weight loads UP FRONT before normalizing u_regs and writing
 //   normed_out (on block 0), hiding DRAM weight latency behind RMSNorm ALU.
-template <int BITS>
+template <int BITS, bool PREV_IS_F32 = false>
 __device__ __forceinline__ void hc_inject_norm_down_impl(
-    const bfloat* __restrict__ h_in, bfloat* __restrict__ h_out, const bfloat* __restrict__ prev_x,
+    const bfloat* __restrict__ h_in, bfloat* __restrict__ h_out, const void* __restrict__ prev_x_raw,
     const bfloat* __restrict__ inject, const bfloat* __restrict__ w_norm, bfloat* __restrict__ normed_out,
     const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s, const bfloat* __restrict__ down_b,
     float* __restrict__ w_silu_out, bfloat* __restrict__ inject_out, const HcInjectNormDownParams& p,
@@ -345,7 +345,8 @@ __device__ __forceinline__ void hc_inject_norm_down_impl(
 
     const bfloat* h_row = h_in + h_base;
     bfloat* ho_row = h_out + h_base;
-    const bfloat* x_row = prev_x + x_base;
+    const bfloat* x_bf16_row = reinterpret_cast<const bfloat*>(prev_x_raw) + x_base;
+    const float* x_f32_row = reinterpret_cast<const float*>(prev_x_raw) + x_base;
     const bfloat* w_row = w_norm + w_base;
     bfloat* n_row = normed_out + h_base;
 
@@ -363,22 +364,41 @@ __device__ __forceinline__ void hc_inject_norm_down_impl(
                 const uint4 hq = __ldg(reinterpret_cast<const uint4*>(h_row + off));
                 uint4 uq = hq;
                 if (p.has_inject != 0u) {
-                    const uint4 xq = __ldg(reinterpret_cast<const uint4*>(x_row + off));
                     const uint hw[4] = {hq.x, hq.y, hq.z, hq.w};
-                    const uint xw[4] = {xq.x, xq.y, xq.z, xq.w};
                     uint uw[4];
+                    if constexpr (PREV_IS_F32) {
+                        const float4 xf0 = __ldg(reinterpret_cast<const float4*>(x_f32_row + off));
+                        const float4 xf1 = __ldg(reinterpret_cast<const float4*>(x_f32_row + off + 4u));
+                        const float xv[8] = {xf0.x, xf0.y, xf0.z, xf0.w, xf1.x, xf1.y, xf1.z, xf1.w};
 #pragma unroll
-                    for (uint j = 0; j < 4; ++j) {
-                        const float h0 = __uint_as_float(hw[j] << 16);
-                        const float h1 = __uint_as_float(hw[j] & 0xffff0000u);
-                        const float x0 = __uint_as_float(xw[j] << 16);
-                        const float x1 = __uint_as_float(xw[j] & 0xffff0000u);
-                        const ushort b0 = q4_f32_to_bf16(fmaf(inj, x0, h0));
-                        const ushort b1 = q4_f32_to_bf16(fmaf(inj, x1, h1));
-                        uw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
-                        const float u0 = q4_bf16_to_f32(b0);
-                        const float u1 = q4_bf16_to_f32(b1);
-                        sq = fmaf(u0, u0, fmaf(u1, u1, sq));
+                        for (uint j = 0; j < 4; ++j) {
+                            const float h0 = __uint_as_float(hw[j] << 16);
+                            const float h1 = __uint_as_float(hw[j] & 0xffff0000u);
+                            const float x0 = round_bf16(xv[2u * j]);
+                            const float x1 = round_bf16(xv[2u * j + 1u]);
+                            const ushort b0 = q4_f32_to_bf16(fmaf(inj, x0, h0));
+                            const ushort b1 = q4_f32_to_bf16(fmaf(inj, x1, h1));
+                            uw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+                            const float u0 = q4_bf16_to_f32(b0);
+                            const float u1 = q4_bf16_to_f32(b1);
+                            sq = fmaf(u0, u0, fmaf(u1, u1, sq));
+                        }
+                    } else {
+                        const uint4 xq = __ldg(reinterpret_cast<const uint4*>(x_bf16_row + off));
+                        const uint xw[4] = {xq.x, xq.y, xq.z, xq.w};
+#pragma unroll
+                        for (uint j = 0; j < 4; ++j) {
+                            const float h0 = __uint_as_float(hw[j] << 16);
+                            const float h1 = __uint_as_float(hw[j] & 0xffff0000u);
+                            const float x0 = __uint_as_float(xw[j] << 16);
+                            const float x1 = __uint_as_float(xw[j] & 0xffff0000u);
+                            const ushort b0 = q4_f32_to_bf16(fmaf(inj, x0, h0));
+                            const ushort b1 = q4_f32_to_bf16(fmaf(inj, x1, h1));
+                            uw[j] = static_cast<uint>(b0) | (static_cast<uint>(b1) << 16);
+                            const float u0 = q4_bf16_to_f32(b0);
+                            const float u1 = q4_bf16_to_f32(b1);
+                            sq = fmaf(u0, u0, fmaf(u1, u1, sq));
+                        }
                     }
                     uq = make_uint4(uw[0], uw[1], uw[2], uw[3]);
                     if (write_global) {
@@ -1170,12 +1190,26 @@ HC_OPS_DEFINE_UP_FUSED(4)
         const bfloat* __restrict__ down_b, float* __restrict__ w_silu_out,                                 \
         bfloat* __restrict__ inject_out, const hc_detail::HcInjectNormDownParams p
 
+#define HC_INJECT_NORM_F32_DOWN_ARGS                                                                       \
+    Q4_GRID_PARAM, const bfloat* __restrict__ h_in, bfloat* __restrict__ h_out,                            \
+        const float* __restrict__ prev_x, const bfloat* __restrict__ inject,                               \
+        const bfloat* __restrict__ w_norm, bfloat* __restrict__ normed_out,                                \
+        const uchar* __restrict__ down_w, const bfloat* __restrict__ down_s,                               \
+        const bfloat* __restrict__ down_b, float* __restrict__ w_silu_out,                                 \
+        bfloat* __restrict__ inject_out, const hc_detail::HcInjectNormDownParams p
+
 #define HC_DEFINE_INJECT_NORM_DOWN(BITS)                                                                   \
     Q4_KERNEL hc_inject_norm_down_##BITS##b(HC_INJECT_NORM_DOWN_ARGS) {                                    \
         (void)q4_threads_per_grid;                                                                         \
-        hc_detail::hc_inject_norm_down_impl<BITS>(h_in, h_out, prev_x, inject, w_norm, normed_out, down_w, \
-                                                  down_s, down_b, w_silu_out, inject_out, p,               \
-                                                  threadgroup_position_in_grid());                         \
+        hc_detail::hc_inject_norm_down_impl<BITS, false>(h_in, h_out, prev_x, inject, w_norm, normed_out,  \
+                                                         down_w, down_s, down_b, w_silu_out, inject_out,   \
+                                                         p, threadgroup_position_in_grid());               \
+    }                                                                                                      \
+    Q4_KERNEL hc_inject_norm_f32_down_##BITS##b(HC_INJECT_NORM_F32_DOWN_ARGS) {                            \
+        (void)q4_threads_per_grid;                                                                         \
+        hc_detail::hc_inject_norm_down_impl<BITS, true>(h_in, h_out, prev_x, inject, w_norm, normed_out,   \
+                                                        down_w, down_s, down_b, w_silu_out, inject_out, p, \
+                                                        threadgroup_position_in_grid());                   \
     }
 
 HC_DEFINE_INJECT_NORM_DOWN(8)

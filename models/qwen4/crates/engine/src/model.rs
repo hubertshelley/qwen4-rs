@@ -9017,8 +9017,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     norm_p: HcNormParams,
     lowrank: u32,
 ) -> Result<B::View<'a>> {
-    if !matches!(pending, Some(PendingInject::F32(..)))
-        && let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
+    if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
         && pipes.can_fuse_hc_inject_norm_down(
             norm_p.s,
             norm_p.hc,
@@ -9029,35 +9028,66 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         && matches!(up_q.bits, 8 | 6 | 4)
         && hc_up_v.len_bytes() >= (norm_p.s as usize) * (lowrank as usize) * 4
     {
-        let (has_inject, px, pinj, next_h) = match pending {
-            Some(PendingInject::Bf16(px, pinj)) => {
-                (true, B::reborrow(px), B::reborrow(pinj), h_alt_view)
-            }
-            None | Some(PendingInject::F32(..)) => (
-                false,
-                B::reborrow(mixed_v),
-                B::reborrow(inject_out_v),
-                h_view,
-            ),
-        };
         // Reuse `hc_up_v` (`S * HC * D * 2` bytes, unused on the fused path) as f32 `w_silu`
         // (`S * lowrank * 4` bytes).
-        pipes.hc_inject_norm_down(
-            batch,
-            h_view,
-            h_alt_view,
-            px,
-            pinj,
-            hc.hc_norm.view(),
-            normed_v,
-            down_q.as_view(),
-            hc_up_v,
-            B::reborrow(inject_out_v),
-            norm_p,
-            lowrank,
-            has_inject,
-            hc.emit_inject,
-        )?;
+        let next_h = match pending {
+            Some(PendingInject::F32(px_f32, pinj)) => {
+                pipes.hc_inject_norm_f32_down(
+                    batch,
+                    h_view,
+                    h_alt_view,
+                    B::reborrow(px_f32),
+                    B::reborrow(pinj),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    B::reborrow(inject_out_v),
+                    norm_p,
+                    lowrank,
+                    hc.emit_inject,
+                )?;
+                h_alt_view
+            }
+            Some(PendingInject::Bf16(px, pinj)) => {
+                pipes.hc_inject_norm_down(
+                    batch,
+                    h_view,
+                    h_alt_view,
+                    B::reborrow(px),
+                    B::reborrow(pinj),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    B::reborrow(inject_out_v),
+                    norm_p,
+                    lowrank,
+                    true,
+                    hc.emit_inject,
+                )?;
+                h_alt_view
+            }
+            None => {
+                pipes.hc_inject_norm_down(
+                    batch,
+                    h_view,
+                    h_view,
+                    B::reborrow(mixed_v),
+                    B::reborrow(inject_out_v),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    B::reborrow(inject_out_v),
+                    norm_p,
+                    lowrank,
+                    false,
+                    hc.emit_inject,
+                )?;
+                h_view
+            }
+        };
         batch.barrier()?;
         pipes.hc_up_post_mix_presilu_m(
             batch,
@@ -9074,37 +9104,72 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         batch.barrier()?;
         return Ok(next_h);
     }
-    match pending {
-        Some(PendingInject::Bf16(px, pinj)) => {
-            pipes.hc_inject_and_norm(
-                batch,
+    let next_h = if let LinearWeight::Marlin(down_m) = &hc.down
+        && pipes.can_fuse_hc_inject_norm_down_marlin(norm_p.s, norm_p.hc, norm_p.d, down_m.bits)
+    {
+        let (inject_mode, px, pinj, out_h) = match pending {
+            Some(PendingInject::Bf16(px, pinj)) => {
+                (1_u32, B::reborrow(px), B::reborrow(pinj), h_alt_view)
+            }
+            Some(PendingInject::F32(px_f32, pinj)) => {
+                (2_u32, B::reborrow(px_f32), B::reborrow(pinj), h_alt_view)
+            }
+            None => (
+                0_u32,
+                B::reborrow(mixed_v),
+                B::reborrow(inject_out_v),
                 h_view,
-                px,
-                pinj,
-                hc.hc_norm.view(),
-                normed_v,
-                norm_p,
-            )?;
+            ),
+        };
+        pipes.hc_inject_norm_down_marlin(
+            batch,
+            h_view,
+            out_h,
+            px,
+            pinj,
+            hc.hc_norm.view(),
+            normed_v,
+            down_m.as_view(),
+            hc_down_v,
+            norm_p,
+            inject_mode,
+        )?;
+        batch.barrier()?;
+        out_h
+    } else {
+        match pending {
+            Some(PendingInject::Bf16(px, pinj)) => {
+                pipes.hc_inject_and_norm(
+                    batch,
+                    h_view,
+                    px,
+                    pinj,
+                    hc.hc_norm.view(),
+                    normed_v,
+                    norm_p,
+                )?;
+            }
+            Some(PendingInject::F32(px_f32, pinj)) => {
+                pipes.hc_inject_and_norm_f32(
+                    batch,
+                    h_view,
+                    px_f32,
+                    pinj,
+                    hc.hc_norm.view(),
+                    normed_v,
+                    norm_p,
+                )?;
+            }
+            None => {
+                pipes.hc_norm(batch, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
+            }
         }
-        Some(PendingInject::F32(px_f32, pinj)) => {
-            pipes.hc_inject_and_norm_f32(
-                batch,
-                h_view,
-                px_f32,
-                pinj,
-                hc.hc_norm.view(),
-                normed_v,
-                norm_p,
-            )?;
-        }
-        None => {
-            pipes.hc_norm(batch, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
-        }
-    }
-    batch.barrier()?;
-    hc.down
-        .encode_matmul(pipes, batch, normed_v, hc_down_v, norm_p.s)?;
-    batch.barrier()?;
+        batch.barrier()?;
+        hc.down
+            .encode_matmul(pipes, batch, normed_v, hc_down_v, norm_p.s)?;
+        batch.barrier()?;
+        h_view
+    };
     if let LinearWeight::Marlin(up_m) = &hc.up {
         pipes.hc_up_post_mix_marlin(
             batch,
@@ -9121,7 +9186,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
             hc.emit_inject,
         )?;
         batch.barrier()?;
-        return Ok(h_view);
+        return Ok(next_h);
     }
     if let LinearWeight::Raw(up_q) = &hc.up {
         if pipes.can_fuse_hc_up_post_mix_m(norm_p.s, up_q.bits) {
@@ -9140,7 +9205,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
                 hc.emit_inject,
             )?;
             batch.barrier()?;
-            return Ok(h_view);
+            return Ok(next_h);
         }
         if pipes.can_fuse_hc_up_post_mix_tc(
             norm_p.s,
@@ -9165,7 +9230,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
                 hc.emit_inject,
             )?;
             batch.barrier()?;
-            return Ok(h_view);
+            return Ok(next_h);
         }
     }
     let mix_p = HcMixParams {
@@ -9191,7 +9256,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         mix_p,
     )?;
     batch.barrier()?;
-    Ok(h_view)
+    Ok(next_h)
 }
 
 /// Encodes one QSA attention block (used by both the 10 main QSA layers AND the 1-layer MTP head):
@@ -9365,16 +9430,20 @@ pub(crate) fn encode_moe_block<B: Backend>(
         g: 64,
     };
 
-    // Fast SM80+ Marlin MoE path: fused TC router+topk || fused Marlin shared_gate_up+SwiGLU ||
-    // shared_gate -> concurrent (Marlin shared_down || split-queue task builder) -> concurrent
-    // (moe_seed_accum_f32 || small-task GEMV || TC MMA gate_up) -> concurrent (small-task GEMV ||
-    // TC MMA down + L2-hot FP32 atomicAdd)! Eliminates `expert_out` & 40 `moe_combine_shared`!
+    // Fast SM80+ Marlin MoE path with explicit dual-branch DAG overlap (`clade:RFC-129` M1):
+    // - Branch 0 (Routed): router(+topk) -> [build_marlin_tasks] -> routed gate_up+SwiGLU
+    // - Branch 1 (Shared): (shared_gate_up+SwiGLU || shared_gate) -> shared_down ->
+    //   [seed_accum_f32]
+    // - Join -> routed down (+ L2-hot FP32 atomicAdd or GEMV combine)
+    // Branch 0 and Branch 1 touch disjoint scratch buffers and run concurrently inside CUDA Graph!
     if let MoeRoutedWeights::Marlin { gu, down } = &mlp.routed {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
         let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
 
-        // Stage 1 (concurrent): [router(+topk) || shared_gate_up(+SwiGLU) || shared_gate]
+        batch.parallel_branch_begin()?;
+
+        // Branch 0 (Routed Expert path): router -> [topk] -> [build_tasks] -> routed gate_up
         if fuse_router_topk {
             pipes.moe_router_topk(
                 batch,
@@ -9387,7 +9456,40 @@ pub(crate) fn encode_moe_block<B: Backend>(
             )?;
         } else {
             pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
+            batch.barrier()?;
+            pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
         }
+        batch.barrier()?;
+        if s <= 2 {
+            pipes.moe_marlin_gemv_gate_up_swiglu_4b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                gu.as_view(),
+                moe_inter_v,
+                moe_p,
+            )?;
+        } else {
+            pipes.moe_build_marlin_tasks(
+                batch,
+                moe_idx_v,
+                expert_offsets_v,
+                sorted_slots_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            pipes.moe_marlin_gate_up_f32_4b(
+                batch,
+                mixed_v,
+                sorted_slots_v,
+                gu.as_view(),
+                moe_inter_v,
+                moe_p,
+            )?;
+        }
+
+        // Branch 1 (Shared Expert path): overlaps completely with Branch 0!
+        batch.parallel_branch_next()?;
         let sh_swiglu_fused = match &mlp.shared_gate_up {
             LinearWeight::Marlin(mw) => {
                 pipes.qmm_marlin_swiglu(batch, mixed_v, mw.as_view(), sh_act_v, s)?;
@@ -9400,41 +9502,34 @@ pub(crate) fn encode_moe_block<B: Backend>(
         };
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
         batch.barrier()?;
-
-        if !fuse_router_topk || !sh_swiglu_fused {
-            if !fuse_router_topk {
-                pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
-            }
-            if !sh_swiglu_fused {
-                pipes.swiglu_split_last(
-                    batch,
-                    sh_gu_v,
-                    sh_act_v,
-                    s,
-                    tc.shared_expert_intermediate_size,
-                )?;
-            }
+        if !sh_swiglu_fused {
+            pipes.swiglu_split_last(
+                batch,
+                sh_gu_v,
+                sh_act_v,
+                s,
+                tc.shared_expert_intermediate_size,
+            )?;
             batch.barrier()?;
         }
-
-        // Stage 2 (concurrent): for S <= 2, run `shared_down` + direct Marlin MoE GEMV
-        // (zero `moe_build_marlin_tasks`, zero `expert_out`, zero `combine_shared`);
-        // for S >= 3, overlap `shared_down` with `moe_build_marlin_tasks` and run split-queue
-        // hybrid Marlin MoE directly into L2-hot FP32 `moe_accum_v`!
-        if s <= 2 {
-            mlp.shared_down
-                .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        mlp.shared_down
+            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        if s > 2 {
             batch.barrier()?;
-            pipes.moe_marlin_gemv_exec_and_combine_4b(
+            pipes.moe_seed_accum_f32(batch, sh_out_v, sh_gate_v, moe_accum_v, moe_p)?;
+        }
+
+        batch.parallel_branch_join()?;
+
+        if s <= 2 {
+            pipes.moe_marlin_gemv_down_combine_4b(
                 batch,
-                mixed_v,
+                moe_inter_v,
                 moe_idx_v,
                 moe_w_v,
-                gu.as_view(),
                 down.as_view(),
                 sh_out_v,
                 sh_gate_v,
-                moe_inter_v,
                 block_out_v,
                 moe_p,
             )?;
@@ -9442,21 +9537,12 @@ pub(crate) fn encode_moe_block<B: Backend>(
             return Ok(false);
         }
 
-        mlp.shared_down
-            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
-        pipes.moe_build_marlin_tasks(batch, moe_idx_v, expert_offsets_v, sorted_slots_v, moe_p)?;
-        batch.barrier()?;
-
-        pipes.moe_marlin_exec_f32_4b(
+        pipes.moe_marlin_down_f32_4b(
             batch,
-            mixed_v,
+            moe_inter_v,
             sorted_slots_v,
             moe_w_v,
-            gu.as_view(),
             down.as_view(),
-            sh_out_v,
-            sh_gate_v,
-            moe_inter_v,
             moe_accum_v,
             moe_p,
         )?;
