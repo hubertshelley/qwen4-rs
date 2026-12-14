@@ -27,7 +27,7 @@ use qwen4_rs_backend::{
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
 use crate::{
-    cache::{LayerCache, ModelCache, Scratch, VerifyTrace},
+    cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
     error::{EngineError, Result},
     mtp::{
@@ -318,28 +318,50 @@ impl<B: Backend> Default for BatchedSlotSampling<'_, B> {
 const GDN_SLOT_DESC_BYTES: usize = 24;
 /// Byte size of one `GdnVerify2SlotDesc` entry (`rec_state`, `spec_state`).
 const GDN_VERIFY2_SLOT_DESC_BYTES: usize = 16;
+/// Byte size of one `GdnVerify3SlotDesc` entry (`rec_state`, `spec1_state`, `spec2_state`).
+const GDN_VERIFY3_SLOT_DESC_BYTES: usize = 24;
 /// Byte size of one `QsaSlotDesc` entry (`k_cache`, `v_cache`, `pending_k`, `block_keys`,
 /// `offset`, `max_ctx`, `n_blocks`, `_pad`).
 const QSA_SLOT_DESC_BYTES: usize = 48;
 /// Byte size of one `PleSlotDesc` entry (`prev_tail`, `new_tail`, `prev_conv`, `new_conv`).
 const PLE_SLOT_DESC_BYTES: usize = 32;
 
-/// Per-slot outcome of one K=1 Batched MTP speculative decode cycle (`1` or `2` emitted tokens).
+/// Deferred block output waiting to be injected into the next Hyper-Connection norm (or
+/// standalone `hc_inject_add`): either standard BF16 (`block_out`) or L2-hot FP32 (`moe_accum_f32`)
+/// emitted directly by split-queue Marlin MoE `atomicAdd`.
+pub(crate) enum PendingInject<'a, B: Backend> {
+    Bf16(B::View<'a>, B::View<'a>),
+    F32(B::View<'a>, B::View<'a>),
+}
+
+impl<B: Backend> Clone for PendingInject<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for PendingInject<'_, B> {}
+
+/// Per-slot outcome of one K=1 or K=2 Batched MTP speculative decode cycle (`1..=3` emitted
+/// tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchedMtpSlotOutcome {
     /// Emitted tokens in order (`emitted[..count as usize]`).
-    pub emitted: [u32; 2],
-    /// Number of emitted tokens (`1` on draft reject / stop boundary, `2` on draft accept).
+    pub emitted: [u32; 3],
+    /// Number of emitted tokens (`1` on reject / stop boundary, `2` on 1 accept, `3` on 2
+    /// accepts).
     pub count: u8,
-    /// Whether the speculative draft token matched the main model's prediction.
-    pub accepted_draft: bool,
+    /// Number of draft tokens proposed in this cycle (`1` for K=1, `2` for K=2).
+    pub drafted: u8,
+    /// Number of draft tokens accepted in this cycle (`0`, `1`, or `2`).
+    pub accepted_drafts: u8,
 }
 
 impl BatchedMtpSlotOutcome {
-    /// Slice of emitted tokens (`len == 1` or `2`).
+    /// Slice of emitted tokens (`len` in `1..=3`).
     #[must_use]
     pub fn tokens(&self) -> &[u32] {
-        &self.emitted[..usize::from(self.count).min(2)]
+        &self.emitted[..usize::from(self.count).min(3)]
     }
 }
 
@@ -364,6 +386,8 @@ struct BatchedMtpWorkspace<B: Backend> {
     spec_ple_tail: Vec<Vec<B::Buffer>>,
     dummy_mtp_qsa: LayerCache<B>,
     slot_table: B::Buffer,
+    last_h_gather_off: usize,
+    last_h_scatter_off: usize,
     mtp_prime_qsa_off: usize,
     mtp_draft_qsa_off: usize,
     gdn_pre0_offs: Vec<usize>,
@@ -394,10 +418,49 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     ple_slot_offs: Vec<usize>,
     /// Optional lazily allocated K=1 Batched MTP workspace (`max_s = 2 * max_batch`).
     mtp: Option<BatchedMtpWorkspace<B>>,
+    /// Optional lazily allocated K=2 Batched MTP workspace (`max_s = 3 * max_batch`).
+    mtp_k2: Option<BatchedMtpK2Workspace<B>>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
     pub max_ctx: u32,
+}
+
+/// Lazily allocated GPU workspace for Single-Graph `K = 2` Batched MTP (`Draft1(B) -> Draft2(B) ->
+/// Verify(3B)` with 3-way O(1) pointer swap on CUDA SM80+).
+struct BatchedMtpK2Workspace<B: Backend> {
+    cap: u32,
+    verify_scratch: Scratch<B>,
+    draft_h_in: B::Buffer,
+    draft_h1_out: B::Buffer,
+    prime_ids_buf: B::Buffer,
+    verify_ids_buf: B::Buffer,
+    verify_out_buf: B::Buffer,
+    verify_h_out: B::Buffer,
+    spec1_gdn_rec: Vec<Vec<B::Buffer>>,
+    spec2_gdn_rec: Vec<Vec<B::Buffer>>,
+    spec1_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec2_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec1_ple_conv: Vec<Vec<B::Buffer>>,
+    spec2_ple_conv: Vec<Vec<B::Buffer>>,
+    spec1_ple_tail: Vec<Vec<B::Buffer>>,
+    spec2_ple_tail: Vec<Vec<B::Buffer>>,
+    dummy_mtp_qsa: LayerCache<B>,
+    slot_table: B::Buffer,
+    last_h_gather_off: usize,
+    last_h_scatter_off: usize,
+    mtp_draft1_qsa_off: usize,
+    mtp_draft2_qsa_off: usize,
+    mtp_prime1_qsa_off: usize,
+    mtp_prime2_qsa_off: usize,
+    gdn_pre0_offs: Vec<usize>,
+    gdn_pre1_offs: Vec<usize>,
+    gdn_pre2_offs: Vec<usize>,
+    gdn_ver3_offs: Vec<usize>,
+    qsa_ver3_offs: Vec<usize>,
+    ple_ver0_offs: Vec<usize>,
+    ple_ver1_offs: Vec<usize>,
+    ple_ver2_offs: Vec<usize>,
 }
 
 impl<B: Backend> std::fmt::Debug for BatchedDecodeWorkspace<B> {
@@ -423,6 +486,7 @@ pub struct Qwen4Model<B: Backend> {
     vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
     eos_token_id: i32,
+    gdn_state_dtype: GdnStateDtype,
     _residency: Option<B::Residency>,
 }
 
@@ -953,11 +1017,25 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     )
                 });
 
+        let requested_gdn_dtype = if opts.gdn_state_dtype.is_fp16()
+            || std::env::var("TENSA_GDN_STATE_DTYPE").is_ok_and(|v| v.eq_ignore_ascii_case("fp16"))
+        {
+            GdnStateDtype::Fp16
+        } else {
+            GdnStateDtype::Fp32
+        };
+        let gdn_state_dtype = if requested_gdn_dtype.is_fp16() && pipes.has_gdn_fp16_state() {
+            GdnStateDtype::Fp16
+        } else {
+            GdnStateDtype::Fp32
+        };
+
         tracing::info!(
             device = ctx.device_name(),
             load_secs = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
             marlin_repack_ms = format_args!("{marlin_repack_ms:.1}"),
             dense_bits = %dense_bits,
+            gdn_state_dtype = ?gdn_state_dtype,
             vocab_filter = %opts.vocab_filter,
             active_vocab = lm_head.out_dim(),
             lm_head_bits = lm_head.bits(),
@@ -983,6 +1061,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             vocab_map,
             mtp,
             eos_token_id,
+            gdn_state_dtype,
             _residency: residency,
         })
     }
@@ -993,6 +1072,20 @@ impl<B: Backend> Qwen4Model<B> {
     #[must_use]
     pub const fn active_vocab(&self) -> u32 {
         self.lm_head.out_dim()
+    }
+
+    /// Returns the configured storage precision for Gated DeltaNet recurrent states.
+    #[must_use]
+    pub const fn gdn_state_dtype(&self) -> GdnStateDtype {
+        self.gdn_state_dtype
+    }
+
+    /// Whether single-graph `K = 2` Batched MTP (`verify3`) is supported on this backend.
+    #[must_use]
+    pub fn supports_batched_mtp_k2(&self) -> bool {
+        self.mtp.is_some()
+            && self.pipes.has_gdn_verify3_batched()
+            && self.config.text_config.linear_key_head_dim == 128
     }
 
     /// Returns the loaded `lm_head` quantization bit-width (`8`, `6`, or `4`).
@@ -1314,11 +1407,12 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates GPU allocation errors.
     pub fn new_cache(&self, max_ctx: u32) -> Result<ModelCache<B>> {
-        ModelCache::new(
+        ModelCache::new_with_gdn_dtype(
             &*self.ctx,
             &self.config.text_config,
             max_ctx,
             self.eos_token_id,
+            self.gdn_state_dtype,
         )
     }
 
@@ -1410,6 +1504,7 @@ impl<B: Backend> Qwen4Model<B> {
             layer_slot_offs,
             ple_slot_offs,
             mtp: None,
+            mtp_k2: None,
             max_batch: cap,
             max_ctx,
         })
@@ -1576,7 +1671,7 @@ impl<B: Backend> Qwen4Model<B> {
         let gdn_rec_bytes = (tc.linear_num_value_heads as usize)
             * (tc.linear_key_head_dim as usize)
             * (tc.linear_value_head_dim as usize)
-            * 4;
+            * self.gdn_state_dtype.elem_bytes();
         let ple_conv_slots =
             ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
         let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
@@ -1584,6 +1679,10 @@ impl<B: Backend> Qwen4Model<B> {
 
         let align64 = |n: usize| (n + 63) & !63;
         let mut cursor = 0_usize;
+        let last_h_gather_off = cursor;
+        cursor += align64(cap_usize * 16);
+        let last_h_scatter_off = cursor;
+        cursor += align64(cap_usize * 16);
         let mtp_prime_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mtp_draft_qsa_off = cursor;
@@ -1677,6 +1776,8 @@ impl<B: Backend> Qwen4Model<B> {
             spec_ple_tail,
             dummy_mtp_qsa,
             slot_table,
+            last_h_gather_off,
+            last_h_scatter_off,
             mtp_prime_qsa_off,
             mtp_draft_qsa_off,
             gdn_pre0_offs,
@@ -1799,6 +1900,20 @@ impl<B: Backend> Qwen4Model<B> {
                         "missing GPU addresses for batched MTP QSA cache".to_owned(),
                     ));
                 };
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP slot".to_owned(),
+                    ));
+                };
+                let Some(lh_addr) = last_h.view().gpu_address() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP last_h".to_owned(),
+                    ));
+                };
+                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                write_u64(bytes, lh_off, lh_addr);
+                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                write_u32(bytes, lh_off + 12, 0);
                 let off = mtp_ws.mtp_draft_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
                 write_u64(bytes, off, kc);
                 write_u64(bytes, off + 8, vc);
@@ -1963,6 +2078,7 @@ impl<B: Backend> Qwen4Model<B> {
             let beta_v = a.view(scratch.beta_buf)?;
             let attn_gated_v = a.view(scratch.attn_gated)?;
             let block_out_v = a.view(scratch.block_out)?;
+            let moe_accum_v = a.view(scratch.moe_accum_f32)?;
             let inj_a_v = a.view(scratch.inject_a)?;
             let inj_b_v = a.view(scratch.inject_b)?;
             let logits_v = a.view(scratch.logits)?;
@@ -1992,21 +2108,14 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches(&mut batch, caches, Some(mtp_ws))?;
-            for (slot_i, cache) in caches.iter().enumerate() {
-                let Some(last_h) = cache.last_h.as_ref() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing last_h on batched MTP slot".to_owned(),
-                    ));
-                };
-                self.pipes.copy_bf16_slice(
-                    &mut batch,
-                    last_h.view(),
-                    mtp_ws.draft_h_in.view(),
-                    0,
-                    u32::try_from(slot_i).unwrap_or(0) * hc_d,
-                    hc_d,
-                )?;
-            }
+            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
+            self.pipes.mtp_gather_bf16_rows_batched(
+                &mut batch,
+                gather_slots_v,
+                mtp_ws.draft_h_in.view(),
+                b_u32,
+                hc_d,
+            )?;
             batch.barrier()?;
             let mtp_slots_v = mtp_ws
                 .slot_table
@@ -2024,6 +2133,7 @@ impl<B: Backend> Qwen4Model<B> {
                 mtp_slots_v,
                 &ws.scratch,
                 Some(draft_out_v),
+                None,
             )?;
             batch.barrier()?;
             self.pipes.embedding_tile(
@@ -2045,28 +2155,41 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut pending_inj = inj_a_v;
             let mut has_pending = false;
+            let mut pending_is_f32 = false;
 
             for (li, layer) in self.layers.iter().enumerate() {
                 // Layer-1 PLE: flush pending layer-0 MLP residual into `h_view`, then run tok0
                 // (`0..B`) and tok1 (`B..2B`) sequentially on pointer tables.
                 if let Some(ple) = &layer.ple {
                     if has_pending {
-                        self.pipes.hc_inject_add(
-                            &mut batch,
-                            h_view,
-                            block_out_v,
-                            pending_inj,
-                            HcMixParams {
-                                s: s2_u32,
-                                hc,
-                                d,
-                                lowrank: lr,
-                                down_dim: lr + hc,
-                                emit_inject: 0,
-                            },
-                        )?;
+                        let mix_p = HcMixParams {
+                            s: s2_u32,
+                            hc,
+                            d,
+                            lowrank: lr,
+                            down_dim: lr + hc,
+                            emit_inject: 0,
+                        };
+                        if pending_is_f32 {
+                            self.pipes.hc_inject_add_f32(
+                                &mut batch,
+                                h_view,
+                                moe_accum_v,
+                                pending_inj,
+                                mix_p,
+                            )?;
+                        } else {
+                            self.pipes.hc_inject_add(
+                                &mut batch,
+                                h_view,
+                                block_out_v,
+                                pending_inj,
+                                mix_p,
+                            )?;
+                        }
                         batch.barrier()?;
                         has_pending = false;
+                        pending_is_f32 = false;
                     }
                     let ple_hash_p = PleHashParams {
                         s: b_u32,
@@ -2188,7 +2311,11 @@ impl<B: Backend> Qwen4Model<B> {
                     h_view,
                     h_alt_view,
                     if has_pending {
-                        Some((block_out_v, pending_inj))
+                        Some(if pending_is_f32 {
+                            PendingInject::F32(moe_accum_v, pending_inj)
+                        } else {
+                            PendingInject::Bf16(block_out_v, pending_inj)
+                        })
                     } else {
                         None
                     },
@@ -2266,7 +2393,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_p,
                         )?;
                         batch.barrier()?;
-                        self.pipes.gdn_step_norm_gated_verify2_batched(
+                        self.pipes.gdn_step_norm_gated_verify2_batched_typed(
                             &mut batch,
                             q_v,
                             k_v,
@@ -2278,6 +2405,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn.norm_w.view(),
                             attn_gated_v,
                             gdn_p,
+                            self.gdn_state_dtype.is_fp16(),
                         )?;
                         batch.barrier()?;
                         gdn.out_proj.encode_matmul(
@@ -2357,7 +2485,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &layer.mlp_hc,
                     h_view,
                     h_alt_view,
-                    Some((block_out_v, pending_inj)),
+                    Some(PendingInject::Bf16(block_out_v, pending_inj)),
                     normed_v,
                     hc_down_v,
                     hc_w_v,
@@ -2372,7 +2500,8 @@ impl<B: Backend> Qwen4Model<B> {
                 }
                 pending_inj = next_inj_mlp;
                 has_pending = true;
-                encode_moe_block(&mut batch, &self.pipes, tc, &layer.mlp, scratch, s2_u32)?;
+                pending_is_f32 =
+                    encode_moe_block(&mut batch, &self.pipes, tc, &layer.mlp, scratch, s2_u32)?;
             }
 
             // Final HC + save `verify_h_out` + `lm_head` + `argmax` (`S = 2 * B`)
@@ -2382,7 +2511,11 @@ impl<B: Backend> Qwen4Model<B> {
                 &self.final_hc,
                 h_view,
                 h_alt_view,
-                Some((block_out_v, pending_inj)),
+                Some(if pending_is_f32 {
+                    PendingInject::F32(moe_accum_v, pending_inj)
+                } else {
+                    PendingInject::Bf16(block_out_v, pending_inj)
+                }),
                 normed_v,
                 hc_down_v,
                 hc_w_v,
@@ -2484,9 +2617,10 @@ impl<B: Backend> Qwen4Model<B> {
                 accepted_indices.push((slot_i, i32::try_from(draft).unwrap_or(0)));
                 last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [draft, pred1],
+                    emitted: [draft, pred1, 0],
                     count: 2,
-                    accepted_draft: true,
+                    drafted: 1,
+                    accepted_drafts: 1,
                 });
             } else {
                 // Rejected (or EOS / 1-token cap): accepted post-tok0 state is ALREADY in-place!
@@ -2510,9 +2644,10 @@ impl<B: Backend> Qwen4Model<B> {
                 caches[slot_i].processed_tokens += 1;
                 last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [pred0, 0],
+                    emitted: [pred0, 0, 0],
                     count: 1,
-                    accepted_draft: false,
+                    drafted: 1,
+                    accepted_drafts: 0,
                 });
             }
         }
@@ -2600,22 +2735,31 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         {
-            let mut batch = self.ctx.begin_concurrent_batch(false)?;
-            if n_acc > 0 {
-                Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
-            }
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
-                if let Some(last_h) = cache.last_h.as_ref() {
-                    self.pipes.copy_bf16_slice(
-                        &mut batch,
-                        mtp_ws.verify_h_out.view(),
-                        last_h.view(),
-                        last_h_src_rows[slot_i] * hc_d,
-                        0,
-                        hc_d,
-                    )?;
-                }
+                let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP last_h scatter".to_owned(),
+                    ));
+                };
+                let sc_off = mtp_ws.last_h_scatter_off + slot_i * 16;
+                write_u64(bytes, sc_off, lh_addr);
+                write_u32(bytes, sc_off + 8, last_h_src_rows[slot_i]);
+                write_u32(bytes, sc_off + 12, 0);
             }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
+            let scatter_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            self.pipes.mtp_scatter_bf16_rows_batched(
+                &mut batch,
+                mtp_ws.verify_h_out.view(),
+                scatter_slots_v,
+                b_u32,
+                hc_d,
+            )?;
             if n_acc > 0 {
                 // `verify_h_out[0..B]` already holds `[h_0[0], h_0[1], ..., h_0[B-1]]`
                 // contiguously! Zero extra copies needed for `prime_h_in` — pass
@@ -2634,6 +2778,7 @@ impl<B: Backend> Qwen4Model<B> {
                     prime_slots_v,
                     &ws.scratch,
                     None,
+                    None,
                 )?;
             }
             batch.commit_and_wait()?;
@@ -2647,6 +2792,2177 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(outcomes)
     }
 
+    /// Returns `true` when Single-Graph `K = 2` Batched MTP (`Draft1(B) -> Draft2(B) ->
+    /// Verify(3B)` with 3-way O(1) pointer swap) can run on all `caches`.
+    #[must_use]
+    pub fn can_batched_mtp_k2(&self, caches: &[&mut ModelCache<B>]) -> bool {
+        let tc = &self.config.text_config;
+        if !self.supports_batched_mtp_k2()
+            || !self.pipes.has_batched_slot_tables()
+            || caches.len() < 2
+        {
+            return false;
+        }
+        caches.iter().all(|c| {
+            let aligned_mtp = match c.mtp_layer.as_ref() {
+                Some(LayerCache::Qsa { offset, .. }) => {
+                    c.processed_tokens > 0 && *offset == c.processed_tokens - 1
+                }
+                _ => false,
+            };
+            aligned_mtp
+                && c.last_h.is_some()
+                && c.processed_tokens.saturating_add(3) <= tc.indexer_budget
+        })
+    }
+
+    /// Lazily allocates `ws.mtp_k2` sized for `min_b.max(8).min(ws.max_batch)` concurrent K=2 MTP
+    /// slots (avoiding multi-GiB over-allocation when `ws.max_batch` is 32/64 while `K=2` only
+    /// runs for small batches `B <= 8`).
+    fn ensure_batched_mtp_k2_workspace(
+        &self,
+        ws: &mut BatchedDecodeWorkspace<B>,
+        min_b: u32,
+    ) -> Result<()> {
+        if ws.mtp_k2.as_ref().is_some_and(|m| m.cap >= min_b) {
+            return Ok(());
+        }
+        let tc = &self.config.text_config;
+        let cap = min_b.max(8).min(ws.max_batch);
+        let cap_usize = cap as usize;
+        let two_cap_usize = cap_usize.saturating_mul(2);
+        let three_cap = cap.saturating_mul(3);
+        let three_cap_usize = three_cap as usize;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let hc_d_bytes = (hc_d as usize).saturating_mul(2);
+
+        let verify_scratch = Scratch::for_batched_decode(
+            &*self.ctx,
+            tc,
+            three_cap,
+            ws.max_ctx,
+            self.active_vocab(),
+        )?;
+        let io_2b = two_cap_usize.saturating_mul(4).max(16);
+        let io_3b = three_cap_usize.saturating_mul(4).max(16);
+        let draft_h_in = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let draft_h1_out = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let prime_ids_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
+        let verify_ids_buf = self.ctx.alloc_buffer(io_3b, Placement::Host)?;
+        let verify_out_buf = self.ctx.alloc_buffer(io_3b, Placement::Host)?;
+        let verify_h_out = self
+            .ctx
+            .alloc_buffer(three_cap_usize * hc_d_bytes, Placement::Device)?;
+
+        let conv_dim =
+            (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
+        let gdn_conv_bytes =
+            ((tc.linear_conv_kernel_dim.saturating_sub(1)) as usize) * (conv_dim as usize) * 2;
+        let gdn_rec_bytes = (tc.linear_num_value_heads as usize)
+            * (tc.linear_key_head_dim as usize)
+            * (tc.linear_value_head_dim as usize)
+            * self.gdn_state_dtype.elem_bytes();
+        let ple_conv_slots =
+            ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
+        let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
+        let ple_tail_bytes = tc.ngram_size.saturating_sub(1).saturating_mul(4).max(16);
+
+        let align64 = |n: usize| (n + 63) & !63;
+        let mut cursor = 0_usize;
+        let last_h_gather_off = cursor;
+        cursor += align64(cap_usize * 16);
+        let last_h_scatter_off = cursor;
+        cursor += align64(cap_usize * 16);
+        let mtp_draft1_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_draft2_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_prime1_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_prime2_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+
+        let mut spec1_gdn_rec = Vec::with_capacity(self.layers.len());
+        let mut spec2_gdn_rec = Vec::with_capacity(self.layers.len());
+        let mut spec1_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec2_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec1_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec2_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec1_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut spec2_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre0_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre1_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_pre2_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_ver3_offs = Vec::with_capacity(self.layers.len());
+        let mut qsa_ver3_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver0_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver1_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver2_offs = Vec::with_capacity(self.layers.len());
+
+        for layer in &self.layers {
+            if layer.ple.is_some() {
+                let mut pc1 = Vec::with_capacity(cap_usize);
+                let mut pc2 = Vec::with_capacity(cap_usize);
+                let mut pt1 = Vec::with_capacity(cap_usize);
+                let mut pt2 = Vec::with_capacity(cap_usize);
+                for _ in 0..cap_usize {
+                    pc1.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pc2.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pt1.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                    pt2.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                }
+                spec1_ple_conv.push(pc1);
+                spec2_ple_conv.push(pc2);
+                spec1_ple_tail.push(pt1);
+                spec2_ple_tail.push(pt2);
+                ple_ver0_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver1_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver2_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+            } else {
+                spec1_ple_conv.push(Vec::new());
+                spec2_ple_conv.push(Vec::new());
+                spec1_ple_tail.push(Vec::new());
+                spec2_ple_tail.push(Vec::new());
+                ple_ver0_offs.push(usize::MAX);
+                ple_ver1_offs.push(usize::MAX);
+                ple_ver2_offs.push(usize::MAX);
+            }
+            match layer.mixer {
+                Mixer::Gdn(_) => {
+                    let mut r1 = Vec::with_capacity(cap_usize);
+                    let mut r2 = Vec::with_capacity(cap_usize);
+                    let mut c1 = Vec::with_capacity(cap_usize);
+                    let mut c2 = Vec::with_capacity(cap_usize);
+                    for _ in 0..cap_usize {
+                        r1.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
+                        );
+                        r2.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
+                        );
+                        c1.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                        c2.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                    }
+                    spec1_gdn_rec.push(r1);
+                    spec2_gdn_rec.push(r2);
+                    spec1_gdn_conv.push(c1);
+                    spec2_gdn_conv.push(c2);
+                    gdn_pre0_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_pre1_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_pre2_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                    gdn_ver3_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_VERIFY3_SLOT_DESC_BYTES);
+                    qsa_ver3_offs.push(usize::MAX);
+                }
+                Mixer::Qsa(_) => {
+                    spec1_gdn_rec.push(Vec::new());
+                    spec2_gdn_rec.push(Vec::new());
+                    spec1_gdn_conv.push(Vec::new());
+                    spec2_gdn_conv.push(Vec::new());
+                    gdn_pre0_offs.push(usize::MAX);
+                    gdn_pre1_offs.push(usize::MAX);
+                    gdn_pre2_offs.push(usize::MAX);
+                    gdn_ver3_offs.push(usize::MAX);
+                    qsa_ver3_offs.push(cursor);
+                    cursor += align64(three_cap_usize * QSA_SLOT_DESC_BYTES);
+                }
+            }
+        }
+
+        let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
+        let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+        ws.mtp_k2 = Some(BatchedMtpK2Workspace {
+            cap,
+            verify_scratch,
+            draft_h_in,
+            draft_h1_out,
+            prime_ids_buf,
+            verify_ids_buf,
+            verify_out_buf,
+            verify_h_out,
+            spec1_gdn_rec,
+            spec2_gdn_rec,
+            spec1_gdn_conv,
+            spec2_gdn_conv,
+            spec1_ple_conv,
+            spec2_ple_conv,
+            spec1_ple_tail,
+            spec2_ple_tail,
+            dummy_mtp_qsa,
+            slot_table,
+            last_h_gather_off,
+            last_h_scatter_off,
+            mtp_draft1_qsa_off,
+            mtp_draft2_qsa_off,
+            mtp_prime1_qsa_off,
+            mtp_prime2_qsa_off,
+            gdn_pre0_offs,
+            gdn_pre1_offs,
+            gdn_pre2_offs,
+            gdn_ver3_offs,
+            qsa_ver3_offs,
+            ple_ver0_offs,
+            ple_ver1_offs,
+            ple_ver2_offs,
+        });
+        Ok(())
+    }
+
+    /// Runs ONE lossless Single-Graph `K = 2` Batched MTP speculative decode cycle across `B`
+    /// concurrent greedy sequences (`B >= 2`, up to `3` tokens emitted per slot):
+    /// 1. **Unified Graph (`Draft1(B) -> Draft2(B) -> Verify(3B)`)**: zero intermediate sync; reads
+    ///    each GDN `rec_state` ONCE via `gdn_step_norm_gated_verify3_batched` and writes post-tok0
+    ///    in-place, post-draft1 to `spec1`, post-draft2 to `spec2`.
+    /// 2. **3-Way O(1) Pointer-Swap Commit**: swaps `spec2` (2 accepts), `spec1` (1 accept), or
+    ///    keeps in-place (0 accepts), then runs fixed-shape MTP `Prime1`/`Prime2` + `last_h` copy.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_batched_mtp_k2_decode(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        let b = caches.len();
+        if b < 2 || cur_toks.len() != b || max_accept.len() != b {
+            return Err(EngineError::InvalidInput(format!(
+                "batched MTP K=2 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
+                cur_toks.len(),
+                max_accept.len()
+            )));
+        }
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(EngineError::InvalidInput(
+                "batched MTP K=2 requested on model without MTP head".to_owned(),
+            ));
+        };
+        let b_u32 = u32::try_from(b)
+            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
+        let s3_u32 = b_u32.saturating_mul(3);
+        let tc = &self.config.text_config;
+        let hc = tc.hc_count;
+        let d = tc.hidden_size;
+        let hc_d = hc.checked_mul(d).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let d_bytes = (d as usize) * 2;
+        let hc_d_bytes = (hc_d as usize) * 2;
+        let r_idx = tc.indexer_compress_ratio.max(1);
+
+        let mut max_ctx_needed = ws.max_ctx;
+        for cache in caches.iter_mut() {
+            let need = cache.processed_tokens.saturating_add(6);
+            cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
+            max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
+        }
+        self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
+        self.ensure_batched_mtp_k2_workspace(ws, b_u32)?;
+
+        let Some(mtp_ws) = ws.mtp_k2.as_mut() else {
+            return Err(EngineError::InvalidInput(
+                "failed to initialize batched MTP K=2 workspace".to_owned(),
+            ));
+        };
+
+        let write_u64 = |dst: &mut [u8], off: usize, v: u64| {
+            dst[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |dst: &mut [u8], off: usize, v: u32| {
+            dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+
+        // 1. Populate unified Draft1(B) + Draft2(B) + Verify(3B) slot table & initial tokens.
+        mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        {
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    offset,
+                    max_ctx,
+                }) = cache.mtp_layer.as_ref()
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing mtp_layer QSA cache on batched MTP K=2 slot".to_owned(),
+                    ));
+                };
+                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                    k_cache.view().gpu_address(),
+                    v_cache.view().gpu_address(),
+                    pending_k.view().gpu_address(),
+                    block_keys.view().gpu_address(),
+                ) else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU addresses for batched MTP K=2 QSA cache".to_owned(),
+                    ));
+                };
+                let Some(last_h) = cache.last_h.as_ref() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing last_h on batched MTP K=2 slot".to_owned(),
+                    ));
+                };
+                let Some(lh_addr) = last_h.view().gpu_address() else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP K=2 last_h".to_owned(),
+                    ));
+                };
+                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                write_u64(bytes, lh_off, lh_addr);
+                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                write_u32(bytes, lh_off + 12, 0);
+                for (base_off, pos_off) in [
+                    (mtp_ws.mtp_draft1_qsa_off, *offset),
+                    (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
+                ] {
+                    let off = base_off + slot_i * QSA_SLOT_DESC_BYTES;
+                    write_u64(bytes, off, kc);
+                    write_u64(bytes, off + 8, vc);
+                    write_u64(bytes, off + 16, pk);
+                    write_u64(bytes, off + 24, bk);
+                    write_u32(bytes, off + 32, pos_off);
+                    write_u32(bytes, off + 36, *max_ctx);
+                    write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                    write_u32(bytes, off + 44, 0);
+                }
+            }
+            for (li, layer) in self.layers.iter().enumerate() {
+                if layer.ple.is_some() && mtp_ws.ple_ver0_offs[li] != usize::MAX {
+                    for (slot_i, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            ple_ngram_tail: Some(ple_nt),
+                            ple_conv_state: Some(ple_cs),
+                            ple_active,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing PLE cache on batched MTP K=2 verify".to_owned(),
+                            ));
+                        };
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        let (
+                            Some(p_nt),
+                            Some(n_nt),
+                            Some(s1_nt),
+                            Some(s2_nt),
+                            Some(p_cs),
+                            Some(n_cs),
+                            Some(s1_cs),
+                            Some(s2_cs),
+                        ) = (
+                            ple_nt[cur_p].view().gpu_address(),
+                            ple_nt[nxt_p].view().gpu_address(),
+                            mtp_ws.spec1_ple_tail[li][slot_i].view().gpu_address(),
+                            mtp_ws.spec2_ple_tail[li][slot_i].view().gpu_address(),
+                            ple_cs[cur_p].view().gpu_address(),
+                            ple_cs[nxt_p].view().gpu_address(),
+                            mtp_ws.spec1_ple_conv[li][slot_i].view().gpu_address(),
+                            mtp_ws.spec2_ple_conv[li][slot_i].view().gpu_address(),
+                        )
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing GPU addresses for batched MTP K=2 PLE".to_owned(),
+                            ));
+                        };
+                        let off0 = mtp_ws.ple_ver0_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off0, p_nt);
+                        write_u64(bytes, off0 + 8, n_nt);
+                        write_u64(bytes, off0 + 16, p_cs);
+                        write_u64(bytes, off0 + 24, n_cs);
+                        let off1 = mtp_ws.ple_ver1_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off1, n_nt);
+                        write_u64(bytes, off1 + 8, s1_nt);
+                        write_u64(bytes, off1 + 16, n_cs);
+                        write_u64(bytes, off1 + 24, s1_cs);
+                        let off2 = mtp_ws.ple_ver2_offs[li] + slot_i * PLE_SLOT_DESC_BYTES;
+                        write_u64(bytes, off2, s1_nt);
+                        write_u64(bytes, off2 + 8, s2_nt);
+                        write_u64(bytes, off2 + 16, s1_cs);
+                        write_u64(bytes, off2 + 24, s2_cs);
+                    }
+                }
+                match &layer.mixer {
+                    Mixer::Gdn(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on batched MTP K=2 verify".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            let (
+                                Some(p_c),
+                                Some(n_c),
+                                Some(s1_c),
+                                Some(s2_c),
+                                Some(rec),
+                                Some(s1_rec),
+                                Some(s2_rec),
+                            ) = (
+                                conv_state[cur_c].view().gpu_address(),
+                                conv_state[nxt_c].view().gpu_address(),
+                                mtp_ws.spec1_gdn_conv[li][slot_i].view().gpu_address(),
+                                mtp_ws.spec2_gdn_conv[li][slot_i].view().gpu_address(),
+                                recurrent_state.view().gpu_address(),
+                                mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
+                                mtp_ws.spec2_gdn_rec[li][slot_i].view().gpu_address(),
+                            )
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP K=2 GDN".to_owned(),
+                                ));
+                            };
+                            let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off0, p_c);
+                            write_u64(bytes, off0 + 8, n_c);
+                            write_u64(bytes, off0 + 16, rec);
+                            let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off1, n_c);
+                            write_u64(bytes, off1 + 8, s1_c);
+                            write_u64(bytes, off1 + 16, s1_rec);
+                            let off2 = mtp_ws.gdn_pre2_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                            write_u64(bytes, off2, s1_c);
+                            write_u64(bytes, off2 + 8, s2_c);
+                            write_u64(bytes, off2 + 16, s2_rec);
+                            let off3 =
+                                mtp_ws.gdn_ver3_offs[li] + slot_i * GDN_VERIFY3_SLOT_DESC_BYTES;
+                            write_u64(bytes, off3, rec);
+                            write_u64(bytes, off3 + 8, s1_rec);
+                            write_u64(bytes, off3 + 16, s2_rec);
+                        }
+                    }
+                    Mixer::Qsa(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::Qsa {
+                                k_cache,
+                                v_cache,
+                                pending_k,
+                                block_keys,
+                                offset,
+                                max_ctx,
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched QSA cache on batched MTP K=2 verify".to_owned(),
+                                ));
+                            };
+                            let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                                k_cache.view().gpu_address(),
+                                v_cache.view().gpu_address(),
+                                pending_k.view().gpu_address(),
+                                block_keys.view().gpu_address(),
+                            ) else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP K=2 QSA".to_owned(),
+                                ));
+                            };
+                            for (tok_j, pos_off) in [
+                                (slot_i, *offset),
+                                (b + slot_i, *offset + 1),
+                                (2 * b + slot_i, *offset + 2),
+                            ] {
+                                let off = mtp_ws.qsa_ver3_offs[li] + tok_j * QSA_SLOT_DESC_BYTES;
+                                write_u64(bytes, off, kc);
+                                write_u64(bytes, off + 8, vc);
+                                write_u64(bytes, off + 16, pk);
+                                write_u64(bytes, off + 24, bk);
+                                write_u32(bytes, off + 32, pos_off);
+                                write_u32(bytes, off + 36, *max_ctx);
+                                write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                                write_u32(bytes, off + 44, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Single Fused GPU Graph: Draft1(B) -> Draft2(B) -> 40-Layer Verify(3B) -> Argmax(3B)
+        {
+            let scratch = &mtp_ws.verify_scratch;
+            let a = &scratch.arena;
+            let mut h_view = a.view(scratch.h_stream)?;
+            let mut h_alt_view = a.view(scratch.h_stream_alt)?;
+            let normed_v = a.view(scratch.normed)?;
+            let hc_down_v = a.view(scratch.hc_down)?;
+            let hc_w_v = a.view(scratch.hc_w)?;
+            let hc_up_v = a.view(scratch.hc_up)?;
+            let mixed_v = a.view(scratch.mixed_in)?;
+            let in_proj_v = a.view(scratch.in_proj_all)?;
+            let q_v = a.view(scratch.q_buf)?;
+            let k_v = a.view(scratch.k_buf)?;
+            let v_v = a.view(scratch.v_buf)?;
+            let g_v = a.view(scratch.g_buf)?;
+            let beta_v = a.view(scratch.beta_buf)?;
+            let attn_gated_v = a.view(scratch.attn_gated)?;
+            let block_out_v = a.view(scratch.block_out)?;
+            let moe_accum_v = a.view(scratch.moe_accum_f32)?;
+            let inj_a_v = a.view(scratch.inject_a)?;
+            let inj_b_v = a.view(scratch.inject_b)?;
+            let logits_v = a.view(scratch.logits)?;
+            let ple_emb_v = a.view(scratch.ple_emb)?;
+            let ple_key_v = a.view(scratch.ple_key)?;
+            let ple_val_v = a.view(scratch.ple_val)?;
+            let ple_gated_v = a.view(scratch.ple_gated)?;
+            let ple_cin_v = a.view(scratch.ple_conv_in)?;
+
+            let lr = tc.hc_lowrank_dim;
+            let norm_p = HcNormParams {
+                s: s3_u32,
+                hc,
+                d,
+                eps: tc.rms_norm_eps,
+            };
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_scale = (tc.head_dim as f32).sqrt().recip();
+            let gdn_qk_row_bytes =
+                (tc.linear_num_key_heads as usize) * (tc.linear_key_head_dim as usize) * 2;
+            let gdn_v_row_bytes =
+                (tc.linear_num_value_heads as usize) * (tc.linear_value_head_dim as usize) * 2;
+            let gdn_hv_f32_bytes = (tc.linear_num_value_heads as usize) * 4;
+            let st_v = mtp_ws.slot_table.view();
+
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
+            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
+            self.pipes.mtp_gather_bf16_rows_batched(
+                &mut batch,
+                gather_slots_v,
+                mtp_ws.draft_h_in.view(),
+                b_u32,
+                hc_d,
+            )?;
+            batch.barrier()?;
+            // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1 into verify_ids[B..2B])`
+            let mtp_d1_slots = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
+            let draft1_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
+            let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
+            mtp.encode_batched_step(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h_in.view(),
+                tok0_v,
+                b_u32,
+                mtp_d1_slots,
+                &ws.scratch,
+                Some(draft1_v),
+                Some(mtp_ws.draft_h1_out.view()),
+            )?;
+            batch.barrier()?;
+            // Draft 2: `(draft_h1_out, draft1) -> draft2 into verify_ids[2B..3B]`
+            let mtp_d2_slots = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            mtp.encode_batched_step(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h1_out.view(),
+                draft1_v,
+                b_u32,
+                mtp_d2_slots,
+                &ws.scratch,
+                Some(draft2_v),
+                None,
+            )?;
+            batch.barrier()?;
+
+            // 40-Layer Verify (`S = 3 * B`)
+            self.pipes.embedding_tile(
+                &mut batch,
+                mtp_ws.verify_ids_buf.view(),
+                self.embed.w_q.view(),
+                self.embed.scales.view(),
+                self.embed.biases.view(),
+                h_view,
+                EmbedParams {
+                    s: s3_u32,
+                    d,
+                    hc,
+                    bits: self.embed.bits,
+                    g: self.embed.group_size,
+                },
+            )?;
+            batch.barrier()?;
+
+            let mut pending_inj = inj_a_v;
+            let mut has_pending = false;
+            let mut pending_is_f32 = false;
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                if let Some(ple) = &layer.ple {
+                    if has_pending {
+                        let mix_p = HcMixParams {
+                            s: s3_u32,
+                            hc,
+                            d,
+                            lowrank: lr,
+                            down_dim: lr + hc,
+                            emit_inject: 0,
+                        };
+                        if pending_is_f32 {
+                            self.pipes.hc_inject_add_f32(
+                                &mut batch,
+                                h_view,
+                                moe_accum_v,
+                                pending_inj,
+                                mix_p,
+                            )?;
+                        } else {
+                            self.pipes.hc_inject_add(
+                                &mut batch,
+                                h_view,
+                                block_out_v,
+                                pending_inj,
+                                mix_p,
+                            )?;
+                        }
+                        batch.barrier()?;
+                        has_pending = false;
+                        pending_is_f32 = false;
+                    }
+                    let ple_hash_p = PleHashParams {
+                        s: b_u32,
+                        ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                        num_heads: ple.num_heads,
+                        head_dim: ple.head_dim,
+                        bits: ple.bits,
+                        group_size: ple.group_size,
+                        _pad0: 0,
+                        eos_token_id: i64::from(self.eos_token_id),
+                        weight_scale: 1.0,
+                        _pad1: 0,
+                    };
+                    let ple_offs = [
+                        mtp_ws.ple_ver0_offs[li],
+                        mtp_ws.ple_ver1_offs[li],
+                        mtp_ws.ple_ver2_offs[li],
+                    ];
+                    for (seg, &poff) in ple_offs.iter().enumerate() {
+                        let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
+                        self.pipes.ple_hash_lookup_batched(
+                            &mut batch,
+                            pv,
+                            mtp_ws.verify_ids_buf.slice(seg * b * 4, b * 4)?,
+                            ple.mults.view(),
+                            ple.head_sizes.view(),
+                            ple.head_row_offs.view(),
+                            ple.table_w.view(),
+                            ple.table_s.view(),
+                            ple.table_b.view(),
+                            ple_emb_v.subslice(seg * b * d_bytes, b * d_bytes)?,
+                            ple_hash_p,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.key_proj.as_view(),
+                        ple_key_v,
+                        s3_u32,
+                    )?;
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.value_proj.as_view(),
+                        ple_val_v,
+                        s3_u32,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p3 = PleGateParams {
+                        s: s3_u32,
+                        hc,
+                        d,
+                        conv_k: tc.ple_conv_kernel_size,
+                        dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        eps: tc.rms_norm_eps,
+                    };
+                    self.pipes.ple_gate_norm(
+                        &mut batch,
+                        ple_key_v,
+                        ple_val_v,
+                        h_view,
+                        ple.norm_key.view(),
+                        ple.norm_query.view(),
+                        ple.norm_conv.view(),
+                        ple_gated_v,
+                        ple_cin_v,
+                        ple_gate_p3,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p1 = PleGateParams {
+                        s: b_u32,
+                        ..ple_gate_p3
+                    };
+                    for (seg, &poff) in ple_offs.iter().enumerate() {
+                        let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
+                        self.pipes.ple_short_conv_add_batched(
+                            &mut batch,
+                            ple_cin_v.subslice(seg * b * hc_d_bytes, b * hc_d_bytes)?,
+                            ple_gated_v.subslice(seg * b * hc_d_bytes, b * hc_d_bytes)?,
+                            pv,
+                            ple.conv_w.view(),
+                            h_view.subslice(seg * b * hc_d_bytes, b * hc_d_bytes)?,
+                            ple_gate_p1,
+                        )?;
+                        batch.barrier()?;
+                    }
+                }
+
+                let next_inj = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.attn_hc,
+                    h_view,
+                    h_alt_view,
+                    if has_pending {
+                        Some(if pending_is_f32 {
+                            PendingInject::F32(moe_accum_v, pending_inj)
+                        } else {
+                            PendingInject::Bf16(block_out_v, pending_inj)
+                        })
+                    } else {
+                        None
+                    },
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj;
+
+                match &layer.mixer {
+                    Mixer::Gdn(gdn) => {
+                        let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
+                        gdn.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s3_u32,
+                        )?;
+                        batch.barrier()?;
+                        let gdn_p = GdnParams {
+                            s: b_u32,
+                            hk: tc.linear_num_key_heads,
+                            hv: tc.linear_num_value_heads,
+                            d: tc.linear_key_head_dim,
+                            conv_k: tc.linear_conv_kernel_dim,
+                            in_stride: gdn.in_proj.out_dim(),
+                            z_off: gdn.splits[0],
+                            b_off: gdn.splits[1],
+                            a_off: gdn.splits[2],
+                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                            eps: tc.rms_norm_eps,
+                        };
+                        let pre_offs = [
+                            mtp_ws.gdn_pre0_offs[li],
+                            mtp_ws.gdn_pre1_offs[li],
+                            mtp_ws.gdn_pre2_offs[li],
+                        ];
+                        for (seg, &goff) in pre_offs.iter().enumerate() {
+                            let pv = st_v.subslice(goff, b * GDN_SLOT_DESC_BYTES)?;
+                            self.pipes.gdn_pre_gbeta_batched(
+                                &mut batch,
+                                in_proj_v
+                                    .subslice(seg * b * in_stride_bytes, b * in_stride_bytes)?,
+                                pv,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                q_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                                k_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                                v_v.subslice(seg * b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
+                                g_v.subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                gdn_p,
+                            )?;
+                            batch.barrier()?;
+                        }
+                        let ver3_v = st_v
+                            .subslice(mtp_ws.gdn_ver3_offs[li], b * GDN_VERIFY3_SLOT_DESC_BYTES)?;
+                        self.pipes.gdn_step_norm_gated_verify3_batched(
+                            &mut batch,
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            ver3_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            gdn_p,
+                            self.gdn_state_dtype.is_fp16(),
+                        )?;
+                        batch.barrier()?;
+                        gdn.out_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s3_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    Mixer::Qsa(qsa) => {
+                        qsa.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s3_u32,
+                        )?;
+                        batch.barrier()?;
+                        let qsa_slots_v =
+                            st_v.subslice(mtp_ws.qsa_ver3_offs[li], 3 * b * QSA_SLOT_DESC_BYTES)?;
+                        let qsa_p = QsaParams {
+                            s: s3_u32,
+                            hq: tc.num_attention_heads,
+                            hk: tc.num_key_value_heads,
+                            d: tc.head_dim,
+                            in_stride: qsa.in_proj.out_dim(),
+                            k_off: qsa.splits[0],
+                            v_off: qsa.splits[1],
+                            rotary_dim,
+                            offset: 0,
+                            max_ctx: 0,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: qsa_scale,
+                        };
+                        self.pipes.qsa_qk_rope_kv_batched(
+                            &mut batch,
+                            in_proj_v,
+                            qsa.q_norm.view(),
+                            qsa.k_norm.view(),
+                            q_v,
+                            qsa_slots_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.qsa_dense_sdpa_gated_batched(
+                            &mut batch,
+                            q_v,
+                            in_proj_v,
+                            qsa_slots_v,
+                            attn_gated_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        qsa.o_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s3_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                }
+
+                let next_inj_mlp = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.mlp_hc,
+                    h_view,
+                    h_alt_view,
+                    Some(PendingInject::Bf16(block_out_v, pending_inj)),
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj_mlp,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj_mlp;
+                has_pending = true;
+                pending_is_f32 =
+                    encode_moe_block(&mut batch, &self.pipes, tc, &layer.mlp, scratch, s3_u32)?;
+            }
+
+            let final_h = encode_hc_block(
+                &mut batch,
+                &self.pipes,
+                &self.final_hc,
+                h_view,
+                h_alt_view,
+                Some(if pending_is_f32 {
+                    PendingInject::F32(moe_accum_v, pending_inj)
+                } else {
+                    PendingInject::Bf16(block_out_v, pending_inj)
+                }),
+                normed_v,
+                hc_down_v,
+                hc_w_v,
+                hc_up_v,
+                mixed_v,
+                inj_a_v,
+                norm_p,
+                lr,
+            )?;
+            if final_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
+            self.pipes.copy_bf16_slice(
+                &mut batch,
+                h_view,
+                mtp_ws.verify_h_out.view(),
+                0,
+                0,
+                s3_u32 * hc_d,
+            )?;
+            self.lm_head
+                .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s3_u32)?;
+            batch.barrier()?;
+            self.pipes.argmax_bf16_mapped(
+                &mut batch,
+                logits_v,
+                mtp_ws.verify_out_buf.view(),
+                self.vocab_c2o(),
+                s3_u32,
+                self.active_vocab(),
+            )?;
+            batch.barrier()?;
+            batch.commit_and_wait()?;
+        }
+
+        // Draft1 accurately wrote `(last_h, cur_tok)` into every slot's `mtp_layer` at `prev_off`.
+        // (Draft2 speculatively wrote at `prev_off + 1` using approximate `h_d1`, which Prime1 will
+        // overwrite with true `h_0` if accepted >= 1, or ignore if accepted == 0!)
+        for cache in caches.iter_mut() {
+            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        // 3. 3-Way Zero-Copy O(1) Pointer-Swap Commit + Fixed-Shape Prime1/Prime2
+        let mut outcomes = Vec::with_capacity(b);
+        let mut prime1_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut prime2_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut last_h_src_rows: Vec<u32> = Vec::with_capacity(b);
+
+        for slot_i in 0..b {
+            let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
+            let pred1 = mtp_ws.verify_out_buf.read_scalar::<u32>(b + slot_i)?;
+            let pred2 = mtp_ws.verify_out_buf.read_scalar::<u32>(2 * b + slot_i)?;
+            let draft1 = mtp_ws.verify_ids_buf.read_scalar::<u32>(b + slot_i)?;
+            let draft2 = mtp_ws.verify_ids_buf.read_scalar::<u32>(2 * b + slot_i)?;
+
+            let acc1 = draft1 == pred0 && max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
+            let acc2 =
+                acc1 && draft2 == pred1 && max_accept[slot_i] >= 3 && !eos_ids.contains(&pred1);
+
+            if acc2 {
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_state,
+                            conv_active,
+                            recurrent_state,
+                            ple_ngram_tail,
+                            ple_conv_state,
+                            ple_active,
+                        } => {
+                            let nxt_c = 1 - *conv_active;
+                            std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec2_gdn_conv[li][slot_i],
+                            );
+                            *conv_active = nxt_c;
+                            std::mem::swap(recurrent_state, &mut mtp_ws.spec2_gdn_rec[li][slot_i]);
+                            if layer.ple.is_some()
+                                && let (Some(ple_nt), Some(ple_cs)) =
+                                    (ple_ngram_tail.as_mut(), ple_conv_state.as_mut())
+                            {
+                                let nxt_p = 1 - *ple_active;
+                                std::mem::swap(
+                                    &mut ple_nt[nxt_p],
+                                    &mut mtp_ws.spec2_ple_tail[li][slot_i],
+                                );
+                                std::mem::swap(
+                                    &mut ple_cs[nxt_p],
+                                    &mut mtp_ws.spec2_ple_conv[li][slot_i],
+                                );
+                                *ple_active = nxt_p;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 3;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 3;
+                prime1_slots.push((slot_i, i32::try_from(draft1).unwrap_or(0)));
+                prime2_slots.push((slot_i, i32::try_from(draft2).unwrap_or(0)));
+                last_h_src_rows.push(u32::try_from(2 * b + slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [draft1, draft2, pred2],
+                    count: 3,
+                    drafted: 2,
+                    accepted_drafts: 2,
+                });
+            } else if acc1 {
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_state,
+                            conv_active,
+                            recurrent_state,
+                            ple_ngram_tail,
+                            ple_conv_state,
+                            ple_active,
+                        } => {
+                            let nxt_c = 1 - *conv_active;
+                            std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec1_gdn_conv[li][slot_i],
+                            );
+                            *conv_active = nxt_c;
+                            std::mem::swap(recurrent_state, &mut mtp_ws.spec1_gdn_rec[li][slot_i]);
+                            if layer.ple.is_some()
+                                && let (Some(ple_nt), Some(ple_cs)) =
+                                    (ple_ngram_tail.as_mut(), ple_conv_state.as_mut())
+                            {
+                                let nxt_p = 1 - *ple_active;
+                                std::mem::swap(
+                                    &mut ple_nt[nxt_p],
+                                    &mut mtp_ws.spec1_ple_tail[li][slot_i],
+                                );
+                                std::mem::swap(
+                                    &mut ple_cs[nxt_p],
+                                    &mut mtp_ws.spec1_ple_conv[li][slot_i],
+                                );
+                                *ple_active = nxt_p;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 2;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 2;
+                prime1_slots.push((slot_i, i32::try_from(draft1).unwrap_or(0)));
+                last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [draft1, pred1, 0],
+                    count: 2,
+                    drafted: 2,
+                    accepted_drafts: 1,
+                });
+            } else {
+                for (li, layer) in self.layers.iter().enumerate() {
+                    match &mut caches[slot_i].layers[li] {
+                        LayerCache::DeltaNet {
+                            conv_active,
+                            ple_active,
+                            ..
+                        } => {
+                            *conv_active = 1 - *conv_active;
+                            if layer.ple.is_some() {
+                                *ple_active = 1 - *ple_active;
+                            }
+                        }
+                        LayerCache::Qsa { offset, .. } => {
+                            *offset += 1;
+                        }
+                    }
+                }
+                caches[slot_i].processed_tokens += 1;
+                last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
+                outcomes.push(BatchedMtpSlotOutcome {
+                    emitted: [pred0, 0, 0],
+                    count: 1,
+                    drafted: 2,
+                    accepted_drafts: 0,
+                });
+            }
+        }
+
+        let has_p1 = !prime1_slots.is_empty();
+        let has_p2 = !prime2_slots.is_empty();
+        if has_p1 {
+            let mut prime_ids = vec![0_i32; 2 * b];
+            let mut is_p1 = vec![false; b];
+            let mut is_p2 = vec![false; b];
+            for &(slot_i, id) in &prime1_slots {
+                prime_ids[slot_i] = id;
+                is_p1[slot_i] = true;
+            }
+            for &(slot_i, id) in &prime2_slots {
+                prime_ids[b + slot_i] = id;
+                is_p2[slot_i] = true;
+            }
+            mtp_ws.prime_ids_buf.write_slice(&prime_ids)?;
+            let LayerCache::Qsa {
+                k_cache: dk,
+                v_cache: dv,
+                pending_k: dpk,
+                block_keys: dbk,
+                max_ctx: dmax,
+                ..
+            } = &mtp_ws.dummy_mtp_qsa
+            else {
+                return Err(EngineError::InvalidInput(
+                    "invalid dummy_mtp_qsa cache".to_owned(),
+                ));
+            };
+            let (Some(dk_a), Some(dv_a), Some(dpk_a), Some(dbk_a)) = (
+                dk.view().gpu_address(),
+                dv.view().gpu_address(),
+                dpk.view().gpu_address(),
+                dbk.view().gpu_address(),
+            ) else {
+                return Err(EngineError::InvalidInput(
+                    "missing dummy_mtp_qsa GPU addresses".to_owned(),
+                ));
+            };
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for slot_i in 0..b {
+                let off1 = mtp_ws.mtp_prime1_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
+                let off2 = mtp_ws.mtp_prime2_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
+                if is_p1[slot_i] {
+                    let Some(LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        offset,
+                        max_ctx,
+                    }) = caches[slot_i].mtp_layer.as_ref()
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing mtp_layer QSA cache on prime".to_owned(),
+                        ));
+                    };
+                    let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                        k_cache.view().gpu_address(),
+                        v_cache.view().gpu_address(),
+                        pending_k.view().gpu_address(),
+                        block_keys.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses on prime".to_owned(),
+                        ));
+                    };
+                    write_u64(bytes, off1, kc);
+                    write_u64(bytes, off1 + 8, vc);
+                    write_u64(bytes, off1 + 16, pk);
+                    write_u64(bytes, off1 + 24, bk);
+                    write_u32(bytes, off1 + 32, *offset);
+                    write_u32(bytes, off1 + 36, *max_ctx);
+                    write_u32(bytes, off1 + 40, (*offset + 1) / r_idx);
+                    write_u32(bytes, off1 + 44, 0);
+                    if is_p2[slot_i] {
+                        let off_next = *offset + 1;
+                        write_u64(bytes, off2, kc);
+                        write_u64(bytes, off2 + 8, vc);
+                        write_u64(bytes, off2 + 16, pk);
+                        write_u64(bytes, off2 + 24, bk);
+                        write_u32(bytes, off2 + 32, off_next);
+                        write_u32(bytes, off2 + 36, *max_ctx);
+                        write_u32(bytes, off2 + 40, (off_next + 1) / r_idx);
+                        write_u32(bytes, off2 + 44, 0);
+                    } else {
+                        write_u64(bytes, off2, dk_a);
+                        write_u64(bytes, off2 + 8, dv_a);
+                        write_u64(bytes, off2 + 16, dpk_a);
+                        write_u64(bytes, off2 + 24, dbk_a);
+                        write_u32(bytes, off2 + 32, 0);
+                        write_u32(bytes, off2 + 36, *dmax);
+                        write_u32(bytes, off2 + 40, 0);
+                        write_u32(bytes, off2 + 44, 0);
+                    }
+                } else {
+                    for off in [off1, off2] {
+                        write_u64(bytes, off, dk_a);
+                        write_u64(bytes, off + 8, dv_a);
+                        write_u64(bytes, off + 16, dpk_a);
+                        write_u64(bytes, off + 24, dbk_a);
+                        write_u32(bytes, off + 32, 0);
+                        write_u32(bytes, off + 36, *dmax);
+                        write_u32(bytes, off + 40, 0);
+                        write_u32(bytes, off + 44, 0);
+                    }
+                }
+            }
+        }
+        {
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP K=2 last_h scatter".to_owned(),
+                    ));
+                };
+                let sc_off = mtp_ws.last_h_scatter_off + slot_i * 16;
+                write_u64(bytes, sc_off, lh_addr);
+                write_u32(bytes, sc_off + 8, last_h_src_rows[slot_i]);
+                write_u32(bytes, sc_off + 12, 0);
+            }
+        }
+        {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_mtp_qsa_k2(&mut batch, caches, mtp_ws)?;
+            let scatter_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            self.pipes.mtp_scatter_bf16_rows_batched(
+                &mut batch,
+                mtp_ws.verify_h_out.view(),
+                scatter_slots_v,
+                b_u32,
+                hc_d,
+            )?;
+            if has_p1 {
+                let p1_slots = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_prime1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                mtp.encode_batched_step(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.verify_h_out.slice(0, b * hc_d_bytes)?,
+                    mtp_ws.prime_ids_buf.slice(0, b * 4)?,
+                    b_u32,
+                    p1_slots,
+                    &ws.scratch,
+                    None,
+                    None,
+                )?;
+                if has_p2 {
+                    batch.barrier()?;
+                    let p2_slots = mtp_ws
+                        .slot_table
+                        .slice(mtp_ws.mtp_prime2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                    mtp.encode_batched_step(
+                        &mut batch,
+                        &self.pipes,
+                        tc,
+                        &self.embed,
+                        mtp_ws.verify_h_out.slice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        mtp_ws.prime_ids_buf.slice(b * 4, b * 4)?,
+                        b_u32,
+                        p2_slots,
+                        &ws.scratch,
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            batch.commit_and_wait()?;
+        }
+        for &(slot_i, _) in &prime1_slots {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+        for &(slot_i, _) in &prime2_slots {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        Ok(outcomes)
+    }
+
+    /// True **Packed Multi-Prompt Batch Prefill**: processes `B` independent fresh prompts
+    /// (`caches[i].processed_tokens == 0`) in ONE packed forward pass (`S = sum(len_i)`),
+    /// amortizing all 40 layers of weight reads across the entire burst while keeping each
+    /// prompt's PLE / GDN / QSA / MTP cache states 100% isolated and bit-exact!
+    ///
+    /// Returns the greedy first generated token for each prompt, and populates `cache.last_h` +
+    /// `cache.mtp_layer` when the model has an embedded MTP head so every session immediately
+    /// enters Batched MTP (`K = 1` or `K = 2`) on its very first decode step!
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn prefill_batched_greedy(
+        &self,
+        prompts: &[&[i32]],
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<u32>> {
+        let b = prompts.len();
+        if b == 0 || caches.len() != b {
+            return Err(EngineError::InvalidInput(format!(
+                "prefill_batched_greedy mismatch: prompts={b}, caches={}",
+                caches.len()
+            )));
+        }
+        let tc = &self.config.text_config;
+        let hc = tc.hc_count;
+        let d = tc.hidden_size;
+        let lr = tc.hc_lowrank_dim;
+        let down_dim = lr + hc;
+        let hc_d = hc.checked_mul(d).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let d_bytes = (d as usize) * 2;
+        let hc_d_bytes = (hc_d as usize) * 2;
+        let b_u32 = u32::try_from(b)
+            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
+
+        let mut offsets: Vec<usize> = Vec::with_capacity(b);
+        let mut lens: Vec<u32> = Vec::with_capacity(b);
+        let mut flat_ids: Vec<i32> = Vec::new();
+        let mut max_ctx_needed = ws.max_ctx;
+        for (p, cache) in prompts.iter().zip(caches.iter_mut()) {
+            if p.is_empty() {
+                return Err(EngineError::InvalidInput(
+                    "empty prompt in prefill_batched_greedy".to_owned(),
+                ));
+            }
+            let p_len = u32::try_from(p.len()).map_err(|_| {
+                EngineError::InvalidInput("prompt length exceeds u32::MAX".to_owned())
+            })?;
+            let need = cache
+                .processed_tokens
+                .saturating_add(p_len)
+                .saturating_add(8);
+            cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
+            max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
+            if self.mtp.is_some() && cache.mtp_layer.is_none() {
+                cache.mtp_layer = Some(ModelCache::new_qsa_layer(&*self.ctx, tc, cache.max_ctx)?);
+            }
+            offsets.push(flat_ids.len());
+            lens.push(p_len);
+            flat_ids.extend_from_slice(p);
+        }
+
+        let total_s = u32::try_from(flat_ids.len()).map_err(|_| {
+            EngineError::InvalidInput("packed prefill token count exceeds u32::MAX".to_owned())
+        })?;
+        self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
+
+        let prefill_scratch = Scratch::with_max_ctx_and_vocab(
+            &*self.ctx,
+            tc,
+            total_s,
+            max_ctx_needed,
+            self.active_vocab(),
+        )?;
+        let ids_buf = self.ctx.buffer_from_slice(&flat_ids)?;
+        let h_save = if self.mtp.is_some() {
+            Some(
+                self.ctx
+                    .alloc_buffer((total_s as usize) * hc_d_bytes, Placement::Device)?,
+            )
+        } else {
+            None
+        };
+
+        let a = &prefill_scratch.arena;
+        let mut h_view = a.view(prefill_scratch.h_stream)?;
+        let mut h_alt_view = a.view(prefill_scratch.h_stream_alt)?;
+        let normed_v = a.view(prefill_scratch.normed)?;
+        let hc_down_v = a.view(prefill_scratch.hc_down)?;
+        let hc_w_v = a.view(prefill_scratch.hc_w)?;
+        let hc_up_v = a.view(prefill_scratch.hc_up)?;
+        let mixed_v = a.view(prefill_scratch.mixed_in)?;
+        let block_out_v = a.view(prefill_scratch.block_out)?;
+        let moe_accum_v = a.view(prefill_scratch.moe_accum_f32)?;
+        let inj_a_v = a.view(prefill_scratch.inject_a)?;
+        let inj_b_v = a.view(prefill_scratch.inject_b)?;
+        let in_proj_v = a.view(prefill_scratch.in_proj_all)?;
+        let q_v = a.view(prefill_scratch.q_buf)?;
+        let k_v = a.view(prefill_scratch.k_buf)?;
+        let v_v = a.view(prefill_scratch.v_buf)?;
+        let g_v = a.view(prefill_scratch.g_buf)?;
+        let beta_v = a.view(prefill_scratch.beta_buf)?;
+        let gdn_y_v = a.view(prefill_scratch.gdn_y)?;
+        let attn_gated_v = a.view(prefill_scratch.attn_gated)?;
+
+        let gdn_qk_row_bytes =
+            (tc.linear_num_key_heads as usize) * (tc.linear_key_head_dim as usize) * 2;
+        let gdn_v_row_bytes =
+            (tc.linear_num_value_heads as usize) * (tc.linear_value_head_dim as usize) * 2;
+        let gdn_hv_f32_bytes = (tc.linear_num_value_heads as usize) * 4;
+        let qsa_q_row_bytes = (tc.num_attention_heads as usize) * (tc.head_dim as usize) * 2;
+        let rotary_dim = tc.rotary_dim();
+        let log_theta_inv = -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+        let qsa_scale = (tc.head_dim as f32).sqrt().recip();
+        let idx_scale = (tc.indexer_head_dim as f32).sqrt().recip();
+        let r_idx = tc.indexer_compress_ratio.max(1);
+
+        let norm_p = HcNormParams {
+            s: total_s,
+            hc,
+            d,
+            eps: tc.rms_norm_eps,
+        };
+
+        let mut batch = self.ctx.begin_concurrent_batch(true)?;
+        self.pipes.embedding_tile(
+            &mut batch,
+            ids_buf.view(),
+            self.embed.w_q.view(),
+            self.embed.scales.view(),
+            self.embed.biases.view(),
+            h_view,
+            EmbedParams {
+                s: total_s,
+                d,
+                hc,
+                bits: self.embed.bits,
+                g: self.embed.group_size,
+            },
+        )?;
+        batch.barrier()?;
+
+        let mut has_pending = false;
+        let mut pending_is_f32 = false;
+        let mut pending_inj = inj_a_v;
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            if let Some(ref ple) = layer.ple {
+                if has_pending {
+                    let mix_p = HcMixParams {
+                        s: total_s,
+                        hc,
+                        d,
+                        lowrank: lr,
+                        down_dim,
+                        emit_inject: 0,
+                    };
+                    if pending_is_f32 {
+                        self.pipes.hc_inject_add_f32(
+                            &mut batch,
+                            h_view,
+                            moe_accum_v,
+                            pending_inj,
+                            mix_p,
+                        )?;
+                    } else {
+                        self.pipes.hc_inject_add(
+                            &mut batch,
+                            h_view,
+                            block_out_v,
+                            pending_inj,
+                            mix_p,
+                        )?;
+                    }
+                    has_pending = false;
+                    pending_is_f32 = false;
+                }
+                let ple_emb_v = a.view(prefill_scratch.ple_emb)?;
+                let ple_key_v = a.view(prefill_scratch.ple_key)?;
+                let ple_val_v = a.view(prefill_scratch.ple_val)?;
+                let ple_gated_v = a.view(prefill_scratch.ple_gated)?;
+                let ple_cin_v = a.view(prefill_scratch.ple_conv_in)?;
+                for (pi, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        ple_ngram_tail: Some(ple_nt),
+                        ple_active,
+                        ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing PLE cache on packed prefill".to_owned(),
+                        ));
+                    };
+                    let cur_p = *ple_active;
+                    let nxt_p = 1 - cur_p;
+                    let off = offsets[pi];
+                    let len = lens[pi];
+                    self.pipes.ple_hash_lookup(
+                        &mut batch,
+                        ple_nt[cur_p].view(),
+                        ids_buf.slice(off * 4, (len as usize) * 4)?,
+                        ple.mults.view(),
+                        ple.head_sizes.view(),
+                        ple.head_row_offs.view(),
+                        ple.table_w.view(),
+                        ple.table_s.view(),
+                        ple.table_b.view(),
+                        ple_emb_v.subslice(off * d_bytes, (len as usize) * d_bytes)?,
+                        ple_nt[nxt_p].view(),
+                        PleHashParams {
+                            s: len,
+                            ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                            heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                            num_heads: ple.num_heads,
+                            head_dim: ple.head_dim,
+                            bits: ple.bits,
+                            group_size: ple.group_size,
+                            _pad0: 0,
+                            eos_token_id: i64::from(self.eos_token_id),
+                            weight_scale: 1.0,
+                            _pad1: 0,
+                        },
+                    )?;
+                }
+                batch.barrier()?;
+                self.pipes.qmv_or_qmm(
+                    &mut batch,
+                    ple_emb_v,
+                    ple.key_proj.as_view(),
+                    ple_key_v,
+                    total_s,
+                )?;
+                self.pipes.qmv_or_qmm(
+                    &mut batch,
+                    ple_emb_v,
+                    ple.value_proj.as_view(),
+                    ple_val_v,
+                    total_s,
+                )?;
+                batch.barrier()?;
+                self.pipes.ple_gate_norm(
+                    &mut batch,
+                    ple_key_v,
+                    ple_val_v,
+                    h_view,
+                    ple.norm_key.view(),
+                    ple.norm_query.view(),
+                    ple.norm_conv.view(),
+                    ple_gated_v,
+                    ple_cin_v,
+                    PleGateParams {
+                        s: total_s,
+                        hc,
+                        d,
+                        conv_k: tc.ple_conv_kernel_size,
+                        dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        eps: tc.rms_norm_eps,
+                    },
+                )?;
+                batch.barrier()?;
+                for (pi, cache) in caches.iter_mut().enumerate() {
+                    let LayerCache::DeltaNet {
+                        ple_conv_state: Some(ple_cs),
+                        ple_active,
+                        ..
+                    } = &mut cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing PLE conv state on packed prefill".to_owned(),
+                        ));
+                    };
+                    let cur_p = *ple_active;
+                    let nxt_p = 1 - cur_p;
+                    let off = offsets[pi];
+                    let len = lens[pi];
+                    self.pipes.ple_short_conv_add(
+                        &mut batch,
+                        ple_cin_v.subslice(off * hc_d_bytes, (len as usize) * hc_d_bytes)?,
+                        ple_gated_v.subslice(off * hc_d_bytes, (len as usize) * hc_d_bytes)?,
+                        ple_cs[cur_p].view(),
+                        ple.conv_w.view(),
+                        ple_cs[nxt_p].view(),
+                        h_view.subslice(off * hc_d_bytes, (len as usize) * hc_d_bytes)?,
+                        PleGateParams {
+                            s: len,
+                            hc,
+                            d,
+                            conv_k: tc.ple_conv_kernel_size,
+                            dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                            eps: tc.rms_norm_eps,
+                        },
+                    )?;
+                    *ple_active = nxt_p;
+                }
+                batch.barrier()?;
+            }
+
+            let next_inj = if pending_inj == inj_a_v {
+                inj_b_v
+            } else {
+                inj_a_v
+            };
+            let next_h = encode_hc_block(
+                &mut batch,
+                &self.pipes,
+                &layer.attn_hc,
+                h_view,
+                h_alt_view,
+                if has_pending {
+                    Some(if pending_is_f32 {
+                        PendingInject::F32(moe_accum_v, pending_inj)
+                    } else {
+                        PendingInject::Bf16(block_out_v, pending_inj)
+                    })
+                } else {
+                    None
+                },
+                normed_v,
+                hc_down_v,
+                hc_w_v,
+                hc_up_v,
+                mixed_v,
+                next_inj,
+                norm_p,
+                lr,
+            )?;
+            if next_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
+            pending_inj = next_inj;
+
+            match &layer.mixer {
+                Mixer::Gdn(gdn) => {
+                    let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
+                    gdn.in_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        mixed_v,
+                        in_proj_v,
+                        total_s,
+                    )?;
+                    batch.barrier()?;
+                    // Stage 1: concurrent per-prompt `gdn_pre_gbeta`
+                    for (pi, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            conv_state,
+                            conv_active,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched GDN cache on packed prefill".to_owned(),
+                            ));
+                        };
+                        let cur_c = *conv_active;
+                        let nxt_c = 1 - cur_c;
+                        let off = offsets[pi];
+                        let len = lens[pi];
+                        let len_u = len as usize;
+                        self.pipes.gdn_pre_gbeta(
+                            &mut batch,
+                            in_proj_v.subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
+                            conv_state[cur_c].view(),
+                            conv_state[nxt_c].view(),
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                            k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                            v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                            g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                            beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                            GdnParams {
+                                s: len,
+                                hk: tc.linear_num_key_heads,
+                                hv: tc.linear_num_value_heads,
+                                d: tc.linear_key_head_dim,
+                                conv_k: tc.linear_conv_kernel_dim,
+                                in_stride: gdn.in_proj.out_dim(),
+                                z_off: gdn.splits[0],
+                                b_off: gdn.splits[1],
+                                a_off: gdn.splits[2],
+                                use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                eps: tc.rms_norm_eps,
+                            },
+                        )?;
+                    }
+                    batch.barrier()?;
+                    // Stage 2: concurrent per-prompt `gdn_step_only`
+                    for (pi, cache) in caches.iter_mut().enumerate() {
+                        let LayerCache::DeltaNet {
+                            conv_active,
+                            recurrent_state,
+                            ..
+                        } = &mut cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched GDN cache on packed prefill".to_owned(),
+                            ));
+                        };
+                        *conv_active = 1 - *conv_active;
+                        let off = offsets[pi];
+                        let len = lens[pi];
+                        let len_u = len as usize;
+                        let gp = GdnParams {
+                            s: len,
+                            hk: tc.linear_num_key_heads,
+                            hv: tc.linear_num_value_heads,
+                            d: tc.linear_key_head_dim,
+                            conv_k: tc.linear_conv_kernel_dim,
+                            in_stride: gdn.in_proj.out_dim(),
+                            z_off: gdn.splits[0],
+                            b_off: gdn.splits[1],
+                            a_off: gdn.splits[2],
+                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                            eps: tc.rms_norm_eps,
+                        };
+                        if self.gdn_state_dtype.is_fp16() {
+                            self.pipes.gdn_step_only_fp16(
+                                &mut batch,
+                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                recurrent_state.view(),
+                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                recurrent_state.view(),
+                                gp,
+                            )?;
+                        } else {
+                            self.pipes.gdn_step_only(
+                                &mut batch,
+                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                recurrent_state.view(),
+                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                recurrent_state.view(),
+                                gp,
+                            )?;
+                        }
+                    }
+                    batch.barrier()?;
+                    // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
+                    self.pipes.gdn_norm_gated(
+                        &mut batch,
+                        gdn_y_v,
+                        in_proj_v,
+                        gdn.norm_w.view(),
+                        attn_gated_v,
+                        GdnParams {
+                            s: total_s,
+                            hk: tc.linear_num_key_heads,
+                            hv: tc.linear_num_value_heads,
+                            d: tc.linear_key_head_dim,
+                            conv_k: tc.linear_conv_kernel_dim,
+                            in_stride: gdn.in_proj.out_dim(),
+                            z_off: gdn.splits[0],
+                            b_off: gdn.splits[1],
+                            a_off: gdn.splits[2],
+                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                            eps: tc.rms_norm_eps,
+                        },
+                    )?;
+                    batch.barrier()?;
+                    gdn.out_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        attn_gated_v,
+                        block_out_v,
+                        total_s,
+                    )?;
+                    batch.barrier()?;
+                }
+                Mixer::Qsa(qsa) => {
+                    let in_stride_bytes = (qsa.in_proj.out_dim() as usize) * 2;
+                    qsa.in_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        mixed_v,
+                        in_proj_v,
+                        total_s,
+                    )?;
+                    batch.barrier()?;
+                    // Concurrent per-prompt QSA indexer update + QK RoPE KV write + dense SDPA
+                    for (pi, cache) in caches.iter_mut().enumerate() {
+                        let LayerCache::Qsa {
+                            k_cache,
+                            v_cache,
+                            pending_k,
+                            block_keys,
+                            max_ctx,
+                            offset,
+                        } = &mut cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched QSA cache on packed prefill".to_owned(),
+                            ));
+                        };
+                        let off = offsets[pi];
+                        let len = lens[pi];
+                        let len_u = len as usize;
+                        let new_off = *offset + len;
+                        let idx_p = IndexerParams {
+                            s: len,
+                            in_stride: qsa.in_proj.out_dim(),
+                            idx_off: qsa.splits[2],
+                            n_heads: tc.indexer_n_heads,
+                            head_dim: tc.indexer_head_dim,
+                            rotary_dim,
+                            r: r_idx,
+                            prev_offset: *offset,
+                            n_blocks: new_off / r_idx,
+                            block_topk: tc.indexer_budget / r_idx,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: idx_scale,
+                        };
+                        self.pipes.qsa_indexer_update(
+                            &mut batch,
+                            in_proj_v.subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
+                            qsa.idx_k_norm.view(),
+                            pending_k.view(),
+                            block_keys.view(),
+                            idx_p,
+                        )?;
+                        self.pipes.qsa_dense_gated(
+                            &mut batch,
+                            in_proj_v.subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
+                            qsa.q_norm.view(),
+                            qsa.k_norm.view(),
+                            q_v.subslice(off * qsa_q_row_bytes, len_u * qsa_q_row_bytes)?,
+                            k_cache.view(),
+                            v_cache.view(),
+                            attn_gated_v
+                                .subslice(off * qsa_q_row_bytes, len_u * qsa_q_row_bytes)?,
+                            QsaParams {
+                                s: len,
+                                hq: tc.num_attention_heads,
+                                hk: tc.num_key_value_heads,
+                                d: tc.head_dim,
+                                in_stride: qsa.in_proj.out_dim(),
+                                k_off: qsa.splits[0],
+                                v_off: qsa.splits[1],
+                                rotary_dim,
+                                offset: *offset,
+                                max_ctx: *max_ctx,
+                                eps: tc.rms_norm_eps,
+                                log_theta_inv,
+                                scale: qsa_scale,
+                            },
+                        )?;
+                        *offset = new_off;
+                    }
+                    batch.barrier()?;
+                    qsa.o_proj.encode_matmul(
+                        &self.pipes,
+                        &mut batch,
+                        attn_gated_v,
+                        block_out_v,
+                        total_s,
+                    )?;
+                    batch.barrier()?;
+                }
+            }
+
+            let mlp_inj = if pending_inj == inj_a_v {
+                inj_b_v
+            } else {
+                inj_a_v
+            };
+            let next_h = encode_hc_block(
+                &mut batch,
+                &self.pipes,
+                &layer.mlp_hc,
+                h_view,
+                h_alt_view,
+                Some(PendingInject::Bf16(block_out_v, pending_inj)),
+                normed_v,
+                hc_down_v,
+                hc_w_v,
+                hc_up_v,
+                mixed_v,
+                mlp_inj,
+                norm_p,
+                lr,
+            )?;
+            if next_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
+            pending_inj = mlp_inj;
+            has_pending = true;
+            pending_is_f32 = encode_moe_block(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &layer.mlp,
+                &prefill_scratch,
+                total_s,
+            )?;
+        }
+
+        // Flush final layer's deferred MLP residual into `h_view` (`[total_s, HC*D]`).
+        let final_mix_p = HcMixParams {
+            s: total_s,
+            hc,
+            d,
+            lowrank: lr,
+            down_dim,
+            emit_inject: 0,
+        };
+        if pending_is_f32 {
+            self.pipes.hc_inject_add_f32(
+                &mut batch,
+                h_view,
+                moe_accum_v,
+                pending_inj,
+                final_mix_p,
+            )?;
+        } else {
+            self.pipes
+                .hc_inject_add(&mut batch, h_view, block_out_v, pending_inj, final_mix_p)?;
+        }
+        batch.barrier()?;
+
+        // Gather the `B` last-token hidden states into `ws.scratch.h_stream` for ONE batched
+        // `final_hc(B) -> lm_head(B) -> argmax(B)` (skipping `lm_head` on non-last prompt tokens!),
+        // AND save full `h_view` for MTP priming when MTP is enabled.
+        let wa = &ws.scratch.arena;
+        let ws_h_v = wa.view(ws.scratch.h_stream)?;
+        let ws_h_alt_v = wa.view(ws.scratch.h_stream_alt)?;
+        let ws_normed_v = wa.view(ws.scratch.normed)?;
+        let ws_hc_down_v = wa.view(ws.scratch.hc_down)?;
+        let ws_hc_w_v = wa.view(ws.scratch.hc_w)?;
+        let ws_hc_up_v = wa.view(ws.scratch.hc_up)?;
+        let ws_mixed_v = wa.view(ws.scratch.mixed_in)?;
+        let ws_inj_a_v = wa.view(ws.scratch.inject_a)?;
+        let ws_logits_v = wa.view(ws.scratch.logits)?;
+
+        if let Some(ref hs) = h_save {
+            self.pipes
+                .copy_bf16_slice(&mut batch, h_view, hs.view(), 0, 0, total_s * hc_d)?;
+        }
+        for (pi, cache) in caches.iter_mut().enumerate() {
+            let last_row = u32::try_from(offsets[pi]).unwrap_or(0) + lens[pi] - 1;
+            self.pipes.copy_bf16_slice(
+                &mut batch,
+                h_view,
+                ws_h_v,
+                last_row * hc_d,
+                u32::try_from(pi).unwrap_or(0) * hc_d,
+                hc_d,
+            )?;
+            if self.mtp.is_some() {
+                let lh = self.ctx.alloc_buffer(hc_d_bytes, Placement::Device)?;
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    h_view,
+                    lh.view(),
+                    last_row * hc_d,
+                    0,
+                    hc_d,
+                )?;
+                cache.last_h = Some(lh);
+            }
+            cache.processed_tokens = cache.processed_tokens.saturating_add(lens[pi]);
+        }
+        batch.barrier()?;
+
+        let _ = encode_hc_block(
+            &mut batch,
+            &self.pipes,
+            &self.final_hc,
+            ws_h_v,
+            ws_h_alt_v,
+            None,
+            ws_normed_v,
+            ws_hc_down_v,
+            ws_hc_w_v,
+            ws_hc_up_v,
+            ws_mixed_v,
+            ws_inj_a_v,
+            HcNormParams {
+                s: b_u32,
+                hc,
+                d,
+                eps: tc.rms_norm_eps,
+            },
+            lr,
+        )?;
+        self.lm_head
+            .encode_matmul(&self.pipes, &mut batch, ws_mixed_v, ws_logits_v, b_u32)?;
+        batch.barrier()?;
+        self.pipes.argmax_bf16_mapped(
+            &mut batch,
+            ws_logits_v,
+            ws.out_tok_buf.view(),
+            self.vocab_c2o(),
+            b_u32,
+            self.active_vocab(),
+        )?;
+        batch.barrier()?;
+
+        // Prime each prompt's 1-layer MTP QSA cache (`prompt_len - 1` tokens) using `h_save`!
+        if let (Some(mtp), Some(hs)) = (self.mtp.as_ref(), h_save.as_ref()) {
+            for (pi, cache) in caches.iter_mut().enumerate() {
+                let len = lens[pi];
+                if len > 1
+                    && let Some(mtp_c) = cache.mtp_layer.as_mut()
+                {
+                    let off = offsets[pi];
+                    let prefix_len = len - 1;
+                    let h_prefix =
+                        hs.slice(off * hc_d_bytes, (prefix_len as usize) * hc_d_bytes)?;
+                    let ids_shift = ids_buf.slice((off + 1) * 4, (prefix_len as usize) * 4)?;
+                    mtp.encode_step(
+                        &mut batch,
+                        &self.pipes,
+                        tc,
+                        &self.embed,
+                        h_prefix,
+                        ids_shift,
+                        prefix_len,
+                        mtp_c,
+                        &prefill_scratch,
+                        None,
+                        None,
+                    )?;
+                    batch.barrier()?;
+                }
+            }
+        }
+        batch.commit_and_wait()?;
+
+        let mut first_toks = Vec::with_capacity(b);
+        for i in 0..b {
+            first_toks.push(ws.out_tok_buf.read_scalar::<u32>(i)?);
+        }
+        Ok(first_toks)
+    }
+
+    /// Declares all K=2 cache and speculative scratch buffers resident on `batch`.
+    fn register_indirect_caches_k2(
+        batch: &mut B::Batch,
+        caches: &[&mut ModelCache<B>],
+        mtp_ws: &BatchedMtpK2Workspace<B>,
+    ) -> Result<()> {
+        Self::register_indirect_caches(batch, caches, None)?;
+        for bufs_2d in [
+            &mtp_ws.spec1_gdn_rec,
+            &mtp_ws.spec2_gdn_rec,
+            &mtp_ws.spec1_gdn_conv,
+            &mtp_ws.spec2_gdn_conv,
+            &mtp_ws.spec1_ple_conv,
+            &mtp_ws.spec2_ple_conv,
+            &mtp_ws.spec1_ple_tail,
+            &mtp_ws.spec2_ple_tail,
+        ] {
+            for layer_bufs in bufs_2d {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declares active `mtp_layer` + `dummy_mtp_qsa` buffers resident for the K=2 Prime batch.
+    fn register_indirect_mtp_qsa_k2(
+        batch: &mut B::Batch,
+        caches: &[&mut ModelCache<B>],
+        mtp_ws: &BatchedMtpK2Workspace<B>,
+    ) -> Result<()> {
+        for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
+            if let Some(LayerCache::Qsa {
+                k_cache,
+                v_cache,
+                pending_k,
+                block_keys,
+                ..
+            }) = cache.mtp_layer.as_ref()
+            {
+                batch.use_buffer_rw(k_cache.view())?;
+                batch.use_buffer_rw(v_cache.view())?;
+                batch.use_buffer_rw(pending_k.view())?;
+                batch.use_buffer_rw(block_keys.view())?;
+            }
+        }
+        if let LayerCache::Qsa {
+            k_cache,
+            v_cache,
+            pending_k,
+            block_keys,
+            ..
+        } = &mtp_ws.dummy_mtp_qsa
+        {
+            batch.use_buffer_rw(k_cache.view())?;
+            batch.use_buffer_rw(v_cache.view())?;
+            batch.use_buffer_rw(pending_k.view())?;
+            batch.use_buffer_rw(block_keys.view())?;
+        }
+        Ok(())
+    }
+
     /// Declares all cache and speculative scratch buffers referenced indirectly through
     /// `slot_table` GPU virtual addresses as resident on `batch` (required by Metal compute
     /// encoders; zero-cost no-op on CUDA).
@@ -2656,6 +4972,9 @@ impl<B: Backend> Qwen4Model<B> {
         mtp_ws: Option<&BatchedMtpWorkspace<B>>,
     ) -> Result<()> {
         for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
             for layer in &cache.layers {
                 match layer {
                     LayerCache::DeltaNet {
@@ -2737,6 +5056,9 @@ impl<B: Backend> Qwen4Model<B> {
         mtp_ws: &BatchedMtpWorkspace<B>,
     ) -> Result<()> {
         for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
             if let Some(LayerCache::Qsa {
                 k_cache,
                 v_cache,
@@ -2979,6 +5301,7 @@ impl<B: Backend> Qwen4Model<B> {
         let hc_up_v = a.view(scratch.hc_up)?;
         let mixed_v = a.view(scratch.mixed_in)?;
         let block_out_v = a.view(scratch.block_out)?;
+        let moe_accum_v = a.view(scratch.moe_accum_f32)?;
         let inj_a_v = a.view(scratch.inject_a)?;
         let inj_b_v = a.view(scratch.inject_b)?;
         let in_proj_v = a.view(scratch.in_proj_all)?;
@@ -3035,6 +5358,7 @@ impl<B: Backend> Qwen4Model<B> {
             eps: tc.rms_norm_eps,
         };
         let mut has_pending = false;
+        let mut pending_is_f32 = false;
         let mut pending_inj = inj_a_v;
 
         // 2. All 40 Decoder Layers inside ONE concurrent command list!
@@ -3042,21 +5366,28 @@ impl<B: Backend> Qwen4Model<B> {
             // Optional Layer-1 PLE block
             if let Some(ref ple) = layer.ple {
                 if has_pending {
-                    self.pipes.hc_inject_add(
-                        batch,
-                        h_view,
-                        block_out_v,
-                        pending_inj,
-                        HcMixParams {
-                            s,
-                            hc,
-                            d,
-                            lowrank: lr,
-                            down_dim,
-                            emit_inject: 0,
-                        },
-                    )?;
+                    let mix_p = HcMixParams {
+                        s,
+                        hc,
+                        d,
+                        lowrank: lr,
+                        down_dim,
+                        emit_inject: 0,
+                    };
+                    if pending_is_f32 {
+                        self.pipes.hc_inject_add_f32(
+                            batch,
+                            h_view,
+                            moe_accum_v,
+                            pending_inj,
+                            mix_p,
+                        )?;
+                    } else {
+                        self.pipes
+                            .hc_inject_add(batch, h_view, block_out_v, pending_inj, mix_p)?;
+                    }
                     has_pending = false;
+                    pending_is_f32 = false;
                 }
                 let ple_emb_v = a.view(scratch.ple_emb)?;
                 let ple_key_v = a.view(scratch.ple_key)?;
@@ -3215,7 +5546,11 @@ impl<B: Backend> Qwen4Model<B> {
                 h_view,
                 h_alt_view,
                 if has_pending {
-                    Some((block_out_v, pending_inj))
+                    Some(if pending_is_f32 {
+                        PendingInject::F32(moe_accum_v, pending_inj)
+                    } else {
+                        PendingInject::Bf16(block_out_v, pending_inj)
+                    })
                 } else {
                     None
                 },
@@ -3256,56 +5591,75 @@ impl<B: Backend> Qwen4Model<B> {
                         .encode_matmul(&self.pipes, batch, mixed_v, in_proj_v, s)?;
                     batch.barrier()?;
 
-                    // Stage 1 & 2(+3): batched pointer-table GDN (`gdn_pre_gbeta_batched` + fused
-                    // `gdn_step_norm_gated_batched` when `D == 128`, eliminating 30 launches +
-                    // 30 barriers + `gdn_y` DRAM traffic!).
+                    // Stage 1 & 2(+3): mega-fused single-launch `gdn_fused_step_batched` on SM80+
+                    // (eliminates `gdn_pre_gbeta_batched`, 30 barriers/step, and all intermediate
+                    // `q/k/v/g/beta` HBM round-trips!), or two-stage pointer-table GDN on Metal.
                     let mut fused_norm = false;
                     if let Some((st_v, layer_offs, _)) = slot_table {
                         let gdn_slots_v =
                             st_v.subslice(layer_offs[li], b_usize * GDN_SLOT_DESC_BYTES)?;
                         let gdn_p_batched = GdnParams { s, ..gdn_p_single };
-                        self.pipes.gdn_pre_gbeta_batched(
-                            batch,
-                            in_proj_v,
-                            gdn_slots_v,
-                            gdn.conv_w.view(),
-                            gdn.a_log.view(),
-                            gdn.dt_bias.view(),
-                            q_v,
-                            k_v,
-                            v_v,
-                            g_v,
-                            beta_v,
-                            gdn_p_batched,
-                        )?;
-                        batch.barrier()?;
-                        if gdn_p_batched.d == 128 {
-                            self.pipes.gdn_step_norm_gated_batched(
+                        if self.pipes.has_gdn_fused_step_batched()
+                            && gdn_p_batched.d == 128
+                            && gdn_p_batched.conv_k == 4
+                        {
+                            self.pipes.gdn_fused_step_batched(
                                 batch,
-                                q_v,
-                                k_v,
-                                v_v,
-                                g_v,
-                                beta_v,
-                                gdn_slots_v,
                                 in_proj_v,
+                                gdn_slots_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
                                 gdn.norm_w.view(),
                                 attn_gated_v,
                                 gdn_p_batched,
+                                self.gdn_state_dtype.is_fp16(),
                             )?;
                             fused_norm = true;
                         } else {
-                            self.pipes.gdn_step_batched(
+                            self.pipes.gdn_pre_gbeta_batched(
                                 batch,
+                                in_proj_v,
+                                gdn_slots_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
                                 q_v,
                                 k_v,
                                 v_v,
                                 g_v,
                                 beta_v,
-                                gdn_slots_v,
-                                gdn_y_v,
                                 gdn_p_batched,
                             )?;
+                            batch.barrier()?;
+                            if gdn_p_batched.d == 128 {
+                                self.pipes.gdn_step_norm_gated_batched(
+                                    batch,
+                                    q_v,
+                                    k_v,
+                                    v_v,
+                                    g_v,
+                                    beta_v,
+                                    gdn_slots_v,
+                                    in_proj_v,
+                                    gdn.norm_w.view(),
+                                    attn_gated_v,
+                                    gdn_p_batched,
+                                )?;
+                                fused_norm = true;
+                            } else {
+                                self.pipes.gdn_step_batched(
+                                    batch,
+                                    q_v,
+                                    k_v,
+                                    v_v,
+                                    g_v,
+                                    beta_v,
+                                    gdn_slots_v,
+                                    gdn_y_v,
+                                    gdn_p_batched,
+                                )?;
+                            }
                         }
                         batch.barrier()?;
                         for cache in caches.iter_mut() {
@@ -3360,18 +5714,33 @@ impl<B: Backend> Qwen4Model<B> {
                                 ));
                             };
                             *conv_active = 1 - *conv_active;
-                            self.pipes.gdn_step_only(
-                                batch,
-                                q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                                k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                                v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                                g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                                beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                                recurrent_state.view(),
-                                gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                                recurrent_state.view(),
-                                gdn_p_single,
-                            )?;
+                            if self.gdn_state_dtype.is_fp16() {
+                                self.pipes.gdn_step_only_fp16(
+                                    batch,
+                                    q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                    k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                    v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                    g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                    recurrent_state.view(),
+                                    gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                    recurrent_state.view(),
+                                    gdn_p_single,
+                                )?;
+                            } else {
+                                self.pipes.gdn_step_only(
+                                    batch,
+                                    q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                    k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                    v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                    g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                    recurrent_state.view(),
+                                    gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                    recurrent_state.view(),
+                                    gdn_p_single,
+                                )?;
+                            }
                         }
                         batch.barrier()?;
                     }
@@ -3674,7 +6043,7 @@ impl<B: Backend> Qwen4Model<B> {
                 &layer.mlp_hc,
                 h_view,
                 h_alt_view,
-                Some((block_out_v, pending_inj)),
+                Some(PendingInject::Bf16(block_out_v, pending_inj)),
                 normed_v,
                 hc_down_v,
                 hc_w_v,
@@ -3691,7 +6060,7 @@ impl<B: Backend> Qwen4Model<B> {
             has_pending = true;
 
             // End-to-End Fused 256-Expert MoE + Shared Expert (`s = B`, grouped MoE when `B >= 8`)
-            encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
+            pending_is_f32 = encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
         }
 
         for cache in caches.iter_mut() {
@@ -3705,7 +6074,11 @@ impl<B: Backend> Qwen4Model<B> {
             &self.final_hc,
             h_view,
             h_alt_view,
-            Some((block_out_v, pending_inj)),
+            Some(if pending_is_f32 {
+                PendingInject::F32(moe_accum_v, pending_inj)
+            } else {
+                PendingInject::Bf16(block_out_v, pending_inj)
+            }),
             normed_v,
             hc_down_v,
             hc_w_v,
@@ -3859,7 +6232,12 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates GPU allocation errors.
     pub fn new_verify_trace(&self, max_m: u32) -> Result<VerifyTrace<B>> {
-        VerifyTrace::new(&*self.ctx, &self.config.text_config, max_m)
+        VerifyTrace::new_with_gdn_dtype(
+            &*self.ctx,
+            &self.config.text_config,
+            max_m,
+            self.gdn_state_dtype,
+        )
     }
 
     /// Encodes a complete 40-layer forward pass + final HC mixer + `lm_head` + `gpu_argmax_bf16`
@@ -3991,6 +6369,7 @@ impl<B: Backend> Qwen4Model<B> {
         let hc_up_v = a.view(scratch.hc_up)?;
         let mixed_v = a.view(scratch.mixed_in)?;
         let block_out_v = a.view(scratch.block_out)?;
+        let moe_accum_v = a.view(scratch.moe_accum_f32)?;
         let inj_a_v = a.view(scratch.inject_a)?;
         let inj_b_v = a.view(scratch.inject_b)?;
         let in_proj_v = a.view(scratch.in_proj_all)?;
@@ -4028,6 +6407,7 @@ impl<B: Backend> Qwen4Model<B> {
             eps: tc.rms_norm_eps,
         };
         let mut has_pending = false;
+        let mut pending_is_f32 = false;
         let mut pending_inj = inj_a_v;
 
         // 2. All 40 Decoder Layers inside ONE concurrent command list!
@@ -4036,21 +6416,28 @@ impl<B: Backend> Qwen4Model<B> {
             if let Some(ref ple) = layer.ple {
                 // Concurrent: `[hc_inject_add || ple_hash_lookup]`!
                 if has_pending {
-                    self.pipes.hc_inject_add(
-                        batch,
-                        h_view,
-                        block_out_v,
-                        pending_inj,
-                        HcMixParams {
-                            s,
-                            hc,
-                            d,
-                            lowrank: lr,
-                            down_dim,
-                            emit_inject: 0,
-                        },
-                    )?;
+                    let mix_p = HcMixParams {
+                        s,
+                        hc,
+                        d,
+                        lowrank: lr,
+                        down_dim,
+                        emit_inject: 0,
+                    };
+                    if pending_is_f32 {
+                        self.pipes.hc_inject_add_f32(
+                            batch,
+                            h_view,
+                            moe_accum_v,
+                            pending_inj,
+                            mix_p,
+                        )?;
+                    } else {
+                        self.pipes
+                            .hc_inject_add(batch, h_view, block_out_v, pending_inj, mix_p)?;
+                    }
                     has_pending = false;
+                    pending_is_f32 = false;
                 }
                 let LayerCache::DeltaNet {
                     ple_conv_state: Some(ple_cs),
@@ -4145,7 +6532,11 @@ impl<B: Backend> Qwen4Model<B> {
                 h_view,
                 h_alt_view,
                 if has_pending {
-                    Some((block_out_v, pending_inj))
+                    Some(if pending_is_f32 {
+                        PendingInject::F32(moe_accum_v, pending_inj)
+                    } else {
+                        PendingInject::Bf16(block_out_v, pending_inj)
+                    })
                 } else {
                     None
                 },
@@ -4190,38 +6581,79 @@ impl<B: Backend> Qwen4Model<B> {
                     // Single-copy `recurrent_state`: in-place during non-verify, staged into
                     // `gtr.rec_next` during speculative verify (`clade:RFC-69`)!
                     let rec_out = gtr.map_or_else(|| recurrent_state.view(), |t| t.rec_next.view());
-                    self.pipes.gdn_core(
-                        batch,
-                        ip_dst,
-                        conv_state[cur_c].view(),
-                        conv_state[nxt_c].view(),
-                        gdn.conv_w.view(),
-                        gdn.a_log.view(),
-                        gdn.dt_bias.view(),
-                        gdn.norm_w.view(),
-                        recurrent_state.view(),
-                        rec_out,
-                        q_dst,
-                        k_dst,
-                        v_dst,
-                        g_dst,
-                        b_dst,
-                        gdn_y_v,
-                        attn_gated_v,
-                        GdnParams {
-                            s,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim(),
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        },
-                    )?;
+                    let gdn_p = GdnParams {
+                        s,
+                        hk: tc.linear_num_key_heads,
+                        hv: tc.linear_num_value_heads,
+                        d: tc.linear_key_head_dim,
+                        conv_k: tc.linear_conv_kernel_dim,
+                        in_stride: gdn.in_proj.out_dim(),
+                        z_off: gdn.splits[0],
+                        b_off: gdn.splits[1],
+                        a_off: gdn.splits[2],
+                        use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                        eps: tc.rms_norm_eps,
+                    };
+                    if self.gdn_state_dtype.is_fp16() {
+                        self.pipes.gdn_pre_gbeta(
+                            batch,
+                            ip_dst,
+                            conv_state[cur_c].view(),
+                            conv_state[nxt_c].view(),
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_dst,
+                            k_dst,
+                            v_dst,
+                            g_dst,
+                            b_dst,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_step_only_fp16(
+                            batch,
+                            q_dst,
+                            k_dst,
+                            v_dst,
+                            g_dst,
+                            b_dst,
+                            recurrent_state.view(),
+                            gdn_y_v,
+                            rec_out,
+                            gdn_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_norm_gated(
+                            batch,
+                            gdn_y_v,
+                            ip_dst,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            gdn_p,
+                        )?;
+                    } else {
+                        self.pipes.gdn_core(
+                            batch,
+                            ip_dst,
+                            conv_state[cur_c].view(),
+                            conv_state[nxt_c].view(),
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            gdn.norm_w.view(),
+                            recurrent_state.view(),
+                            rec_out,
+                            q_dst,
+                            k_dst,
+                            v_dst,
+                            g_dst,
+                            b_dst,
+                            gdn_y_v,
+                            attn_gated_v,
+                            gdn_p,
+                        )?;
+                    }
                     batch.barrier()?;
                     *conv_active = nxt_c;
                     gdn.out_proj
@@ -4250,7 +6682,7 @@ impl<B: Backend> Qwen4Model<B> {
                 &layer.mlp_hc,
                 h_view,
                 h_alt_view,
-                Some((block_out_v, pending_inj)),
+                Some(PendingInject::Bf16(block_out_v, pending_inj)),
                 normed_v,
                 hc_down_v,
                 hc_w_v,
@@ -4266,8 +6698,8 @@ impl<B: Backend> Qwen4Model<B> {
             pending_inj = mlp_inj;
             has_pending = true;
 
-            // End-to-End Fused 256-Expert MoE + Shared Expert -> block_out[S, D]
-            encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
+            // End-to-End Fused 256-Expert MoE + Shared Expert -> block_out[S, D] / moe_accum_f32
+            pending_is_f32 = encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
         }
         cache.processed_tokens = cache.processed_tokens.saturating_add(s);
 
@@ -4275,20 +6707,21 @@ impl<B: Backend> Qwen4Model<B> {
         // skip `final_hc + lm_head + argmax` completely!
         if !compute_logits {
             if let Some(h_dst) = save_h_out {
-                self.pipes.hc_inject_add(
-                    batch,
-                    h_view,
-                    block_out_v,
-                    pending_inj,
-                    HcMixParams {
-                        s,
-                        hc,
-                        d,
-                        lowrank: lr,
-                        down_dim,
-                        emit_inject: 0,
-                    },
-                )?;
+                let mix_p = HcMixParams {
+                    s,
+                    hc,
+                    d,
+                    lowrank: lr,
+                    down_dim,
+                    emit_inject: 0,
+                };
+                if pending_is_f32 {
+                    self.pipes
+                        .hc_inject_add_f32(batch, h_view, moe_accum_v, pending_inj, mix_p)?;
+                } else {
+                    self.pipes
+                        .hc_inject_add(batch, h_view, block_out_v, pending_inj, mix_p)?;
+                }
                 batch.barrier()?;
                 self.pipes
                     .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
@@ -4299,33 +6732,52 @@ impl<B: Backend> Qwen4Model<B> {
 
         // 3. Final Hyper-Connection Mixer + Optional 4-Stream Hidden Capture + lm_head
         let pending_for_final = if save_h_out.is_some() && last_only && s > 1 {
-            self.pipes.hc_inject_add(
-                batch,
-                h_view,
-                block_out_v,
-                pending_inj,
-                HcMixParams {
-                    s,
-                    hc,
-                    d,
-                    lowrank: lr,
-                    down_dim,
-                    emit_inject: 0,
-                },
-            )?;
+            let mix_p = HcMixParams {
+                s,
+                hc,
+                d,
+                lowrank: lr,
+                down_dim,
+                emit_inject: 0,
+            };
+            if pending_is_f32 {
+                self.pipes
+                    .hc_inject_add_f32(batch, h_view, moe_accum_v, pending_inj, mix_p)?;
+            } else {
+                self.pipes
+                    .hc_inject_add(batch, h_view, block_out_v, pending_inj, mix_p)?;
+            }
             batch.barrier()?;
             false
         } else {
             true
         };
 
-        let (proj_s, h_tail, h_alt_tail, bo_tail, inj_tail) = if last_only && s > 1 {
+        let (proj_s, h_tail, h_alt_tail, pending_tail) = if last_only && s > 1 {
             let tail_err =
                 || EngineError::InvalidInput("final tail subslice byte offset overflow".to_owned());
             let last = s.saturating_sub(1) as usize;
             let hc_d_bytes = (hc_d as usize).checked_mul(2).ok_or_else(tail_err)?;
             let d_bytes = (d as usize).checked_mul(2).ok_or_else(tail_err)?;
+            let d_f32_bytes = (d as usize).checked_mul(4).ok_or_else(tail_err)?;
             let hc_bytes = (hc as usize).checked_mul(2).ok_or_else(tail_err)?;
+            let inj_tail =
+                pending_inj.subslice(last.checked_mul(hc_bytes).ok_or_else(tail_err)?, hc_bytes)?;
+            let pend = if pending_is_f32 {
+                PendingInject::F32(
+                    moe_accum_v.subslice(
+                        last.checked_mul(d_f32_bytes).ok_or_else(tail_err)?,
+                        d_f32_bytes,
+                    )?,
+                    inj_tail,
+                )
+            } else {
+                PendingInject::Bf16(
+                    block_out_v
+                        .subslice(last.checked_mul(d_bytes).ok_or_else(tail_err)?, d_bytes)?,
+                    inj_tail,
+                )
+            };
             (
                 1_u32,
                 h_view.subslice(
@@ -4336,11 +6788,15 @@ impl<B: Backend> Qwen4Model<B> {
                     last.checked_mul(hc_d_bytes).ok_or_else(tail_err)?,
                     hc_d_bytes,
                 )?,
-                block_out_v.subslice(last.checked_mul(d_bytes).ok_or_else(tail_err)?, d_bytes)?,
-                pending_inj.subslice(last.checked_mul(hc_bytes).ok_or_else(tail_err)?, hc_bytes)?,
+                pend,
             )
         } else {
-            (s, h_view, h_alt_view, block_out_v, pending_inj)
+            let pend = if pending_is_f32 {
+                PendingInject::F32(moe_accum_v, pending_inj)
+            } else {
+                PendingInject::Bf16(block_out_v, pending_inj)
+            };
+            (s, h_view, h_alt_view, pend)
         };
 
         let final_h = encode_hc_block(
@@ -4350,7 +6806,7 @@ impl<B: Backend> Qwen4Model<B> {
             h_tail,
             h_alt_tail,
             if pending_for_final {
-                Some((bo_tail, inj_tail))
+                Some(pending_tail)
             } else {
                 None
             },
@@ -5749,30 +8205,46 @@ impl<B: Backend> Qwen4Model<B> {
                 };
                 // `recurrent_state` still holds the untouched pre-verify matrix (verify wrote
                 // `gtr.rec_next`!). Replay `committed_len` steps in-place!
-                self.pipes.gdn_step_only(
-                    batch,
-                    gtr.q.view(),
-                    gtr.k.view(),
-                    gtr.v.view(),
-                    gtr.g.view(),
-                    gtr.beta.view(),
-                    recurrent_state.view(),
-                    y_scratch,
-                    recurrent_state.view(),
-                    GdnParams {
-                        s: committed_len,
-                        hk: tc.linear_num_key_heads,
-                        hv: tc.linear_num_value_heads,
-                        d: tc.linear_key_head_dim,
-                        conv_k: tc.linear_conv_kernel_dim,
-                        in_stride: gdn.in_proj.out_dim(),
-                        z_off: gdn.splits[0],
-                        b_off: gdn.splits[1],
-                        a_off: gdn.splits[2],
-                        use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                        eps: tc.rms_norm_eps,
-                    },
-                )?;
+                let rb_gdn_p = GdnParams {
+                    s: committed_len,
+                    hk: tc.linear_num_key_heads,
+                    hv: tc.linear_num_value_heads,
+                    d: tc.linear_key_head_dim,
+                    conv_k: tc.linear_conv_kernel_dim,
+                    in_stride: gdn.in_proj.out_dim(),
+                    z_off: gdn.splits[0],
+                    b_off: gdn.splits[1],
+                    a_off: gdn.splits[2],
+                    use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                    eps: tc.rms_norm_eps,
+                };
+                if self.gdn_state_dtype.is_fp16() {
+                    self.pipes.gdn_step_only_fp16(
+                        batch,
+                        gtr.q.view(),
+                        gtr.k.view(),
+                        gtr.v.view(),
+                        gtr.g.view(),
+                        gtr.beta.view(),
+                        recurrent_state.view(),
+                        y_scratch,
+                        recurrent_state.view(),
+                        rb_gdn_p,
+                    )?;
+                } else {
+                    self.pipes.gdn_step_only(
+                        batch,
+                        gtr.q.view(),
+                        gtr.k.view(),
+                        gtr.v.view(),
+                        gtr.g.view(),
+                        gtr.beta.view(),
+                        recurrent_state.view(),
+                        y_scratch,
+                        recurrent_state.view(),
+                        rb_gdn_p,
+                    )?;
+                }
 
                 let cur_c = *conv_active;
                 let prev_c = 1 - cur_c;
@@ -5906,7 +8378,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &layer.mlp_hc,
                     hc_cur,
                     hc_alt,
-                    Some((block_out_v, inj_a_v)),
+                    Some(PendingInject::Bf16(block_out_v, inj_a_v)),
                     normed_v,
                     hc_down_v,
                     hc_w_v,
@@ -5926,7 +8398,7 @@ impl<B: Backend> Qwen4Model<B> {
                 &self.final_hc,
                 hc_cur,
                 hc_alt,
-                Some((block_out_v, inj_b_v)),
+                Some(PendingInject::Bf16(block_out_v, inj_b_v)),
                 normed_v,
                 hc_down_v,
                 hc_w_v,
@@ -5964,38 +8436,79 @@ impl<B: Backend> Qwen4Model<B> {
                     },
                 ) = (&layer.mixer, &cache.layers[li])
                 {
-                    self.pipes.gdn_core(
-                        b,
-                        in_proj_v,
-                        conv_state[0].view(),
-                        conv_state[1].view(),
-                        gdn.conv_w.view(),
-                        gdn.a_log.view(),
-                        gdn.dt_bias.view(),
-                        gdn.norm_w.view(),
-                        recurrent_state.view(),
-                        recurrent_state.view(),
-                        q_v,
-                        k_v,
-                        v_v,
-                        g_v,
-                        beta_v,
-                        gdn_y_v,
-                        attn_gated_v,
-                        GdnParams {
-                            s: 1,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim(),
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        },
-                    )?;
+                    let prof_gdn_p = GdnParams {
+                        s: 1,
+                        hk: tc.linear_num_key_heads,
+                        hv: tc.linear_num_value_heads,
+                        d: tc.linear_key_head_dim,
+                        conv_k: tc.linear_conv_kernel_dim,
+                        in_stride: gdn.in_proj.out_dim(),
+                        z_off: gdn.splits[0],
+                        b_off: gdn.splits[1],
+                        a_off: gdn.splits[2],
+                        use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                        eps: tc.rms_norm_eps,
+                    };
+                    if self.gdn_state_dtype.is_fp16() {
+                        self.pipes.gdn_pre_gbeta(
+                            b,
+                            in_proj_v,
+                            conv_state[0].view(),
+                            conv_state[1].view(),
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            prof_gdn_p,
+                        )?;
+                        b.barrier()?;
+                        self.pipes.gdn_step_only_fp16(
+                            b,
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            recurrent_state.view(),
+                            gdn_y_v,
+                            recurrent_state.view(),
+                            prof_gdn_p,
+                        )?;
+                        b.barrier()?;
+                        self.pipes.gdn_norm_gated(
+                            b,
+                            gdn_y_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            prof_gdn_p,
+                        )?;
+                    } else {
+                        self.pipes.gdn_core(
+                            b,
+                            in_proj_v,
+                            conv_state[0].view(),
+                            conv_state[1].view(),
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            gdn.norm_w.view(),
+                            recurrent_state.view(),
+                            recurrent_state.view(),
+                            q_v,
+                            k_v,
+                            v_v,
+                            g_v,
+                            beta_v,
+                            gdn_y_v,
+                            attn_gated_v,
+                            prof_gdn_p,
+                        )?;
+                    }
                     b.barrier()?;
                 }
             }
@@ -6284,58 +8797,77 @@ impl<B: Backend> Qwen4Model<B> {
                             use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                             eps: tc.rms_norm_eps,
                         };
-                        self.pipes.gdn_pre_gbeta_batched(
-                            b,
-                            in_proj_v,
-                            gdn_slots_v,
-                            gdn.conv_w.view(),
-                            gdn.a_log.view(),
-                            gdn.dt_bias.view(),
-                            q_v,
-                            k_v,
-                            v_v,
-                            g_v,
-                            beta_v,
-                            gdn_p,
-                        )?;
-                        b.barrier()?;
-                        if gdn_p.d == 128 {
-                            self.pipes.gdn_step_norm_gated_batched(
+                        if self.pipes.has_gdn_fused_step_batched()
+                            && gdn_p.d == 128
+                            && gdn_p.conv_k == 4
+                        {
+                            self.pipes.gdn_fused_step_batched(
                                 b,
-                                q_v,
-                                k_v,
-                                v_v,
-                                g_v,
-                                beta_v,
-                                gdn_slots_v,
                                 in_proj_v,
+                                gdn_slots_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
                                 gdn.norm_w.view(),
                                 attn_gated_v,
                                 gdn_p,
+                                self.gdn_state_dtype.is_fp16(),
                             )?;
                             b.barrier()?;
                         } else {
-                            self.pipes.gdn_step_batched(
+                            self.pipes.gdn_pre_gbeta_batched(
                                 b,
+                                in_proj_v,
+                                gdn_slots_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
                                 q_v,
                                 k_v,
                                 v_v,
                                 g_v,
                                 beta_v,
-                                gdn_slots_v,
-                                gdn_y_v,
                                 gdn_p,
                             )?;
                             b.barrier()?;
-                            self.pipes.gdn_norm_gated(
-                                b,
-                                gdn_y_v,
-                                in_proj_v,
-                                gdn.norm_w.view(),
-                                attn_gated_v,
-                                gdn_p,
-                            )?;
-                            b.barrier()?;
+                            if gdn_p.d == 128 {
+                                self.pipes.gdn_step_norm_gated_batched(
+                                    b,
+                                    q_v,
+                                    k_v,
+                                    v_v,
+                                    g_v,
+                                    beta_v,
+                                    gdn_slots_v,
+                                    in_proj_v,
+                                    gdn.norm_w.view(),
+                                    attn_gated_v,
+                                    gdn_p,
+                                )?;
+                                b.barrier()?;
+                            } else {
+                                self.pipes.gdn_step_batched(
+                                    b,
+                                    q_v,
+                                    k_v,
+                                    v_v,
+                                    g_v,
+                                    beta_v,
+                                    gdn_slots_v,
+                                    gdn_y_v,
+                                    gdn_p,
+                                )?;
+                                b.barrier()?;
+                                self.pipes.gdn_norm_gated(
+                                    b,
+                                    gdn_y_v,
+                                    in_proj_v,
+                                    gdn.norm_w.view(),
+                                    attn_gated_v,
+                                    gdn_p,
+                                )?;
+                                b.barrier()?;
+                            }
                         }
                     }
                 }
@@ -6502,7 +9034,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     hc: &GatedResidual<B>,
     h_view: B::View<'a>,
     h_alt_view: B::View<'a>,
-    pending: Option<(B::View<'_>, B::View<'_>)>,
+    pending: Option<PendingInject<'_, B>>,
     normed_v: B::View<'_>,
     hc_down_v: B::View<'_>,
     hc_w_v: B::View<'_>,
@@ -6512,7 +9044,8 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     norm_p: HcNormParams,
     lowrank: u32,
 ) -> Result<B::View<'a>> {
-    if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
+    if !matches!(pending, Some(PendingInject::F32(..)))
+        && let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
         && pipes.can_fuse_hc_inject_norm_down(
             norm_p.s,
             norm_p.hc,
@@ -6524,8 +9057,10 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         && hc_up_v.len_bytes() >= (norm_p.s as usize) * (lowrank as usize) * 4
     {
         let (has_inject, px, pinj, next_h) = match pending {
-            Some((px, pinj)) => (true, B::reborrow(px), B::reborrow(pinj), h_alt_view),
-            None => (
+            Some(PendingInject::Bf16(px, pinj)) => {
+                (true, B::reborrow(px), B::reborrow(pinj), h_alt_view)
+            }
+            None | Some(PendingInject::F32(..)) => (
                 false,
                 B::reborrow(mixed_v),
                 B::reborrow(inject_out_v),
@@ -6566,10 +9101,32 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         batch.barrier()?;
         return Ok(next_h);
     }
-    if let Some((px, pinj)) = pending {
-        pipes.hc_inject_and_norm(batch, h_view, px, pinj, hc.hc_norm.view(), normed_v, norm_p)?;
-    } else {
-        pipes.hc_norm(batch, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
+    match pending {
+        Some(PendingInject::Bf16(px, pinj)) => {
+            pipes.hc_inject_and_norm(
+                batch,
+                h_view,
+                px,
+                pinj,
+                hc.hc_norm.view(),
+                normed_v,
+                norm_p,
+            )?;
+        }
+        Some(PendingInject::F32(px_f32, pinj)) => {
+            pipes.hc_inject_and_norm_f32(
+                batch,
+                h_view,
+                px_f32,
+                pinj,
+                hc.hc_norm.view(),
+                normed_v,
+                norm_p,
+            )?;
+        }
+        None => {
+            pipes.hc_norm(batch, h_view, hc.hc_norm.view(), normed_v, norm_p)?;
+        }
     }
     batch.barrier()?;
     hc.down
@@ -6800,6 +9357,10 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 
 /// Encodes one end-to-end fused 256-expert MoE + shared expert block (reused by both the 40 main
 /// layers and the 1-layer Lightning MTP head).
+///
+/// Returns `Ok(true)` when the output resides in the L2-hot FP32 `scratch.moe_accum_f32` buffer
+/// (SM80+ split-queue Marlin MoE `atomicAdd` path, zero `moe_combine_shared`!), or `Ok(false)`
+/// when the output resides in BF16 `scratch.block_out`.
 pub(crate) fn encode_moe_block<B: Backend>(
     batch: &mut B::Batch,
     pipes: &Qwen4Kernels<B>,
@@ -6807,7 +9368,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     mlp: &Moe<B>,
     scratch: &Scratch<B>,
     s: u32,
-) -> Result<()> {
+) -> Result<bool> {
     let d = tc.hidden_size;
     let a = &scratch.arena;
     let mixed_v = a.view(scratch.mixed_in)?;
@@ -6820,6 +9381,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     let sh_out_v = a.view(scratch.shared_out)?;
     let sh_gate_v = a.view(scratch.shared_gate)?;
     let block_out_v = a.view(scratch.block_out)?;
+    let moe_accum_v = a.view(scratch.moe_accum_f32)?;
 
     let moe_p = MoeParams {
         s,
@@ -6831,12 +9393,12 @@ pub(crate) fn encode_moe_block<B: Backend>(
     };
 
     // Fast SM80+ Marlin MoE path: fused TC router+topk || fused Marlin shared_gate_up+SwiGLU ||
-    // shared_gate -> concurrent (Marlin shared_down || dynamic BM=16 task queue) -> persistent
-    // 432-CTA Marlin MoE gate_up_swiglu -> down -> combine!
+    // shared_gate -> concurrent (Marlin shared_down || split-queue task builder) -> concurrent
+    // (moe_seed_accum_f32 || small-task GEMV || TC MMA gate_up) -> concurrent (small-task GEMV ||
+    // TC MMA down + L2-hot FP32 atomicAdd)! Eliminates `expert_out` & 40 `moe_combine_shared`!
     if let MoeRoutedWeights::Marlin { gu, down } = &mlp.routed {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
-        let expert_out_v = a.view(scratch.moe_expert_out)?;
         let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
 
         // Stage 1 (concurrent): [router(+topk) || shared_gate_up(+SwiGLU) || shared_gate]
@@ -6883,10 +9445,9 @@ pub(crate) fn encode_moe_block<B: Backend>(
         }
 
         // Stage 2 (concurrent): for S <= 2, run `shared_down` + direct Marlin MoE GEMV
-        // (zero `moe_build_marlin_tasks`, zero `expert_out` DRAM round-trip, zero
-        // `combine_shared`); for S >= 3, overlap `shared_down` with `moe_build_marlin_tasks` and
-        // run persistent hybrid 2-warp Marlin MoE (`m_cnt <= 2` register fast-path + `m_cnt >= 3`
-        // TC MMA).
+        // (zero `moe_build_marlin_tasks`, zero `expert_out`, zero `combine_shared`);
+        // for S >= 3, overlap `shared_down` with `moe_build_marlin_tasks` and run split-queue
+        // hybrid Marlin MoE directly into L2-hot FP32 `moe_accum_v`!
         if s <= 2 {
             mlp.shared_down
                 .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
@@ -6905,7 +9466,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 moe_p,
             )?;
             batch.barrier()?;
-            return Ok(());
+            return Ok(false);
         }
 
         mlp.shared_down
@@ -6913,8 +9474,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
         pipes.moe_build_marlin_tasks(batch, moe_idx_v, expert_offsets_v, sorted_slots_v, moe_p)?;
         batch.barrier()?;
 
-        // Stages 3-5: persistent hybrid Marlin gate_up_swiglu -> down -> combine_shared
-        pipes.moe_marlin_exec_and_combine_4b(
+        pipes.moe_marlin_exec_f32_4b(
             batch,
             mixed_v,
             sorted_slots_v,
@@ -6924,12 +9484,11 @@ pub(crate) fn encode_moe_block<B: Backend>(
             sh_out_v,
             sh_gate_v,
             moe_inter_v,
-            expert_out_v,
-            block_out_v,
+            moe_accum_v,
             moe_p,
         )?;
         batch.barrier()?;
-        return Ok(());
+        return Ok(true);
     }
 
     let MoeRoutedWeights::Raw {
@@ -7099,7 +9658,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
         }
     }
     batch.barrier()?;
-    Ok(())
+    Ok(false)
 }
 
 fn detect_prefix_and_fold(repo: &SafetensorsRepo) -> Result<(String, String, bool)> {

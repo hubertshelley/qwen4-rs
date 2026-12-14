@@ -14,6 +14,36 @@ use crate::{
     error::{EngineError, Result},
 };
 
+/// Storage precision for Gated DeltaNet recurrent states `[Hv, Dv, Dk]`.
+///
+/// Recurrence math always runs in FP32 registers; `Fp16` halves GDN HBM bandwidth and per-session
+/// recurrent state VRAM (`60 MiB -> 30 MiB` per session) on CUDA SM80+ backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GdnStateDtype {
+    /// Lossless FP32 storage (`4 bytes/elem`, default).
+    #[default]
+    Fp32,
+    /// Opt-in FP16 storage with FP32 register accumulation (`2 bytes/elem`, CUDA SM80+).
+    Fp16,
+}
+
+impl GdnStateDtype {
+    /// Byte size per recurrent state element (`4` for FP32, `2` for FP16).
+    #[must_use]
+    pub const fn elem_bytes(self) -> usize {
+        match self {
+            Self::Fp32 => 4,
+            Self::Fp16 => 2,
+        }
+    }
+
+    /// Returns `true` when recurrent states are stored in FP16.
+    #[must_use]
+    pub const fn is_fp16(self) -> bool {
+        matches!(self, Self::Fp16)
+    }
+}
+
 /// Static activation slots carved inside ONE [`ScratchArena<B>`] for sequence lengths up to
 /// `max_s`.
 #[derive(Debug)]
@@ -48,6 +78,10 @@ pub struct Scratch<B: Backend> {
     pub inject_b: ArenaSlot,
     /// Block output (`[max_s, D]`, BF16) awaiting deferred inject into next HC norm.
     pub block_out: ArenaSlot,
+    /// Persistent L2-hot FP32 MoE accumulator (`[max_s, D]`, FP32) emitted by split-queue Marlin
+    /// MoE `atomicAdd` and consumed directly by `hc_inject_and_norm_f32` / `hc_inject_add_f32`
+    /// without aliasing Overlay A (`normed`) or Overlay G (`logits`).
+    pub moe_accum_f32: ArenaSlot,
     /// Fused `in_proj` output (`[max_s, max(12352, 10880)]`, BF16).
     pub in_proj_all: ArenaSlot,
     /// GDN/QSA `q` buffer (`[max_s, max(2048, 4096)]`, BF16).
@@ -220,6 +254,7 @@ impl<B: Backend> Scratch<B> {
         let sz_persist = align256(s * hc * d * 2) * 2
             + align256(s * d * 2)
             + align256(s * d * 2)
+            + align256(s * d * 4)
             + align256(s * hc * 2) * 2
             + align256(s.max(8) * 4);
         let sz_hc = align256(s * hc * d * 2)
@@ -269,6 +304,7 @@ impl<B: Backend> Scratch<B> {
         let h_stream_alt = arena.reserve(s * hc * d * 2)?;
         let mixed_in = arena.reserve(s * d * 2)?;
         let block_out = arena.reserve(s * d * 2)?;
+        let moe_accum_f32 = arena.reserve(s * d * 4)?;
         let inject_a = arena.reserve(s * hc * 2)?;
         let inject_b = arena.reserve(s * hc * 2)?;
         let sample_probs_dummy = arena.reserve(s.max(8) * 4)?;
@@ -351,6 +387,7 @@ impl<B: Backend> Scratch<B> {
             inject_a,
             inject_b,
             block_out,
+            moe_accum_f32,
             in_proj_all,
             q_buf,
             k_buf,
@@ -425,15 +462,32 @@ pub struct VerifyTrace<B: Backend> {
     pub y_scratch: B::Buffer,
     /// Maximum verify width `M = K + 1`.
     pub max_m: u32,
+    /// Storage precision of `gdn[..].rec_next`.
+    pub gdn_state_dtype: GdnStateDtype,
 }
 
 impl<B: Backend> VerifyTrace<B> {
-    /// Allocates reusable GPU verify-trace buffers for speculative depth up to `max_m = K + 1`.
+    /// Allocates reusable GPU verify-trace buffers for speculative depth up to `max_m = K + 1`
+    /// using default FP32 GDN recurrent state storage.
     ///
     /// # Errors
     ///
     /// Propagates GPU allocation errors.
     pub fn new(ctx: &B, cfg: &TextConfig, max_m: u32) -> Result<Self> {
+        Self::new_with_gdn_dtype(ctx, cfg, max_m, GdnStateDtype::Fp32)
+    }
+
+    /// Allocates reusable GPU verify-trace buffers with an explicit [`GdnStateDtype`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn new_with_gdn_dtype(
+        ctx: &B,
+        cfg: &TextConfig,
+        max_m: u32,
+        gdn_state_dtype: GdnStateDtype,
+    ) -> Result<Self> {
         let overflow = || EngineError::InvalidConfig("VerifyTrace buffer size overflow".to_owned());
         let checked_bytes = |dims: &[usize]| -> Result<usize> {
             dims.iter()
@@ -465,7 +519,7 @@ impl<B: Backend> VerifyTrace<B> {
         let qk_bytes = checked_bytes(&[m, hk, kd, 2])?;
         let v_bytes = checked_bytes(&[m, hv_vd, 2])?;
         let g_beta_bytes = checked_bytes(&[m, hv, 4])?;
-        let rec_bytes = checked_bytes(&[rec_elems, 4])?;
+        let rec_bytes = checked_bytes(&[rec_elems, gdn_state_dtype.elem_bytes()])?;
         let ple_conv_bytes = checked_bytes(&[m, hc_d, 2])?;
 
         let mut gdn = Vec::with_capacity(cfg.num_hidden_layers);
@@ -491,6 +545,7 @@ impl<B: Backend> VerifyTrace<B> {
             ple_conv_in,
             y_scratch,
             max_m,
+            gdn_state_dtype,
         })
     }
 }
@@ -547,6 +602,8 @@ pub struct ModelCache<B: Backend> {
     pub processed_tokens: u32,
     /// Maximum context capacity allocated.
     pub max_ctx: u32,
+    /// Storage precision of every GDN layer's `recurrent_state`.
+    pub gdn_state_dtype: GdnStateDtype,
 }
 
 impl<B: Backend> ModelCache<B> {
@@ -600,12 +657,28 @@ impl<B: Backend> ModelCache<B> {
         })
     }
 
-    /// Allocates a fresh zero-initialized 40-layer GPU cache sized for up to `max_ctx` tokens.
+    /// Allocates a fresh zero-initialized 40-layer GPU cache sized for up to `max_ctx` tokens
+    /// using default FP32 GDN recurrent state storage.
     ///
     /// # Errors
     ///
     /// Propagates GPU buffer allocation errors.
     pub fn new(ctx: &B, cfg: &TextConfig, max_ctx: u32, eos_token_id: i32) -> Result<Self> {
+        Self::new_with_gdn_dtype(ctx, cfg, max_ctx, eos_token_id, GdnStateDtype::Fp32)
+    }
+
+    /// Allocates a fresh zero-initialized 40-layer GPU cache with an explicit [`GdnStateDtype`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU buffer allocation errors.
+    pub fn new_with_gdn_dtype(
+        ctx: &B,
+        cfg: &TextConfig,
+        max_ctx: u32,
+        eos_token_id: i32,
+        gdn_state_dtype: GdnStateDtype,
+    ) -> Result<Self> {
         let overflow = || EngineError::InvalidConfig("ModelCache buffer size overflow".to_owned());
         let conv_dim = (cfg.linear_num_key_heads as usize)
             .checked_mul(2)
@@ -620,7 +693,7 @@ impl<B: Backend> ModelCache<B> {
         let rec_bytes = (cfg.linear_num_value_heads as usize)
             .checked_mul(cfg.linear_value_head_dim as usize)
             .and_then(|v| v.checked_mul(cfg.linear_key_head_dim as usize))
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(gdn_state_dtype.elem_bytes()))
             .ok_or_else(overflow)?;
         let hc_d = (cfg.hc_count as usize)
             .checked_mul(cfg.hidden_size as usize)
@@ -675,6 +748,7 @@ impl<B: Backend> ModelCache<B> {
             last_h: None,
             processed_tokens: 0,
             max_ctx,
+            gdn_state_dtype,
         })
     }
 
@@ -828,7 +902,8 @@ impl<B: Backend> ModelCache<B> {
             .saturating_add(256)
             .next_power_of_two()
             .clamp(512, self.max_ctx.max(512));
-        let mut dst = Self::new(ctx, cfg, dst_max_ctx, eos_token_id)?;
+        let mut dst =
+            Self::new_with_gdn_dtype(ctx, cfg, dst_max_ctx, eos_token_id, self.gdn_state_dtype)?;
         dst.processed_tokens = self.processed_tokens;
         let hk = cfg.num_key_value_heads;
         let hd = cfg.head_dim;

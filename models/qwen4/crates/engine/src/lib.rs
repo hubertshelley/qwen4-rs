@@ -17,7 +17,7 @@ pub mod mtp;
 pub mod session;
 pub mod vocab;
 
-pub use cache::{LayerCache, ModelCache, Scratch, VerifyTrace};
+pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
 pub use error::{EngineError, Result};
 pub use model::{

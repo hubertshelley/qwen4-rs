@@ -92,6 +92,7 @@ fn main() -> Result<()> {
         ple_resident,
         tokenizer_path: Some(tok_path.clone()),
         include_mtp: true,
+        ..ModelLoadOptions::default()
     };
     let model = Qwen4Model::<DefaultBackend>::from_dir_with_load_options(&model_dir, &load_opts)
         .with_context(|| format!("failed to load the model from {}", model_dir.display()))?;

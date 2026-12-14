@@ -77,6 +77,8 @@ impl ArtifactStore {
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS artifacts (
                  id TEXT PRIMARY KEY,
                  capability TEXT NOT NULL,
@@ -271,13 +273,47 @@ impl ArtifactStore {
         Ok(out)
     }
 
+    /// Async wrapper around [`Self::get`] that offloads the SQLite query and JSON metadata
+    /// deserialization onto Tokio's blocking pool so HTTP/SSE workers never stall.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ArtifactNotFound`] when `id` is invalid or absent, or SQLite errors.
+    pub async fn get_async(&self, id: &str) -> Result<(ArtifactMeta, PathBuf)> {
+        if Uuid::parse_str(id).is_err() {
+            return Err(RuntimeError::ArtifactNotFound(id.to_owned()));
+        }
+        let store = self.clone();
+        let id_owned = id.to_owned();
+        tokio::task::spawn_blocking(move || store.get(&id_owned))
+            .await
+            .map_err(|e| RuntimeError::InvalidArgument(format!("sqlite worker panicked: {e}")))?
+    }
+
+    /// Async wrapper around [`Self::list_history`] that offloads the SQLite query and JSON
+    /// metadata deserialization onto Tokio's blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Sqlite`] on query failure.
+    pub async fn list_history_async(
+        &self,
+        capability: Option<ModelCapability>,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.list_history(capability, limit))
+            .await
+            .map_err(|e| RuntimeError::InvalidArgument(format!("sqlite worker panicked: {e}")))?
+    }
+
     /// Deletes an artifact from both SQLite and disk.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::ArtifactNotFound`] if `id` does not exist.
     pub async fn delete(&self, id: &str) -> Result<()> {
-        let (_, path) = self.get(id)?;
+        let (_, path) = self.get_async(id).await?;
         let conn = Arc::clone(&self.conn);
         let id_owned = id.to_owned();
         tokio::task::spawn_blocking(move || -> Result<()> {

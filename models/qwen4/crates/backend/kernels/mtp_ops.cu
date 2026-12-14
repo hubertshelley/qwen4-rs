@@ -181,3 +181,57 @@ Q4_KERNEL ple_state_rollback_native(Q4_GRID_PARAM, const bfloat* __restrict__ pr
         out_conv[size_t(k) * size_t(p.dim) + ch] = v;
     }
 }
+
+namespace mtp_detail {
+
+// Byte-identical to Rust `LastHSlotDesc` (16 bytes, 8-byte aligned).
+struct LastHSlotDesc {
+    unsigned long long ptr;
+    uint row_idx;
+    uint _pad;
+};
+
+struct BatchedRowCopyParams {
+    uint num_slots;
+    uint row_b4;
+};
+
+}  // namespace mtp_detail
+
+// 7. Indirect pointer-table batched gather of per-slot `last_h` rows into contiguous `dst[B, row_b4]`.
+//    Eliminates B per-slot `copy_bf16_slice` graph nodes & per-session pointer graph-key churn.
+//    dispatch_threads grid (row_b4, num_slots, 1), threadgroup (min(row_b4, 256), 1, 1).
+Q4_KERNEL mtp_gather_bf16_rows_batched_native(
+    Q4_GRID_PARAM,
+    const mtp_detail::LastHSlotDesc* __restrict__ slots,
+    ushort4* __restrict__ dst,
+    const mtp_detail::BatchedRowCopyParams p
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint3 gid = thread_position_in_grid();
+    const uint i = gid.x;
+    const uint s = gid.y;
+    if (i >= p.row_b4 || s >= p.num_slots) return;
+    const ushort4* src = reinterpret_cast<const ushort4*>(slots[s].ptr);
+    dst[size_t(s) * size_t(p.row_b4) + i] = src[i];
+}
+
+// 8. Indirect pointer-table batched scatter from `src[row_idx, row_b4]` into each slot's `last_h`.
+//    Eliminates variable `last_h_src_rows[slot_i]` scalar args that busted CUDA Graph caching on
+//    100% of distinct batched MTP steps!
+//    dispatch_threads grid (row_b4, num_slots, 1), threadgroup (min(row_b4, 256), 1, 1).
+Q4_KERNEL mtp_scatter_bf16_rows_batched_native(
+    Q4_GRID_PARAM,
+    const ushort4* __restrict__ src,
+    const mtp_detail::LastHSlotDesc* __restrict__ slots,
+    const mtp_detail::BatchedRowCopyParams p
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint3 gid = thread_position_in_grid();
+    const uint i = gid.x;
+    const uint s = gid.y;
+    if (i >= p.row_b4 || s >= p.num_slots) return;
+    const mtp_detail::LastHSlotDesc desc = slots[s];
+    ushort4* dst = reinterpret_cast<ushort4*>(desc.ptr);
+    dst[i] = src[size_t(desc.row_idx) * size_t(p.row_b4) + i];
+}

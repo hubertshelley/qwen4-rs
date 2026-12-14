@@ -216,3 +216,49 @@ kernel void ple_state_rollback_native(
         out_conv[size_t(k) * size_t(p.dim) + ch] = v;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7 & 8. Indirect Pointer-Table Batched Gather / Scatter of Per-Slot `last_h` Rows
+//    Grid: (row_b4, num_slots, 1), Threadgroup: (min(row_b4, 256), 1, 1).
+// ---------------------------------------------------------------------------
+
+struct LastHSlotDesc {
+    device ushort4* ptr;
+    uint row_idx;
+    uint _pad;
+};
+
+struct BatchedRowCopyParams {
+    uint num_slots;
+    uint row_b4;
+};
+
+kernel void mtp_gather_bf16_rows_batched_native(
+    const device LastHSlotDesc* slots [[buffer(0)]],
+    device ushort4* dst [[buffer(1)]],
+    constant BatchedRowCopyParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint s = gid.y;
+    if (i >= p.row_b4 || s >= p.num_slots) {
+        return;
+    }
+    const device ushort4* src = slots[s].ptr;
+    dst[size_t(s) * size_t(p.row_b4) + i] = src[i];
+}
+
+kernel void mtp_scatter_bf16_rows_batched_native(
+    const device ushort4* src [[buffer(0)]],
+    const device LastHSlotDesc* slots [[buffer(1)]],
+    constant BatchedRowCopyParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint s = gid.y;
+    if (i >= p.row_b4 || s >= p.num_slots) {
+        return;
+    }
+    LastHSlotDesc desc = slots[s];
+    desc.ptr[i] = src[size_t(desc.row_idx) * size_t(p.row_b4) + i];
+}

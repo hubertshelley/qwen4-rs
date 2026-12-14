@@ -517,7 +517,7 @@ const fn default_max_body_bytes() -> usize {
 }
 
 const fn default_max_concurrency() -> usize {
-    16
+    64
 }
 
 const fn default_request_timeout_secs() -> u64 {

@@ -452,7 +452,15 @@ async fn parse_vectorize_request(
         let bytes = Bytes::from_request(request, state)
             .await
             .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_body", err.to_string()))?;
-        parse_vectorize_json(&bytes)
+        tokio::task::spawn_blocking(move || parse_vectorize_json(&bytes))
+            .await
+            .map_err(|err| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "json_parse_panicked",
+                    err.to_string(),
+                )
+            })?
     }
 }
 
@@ -515,9 +523,9 @@ async fn handle_vectorize_svg(
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
     let title: String = parsed.title.chars().take(120).collect();
-    let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
 
     tokio::spawn(async move {
+        let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
         let _ = bg_state.jobs.update_progress(
             &bg_job_id,
             JobState::LoadingModel,
@@ -693,7 +701,6 @@ async fn handle_trace_svg_stream(
 
     let keep_alive = parse_keep_alive_header(&headers);
     let title: String = parsed.title.chars().take(120).collect();
-    let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(128);
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -704,6 +711,7 @@ async fn handle_trace_svg_stream(
     let bg_state = state.clone();
     let bg_model_id = model_id.clone();
     tokio::spawn(async move {
+        let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
         let _ = tx
             .send(
                 Event::default().event("status").data(

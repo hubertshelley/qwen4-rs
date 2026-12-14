@@ -28,9 +28,9 @@ use tensa_core::{BackendError, Result};
 /// Batches with fewer launches are cheaper to issue directly.
 const MIN_GRAPH_LAUNCHES: usize = 8;
 /// Executable graphs kept (least recently used evicted first).
-const GRAPH_CAPACITY: usize = 64;
+const GRAPH_CAPACITY: usize = 128;
 /// Batch signatures remembered after one sighting.
-const SEEN_CAPACITY: usize = 128;
+const SEEN_CAPACITY: usize = 256;
 
 /// One recorded kernel launch; its parameters are `param_offsets[params]` words of the batch's
 /// argument arena.

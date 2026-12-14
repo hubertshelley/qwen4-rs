@@ -11,7 +11,8 @@ use anyhow::{Context, Result, bail};
 use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
 use qwen4_rs_core::DenseBits;
 use qwen4_rs_engine::{
-    BatchedSlotSampling, DefaultBackend, ModelCache, Qwen4Model, SamplingConfig,
+    BatchedSlotSampling, DefaultBackend, GdnStateDtype, ModelCache, ModelLoadOptions, Qwen4Model,
+    SamplingConfig,
 };
 use tokenizers::Tokenizer;
 
@@ -130,6 +131,18 @@ fn main() -> Result<()> {
     let same_prompt = args.iter().any(|a| a == "--same-prompt");
     let do_profile = args.iter().any(|a| a == "--profile");
     let use_mtp = args.iter().any(|a| a == "--mtp");
+    let mtp_k: usize = args
+        .windows(2)
+        .find_map(|w| {
+            (w[0] == "--mtp-k")
+                .then(|| w[1].parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(1)
+        .clamp(1, 2);
+    let gdn_fp16 = args.iter().any(|a| a == "--gdn-fp16");
+    let test_packed_prefill = args.iter().any(|a| a == "--packed-prefill");
+    let print_sample = args.iter().any(|a| a == "--print-sample");
 
     let tokenizer = Tokenizer::from_file(&tok_path)
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", tok_path.display()))?;
@@ -144,7 +157,16 @@ fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let t_load = Instant::now();
-    let model = Qwen4Model::<DefaultBackend>::from_dir(&model_dir, dense_bits)
+    let load_opts = ModelLoadOptions {
+        dense_bits,
+        gdn_state_dtype: if gdn_fp16 {
+            GdnStateDtype::Fp16
+        } else {
+            GdnStateDtype::Fp32
+        },
+        ..ModelLoadOptions::default()
+    };
+    let model = Qwen4Model::<DefaultBackend>::from_dir_with_load_options(&model_dir, &load_opts)
         .with_context(|| format!("failed to load model from {}", model_dir.display()))?;
     let load_secs = t_load.elapsed().as_secs_f64();
     let max_b = batch_sizes.iter().copied().max().unwrap_or(8);
@@ -184,16 +206,53 @@ fn main() -> Result<()> {
 
     println!("\n========================================================================");
     println!(
-        " {} Continuous Batching Benchmark | device={} | dense_bits={} | load={:.2}s | steps={}",
+        " {} Continuous Batching Benchmark | device={} | dense_bits={} | gdn={:?} | load={:.2}s | \
+         steps={}",
         DefaultBackend::NAME,
         model.device_name(),
         dense_bits,
+        model.gdn_state_dtype(),
         load_secs,
         steps
     );
     println!("========================================================================");
 
     let mut ws = model.new_batched_decode_workspace(u32::try_from(max_b).unwrap_or(16), max_ctx)?;
+
+    // Optional packed multi-prompt prefill latency + exact parity verification against solo B=1!
+    if test_packed_prefill {
+        let p_i32: Vec<Vec<i32>> = encoded_prompts
+            .iter()
+            .map(|p| p.iter().map(|&id| i32::try_from(id).unwrap_or(0)).collect())
+            .collect();
+        let slices: Vec<&[i32]> = p_i32.iter().map(Vec::as_slice).collect();
+        let mut pcaches: Vec<ModelCache<DefaultBackend>> = (0..slices.len())
+            .map(|_| model.new_cache(max_ctx))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let t_pf = Instant::now();
+        let firsts = {
+            let mut crefs: Vec<&mut ModelCache<DefaultBackend>> = pcaches.iter_mut().collect();
+            model.prefill_batched_greedy(&slices, &mut crefs, &mut ws)?
+        };
+        let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+        let first_mismatches = firsts
+            .iter()
+            .enumerate()
+            .filter(|&(i, &tok)| refs[i].first().copied() != Some(tok))
+            .count();
+        println!(
+            " packed_prefill (B={}, total_toks={}) | {pf_ms:.2} ms ({:.2} ms/prompt) | \
+             first_tok={}",
+            slices.len(),
+            slices.iter().map(|s| s.len()).sum::<usize>(),
+            pf_ms / (slices.len() as f64),
+            if first_mismatches == 0 {
+                "EXACT".to_owned()
+            } else {
+                format!("{first_mismatches}_DIFF")
+            }
+        );
+    }
 
     // Pre-prefill base caches for each unique prompt once and clone per batch size.
     let mut base_caches: Vec<(ModelCache<DefaultBackend>, u32)> =
@@ -235,7 +294,20 @@ fn main() -> Result<()> {
         for _ in 0..2 {
             let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                 warmup_caches.iter_mut().collect();
-            if use_mtp && b >= 2 && model.can_batched_mtp(&refs_mut) {
+            if use_mtp && b >= 2 && mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
+                let outcomes = model.step_batched_mtp_k2_decode(
+                    &warmup_toks,
+                    &[],
+                    &max_accept_all,
+                    &mut refs_mut,
+                    &mut ws,
+                )?;
+                for (dst, out) in warmup_toks.iter_mut().zip(outcomes.iter()) {
+                    if let Some(&last) = out.tokens().last() {
+                        *dst = i32::try_from(last).unwrap_or(0);
+                    }
+                }
+            } else if use_mtp && b >= 2 && model.can_batched_mtp(&refs_mut) {
                 let outcomes = model.step_batched_mtp_decode(
                     &warmup_toks,
                     &[],
@@ -263,27 +335,38 @@ fn main() -> Result<()> {
         let mut total_drafted = 0_usize;
         let mut total_accepted = 0_usize;
         let mut cycles = 0_usize;
+        let mut active_k = 0_usize;
         if use_mtp && b >= 2 {
             while history.iter().map(Vec::len).min().unwrap_or(0) <= steps {
                 let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                     caches.iter_mut().collect();
-                let outcomes = model.step_batched_mtp_decode(
-                    &cur_toks,
-                    &[],
-                    &max_accept_all,
-                    &mut refs_mut,
-                    &mut ws,
-                )?;
+                let outcomes = if mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
+                    active_k = 2;
+                    model.step_batched_mtp_k2_decode(
+                        &cur_toks,
+                        &[],
+                        &max_accept_all,
+                        &mut refs_mut,
+                        &mut ws,
+                    )?
+                } else {
+                    active_k = 1;
+                    model.step_batched_mtp_decode(
+                        &cur_toks,
+                        &[],
+                        &max_accept_all,
+                        &mut refs_mut,
+                        &mut ws,
+                    )?
+                };
                 cycles += 1;
                 for ((dst, hist), out) in cur_toks
                     .iter_mut()
                     .zip(history.iter_mut())
                     .zip(outcomes.iter())
                 {
-                    total_drafted += 1;
-                    if out.accepted_draft {
-                        total_accepted += 1;
-                    }
+                    total_drafted += usize::from(out.drafted);
+                    total_accepted += usize::from(out.accepted_drafts);
                     for &t in out.tokens() {
                         hist.push(t);
                         total_emitted += 1;
@@ -334,7 +417,7 @@ fn main() -> Result<()> {
             let acc_pct = 100.0 * (total_accepted as f64) / (total_drafted as f64);
             let tok_per_cyc = (total_emitted as f64) / ((cycles * b) as f64);
             println!(
-                " batch={b:<2} (MTP K=1) | {ms_per_step:6.2} ms/cyc | acc={acc_pct:5.1}% \
+                " batch={b:<2} (MTP K={active_k}) | {ms_per_step:6.2} ms/cyc | acc={acc_pct:5.1}% \
                  ({tok_per_cyc:.2} t/c) | per-user={per_user_tps:6.1} tok/s | \
                  aggregate={agg_tps:7.1} tok/s | step1={} | parity_16={}",
                 if step1_diffs == 0 {
@@ -362,6 +445,17 @@ fn main() -> Result<()> {
                 } else {
                     format!("{mismatches}_DIFF")
                 }
+            );
+        }
+        if print_sample && let Some(h0) = history.first() {
+            let decoded = tokenizer.decode(h0, true).unwrap_or_default();
+            println!(
+                "   [sample slot 0]: {}",
+                decoded
+                    .chars()
+                    .take(240)
+                    .collect::<String>()
+                    .replace('\n', "\\n")
             );
         }
         if do_profile && b == max_b && b >= 2 {

@@ -4,6 +4,7 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json,
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
@@ -14,6 +15,7 @@ use axum::{
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tensa_runtime::{AcquireOptions, ModelCapability, ModelSnapshot, RuntimeError};
+use tokio::io::AsyncReadExt;
 
 use crate::TensaServerState;
 
@@ -441,24 +443,44 @@ pub async fn job_events(State(state): State<TensaServerState>, Path(id): Path<St
         .into_response()
 }
 
-/// `GET /v1/artifacts/{id}`
+/// `GET /v1/artifacts/{id}` — streams an immutable UUID-addressed media artifact in 64 KiB
+/// chunks with immutable browser cache headers so large WAV/MP4 files avoid full-buffer peaks and
+/// instant Studio replays hit the local cache.
 pub async fn get_artifact(
     State(state): State<TensaServerState>,
     Path(id): Path<String>,
 ) -> Response {
-    let (meta, path) = match state.artifacts.get(&id) {
+    let (meta, path) = match state.artifacts.get_async(&id).await {
         Ok(found) => found,
         Err(err) => return error_response(err),
     };
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
         Err(err) => return error_response(RuntimeError::Io(err)),
     };
+    let content_len = file.metadata().await.map_or(meta.size_bytes, |m| m.len());
+    let byte_stream = stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0_u8; 64 * 1024];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((buf, f)))
+        }
+    });
     let mut headers = HeaderMap::new();
     if let Ok(ct) = HeaderValue::from_str(&meta.mime_type) {
         headers.insert(header::CONTENT_TYPE, ct);
     }
-    (StatusCode::OK, headers, bytes).into_response()
+    if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, cl);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    (StatusCode::OK, headers, Body::from_stream(byte_stream)).into_response()
 }
 
 /// `GET /v1/artifacts/{id}/meta`
@@ -466,7 +488,7 @@ pub async fn get_artifact_meta(
     State(state): State<TensaServerState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.artifacts.get(&id) {
+    match state.artifacts.get_async(&id).await {
         Ok((meta, _)) => {
             let url = format!("/v1/artifacts/{}", meta.id);
             Json(tensa_runtime::HistoryEntry {
@@ -518,7 +540,11 @@ pub async fn list_history(
             )));
         }
     };
-    match state.artifacts.list_history(cap, query.limit.unwrap_or(50)) {
+    match state
+        .artifacts
+        .list_history_async(cap, query.limit.unwrap_or(50))
+        .await
+    {
         Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
         Err(err) => error_response(err),
     }
