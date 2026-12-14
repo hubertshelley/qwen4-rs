@@ -487,12 +487,13 @@ impl TranscribeEngine {
             let mel = extract_log_mel(&chunk.samples, &self.mel_cfg, 0.0)?;
             frontend_ms += tf.elapsed().as_secs_f64() * 1000.0;
 
-            // Single encoder pass shared by BOTH verbatim & clean decodes + alignment!
+            // Single encoder pass + lockstep B=2 dual decode (verbatim + clean read weights ONCE!)
             let enc = self.model.encode_chunk(&mel, timestamps)?;
             encoder_ms += enc.encoder_ms;
 
-            let dec_v = self.model.decode_cached(&prompt_v, 512, 0.0, None)?;
-            let dec_c = self.model.decode_cached(&prompt_c, 512, 0.0, None)?;
+            let (dec_v, dec_c) = self
+                .model
+                .decode_cached_dual(&prompt_v, &prompt_c, 512, 0.0)?;
             decoder_ms += dec_v.decoder_ms + dec_c.decoder_ms;
             total_tokens += dec_v.token_ids.len() + dec_c.token_ids.len();
 

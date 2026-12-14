@@ -105,10 +105,13 @@ pub struct SharedBf16Ops {
     lib: SharedOpsLibrary,
     dummy_buf: SharedBuffer,
     bf16_gemv: CudaKernel,
+    bf16_gemv_smallm: CudaKernel,
     bf16_gemm: CudaKernel,
     bf16_gemm_nax: Option<CudaKernel>,
     qmv_affine_8b: CudaKernel,
     qmv_affine_4b: CudaKernel,
+    qmv_affine_8b_smallm: CudaKernel,
+    qmv_affine_4b_smallm: CudaKernel,
     qmm_affine_8b: CudaKernel,
     qmm_affine_4b: CudaKernel,
     qmm_nax_8b: Option<CudaKernel>,
@@ -171,6 +174,7 @@ impl SharedBf16Ops {
         let use_tc = lib.supports_nax();
         Ok(Self {
             bf16_gemv: lib.pipeline("bf16_gemv")?,
+            bf16_gemv_smallm: lib.pipeline("bf16_gemv_smallm")?,
             bf16_gemm: lib.pipeline("bf16_gemm")?,
             bf16_gemm_nax: if use_tc {
                 Some(lib.pipeline("bf16_gemm_nax")?)
@@ -179,6 +183,8 @@ impl SharedBf16Ops {
             },
             qmv_affine_8b: lib.pipeline("qmv_affine_8b")?,
             qmv_affine_4b: lib.pipeline("qmv_affine_4b")?,
+            qmv_affine_8b_smallm: lib.pipeline("qmv_affine_8b_smallm")?,
+            qmv_affine_4b_smallm: lib.pipeline("qmv_affine_4b_smallm")?,
             qmm_affine_8b: lib.pipeline("qmm_affine_8b")?,
             qmm_affine_4b: lib.pipeline("qmm_affine_4b")?,
             qmm_nax_8b: if use_tc {
@@ -279,6 +285,17 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &n_u);
             batch.set_bytes(6, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        } else if (2..=4).contains(&m) {
+            batch.set_pipeline(&self.bf16_gemv_smallm);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &m_u);
+            batch.set_bytes(5, &k_u);
+            batch.set_bytes(6, &n_u);
+            batch.set_bytes(7, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
         } else if allow_nax
             && let Some(nax) = &self.bf16_gemm_nax
             && m >= 64
@@ -365,6 +382,30 @@ impl SharedBf16Ops {
             batch.set_bytes(7, &n_u);
             batch.set_bytes(8, &gs_u);
             batch.set_bytes(9, &has_bias);
+            batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
+        } else if (2..=4).contains(&m) {
+            let pso = match bits {
+                8 => &self.qmv_affine_8b_smallm,
+                4 => &self.qmv_affine_4b_smallm,
+                other => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "linear_affine_quantized",
+                        reason: format!("unsupported affine bits {other}"),
+                    });
+                }
+            };
+            batch.set_pipeline(pso);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, zeros, 0);
+            batch.set_buffer(4, bias_buf, 0);
+            batch.set_slice(5, y);
+            batch.set_bytes(6, &m_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &n_u);
+            batch.set_bytes(9, &gs_u);
+            batch.set_bytes(10, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
         } else if m >= 64
             && n >= 64

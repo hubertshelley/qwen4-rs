@@ -19,6 +19,8 @@ const MAX_MEL_FRAMES: usize = 4096;
 const MAX_ENC_FRAMES: usize = 520;
 /// Maximum decoder tokens per chunk (`prompt + max_new_tokens`).
 const MAX_DEC_TOKENS: usize = 1024;
+/// Maximum concurrent decoder tracks (`2` for lockstep `verbatim + clean` dual decode).
+const MAX_DEC_BATCH: usize = 2;
 /// Scratch arena capacity (96 MiB — comfortably covers 456M Nano & 2B Full with zero allocations).
 const ARENA_BYTES: usize = 96 * 1024 * 1024;
 
@@ -38,10 +40,8 @@ struct SubsamplerWeights {
 }
 
 struct EncoderFfnWeights {
-    gate_w: WeightMatrix,
-    gate_b: MetalBuffer,
-    up_w: WeightMatrix,
-    up_b: MetalBuffer,
+    gate_up_w: WeightMatrix,
+    gate_up_b: MetalBuffer,
     down_w: WeightMatrix,
     down_b: MetalBuffer,
 }
@@ -50,9 +50,7 @@ struct EncoderLayerWeights {
     norm_ff1: MetalBuffer,
     ff1: EncoderFfnWeights,
     norm_self_att: MetalBuffer,
-    linear_q: WeightMatrix,
-    linear_k: WeightMatrix,
-    linear_v: WeightMatrix,
+    linear_qkv: WeightMatrix,
     q_norm: MetalBuffer,
     k_norm: MetalBuffer,
     linear_out_w: WeightMatrix,
@@ -70,9 +68,7 @@ struct EncoderLayerWeights {
 
 struct DecoderLayerWeights {
     self_norm: MetalBuffer,
-    self_q: WeightMatrix,
-    self_k: WeightMatrix,
-    self_v: WeightMatrix,
+    self_qkv: WeightMatrix,
     self_o: WeightMatrix,
     self_q_norm: MetalBuffer,
     self_k_norm: MetalBuffer,
@@ -84,15 +80,14 @@ struct DecoderLayerWeights {
     cross_q_norm: MetalBuffer,
     cross_k_norm: MetalBuffer,
     ffn_norm: MetalBuffer,
-    ffn_gate: WeightMatrix,
-    ffn_up: WeightMatrix,
+    ffn_gate_up: WeightMatrix,
     ffn_down: WeightMatrix,
 }
 
 struct BoundaryBlockWeights {
     norm_w: MetalBuffer,
     norm_b: MetalBuffer,
-    conv_w: MetalBuffer,
+    conv_w_t: MetalBuffer,
     conv_b: MetalBuffer,
     pw_w: MetalBuffer,
     pw_b: MetalBuffer,
@@ -105,7 +100,7 @@ struct AlignmentHeadWeights {
     enc_proj_w: MetalBuffer,
     enc_proj_b: MetalBuffer,
     sub: MetalBuffer,
-    mel_proj_w: MetalBuffer,
+    mel_proj_w_t: MetalBuffer,
     mel_proj_b: MetalBuffer,
     blocks: Vec<BoundaryBlockWeights>,
     out_w: MetalBuffer,
@@ -113,7 +108,8 @@ struct AlignmentHeadWeights {
 }
 
 struct StaticCaches {
-    // Self-attention KV caches per decoder layer: [MAX_DEC_TOKENS, n_kv_heads * head_dim] bf16
+    // Self-attention KV caches per decoder layer: [MAX_DEC_BATCH, MAX_DEC_TOKENS, n_kv_heads *
+    // head_dim] bf16
     self_k: Vec<MetalBuffer>,
     self_v: Vec<MetalBuffer>,
     // Cross-attention KV caches per decoder layer: [MAX_ENC_FRAMES, d_dec] bf16 (reused across
@@ -323,25 +319,15 @@ impl CohereAsrModel {
                 norm_self_att: reader
                     .load_bf16(&ctx, &mut residency, &format!("{p}.norm_self_att.weight"))?
                     .0,
-                linear_q: reader.load_weight_matrix(
+                linear_qkv: reader.load_stacked_weight_matrix(
                     &ctx,
                     &ops,
                     &mut residency,
-                    &format!("{p}.self_attn.linear_q.weight"),
-                    precision,
-                )?,
-                linear_k: reader.load_weight_matrix(
-                    &ctx,
-                    &ops,
-                    &mut residency,
-                    &format!("{p}.self_attn.linear_k.weight"),
-                    precision,
-                )?,
-                linear_v: reader.load_weight_matrix(
-                    &ctx,
-                    &ops,
-                    &mut residency,
-                    &format!("{p}.self_attn.linear_v.weight"),
+                    &[
+                        &format!("{p}.self_attn.linear_q.weight"),
+                        &format!("{p}.self_attn.linear_k.weight"),
+                        &format!("{p}.self_attn.linear_v.weight"),
+                    ],
                     precision,
                 )?,
                 q_norm: reader
@@ -441,25 +427,15 @@ impl CohereAsrModel {
                 self_norm: reader
                     .load_bf16(&ctx, &mut residency, &format!("{p}.self_norm.weight"))?
                     .0,
-                self_q: reader.load_weight_matrix(
+                self_qkv: reader.load_stacked_weight_matrix(
                     &ctx,
                     &ops,
                     &mut residency,
-                    &format!("{p}.self_attention.q_proj.weight"),
-                    precision,
-                )?,
-                self_k: reader.load_weight_matrix(
-                    &ctx,
-                    &ops,
-                    &mut residency,
-                    &format!("{p}.self_attention.k_proj.weight"),
-                    precision,
-                )?,
-                self_v: reader.load_weight_matrix(
-                    &ctx,
-                    &ops,
-                    &mut residency,
-                    &format!("{p}.self_attention.v_proj.weight"),
+                    &[
+                        &format!("{p}.self_attention.q_proj.weight"),
+                        &format!("{p}.self_attention.k_proj.weight"),
+                        &format!("{p}.self_attention.v_proj.weight"),
+                    ],
                     precision,
                 )?,
                 self_o: reader.load_weight_matrix(
@@ -531,18 +507,14 @@ impl CohereAsrModel {
                 ffn_norm: reader
                     .load_bf16(&ctx, &mut residency, &format!("{p}.ffn_norm.weight"))?
                     .0,
-                ffn_gate: reader.load_weight_matrix(
+                ffn_gate_up: reader.load_stacked_weight_matrix(
                     &ctx,
                     &ops,
                     &mut residency,
-                    &format!("{p}.ffn.gate_proj.weight"),
-                    precision,
-                )?,
-                ffn_up: reader.load_weight_matrix(
-                    &ctx,
-                    &ops,
-                    &mut residency,
-                    &format!("{p}.ffn.up_proj.weight"),
+                    &[
+                        &format!("{p}.ffn.gate_proj.weight"),
+                        &format!("{p}.ffn.up_proj.weight"),
+                    ],
                     precision,
                 )?,
                 ffn_down: reader.load_weight_matrix(
@@ -580,9 +552,11 @@ impl CohereAsrModel {
                 norm_b: reader
                     .load_bf16(&ctx, &mut residency, &format!("{bp}.norm.bias"))?
                     .0,
-                conv_w: reader
-                    .load_bf16(&ctx, &mut residency, &format!("{bp}.conv.weight"))?
-                    .0,
+                conv_w_t: reader.load_conv1d_transposed_bf16(
+                    &ctx,
+                    &mut residency,
+                    &format!("{bp}.conv.weight"),
+                )?,
                 conv_b: reader
                     .load_bf16(&ctx, &mut residency, &format!("{bp}.conv.bias"))?
                     .0,
@@ -623,13 +597,11 @@ impl CohereAsrModel {
             sub: reader
                 .load_bf16(&ctx, &mut residency, "aux_ctc.boundary_head.sub")?
                 .0,
-            mel_proj_w: reader
-                .load_bf16(
-                    &ctx,
-                    &mut residency,
-                    "aux_ctc.boundary_head.mel_proj.weight",
-                )?
-                .0,
+            mel_proj_w_t: reader.load_conv1d_transposed_bf16(
+                &ctx,
+                &mut residency,
+                "aux_ctc.boundary_head.mel_proj.weight",
+            )?,
             mel_proj_b: reader
                 .load_bf16(&ctx, &mut residency, "aux_ctc.boundary_head.mel_proj.bias")?
                 .0,
@@ -654,8 +626,8 @@ impl CohereAsrModel {
         let mut cross_k = Vec::with_capacity(n_dec);
         let mut cross_v = Vec::with_capacity(n_dec);
         for _ in 0..n_dec {
-            let sk = ctx.alloc_buffer(MAX_DEC_TOKENS * dec_kv_dim * 2)?;
-            let sv = ctx.alloc_buffer(MAX_DEC_TOKENS * dec_kv_dim * 2)?;
+            let sk = ctx.alloc_buffer(MAX_DEC_BATCH * MAX_DEC_TOKENS * dec_kv_dim * 2)?;
+            let sv = ctx.alloc_buffer(MAX_DEC_BATCH * MAX_DEC_TOKENS * dec_kv_dim * 2)?;
             let ck = ctx.alloc_buffer(MAX_ENC_FRAMES * dec_cross_dim * 2)?;
             let cv = ctx.alloc_buffer(MAX_ENC_FRAMES * dec_cross_dim * 2)?;
             residency.add_buffer(&sk);
@@ -674,11 +646,11 @@ impl CohereAsrModel {
         let ctc_logits_f32 =
             ctx.alloc_buffer(MAX_ENC_FRAMES * config.alignment_head_config.vocab_size * 4)?;
         let boundary_logits_f32 = ctx.alloc_buffer(MAX_MEL_FRAMES * 2 * 4)?;
-        let token_ids_u32 = ctx.alloc_buffer(64 * 4)?;
-        let argmax_vals = ctx.alloc_buffer(64 * 4)?;
-        let argmax_idxs = ctx.alloc_buffer(64 * 4)?;
+        let token_ids_u32 = ctx.alloc_buffer(MAX_DEC_BATCH * 64 * 4)?;
+        let argmax_vals = ctx.alloc_buffer(MAX_DEC_BATCH * 64 * 4)?;
+        let argmax_idxs = ctx.alloc_buffer(MAX_DEC_BATCH * 64 * 4)?;
         let argmax_out = ctx.alloc_buffer(16)?;
-        let logits_f32 = ctx.alloc_buffer(config.decoder_config.vocab_size * 4)?;
+        let logits_f32 = ctx.alloc_buffer(MAX_DEC_BATCH * config.decoder_config.vocab_size * 4)?;
 
         for b in [
             &h_ctc,
@@ -846,8 +818,9 @@ impl CohereAsrModel {
         let h_a_off = self.arena.alloc(t3 * d_enc * 2)?;
         let h_b_off = self.arena.alloc(t3 * d_enc * 2)?;
         let norm_off = self.arena.alloc(t3 * d_enc * 2)?;
+        let gate_up_off = self.arena.alloc(t3 * 2 * d_ff * 2)?;
         let gate_off = self.arena.alloc(t3 * d_ff * 2)?;
-        let up_off = self.arena.alloc(t3 * d_ff * 2)?;
+        let qkv_off = self.arena.alloc(t3 * 3 * d_enc * 2)?;
         let q_off = self.arena.alloc(t3 * d_enc * 2)?;
         let k_off = self.arena.alloc(t3 * d_enc * 2)?;
         let v_off = self.arena.alloc(t3 * d_enc * 2)?;
@@ -859,6 +832,7 @@ impl CohereAsrModel {
         let wb_offs = if with_alignment {
             let c_align = self.config.alignment_head_config.hidden_size;
             Some((
+                self.arena.alloc(t3 * c_align * 4)?,
                 self.arena.alloc(t0_len * c_align * 4)?,
                 self.arena.alloc(t0_len * c_align * 4)?,
                 self.arena.alloc(t0_len * c_align * 4)?,
@@ -869,7 +843,7 @@ impl CohereAsrModel {
         };
 
         let abuf = self.arena.buffer();
-        let batch = self.ctx.begin_batch()?;
+        let batch = self.ctx.begin_unretained_batch()?;
 
         self.ops.f32_to_bf16(
             &batch,
@@ -963,55 +937,53 @@ impl CohereAsrModel {
             t3,
         )?;
 
-        // 2. 24 FastConformer Blocks
+        // 2. 24 FastConformer Blocks (fused gate+up, fused QKV, fused add+RMSNorm)
         let ts_layer = self.config.alignment_head_config.word_timestamp_layer;
         let wb_layer = self.config.alignment_head_config.word_boundary_layer;
         let mut cur_h = h_a_off;
         let mut alt_h = h_b_off;
 
-        for (layer_idx, layer) in self.encoder_layers.iter().enumerate() {
-            // 2a. FFN1 (0.5 residual)
+        if let Some(first_layer) = self.encoder_layers.first() {
             self.ops.rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
-                &layer.norm_ff1,
+                &first_layer.norm_ff1,
                 abuf,
                 norm_off,
                 t3,
                 d_enc,
                 eps,
             )?;
+        } else {
+            self.ops.rmsnorm(
+                &batch,
+                abuf,
+                cur_h,
+                &self.encoder_final_norm,
+                abuf,
+                norm_off,
+                t3,
+                d_enc,
+                eps,
+            )?;
+        }
+
+        let n_enc = self.encoder_layers.len();
+        for (layer_idx, layer) in self.encoder_layers.iter().enumerate() {
+            // 2a. FFN1 (0.5 residual) -> fused add + norm_self_att
             self.ops.linear(
                 &batch,
                 abuf,
                 norm_off,
-                &layer.ff1.gate_w,
-                Some(&layer.ff1.gate_b),
+                &layer.ff1.gate_up_w,
+                Some(&layer.ff1.gate_up_b),
                 abuf,
-                gate_off,
+                gate_up_off,
                 t3,
             )?;
-            self.ops.linear(
-                &batch,
-                abuf,
-                norm_off,
-                &layer.ff1.up_w,
-                Some(&layer.ff1.up_b),
-                abuf,
-                up_off,
-                t3,
-            )?;
-            self.ops.swiglu(
-                &batch,
-                abuf,
-                gate_off,
-                abuf,
-                up_off,
-                abuf,
-                gate_off,
-                t3 * d_ff,
-            )?;
+            self.ops
+                .swiglu_split(&batch, abuf, gate_up_off, abuf, gate_off, t3, d_ff)?;
             self.ops.linear(
                 &batch,
                 abuf,
@@ -1022,82 +994,51 @@ impl CohereAsrModel {
                 attn_off,
                 t3,
             )?;
-            self.ops.add_scaled(
+            self.ops.add_rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
                 abuf,
                 attn_off,
-                abuf,
-                alt_h,
-                ffn_scale,
-                t3 * d_enc,
-            )?;
-            std::mem::swap(&mut cur_h, &mut alt_h);
-
-            // 2b. Self-Attention (QK-Norm + RoPE + Bidirectional FlashAttention)
-            self.ops.rmsnorm(
-                &batch,
-                abuf,
-                cur_h,
                 &layer.norm_self_att,
                 abuf,
+                alt_h,
+                abuf,
                 norm_off,
+                ffn_scale,
                 t3,
                 d_enc,
                 eps,
             )?;
+            std::mem::swap(&mut cur_h, &mut alt_h);
+
+            // 2b. Self-Attention (fused QKV + QK-Norm + RoPE + NAX/FA2 FlashAttention) -> fused add
+            // + norm_conv
             self.ops.linear(
                 &batch,
                 abuf,
                 norm_off,
-                &layer.linear_q,
+                &layer.linear_qkv,
                 None,
+                abuf,
+                qkv_off,
+                t3,
+            )?;
+            self.ops.enc_qkv_split_norm_rope(
+                &batch,
+                abuf,
+                qkv_off,
+                &layer.q_norm,
+                &layer.k_norm,
                 abuf,
                 q_off,
-                t3,
-            )?;
-            self.ops.linear(
-                &batch,
-                abuf,
-                norm_off,
-                &layer.linear_k,
-                None,
                 abuf,
                 k_off,
-                t3,
-            )?;
-            self.ops.linear(
-                &batch,
-                abuf,
-                norm_off,
-                &layer.linear_v,
-                None,
                 abuf,
                 v_off,
                 t3,
-            )?;
-            self.ops.qk_norm_rope(
-                &batch,
-                abuf,
-                q_off,
-                &layer.q_norm,
-                t3,
                 n_heads_enc,
                 head_dim_enc,
-                0,
-                rope_theta,
-                eps,
-            )?;
-            self.ops.qk_norm_rope(
-                &batch,
-                abuf,
-                k_off,
-                &layer.k_norm,
-                t3,
-                n_heads_enc,
-                head_dim_enc,
-                0,
                 rope_theta,
                 eps,
             )?;
@@ -1123,34 +1064,28 @@ impl CohereAsrModel {
                 &layer.linear_out_w,
                 Some(&layer.linear_out_b),
                 abuf,
-                norm_off,
+                q_off,
                 t3,
             )?;
-            self.ops.add_scaled(
+            self.ops.add_rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
                 abuf,
-                norm_off,
-                abuf,
-                alt_h,
-                1.0,
-                t3 * d_enc,
-            )?;
-            std::mem::swap(&mut cur_h, &mut alt_h);
-
-            // 2c. Conformer Convolution Module (pw1 -> GLU+mask -> folded dw_conv1d+SiLU -> pw2)
-            self.ops.rmsnorm(
-                &batch,
-                abuf,
-                cur_h,
+                q_off,
                 &layer.norm_conv,
                 abuf,
+                alt_h,
+                abuf,
                 norm_off,
+                1.0,
                 t3,
                 d_enc,
                 eps,
             )?;
+            std::mem::swap(&mut cur_h, &mut alt_h);
+
+            // 2c. Conformer Convolution Module -> fused add + norm_ff2
             self.ops.linear(
                 &batch,
                 abuf,
@@ -1185,61 +1120,37 @@ impl CohereAsrModel {
                 attn_off,
                 t3,
             )?;
-            self.ops.add_scaled(
+            self.ops.add_rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
                 abuf,
                 attn_off,
-                abuf,
-                alt_h,
-                1.0,
-                t3 * d_enc,
-            )?;
-            std::mem::swap(&mut cur_h, &mut alt_h);
-
-            // 2d. FFN2 (0.5 residual)
-            self.ops.rmsnorm(
-                &batch,
-                abuf,
-                cur_h,
                 &layer.norm_ff2,
                 abuf,
+                alt_h,
+                abuf,
                 norm_off,
+                1.0,
                 t3,
                 d_enc,
                 eps,
             )?;
+            std::mem::swap(&mut cur_h, &mut alt_h);
+
+            // 2d. FFN2 (0.5 residual) -> fused add + next layer's norm_ff1 (or encoder_final_norm)
             self.ops.linear(
                 &batch,
                 abuf,
                 norm_off,
-                &layer.ff2.gate_w,
-                Some(&layer.ff2.gate_b),
+                &layer.ff2.gate_up_w,
+                Some(&layer.ff2.gate_up_b),
                 abuf,
-                gate_off,
+                gate_up_off,
                 t3,
             )?;
-            self.ops.linear(
-                &batch,
-                abuf,
-                norm_off,
-                &layer.ff2.up_w,
-                Some(&layer.ff2.up_b),
-                abuf,
-                up_off,
-                t3,
-            )?;
-            self.ops.swiglu(
-                &batch,
-                abuf,
-                gate_off,
-                abuf,
-                up_off,
-                abuf,
-                gate_off,
-                t3 * d_ff,
-            )?;
+            self.ops
+                .swiglu_split(&batch, abuf, gate_up_off, abuf, gate_off, t3, d_ff)?;
             self.ops.linear(
                 &batch,
                 abuf,
@@ -1250,16 +1161,14 @@ impl CohereAsrModel {
                 attn_off,
                 t3,
             )?;
-            self.ops.add_scaled(
-                &batch,
-                abuf,
-                cur_h,
-                abuf,
-                attn_off,
-                abuf,
-                alt_h,
-                ffn_scale,
-                t3 * d_enc,
+            let next_norm = if layer_idx + 1 < n_enc {
+                &self.encoder_layers[layer_idx + 1].norm_ff1
+            } else {
+                &self.encoder_final_norm
+            };
+            self.ops.add_rmsnorm(
+                &batch, abuf, cur_h, abuf, attn_off, next_norm, abuf, alt_h, abuf, norm_off,
+                ffn_scale, t3, d_enc, eps,
             )?;
             std::mem::swap(&mut cur_h, &mut alt_h);
 
@@ -1292,23 +1201,12 @@ impl CohereAsrModel {
             }
         }
 
-        // 3. Final Encoder RMSNorm + Bridge -> Precompute Cross-Attention KV caches for all Decoder
-        //    layers
-        self.ops.rmsnorm(
-            &batch,
-            abuf,
-            cur_h,
-            &self.encoder_final_norm,
-            abuf,
-            alt_h,
-            t3,
-            d_enc,
-            eps,
-        )?;
+        // 3. Bridge (norm_off already holds encoder_final_norm(cur_h)!) -> Cross-Attention KV
+        //    caches
         self.ops.linear(
             &batch,
             abuf,
-            alt_h,
+            norm_off,
             &self.encoder_bridge,
             None,
             abuf,
@@ -1349,9 +1247,8 @@ impl CohereAsrModel {
             )?;
         }
 
-        // 4. Optional FP32 Alignment Heads (CTC + Dilated Word Boundary Head) in the same
-        //    CommandBuffer
-        if let Some((wb_a_off, wb_b_off, wb_norm_off, wb_conv_off)) = wb_offs {
+        // 4. Optional FP32 Alignment Heads (NAX/TC CTC + Pre-projected Dilated Boundary Head)
+        if let Some((wb_enc_proj_off, wb_a_off, wb_b_off, wb_norm_off, wb_conv_off)) = wb_offs {
             let c_align = self.config.alignment_head_config.hidden_size;
             let ctc_vocab = self.config.alignment_head_config.vocab_size;
             self.ops.ctc_head(
@@ -1366,21 +1263,30 @@ impl CohereAsrModel {
                 ctc_vocab,
             )?;
 
-            self.ops.boundary_projector(
+            self.ops.boundary_enc_proj(
                 &batch,
                 &self.caches.h_wb,
                 0,
                 &self.alignment.enc_proj_w,
                 &self.alignment.enc_proj_b,
+                abuf,
+                wb_enc_proj_off,
+                t3,
+                d_enc,
+                c_align,
+            )?;
+            self.ops.boundary_projector_preproj(
+                &batch,
+                abuf,
+                wb_enc_proj_off,
                 &self.alignment.sub,
                 &self.caches.mel_f32,
-                &self.alignment.mel_proj_w,
+                &self.alignment.mel_proj_w_t,
                 &self.alignment.mel_proj_b,
                 abuf,
                 wb_a_off,
                 t0_len,
                 t3,
-                d_enc,
                 enc_cfg.num_mel_bins,
                 c_align,
                 enc_cfg.subsampling_factor,
@@ -1401,11 +1307,11 @@ impl CohereAsrModel {
                     v0_len,
                     c_align,
                 )?;
-                self.ops.boundary_dilated_conv_gelu(
+                self.ops.boundary_dilated_conv_gelu_v4(
                     &batch,
                     abuf,
                     wb_norm_off,
-                    &blk.conv_w,
+                    &blk.conv_w_t,
                     &blk.conv_b,
                     abuf,
                     wb_conv_off,
@@ -1505,7 +1411,15 @@ impl CohereAsrModel {
         let mut generated = Vec::with_capacity(max_steps.min(256));
 
         // 1. Prefill prompt tokens in one CommandBuffer -> first predicted token
-        let mut next_tok = self.decoder_step(prompt_ids, 0, valid_enc, temperature)?;
+        let mut next_tok = self.decoder_step_batched(
+            prompt_ids,
+            1,
+            prompt_ids.len(),
+            0,
+            0,
+            valid_enc,
+            temperature,
+        )?[0];
 
         for pos in (prompt_ids.len()..).take(max_steps) {
             if next_tok == eos {
@@ -1520,7 +1434,8 @@ impl CohereAsrModel {
             if pos + 1 >= MAX_DEC_TOKENS {
                 break;
             }
-            next_tok = self.decoder_step(&[next_tok], pos, valid_enc, temperature)?;
+            next_tok =
+                self.decoder_step_batched(&[next_tok], 1, 1, pos, 0, valid_enc, temperature)?[0];
         }
 
         let decoder_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1530,16 +1445,133 @@ impl CohereAsrModel {
         })
     }
 
-    /// Runs one single-CommandBuffer decoder forward pass for `input_ids` starting at `pos_offset`,
-    /// returning the sampled or greedy next token ID.
-    fn decoder_step(
+    /// Runs two decoder tracks (`prompt_a` and `prompt_b`, e.g. `verbatim` + `clean`) in lockstep
+    /// `B = 2` against the shared static Cross-Attention KV caches, reading all decoder layer and
+    /// tied `lm_head` weights ONCE per step. When one track emits `eos`, seamlessly finishes the
+    /// remaining active track at `B = 1` in its own self-KV slot.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on GPU dispatch or buffer failure.
+    pub fn decode_cached_dual(
+        &mut self,
+        prompt_a: &[u32],
+        prompt_b: &[u32],
+        max_new_tokens: usize,
+        temperature: f32,
+    ) -> Result<(DecodedSequence, DecodedSequence), EngineError> {
+        if prompt_a.is_empty() || prompt_b.is_empty() || prompt_a.len() != prompt_b.len() {
+            let a = self.decode_cached(prompt_a, max_new_tokens, temperature, None)?;
+            let b = self.decode_cached(prompt_b, max_new_tokens, temperature, None)?;
+            return Ok((a, b));
+        }
+
+        let t0 = Instant::now();
+        let valid_enc = self.caches.valid_enc_frames;
+        let prompt_len = prompt_a.len();
+        let max_steps = max_new_tokens.min(MAX_DEC_TOKENS.saturating_sub(prompt_len));
+        if max_steps == 0 {
+            return Ok((
+                DecodedSequence {
+                    token_ids: Vec::new(),
+                    decoder_ms: 0.0,
+                },
+                DecodedSequence {
+                    token_ids: Vec::new(),
+                    decoder_ms: 0.0,
+                },
+            ));
+        }
+
+        let eos = self.config.eos_token_id;
+        let mut gen_a = Vec::with_capacity(max_steps.min(256));
+        let mut gen_b = Vec::with_capacity(max_steps.min(256));
+
+        // 1. Lockstep B=2 prefill of both prompts
+        let mut stacked_prompt = Vec::with_capacity(prompt_len * 2);
+        stacked_prompt.extend_from_slice(prompt_a);
+        stacked_prompt.extend_from_slice(prompt_b);
+        let first = self.decoder_step_batched(
+            &stacked_prompt,
+            2,
+            prompt_len,
+            0,
+            0,
+            valid_enc,
+            temperature,
+        )?;
+        let mut tok_a = first[0];
+        let mut tok_b = first[1];
+        let mut done_a = false;
+        let mut done_b = false;
+
+        for pos in (prompt_len..).take(max_steps) {
+            if !done_a {
+                if tok_a == eos {
+                    done_a = true;
+                } else {
+                    gen_a.push(tok_a);
+                }
+            }
+            if !done_b {
+                if tok_b == eos {
+                    done_b = true;
+                } else {
+                    gen_b.push(tok_b);
+                }
+            }
+            if (done_a && done_b) || pos + 1 >= MAX_DEC_TOKENS {
+                break;
+            }
+
+            if !done_a && !done_b {
+                let next = self.decoder_step_batched(
+                    &[tok_a, tok_b],
+                    2,
+                    1,
+                    pos,
+                    0,
+                    valid_enc,
+                    temperature,
+                )?;
+                tok_a = next[0];
+                tok_b = next[1];
+            } else if !done_a {
+                tok_a =
+                    self.decoder_step_batched(&[tok_a], 1, 1, pos, 0, valid_enc, temperature)?[0];
+            } else {
+                tok_b =
+                    self.decoder_step_batched(&[tok_b], 1, 1, pos, 1, valid_enc, temperature)?[0];
+            }
+        }
+
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((
+            DecodedSequence {
+                token_ids: gen_a,
+                decoder_ms: total_ms * 0.5,
+            },
+            DecodedSequence {
+                token_ids: gen_b,
+                decoder_ms: total_ms * 0.5,
+            },
+        ))
+    }
+
+    /// Runs one single-CommandBuffer decoder forward pass for `batch_size * seq_len` tokens
+    /// starting at `pos_offset` (writing self-KV into slots `[batch_slot_offset .. +batch_size)`),
+    /// returning `batch_size` sampled or greedy next token IDs.
+    #[allow(clippy::too_many_arguments)]
+    fn decoder_step_batched(
         &mut self,
         input_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
         pos_offset: usize,
+        batch_slot_offset: usize,
         valid_enc: usize,
         temperature: f32,
-    ) -> Result<u32, EngineError> {
-        let seq_len = input_ids.len();
+    ) -> Result<Vec<u32>, EngineError> {
+        let total_rows = batch_size * seq_len;
         let dec_cfg = &self.config.decoder_config;
         let d_dec = dec_cfg.hidden_size;
         let d_ff = dec_cfg.intermediate_size;
@@ -1547,6 +1579,7 @@ impl CohereAsrModel {
         let n_kv = dec_cfg.num_key_value_heads;
         let head_dim = dec_cfg.head_dim;
         let kv_dim = n_kv * head_dim;
+        let qkv_dim = n_q * head_dim + 2 * kv_dim;
         let vocab = dec_cfg.vocab_size;
         let eps = dec_cfg.rms_norm_eps;
         let rope_theta = dec_cfg.rope_parameters.rope_theta;
@@ -1554,112 +1587,80 @@ impl CohereAsrModel {
         self.caches.token_ids_u32.write_slice(0, input_ids)?;
 
         self.arena.reset();
-        let h_a_off = self.arena.alloc(seq_len * d_dec * 2)?;
-        let h_b_off = self.arena.alloc(seq_len * d_dec * 2)?;
-        let norm_off = self.arena.alloc(seq_len * d_dec * 2)?;
-        let q_off = self.arena.alloc(seq_len * d_dec * 2)?;
-        let k_off = self.arena.alloc(seq_len * kv_dim * 2)?;
-        let v_off = self.arena.alloc(seq_len * kv_dim * 2)?;
-        let attn_off = self.arena.alloc(seq_len * d_dec * 2)?;
-        let gate_off = self.arena.alloc(seq_len * d_ff * 2)?;
-        let up_off = self.arena.alloc(seq_len * d_ff * 2)?;
-        let logits_off = self.arena.alloc(vocab * 2)?;
+        let h_a_off = self.arena.alloc(total_rows * d_dec * 2)?;
+        let h_b_off = self.arena.alloc(total_rows * d_dec * 2)?;
+        let norm_off = self.arena.alloc(total_rows * d_dec * 2)?;
+        let qkv_off = self.arena.alloc(total_rows * qkv_dim * 2)?;
+        let q_off = self.arena.alloc(total_rows * d_dec * 2)?;
+        let attn_off = self.arena.alloc(total_rows * d_dec * 2)?;
+        let gate_up_off = self.arena.alloc(total_rows * 2 * d_ff * 2)?;
+        let gate_off = self.arena.alloc(total_rows * d_ff * 2)?;
+        let logits_off = self.arena.alloc(batch_size * vocab * 2)?;
         let abuf = self.arena.buffer();
 
-        let batch = self.ctx.begin_batch()?;
+        let batch = self.ctx.begin_unretained_batch()?;
         self.ops.embed_lookup(
             &batch,
             &self.caches.token_ids_u32,
             &self.embed_table,
             abuf,
             h_a_off,
-            seq_len,
+            total_rows,
             d_dec,
         )?;
 
         let mut cur_h = h_a_off;
         let mut alt_h = h_b_off;
+        let n_dec = self.decoder_layers.len();
 
-        for (l, layer) in self.decoder_layers.iter().enumerate() {
-            // 1. Causal GQA Self-Attention
+        if let Some(first_layer) = self.decoder_layers.first() {
             self.ops.rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
-                &layer.self_norm,
+                &first_layer.self_norm,
                 abuf,
                 norm_off,
-                seq_len,
+                total_rows,
                 d_dec,
                 eps,
             )?;
+        }
+
+        for (l, layer) in self.decoder_layers.iter().enumerate() {
+            // 1. Causal GQA Self-Attention (fused QKV + QK-Norm + RoPE + KV write -> 4-warp GQA)
             self.ops.linear(
                 &batch,
                 abuf,
                 norm_off,
-                &layer.self_q,
+                &layer.self_qkv,
                 None,
                 abuf,
-                q_off,
-                seq_len,
+                qkv_off,
+                total_rows,
             )?;
-            self.ops.linear(
+            self.ops.dec_qkv_split_norm_rope_kv(
                 &batch,
                 abuf,
-                norm_off,
-                &layer.self_k,
-                None,
-                abuf,
-                k_off,
-                seq_len,
-            )?;
-            self.ops.linear(
-                &batch,
-                abuf,
-                norm_off,
-                &layer.self_v,
-                None,
-                abuf,
-                v_off,
-                seq_len,
-            )?;
-            self.ops.qk_norm_rope(
-                &batch,
-                abuf,
-                q_off,
+                qkv_off,
                 &layer.self_q_norm,
+                &layer.self_k_norm,
+                abuf,
+                q_off,
+                &self.caches.self_k[l],
+                &self.caches.self_v[l],
+                batch_size,
                 seq_len,
                 n_q,
-                head_dim,
-                pos_offset,
-                rope_theta,
-                eps,
-            )?;
-            self.ops.qk_norm_rope(
-                &batch,
-                abuf,
-                k_off,
-                &layer.self_k_norm,
-                seq_len,
                 n_kv,
                 head_dim,
                 pos_offset,
+                MAX_DEC_TOKENS,
+                batch_slot_offset,
                 rope_theta,
                 eps,
             )?;
-            self.ops.kv_cache_write(
-                &batch,
-                abuf,
-                k_off,
-                abuf,
-                v_off,
-                &self.caches.self_k[l],
-                &self.caches.self_v[l],
-                seq_len,
-                kv_dim,
-                pos_offset,
-            )?;
-            self.ops.decoder_causal_gqa(
+            self.ops.decoder_causal_gqa_batched(
                 &batch,
                 abuf,
                 q_off,
@@ -1667,8 +1668,11 @@ impl CohereAsrModel {
                 &self.caches.self_v[l],
                 abuf,
                 attn_off,
+                batch_size,
                 seq_len,
                 pos_offset,
+                MAX_DEC_TOKENS,
+                batch_slot_offset,
                 n_q,
                 n_kv,
                 head_dim,
@@ -1680,34 +1684,28 @@ impl CohereAsrModel {
                 &layer.self_o,
                 None,
                 abuf,
-                norm_off,
-                seq_len,
+                q_off,
+                total_rows,
             )?;
-            self.ops.add_scaled(
+            self.ops.add_rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
                 abuf,
-                norm_off,
-                abuf,
-                alt_h,
-                1.0,
-                seq_len * d_dec,
-            )?;
-            std::mem::swap(&mut cur_h, &mut alt_h);
-
-            // 2. Cross-Attention over static Encoder KV caches
-            self.ops.rmsnorm(
-                &batch,
-                abuf,
-                cur_h,
+                q_off,
                 &layer.cross_norm,
                 abuf,
+                alt_h,
+                abuf,
                 norm_off,
-                seq_len,
+                1.0,
+                total_rows,
                 d_dec,
                 eps,
             )?;
+            std::mem::swap(&mut cur_h, &mut alt_h);
+
+            // 2. Cross-Attention over static Encoder KV caches (4-warp Split-KV)
             self.ops.linear(
                 &batch,
                 abuf,
@@ -1716,14 +1714,14 @@ impl CohereAsrModel {
                 None,
                 abuf,
                 q_off,
-                seq_len,
+                total_rows,
             )?;
             self.ops.qk_norm_only(
                 &batch,
                 abuf,
                 q_off,
                 &layer.cross_q_norm,
-                seq_len,
+                total_rows,
                 n_q,
                 head_dim,
                 eps,
@@ -1736,7 +1734,7 @@ impl CohereAsrModel {
                 &self.caches.cross_v[l],
                 abuf,
                 attn_off,
-                seq_len,
+                total_rows,
                 valid_enc,
                 n_q,
                 head_dim,
@@ -1748,64 +1746,40 @@ impl CohereAsrModel {
                 &layer.cross_o,
                 None,
                 abuf,
-                norm_off,
-                seq_len,
+                q_off,
+                total_rows,
             )?;
-            self.ops.add_scaled(
+            self.ops.add_rmsnorm(
                 &batch,
                 abuf,
                 cur_h,
                 abuf,
-                norm_off,
-                abuf,
-                alt_h,
-                1.0,
-                seq_len * d_dec,
-            )?;
-            std::mem::swap(&mut cur_h, &mut alt_h);
-
-            // 3. SwiGLU FFN
-            self.ops.rmsnorm(
-                &batch,
-                abuf,
-                cur_h,
+                q_off,
                 &layer.ffn_norm,
                 abuf,
+                alt_h,
+                abuf,
                 norm_off,
-                seq_len,
+                1.0,
+                total_rows,
                 d_dec,
                 eps,
             )?;
+            std::mem::swap(&mut cur_h, &mut alt_h);
+
+            // 3. Fused SwiGLU FFN -> fused add + next layer self_norm (or decoder_final_norm)
             self.ops.linear(
                 &batch,
                 abuf,
                 norm_off,
-                &layer.ffn_gate,
+                &layer.ffn_gate_up,
                 None,
                 abuf,
-                gate_off,
-                seq_len,
+                gate_up_off,
+                total_rows,
             )?;
-            self.ops.linear(
-                &batch,
-                abuf,
-                norm_off,
-                &layer.ffn_up,
-                None,
-                abuf,
-                up_off,
-                seq_len,
-            )?;
-            self.ops.swiglu(
-                &batch,
-                abuf,
-                gate_off,
-                abuf,
-                up_off,
-                abuf,
-                gate_off,
-                seq_len * d_ff,
-            )?;
+            self.ops
+                .swiglu_split(&batch, abuf, gate_up_off, abuf, gate_off, total_rows, d_ff)?;
             self.ops.linear(
                 &batch,
                 abuf,
@@ -1814,35 +1788,90 @@ impl CohereAsrModel {
                 None,
                 abuf,
                 attn_off,
-                seq_len,
+                total_rows,
             )?;
-            self.ops.add_scaled(
-                &batch,
-                abuf,
-                cur_h,
-                abuf,
-                attn_off,
-                abuf,
-                alt_h,
-                1.0,
-                seq_len * d_dec,
-            )?;
-            std::mem::swap(&mut cur_h, &mut alt_h);
+            if l + 1 < n_dec {
+                self.ops.add_rmsnorm(
+                    &batch,
+                    abuf,
+                    cur_h,
+                    abuf,
+                    attn_off,
+                    &self.decoder_layers[l + 1].self_norm,
+                    abuf,
+                    alt_h,
+                    abuf,
+                    norm_off,
+                    1.0,
+                    total_rows,
+                    d_dec,
+                    eps,
+                )?;
+                std::mem::swap(&mut cur_h, &mut alt_h);
+            } else if seq_len == 1 {
+                self.ops.add_rmsnorm(
+                    &batch,
+                    abuf,
+                    cur_h,
+                    abuf,
+                    attn_off,
+                    &self.decoder_final_norm,
+                    abuf,
+                    alt_h,
+                    abuf,
+                    norm_off,
+                    1.0,
+                    batch_size,
+                    d_dec,
+                    eps,
+                )?;
+                std::mem::swap(&mut cur_h, &mut alt_h);
+            } else {
+                self.ops.add_scaled(
+                    &batch,
+                    abuf,
+                    cur_h,
+                    abuf,
+                    attn_off,
+                    abuf,
+                    alt_h,
+                    1.0,
+                    total_rows * d_dec,
+                )?;
+                std::mem::swap(&mut cur_h, &mut alt_h);
+                if batch_size == 1 {
+                    let last_off = cur_h + (seq_len - 1) * d_dec * 2;
+                    self.ops.rmsnorm(
+                        &batch,
+                        abuf,
+                        last_off,
+                        &self.decoder_final_norm,
+                        abuf,
+                        norm_off,
+                        1,
+                        d_dec,
+                        eps,
+                    )?;
+                } else {
+                    self.ops.gather_last_rows(
+                        &batch, abuf, cur_h, abuf, q_off, batch_size, seq_len, d_dec,
+                    )?;
+                    self.ops.rmsnorm(
+                        &batch,
+                        abuf,
+                        q_off,
+                        &self.decoder_final_norm,
+                        abuf,
+                        norm_off,
+                        batch_size,
+                        d_dec,
+                        eps,
+                    )?;
+                }
+            }
         }
 
-        // Final RMSNorm on last token only -> tied lm_head -> GPU Argmax (or F32 sampling)
-        let last_off = cur_h + (seq_len - 1) * d_dec * 2;
-        self.ops.rmsnorm(
-            &batch,
-            abuf,
-            last_off,
-            &self.decoder_final_norm,
-            abuf,
-            norm_off,
-            1,
-            d_dec,
-            eps,
-        )?;
+        // Tied lm_head -> GPU Argmax (or F32 sampling)
         self.ops.linear(
             &batch,
             abuf,
@@ -1851,33 +1880,56 @@ impl CohereAsrModel {
             None,
             abuf,
             logits_off,
-            1,
+            batch_size,
         )?;
 
         if temperature <= 1e-4 {
-            self.ops.argmax_bf16(
-                &batch,
-                abuf,
-                logits_off,
-                &self.caches.argmax_vals,
-                &self.caches.argmax_idxs,
-                &self.caches.argmax_out,
-                vocab,
-            )?;
+            if batch_size == 1 {
+                self.ops.argmax_bf16(
+                    &batch,
+                    abuf,
+                    logits_off,
+                    &self.caches.argmax_vals,
+                    &self.caches.argmax_idxs,
+                    &self.caches.argmax_out,
+                    vocab,
+                )?;
+            } else {
+                self.ops.argmax_batched_bf16(
+                    &batch,
+                    abuf,
+                    logits_off,
+                    &self.caches.argmax_vals,
+                    &self.caches.argmax_idxs,
+                    &self.caches.argmax_out,
+                    batch_size,
+                    vocab,
+                )?;
+            }
             batch.commit_and_wait()?;
-            let id = self.caches.argmax_out.read_vec::<u32>(0, 1)?[0];
-            Ok(id)
+            let ids = self.caches.argmax_out.read_vec::<u32>(0, batch_size)?;
+            Ok(ids)
         } else {
             self.ops.logits_bf16_to_f32(
                 &batch,
                 abuf,
                 logits_off,
                 &self.caches.logits_f32,
-                vocab,
+                batch_size * vocab,
             )?;
             batch.commit_and_wait()?;
-            let logits = self.caches.logits_f32.read_vec::<f32>(0, vocab)?;
-            Ok(sample_temperature(&logits, temperature))
+            let logits = self
+                .caches
+                .logits_f32
+                .read_vec::<f32>(0, batch_size * vocab)?;
+            let mut out = Vec::with_capacity(batch_size);
+            for b in 0..batch_size {
+                out.push(sample_temperature(
+                    &logits[b * vocab..(b + 1) * vocab],
+                    temperature,
+                ));
+            }
+            Ok(out)
         }
     }
 }
@@ -1891,26 +1943,24 @@ fn load_enc_ffn(
     precision: Precision,
 ) -> Result<EncoderFfnWeights, MetalError> {
     Ok(EncoderFfnWeights {
-        gate_w: reader.load_weight_matrix(
+        gate_up_w: reader.load_stacked_weight_matrix(
             ctx,
             ops,
             residency,
-            &format!("{prefix}.gate_proj.weight"),
+            &[
+                &format!("{prefix}.gate_proj.weight"),
+                &format!("{prefix}.up_proj.weight"),
+            ],
             precision,
         )?,
-        gate_b: reader
-            .load_bf16(ctx, residency, &format!("{prefix}.gate_proj.bias"))?
-            .0,
-        up_w: reader.load_weight_matrix(
+        gate_up_b: reader.load_stacked_bf16(
             ctx,
-            ops,
             residency,
-            &format!("{prefix}.up_proj.weight"),
-            precision,
+            &[
+                &format!("{prefix}.gate_proj.bias"),
+                &format!("{prefix}.up_proj.bias"),
+            ],
         )?,
-        up_b: reader
-            .load_bf16(ctx, residency, &format!("{prefix}.up_proj.bias"))?
-            .0,
         down_w: reader.load_weight_matrix(
             ctx,
             ops,
