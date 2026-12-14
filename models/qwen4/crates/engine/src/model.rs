@@ -9639,6 +9639,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         return Ok(next_h);
     }
     let next_h = if let LinearWeight::Marlin(down_m) = &hc.down
+        && norm_p.s >= 3
         && pipes.can_fuse_hc_inject_norm_down_marlin(norm_p.s, norm_p.hc, norm_p.d, down_m.bits)
     {
         let (inject_mode, px, pinj, out_h) = match pending {
