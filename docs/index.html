@@ -661,15 +661,15 @@
                   <tr>
                     <td><strong>Cohere ASR</strong></td>
                     <td><span data-i18n="cap_asr">Dual-Track ASR + 10 ms Alignment</span><br /><code class="mono">cohere-transcribe-2.0-nano</code></td>
-                    <td class="num"><strong>197.6 ms</strong> (29.1× RT, 5.76 s)<br /><span style="color:var(--muted)">31.7× RT on 6.24 s clip</span></td>
+                    <td class="num"><strong>48.4–50.5 ms</strong> (99–103× RT, BF16)<br /><span style="color:var(--muted)">Q4 43.2 ms (116×) · 130.7× (9.97 s)</span></td>
                     <td class="num"><strong>125.3 ms</strong> eng (39.8× RT, 40GB)<br /><span style="color:var(--muted)">390 ms CLI e2e (80GB)</span></td>
-                    <td class="num">1.57 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num">1.17–1.57 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="asr" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                   <tr>
                     <td><strong>VoxCPM2</strong></td>
                     <td><span data-i18n="cap_vox">48 kHz Zero-Shot TTS + Voice Design</span><br /><code class="mono">mlx-community/VoxCPM2-8bit</code></td>
-                    <td class="num"><strong>4.42× RT</strong> (4.36–4.42×)<br /><span style="color:var(--muted)">0.65 s cold + 1st clip</span></td>
+                    <td class="num"><strong>4.42× RT</strong> (4.36–4.42×, 1.44× vs mlx)<br /><span style="color:var(--muted)">0.65 s cold + 1st clip</span></td>
                     <td class="num"><strong>3.96× RT</strong> (1.34–1.62 s, 80GB)<br /><span style="color:var(--muted)">3.92× RT on 40GB</span></td>
                     <td class="num">3.06–3.58 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="voxcpm" data-i18n="btn_inspect">Inspect →</button></td>
@@ -677,33 +677,33 @@
                   <tr>
                     <td><strong>IndexTTS-2.5</strong></td>
                     <td><span data-i18n="cap_itts">8-Class Emotion TTS + Cloning</span><br /><code class="mono">yunfengwang/IndexTTS-2.5-mlx</code></td>
-                    <td class="num"><strong>0.84× RT</strong> (4.37 s / 3.67 s)<br /><span style="color:var(--muted)">380 ms cold init</span></td>
+                    <td class="num"><strong>3.21× RT</strong> (1.99 s / 6.40 s, 3.52×)<br /><span style="color:var(--muted)">CFM 5.21× · BigVGAN 7.05×</span></td>
                     <td class="num"><strong>1.06× RT</strong> (5.19 s / 5.50 s, 80GB)<br /><span style="color:var(--muted)">4.22 s warm on 40GB</span></td>
-                    <td class="num">2.07 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num">2.07–2.15 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="indextts" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                   <tr>
                     <td><strong>ACE-Music</strong></td>
                     <td><span data-i18n="cap_music">48 kHz Stereo Song &amp; Lyrics</span><br /><code class="mono">ACE-Music-V1-Flash</code></td>
-                    <td class="num"><span style="color:var(--muted)" data-i18n="metal_supported">Metal 4 NAX supported</span></td>
-                    <td class="num"><strong>49.0 s</strong> (15 s) · <strong>79.6 s</strong> (30 s)<br /><span style="color:var(--muted)">0.38× RT (80GB, stereo WAV)</span></td>
-                    <td class="num">7.35 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num"><strong>1.55–1.61× RT</strong> (6.21–6.47 s / 10 s)<br /><span style="color:var(--muted)">4.0× speedup · SpecDec 9.46×</span></td>
+                    <td class="num"><strong>49.0 s</strong> (15 s) · <strong>79.6 s</strong> (30 s)<br /><span style="color:var(--muted)">0.38× RT (80GB, pre-opt baseline)</span></td>
+                    <td class="num">7.10–7.35 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="music" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                   <tr>
                     <td><strong>LTX-2.5</strong></td>
                     <td><span data-i18n="cap_ltx">22B Joint Audio-Video Diffusion</span><br /><code class="mono">Lightricks/LTX-2.5</code> (INT8)</td>
-                    <td class="num"><span style="color:var(--muted)" data-i18n="metal_supported">Metal 4 NAX supported</span></td>
+                    <td class="num"><strong>Metal 4 NAX</strong> (23/23 GPU tests)<br /><span style="color:var(--muted)">Fused AdaLN+FWHT · Direct NAX FA2</span></td>
                     <td class="num"><strong>14.9 s</strong> (draft 25f) · <strong>29.7 s</strong> (49f)<br /><span style="color:var(--muted)">768×512 @ 24fps + 48kHz AAC</span></td>
                     <td class="num">37.1 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="ltx" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                   <tr>
                     <td><strong>Unlimited-SVG</strong></td>
-                    <td><span data-i18n="cap_svg">Image → Semantic Multi-Layer SVG</span><br /><code class="mono">baidu/Unlimited-SVG</code> (Q8)</td>
-                    <td class="num"><strong>225.1 tok/s</strong> (7.25 s e2e)<br /><span style="color:var(--muted)">5.03 GiB → 0.00 GiB</span></td>
-                    <td class="num"><strong>303.8 tok/s</strong> (3.02–3.22 s e2e)<br /><span style="color:var(--muted)">2.4× faster wall time</span></td>
-                    <td class="num">5.78 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td><span data-i18n="cap_svg">Image → Semantic Multi-Layer SVG</span><br /><code class="mono">baidu/Unlimited-SVG</code> (Q8 / Q4)</td>
+                    <td class="num"><strong>2.60 s</strong> Q8 · <strong>2.18 s</strong> Q4 (3.73×)<br /><span style="color:var(--muted)">276.4 / 368.4 tok/s · Vision 6.46×</span></td>
+                    <td class="num"><strong>303.8 tok/s</strong> (3.02–3.22 s e2e)<br /><span style="color:var(--muted)">A100 Q8 pre-opt baseline</span></td>
+                    <td class="num">5.03–5.78 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="svg" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                 </tbody>
@@ -1213,8 +1213,8 @@ curl http://127.0.0.1:8420/v1/chat/completions \
                   <div class="spec-v">1.17–1.57 GiB → <span class="yes">0.00 GiB</span></div>
                 </div>
                 <div class="spec-box">
-                  <div class="spec-k" data-i18n="sp_a100_e">A100 Decode Rate</div>
-                  <div class="spec-v">685.4 tok/s (125.3 ms)</div>
+                  <div class="spec-k" data-i18n="sp_a100_e">Decode Throughput</div>
+                  <div class="spec-v">2,116 tok/s (M5) · 685 tok/s (A100)</div>
                 </div>
                 <div class="spec-box">
                   <div class="spec-k" data-i18n="sp_proto">API Endpoint</div>
@@ -1257,28 +1257,36 @@ curl http://127.0.0.1:8420/v1/chat/completions \
 
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="asr_c2_t">Same-Machine Apple M5 Pro 64 GB (Identical 5.76 s WAV)</h4>
+                  <h4 data-i18n="asr_c2_t">Apple M5 Pro 64 GB — Direct Metal 4 Engine &amp; Same-Machine Shootout</h4>
                 </div>
                 <div class="scope-bar">
                   <span class="scope-tag hw-metal">Apple M5 Pro 64 GB · Metal 4 NAX</span>
-                  <span class="scope-tag proto">5.76 s Speech Audio · Latency (lower is better)</span>
+                  <span class="scope-tag proto">Compute Latency (lower is better) · Engine vs HTTP/CLI separated</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa Cohere Dual (HTTP + CLI End-to-End)</span><span class="bar-val metal">197.6 ms (29.1× RT)</span></div>
+                    <div class="bar-meta"><span class="bar-name">tensa Cohere Q4 Dual (Direct Engine, 5.0 s WAV)</span><span class="bar-val metal">43.2 ms (115.9× RT · Q4 Single 41.4 ms / 120.7×)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:7.9%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa Cohere BF16 Dual (Direct Engine, 5.0 s WAV · vs 128.1 ms prior)</span><span class="bar-val accent">48.4–50.5 ms (99–103× RT · 2,116 tok/s)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:9.2%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa Cohere Dual (HTTP + CLI End-to-End, 5.76 s WAV)</span><span class="bar-val metal">197.6 ms (29.1× RT · 31.7× on 6.24 s)</span></div>
                     <div class="bar-track"><div class="bar-fill metal" style="width:36.1%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">whisper.cpp (Homebrew Metal, compute-only)</span><span class="bar-val other">262.8 ms (21.9× RT)</span></div>
+                    <div class="bar-meta"><span class="bar-name">whisper.cpp (Homebrew Metal, compute-only, 5.76 s WAV)</span><span class="bar-val other">262.8 ms (21.9× RT)</span></div>
                     <div class="bar-track"><div class="bar-fill other" style="width:48.0%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">whisper.cpp (Homebrew Metal, CLI e2e incl. 156 ms load)</span><span class="bar-val other">547.0 ms (10.5× RT)</span></div>
+                    <div class="bar-meta"><span class="bar-name">whisper.cpp (Homebrew Metal, CLI e2e incl. 156 ms load, 5.76 s)</span><span class="bar-val other">547.0 ms (10.5× RT)</span></div>
                     <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="asr_c2_f">
-                  <code>tensa</code> delivers full dual-track verbatim + clean filler diff over HTTP/CLI faster than <code>whisper.cpp</code> compute-only (and reaches <strong>31.7× RT</strong> on 6.24 s clips), unloading cleanly from <code>1.17 GiB → 0.00 GiB</code>.
+                  Batched dual-track decoding + Metal 4 NAX Conformer cut BF16 Dual compute from 128.1 ms to <strong>48.4–50.5 ms (103.2× RT, 3.65× decoder speedup)</strong> and reach <strong>130.7× RT</strong> (76.3 ms) on 9.97 s <code>filler_en.wav</code>, unloading cleanly from <code>1.17 GiB → 0.00 GiB</code>.
                 </div>
               </div>
             </div>
@@ -1440,9 +1448,9 @@ tensa tts --model voxcpm2-8bit --instruct "warm radio host" "Welcome back." -o h
                   Zero-shot voice cloning and prosody engine combining GPT semantic generation, CFM flow-matching DiT, and an implicit-GEMM tiled BigVGANv2 vocoder. Supports 8-class emotion vectors, inline director scripts (<code>[[emo=happy:0.7]]</code>), reusable <code>.itts_voice</code> snapshots, and NDJSON chunk streaming.
                 </p>
                 <div class="feature-pills">
+                  <span class="pill metal">3.21× RT on M5 Pro (3.52× speedup)</span>
+                  <span class="pill accent">CFM DiT 5.21× · BigVGAN 7.05×</span>
                   <span class="pill cuda">1.06× RT Zero-Shot on A100</span>
-                  <span class="pill metal">380 ms Cold Init on M5 Pro</span>
-                  <span class="pill accent">8-Class Emotion Vectors</span>
                   <span class="pill purple">[[emo=...]] Director DSL</span>
                   <span class="pill">.itts_voice Library</span>
                 </div>
@@ -1467,31 +1475,59 @@ tensa tts --model voxcpm2-8bit --instruct "warm radio host" "Welcome back." -o h
               </div>
             </div>
 
-            <div class="chart-card">
-              <div class="chart-head">
-                <h4 data-i18n="itts_c1_t">Real-Hardware Zero-Shot Voice Cloning (GPT + CFM DiT + Implicit-GEMM BigVGANv2)</h4>
-              </div>
-              <div class="scope-bar">
-                <span class="scope-tag hw-cuda">NVIDIA A100-80GB &amp; A100-40GB</span>
-                <span class="scope-tag hw-metal">Apple M5 Pro 64 GB</span>
-                <span class="scope-tag proto">End-to-End Reference-Audio Cloning Wall Time &amp; Realtime Factor</span>
-              </div>
-              <div class="bar-list">
-                <div class="bar-row">
-                  <div class="bar-meta"><span class="bar-name">NVIDIA A100-SXM4-80GB — 5.50 s cloned audio (warm steady state)</span><span class="bar-val cuda">5.19 s (1.06× RT · faster than realtime)</span></div>
-                  <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
+            <div class="chart-grid-2">
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="itts_c1_t">Apple M5 Pro 64 GB — Before vs After Deep Optimization (6.40 s Cloned Audio)</h4>
                 </div>
-                <div class="bar-row">
-                  <div class="bar-meta"><span class="bar-name">NVIDIA A100-SXM4-40GB — Optimized Implicit-GEMM BigVGANv2 (vs Round 1: 5.49 s)</span><span class="bar-val cuda">4.22 s (-23% vs R1)</span></div>
-                  <div class="bar-track"><div class="bar-fill cuda" style="width:81.3%"></div></div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB · Metal 4 NAX</span>
+                  <span class="scope-tag proto">End-to-End Wall Time &amp; Phase Split (lower is better)</span>
                 </div>
-                <div class="bar-row">
-                  <div class="bar-meta"><span class="bar-name">Apple M5 Pro 64 GB — 3.67 s cloned audio (380 ms cold init)</span><span class="bar-val metal">4.37 s (0.84× RT · 2.15 → 0.00 GiB)</span></div>
-                  <div class="bar-track"><div class="bar-fill metal" style="width:79.2%"></div></div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Total End-to-End — Optimized (6.40 s audio)</span><span class="bar-val metal">1.99 s (3.21× RT · 3.52× faster)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:28.4%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Total End-to-End — Prior Baseline (6.40 s audio)</span><span class="bar-val other">7.01 s (0.91× RT)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">CFM DiT Acoustic Decoder — Optimized vs Baseline</span><span class="bar-val accent">817.7 ms vs 4,262.8 ms (5.21×)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:19.2%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">BigVGANv2 Implicit-GEMM Vocoder — Optimized vs Baseline</span><span class="bar-val cuda">223.8 ms vs 1,578.4 ms (7.05×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:14.2%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="itts_c1_f">
+                  <strong>3.52× faster end-to-end on M5 Pro:</strong> Fused CFM DiT + Implicit-GEMM BigVGANv2 + single-batch zero-readback execution lifts zero-shot cloning from 0.91× to <strong>3.21× realtime</strong> (162/162 unit &amp; parity tests pass).
                 </div>
               </div>
-              <div class="chart-foot" data-i18n="itts_c1_f">
-                <strong>Kernel reuse win:</strong> Replacing naive Conv1d/ConvTranspose1d loops with tiled implicit-GEMM Tensor Core kernels in <code>tensa-ops</code> cut A100 wall time from 5.49 s to 4.22 s and pushed A100-80GB zero-shot cloning past <strong>1.06× realtime</strong>.
+
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="itts_c2_t">NVIDIA A100 Real-Hardware Baseline (Pre-Wave CUDA Verification)</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">NVIDIA A100-80GB &amp; A100-40GB</span>
+                  <span class="scope-tag proto">End-to-End Reference-Audio Cloning Wall Time &amp; Unload</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">NVIDIA A100-SXM4-80GB — 5.50 s cloned audio (warm steady state)</span><span class="bar-val cuda">5.19 s (1.06× RT · 2.07 → 0.00 GiB)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:94.5%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">NVIDIA A100-SXM4-40GB — Implicit-GEMM BigVGANv2 (vs Round 1: 5.49 s)</span><span class="bar-val cuda">4.22 s (-23% vs R1)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:76.9%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="itts_c2_f">
+                  All PR #44 fused CFM DiT and Implicit-GEMM kernels also ship matching SM80+ CUDA implementations compiled via NVRTC with zero unsafe code.
+                </div>
               </div>
             </div>
 
@@ -1531,11 +1567,11 @@ curl http://127.0.0.1:8420/v1/audio/speech \
                   Generates complete 48 kHz stereo vocal or instrumental tracks from text descriptions, curated style presets, and structured lyrics (<code>[verse]</code>, <code>[chorus]</code>). Combines a semantic LM, diffusion transformer (DiT), and stereo Audio VAE on shared <code>tensa-ops</code> kernels.
                 </p>
                 <div class="feature-pills">
+                  <span class="pill metal">1.61× RT on M5 Pro (4.0× speedup)</span>
+                  <span class="pill accent">SpecDecoder 9.46× · WY GDN</span>
                   <span class="pill cuda">48 kHz Stereo WAV</span>
-                  <span class="pill accent">Prompt + Structured Lyrics</span>
-                  <span class="pill metal">Metal 4 NAX + CUDA SM80</span>
-                  <span class="pill">Curated Style Presets</span>
-                  <span class="pill">Async SSE Progress</span>
+                  <span class="pill purple">Prompt + Structured Lyrics</span>
+                  <span class="pill">7.10 → 0.00 GiB Unload</span>
                 </div>
               </div>
               <div class="spec-grid">
@@ -1558,30 +1594,63 @@ curl http://127.0.0.1:8420/v1/audio/speech \
               </div>
             </div>
 
-            <div class="chart-card">
-              <div class="chart-head">
-                <h4 data-i18n="mus_c1_t">NVIDIA A100-SXM4-80GB Verified Stereo Music Generation</h4>
-              </div>
-              <div class="scope-bar">
-                <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-80GB · CUDA SM80</span>
-                <span class="scope-tag proto">End-to-End tensa serve + CLI · 48 kHz Stereo WAV</span>
-              </div>
-              <div class="bar-list">
-                <div class="bar-row">
-                  <div class="bar-meta"><span class="bar-name">15 s Stereo Track — Warm Steady State (4.32 MB WAV)</span><span class="bar-val cuda">49.0 s (0.31× RT)</span></div>
-                  <div class="bar-track"><div class="bar-fill cuda" style="width:58.4%"></div></div>
+            <div class="chart-grid-2">
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="mus_c1_t">Apple M5 Pro 64 GB — 10 s 48 kHz Stereo Track (Before vs After Optimization)</h4>
                 </div>
-                <div class="bar-row">
-                  <div class="bar-meta"><span class="bar-name">30 s Stereo Track — Warm Steady State (8.64 MB WAV)</span><span class="bar-val accent">79.6 s (0.38× RT · sub-linear scaling)</span></div>
-                  <div class="bar-track"><div class="bar-fill" style="width:94.8%"></div></div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB · Metal 4 NAX</span>
+                  <span class="scope-tag proto">10 s Stereo WAV (--bpm 90 --seed 42 · lower is better)</span>
                 </div>
-                <div class="bar-row">
-                  <div class="bar-meta"><span class="bar-name">15 s Stereo Track — Cold First Run (incl. full weight load)</span><span class="bar-val other">84.0 s (7.35 GiB → 0.00 GiB unload)</span></div>
-                  <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Total Warm End-to-End — Optimized (6.21–6.47 s)</span><span class="bar-val metal">6.21 s (1.61× RT · 4.03× faster)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:24.8%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Total Warm End-to-End — Prior Baseline (Cold 31.04 → 12.90 s)</span><span class="bar-val other">25.00 s (0.40× RT)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">EAR-VAE2 SpecDecoder (3 chunks × L/R) — Optimized vs Baseline</span><span class="bar-val accent">0.94 s vs 8.86 s (9.46× faster)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:10.6%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">LM Plan (4.05×) + LM Music 250t (3.54×, 137 tok/s) + DiT (1.66×)</span><span class="bar-val cuda">1.70 s + 1.82 s + 1.46 s</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:19.9%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="mus_c1_f">
+                  <strong>Faster than realtime on laptop Metal 4 NAX:</strong> Overflow-free FP32 Chunkwise WY GDN, parallel-group QMV/NAX QMM, Split-KV gated FlashAttention, and Implicit-GEMM SpecDecoder cut 10 s stereo generation from 25.00 s to <strong>6.21 s (1.61× RT)</strong> with bit-exact determinism (<code>max_abs_diff = 0.0</code>, <code>7.10 → 0.00 GiB</code>).
                 </div>
               </div>
-              <div class="chart-foot" data-i18n="mus_c1_f">
-                <strong>Sub-linear duration scaling:</strong> Doubling output length from 15 s to 30 s only increases wall time by 1.62× (improving efficiency from 0.31× to <strong>0.38× RT</strong>). Source: <code>2026-12-13-a100-80gb-full-7models.json</code>.
+
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="mus_c2_t">NVIDIA A100-SXM4-80GB Verified Stereo Music Baseline</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-80GB · CUDA SM80</span>
+                  <span class="scope-tag proto">End-to-End tensa serve + CLI · 48 kHz Stereo WAV</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">15 s Stereo Track — Warm Steady State (4.32 MB WAV)</span><span class="bar-val cuda">49.0 s (0.31× RT · pre-opt)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:58.4%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">30 s Stereo Track — Warm Steady State (8.64 MB WAV)</span><span class="bar-val accent">79.6 s (0.38× RT · sub-linear scaling)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:94.8%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">15 s Stereo Track — Cold First Run (incl. full weight load)</span><span class="bar-val other">84.0 s (7.35 GiB → 0.00 GiB unload)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="mus_c2_f">
+                  <strong>Matching SM80+ CUDA kernels landed in PR #47:</strong> WY GDN, SM80 FP16 TC Implicit-GEMM Conv2d/ConvTranspose2d, Split-KV, and QMM kernels ship for CUDA alongside Metal 4 NAX. Baseline source: <code>2026-12-13-a100-80gb-full-7models.json</code>.
+                </div>
               </div>
             </div>
 
@@ -1623,9 +1692,9 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
                 </p>
                 <div class="feature-pills">
                   <span class="pill cuda">22B Distilled INT8-ConvRot</span>
-                  <span class="pill accent">Synchronized Video + 48kHz AAC</span>
-                  <span class="pill metal">Metal 4 NAX + CUDA SM80</span>
-                  <span class="pill purple">FWHT + FlashAttention-2</span>
+                  <span class="pill accent">Fused RMSNorm+AdaLN+FWHT</span>
+                  <span class="pill metal">Direct NAX FA2 (3× Occupancy)</span>
+                  <span class="pill purple">Tiled VAE + Single-Batch Decode</span>
                   <span class="pill">37.1 → 0.00 GiB Unload</span>
                 </div>
               </div>
@@ -1672,7 +1741,7 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
                 </div>
               </div>
               <div class="chart-foot" data-i18n="ltx_c1_f">
-                <strong>Verified memory safety:</strong> Even a 37.1 GiB 22B video model unloads completely to <code>deviceAllocatedBytes: 0</code> via <code>tensa unload --all</code>, freeing the entire GPU for LLM or audio workloads. Source: <code>2026-12-13-a100-80gb-full-7models.json</code>.
+                <strong>Verified memory safety &amp; PR #48 optimizations:</strong> Even a 37.1 GiB 22B video model unloads completely to <code>deviceAllocatedBytes: 0</code> via <code>tensa unload --all</code>. PR #48 adds fused <code>rmsnorm_adaln_fwht</code>, direct-device NAX FA2 (20.5 → 6.4 KB SRAM), 8-CTA L2 swizzle on CUDA INT8 GEMM, tiled VAE Conv1D/2D, and single-batch Video/Audio VAE decoders (23/23 GPU tests pass).
               </div>
             </div>
 
@@ -1712,10 +1781,10 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
                   Transforms raster images and icons into clean, human-editable, semantically layered <code>&lt;svg&gt;</code> markup. Combines a dual vision DeepEncoder (SAM-ViT-B + CLIP-L-14) with a 64-expert top-6 MoE language decoder, with live SVG token streaming in Tensa Studio.
                 </p>
                 <div class="feature-pills">
+                  <span class="pill metal">2.60 s Q8 · 2.18 s Q4 on M5 Pro (3.73×)</span>
+                  <span class="pill accent">Vision Tower 6.46× · Prefill 7.49×</span>
                   <span class="pill cuda">303.8 tok/s · 3.02 s on A100</span>
-                  <span class="pill metal">225.1 tok/s · 7.25 s on M5 Pro</span>
-                  <span class="pill accent">SAM-ViT-B + CLIP-L-14</span>
-                  <span class="pill purple">64-Expert Top-6 MoE</span>
+                  <span class="pill purple">64-Expert Top-6 MoE (32/32 EXACT)</span>
                   <span class="pill">Live SSE SVG Streaming</span>
                 </div>
               </div>
@@ -1750,42 +1819,50 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (NVIDIA A100, SM80 CUDA)</span><span class="bar-val cuda">303.8 tok/s (+35%)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa (Apple M5 Pro 64 GB, Metal 4 NAX — Q4 Optimized)</span><span class="bar-val accent">368.4 tok/s (32/32 EXACT)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (Apple M5 Pro 64 GB, Metal 4 NAX)</span><span class="bar-val metal">225.1 tok/s (218.6–234.2)</span></div>
-                    <div class="bar-track"><div class="bar-fill metal" style="width:74.1%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa (NVIDIA A100, SM80 CUDA — Q8 Baseline)</span><span class="bar-val cuda">303.8 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:82.5%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa (Apple M5 Pro 64 GB, Metal 4 NAX — Q8 Optimized)</span><span class="bar-val metal">276.4 tok/s (+23% vs prior 225.1)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:75.0%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="svg_c1_f">
-                  Both backends execute the exact same Q8 64-expert MoE weights with zero Python and live token streaming.
+                  Optimized Q8/Q4 64-expert MoE decode on Apple M5 Pro climbs from 225.1 to <strong>276.4 tok/s (Q8)</strong> and <strong>368.4 tok/s (Q4)</strong> with 32/32 exact token parity.
                 </div>
               </div>
 
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="svg_c2_t">End-to-End Vectorization Wall Time (128×128 Icon, lower is better)</h4>
+                  <h4 data-i18n="svg_c2_t">End-to-End Vectorization Wall Time (Full Trace, lower is better)</h4>
                 </div>
                 <div class="scope-bar">
                   <span class="scope-tag proto">DeepEncoder SAM+CLIP Prefill + Full MoE Decode</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (NVIDIA A100-40GB, SM80 TC visual prefill)</span><span class="bar-val cuda">3.02 s (2.40× faster than M5)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:41.7%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa M5 Pro (Q4 Optimized — Vision 840 ms · Prefill 91 ms)</span><span class="bar-val accent">2.18 s (3.73× vs prior 8.14 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:26.8%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (NVIDIA A100-80GB, CLI + HTTP + artifact e2e)</span><span class="bar-val cuda">3.22 s (5.78 → 0.00 GiB)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:44.4%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa M5 Pro (Q8 Optimized — 5.03 → 0.00 GiB)</span><span class="bar-val metal">2.60 s (3.13× vs prior 8.14 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:31.9%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (Apple M5 Pro 64 GB, Metal 4 NAX)</span><span class="bar-val metal">7.25 s (5.03 → 0.00 GiB)</span></div>
-                    <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa A100-40GB / 80GB (Q8 pre-opt baseline)</span><span class="bar-val cuda">3.02 s / 3.22 s (5.78 → 0.00 GiB)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:39.6%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa M5 Pro (Q8 Prior Baseline — Vision 5,430 ms · Prefill 700 ms)</span><span class="bar-val other">8.14 s</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="svg_c2_f">
-                  SM80 BF16 Tensor Core GEMM accelerates DeepEncoder SAM+CLIP visual prefill dramatically, cutting total wall time from 7.25 s to 3.02 s.
+                  Fused DeepEncoder SAM+CLIP Vision Tower (<strong>5,430 → 840 ms, 6.46×</strong>) and batched MoE prefill (<strong>700 → 91.1 ms, 7.49×</strong>) slash total M5 Pro wall time from 8.14 s to <strong>2.60 s (Q8)</strong> / <strong>2.18 s (Q4)</strong>.
                 </div>
               </div>
             </div>
@@ -2055,7 +2132,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         sp_prec: "默认精度",
         sp_vram: "常驻 → 卸载显存",
         sp_opt: "高并发可选参数",
-        sp_a100_e: "A100 解码速率",
+        sp_a100_e: "解码吞吐",
         sp_proto: "API 路由",
         sp_sr: "采样率",
         sp_pipe: "核心管线",
@@ -2074,27 +2151,31 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         asr_desc: "Conformer 声学编码器配合自回归多语种解码器。只需一次编码即可同时输出逐字稿（保留口癖/停顿）与净化稿以及结构化口癖 Diff JSON，并支持 10 ms 词级强制对齐。",
         asr_c1_t: "同机 NVIDIA A100-SXM4-40GB 对比（同一段 5.76 s 音频）",
         asr_c1_f: "<strong>协议口径说明：</strong>A100-80GB 上完整 CLI→HTTP 上传→SQLite 落盘的端到端延迟为 <strong>390.0 ms（13.5× 实时）</strong>。",
-        asr_c2_t: "同机 Apple M5 Pro 64 GB 对比（同一段 5.76 s 音频）",
-        asr_c2_f: "<code>tensa</code> 通过 HTTP+CLI 端到端输出双轨逐字+净化 Diff，耗时仍低于 <code>whisper.cpp</code> 纯计算时间（6.24 s 音频达 <strong>31.7× 实时</strong>），卸载后从 <code>1.17 GiB → 0.00 GiB</code>。",
+        asr_c2_t: "Apple M5 Pro 64 GB — 原生 Metal 4 引擎与同机横评",
+        asr_c2_f: "双轨批处理解码 + Metal 4 NAX Conformer 将 BF16 双轨计算耗时从 128.1 ms 压至 <strong>48.4–50.5 ms（103.2× 实时，解码提速 3.65×）</strong>，9.97 s <code>filler_en.wav</code> 达 <strong>130.7× 实时</strong>（76.3 ms），卸载后从 <code>1.17 GiB → 0.00 GiB</code>。",
         vox_desc: "录音棚级 48 kHz 神经语音合成引擎，集成语言模型骨干、流匹配扩散声学解码器（DiT）、AudioVAE 声码器与跨平台 WSOLA 变速。支持自然语言音色设计（<code>--instruct</code>）、零样本与续写克隆。",
         vox_c1_t: "同一份权重（VoxCPM2-8bit）— 热态实时倍率对比（越高越快）",
         vox_c1_f: "<strong>Apple M5 Pro 同机反超：</strong>凭借零共享内存直读 Metal 4 NAX（<code>BM=32/16/8</code> + Split-K）、QKV/Gate+Up 融合投影、跨层 <code>add_rmsnorm</code> 及 <code>simdgroup_float8x8</code> Implicit-GEMM AudioVAE，<code>tensa</code> 由 2.06× 跃升至 <strong>4.42× 实时</strong>（<strong>领先 Python <code>mlx-audio</code> 3.08× 达 1.44×</strong>，较此前基线提速 <strong>2.15×</strong>，纯引擎确定性实测 <code>4.37×</code>）。",
         vox_c2_t: "Apple M5 Pro 同机冷启动与显存治理对比",
         vox_c2_f: "零 Python 解释器开销加融合直读加载使 <code>tensa</code> 完成模型加载加首句合成仅需 <strong>0.65 s</strong>（比 mlx-audio 纯加载 2.00 s 还快 3.1×），AudioVAE 批次内显存复用将常驻显存稳控在 3.06 GiB，卸载后立即归零。",
         itts_desc: "零样本音色克隆与表现力语音合成引擎，串联 GPT 语义生成、CFM 流匹配 DiT 与基于 Implicit-GEMM 的 BigVGANv2 声码器。支持 8 类情绪向量、<code>[[emo=happy:0.7]]</code> 导演脚本、<code>.itts_voice</code> 音色快照与 NDJSON 流式分块。",
-        itts_c1_t: "真机零样本音色克隆实测（GPT + CFM DiT + Implicit-GEMM BigVGANv2）",
-        itts_c1_f: "<strong>共享算子红利：</strong>将朴素 Conv1d/ConvTranspose1d 替换为 <code>tensa-ops</code> 分块 Implicit-GEMM Tensor Core 内核后，A100 端到端耗时由 5.49 s 降至 4.22 s，A100-80GB 零样本克隆突破 <strong>1.06× 实时倍率</strong>。",
+        itts_c1_t: "Apple M5 Pro 64 GB — 深度优化前后对比与阶段拆分（6.40 s 克隆音频）",
+        itts_c1_f: "<strong>M5 Pro 端到端提速 3.52×：</strong>融合 CFM DiT + Implicit-GEMM BigVGANv2 + 单批无回读调度将零样本克隆从 0.91× 提升至 <strong>3.21× 实时</strong>（CFM <strong>5.21×</strong>、BigVGAN <strong>7.05×</strong>，162/162 测试全通过）。",
+        itts_c2_t: "NVIDIA A100 真机基线（PR #44 同步交付 SM80+ CUDA 内核）",
+        itts_c2_f: "PR #44 中全部融合 CFM DiT 与 Implicit-GEMM 声码器算子均已提供对应 SM80+ CUDA NVRTC 实现，零 unsafe 代码，卸载归零 <code>0.00 GiB</code>。",
         mus_desc: "基于自然语言提示词、精选风格预设与分段歌词（<code>[verse]</code> / <code>[chorus]</code>）生成完整 48 kHz 立体声音乐。集成语义 LM、扩散 Transformer（DiT）与立体声 Audio VAE，全面复用 <code>tensa-ops</code> 内核。",
-        mus_c1_t: "NVIDIA A100-SXM4-80GB 立体声音乐生成实测",
-        mus_c1_f: "<strong>亚线性时长扩展：</strong>曲长翻倍（15 s → 30 s）耗时仅增 1.62×，生成效率由 0.31× 提升至 <strong>0.38× 实时</strong>。数据源：<code>2026-12-13-a100-80gb-full-7models.json</code>。",
+        mus_c1_t: "Apple M5 Pro 64 GB — 10 s 48 kHz 立体声音乐优化前后对比",
+        mus_c1_f: "<strong>笔记本 Metal 4 NAX 突破实时：</strong>防溢出 FP32 分块并行 WY GDN、跨组并行 QMV/NAX QMM、Split-KV 门控 FlashAttention 与 Implicit-GEMM SpecDecoder 将 10 s 立体声生成从 25.00 s 压缩至 <strong>6.21 s（1.61× 实时，提速 4.03×）</strong>，确定性 <code>max_abs_diff = 0.0</code>，<code>7.10 → 0.00 GiB</code>。",
+        mus_c2_t: "NVIDIA A100-SXM4-80GB 立体声音乐基线实测",
+        mus_c2_f: "<strong>PR #47 已同步交付对应 SM80+ CUDA 内核：</strong>WY GDN、SM80 FP16 Tensor Core Implicit-GEMM Conv2d/转置卷积、Split-KV 与 QMM 已全面接入 CUDA。基线数据源：<code>2026-12-13-a100-80gb-full-7models.json</code>。",
         ltx_desc: "单次扩散管线同步生成视频画面与 48 kHz 立体声音轨并原生封装为 MP4（H.264 + AAC）。集成 Gemma 文本编码器、INT8-ConvRot + 快速 Walsh-Hadamard 变换（FWHT）、Tensor Core FlashAttention-2 与 3D 时空 VAE。",
         ltx_c1_t: "NVIDIA A100-SXM4-80GB 音视频联合扩散预设实测",
-        ltx_c1_f: "<strong>大显存安全回收：</strong>即使 37.1 GiB 的 22B 视频模型，执行 <code>tensa unload --all</code> 后 <code>deviceAllocatedBytes</code> 依然严格归零，立即让出整张 GPU。数据源：<code>2026-12-13-a100-80gb-full-7models.json</code>。",
+        ltx_c1_f: "<strong>大显存安全回收与 PR #48 优化：</strong>37.1 GiB 的 22B 视频模型卸载后 <code>deviceAllocatedBytes</code> 严格归零；PR #48 新增融合 <code>rmsnorm_adaln_fwht</code>、直读 NAX FA2（SRAM 20.5 → 6.4 KB，3× 占用率）、CUDA INT8 8-CTA L2 swizzle、tiled VAE 卷积与单批无回读解码（23/23 GPU 测试全通过）。",
         svg_desc: "将栅格图片与图标直接转化为结构清晰、可编辑、按语义分层的 <code>&lt;svg&gt;</code> 矢量代码。结合双视觉编码器 DeepEncoder（SAM-ViT-B + CLIP-L-14）与 64 专家 Top-6 MoE 解码器，并在 Studio 中支持 SVG 实时流式绘制。",
         svg_c1_t: "64 专家 MoE SVG 解码吞吐（tok/s，越高越快）",
-        svg_c1_f: "双端运行完全相同的 Q8 64 专家 MoE 权重，零 Python 依赖，支持 SSE 实时流式输出。",
-        svg_c2_t: "端到端矢量化总耗时（128×128 图标，越低越快）",
-        svg_c2_f: "SM80 BF16 Tensor Core GEMM 大幅加速 DeepEncoder SAM+CLIP 视觉编码阶段，将端到端耗时从 7.25 s 压缩至 3.02 s（提速 2.4×）。",
+        svg_c1_f: "Apple M5 Pro 上优化后的 64 专家 MoE 解码从 225.1 提升至 <strong>276.4 tok/s（Q8）</strong>与 <strong>368.4 tok/s（Q4）</strong>，32/32 逐词元 EXACT 一致。",
+        svg_c2_t: "端到端矢量化总耗时（整图 Trace，越低越快）",
+        svg_c2_f: "DeepEncoder SAM+CLIP 视觉塔融合（<strong>5,430 → 840 ms，6.46×</strong>）与批处理 MoE Prefill（<strong>700 → 91.1 ms，7.49×</strong>）将 M5 Pro 端到端总耗时从 8.14 s 压缩至 <strong>2.60 s（Q8）</strong> / <strong>2.18 s（Q4）</strong>。",
         u_cli: "CLI 命令行用法",
         u_api: "Claude Code 与 HTTP API",
         u_api_std: "OpenAI 兼容语音转写 API",
