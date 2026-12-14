@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://tyrchen.github.io/tensa/">项目官网与对比图表</a> · <a href="https://github.com/tyrchen/tensa/releases">发布版本</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://tyrchen.github.io/tensa/">多 Tab 交互式评测官网</a> · <a href="https://github.com/tyrchen/tensa/releases">发布版本</a>
 </p>
 
 # tensa
@@ -22,125 +22,130 @@
 
 | 模型家族 | 核心能力 | 默认权重 | 关键特性 |
 | :--- | :--- | :--- | :--- |
-| **`qwen4`** | **大语言模型 / 推理 / 编程** | `Qwen4-35B-A3B-oQ4e-mtp` | 40 层 GDN+QSA+PLE+MoE 混合架构、单 CB Lightning MTP（`K=2`）、`llguidance` GPU 语法约束、6.51 ms `/v1/state/fork` 状态分叉、加载期中英词表裁剪 |
+| **`qwen4`** | **大语言模型 / 推理 / 编程** | `Qwen4-35B-A3B-oQ4e-mtp` | 40 层 GDN+QSA+HC+PLE+MoE 混合架构、单图 Batched MTP（`K=1/K=2`）、打包多 Prompt 预填充、`llguidance` GPU 语法约束、6.51 ms `/v1/state/fork` 状态分叉、加载期中英词表裁剪 |
 | **`cohere-asr`** | **语音识别与精准对齐（ASR）** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer 编码器 + 自回归解码器、10 ms 词级强制对齐、单次编码双轨逐字/净化对比与口癖提取 |
 | **`voxcpm`** | **零样本高保真语音合成（48 kHz）** | `mlx-community/VoxCPM2-8bit` | 48 kHz 流式神经语音合成、自然语言音色设计（`--instruct`）、零样本与续写克隆 |
-| **`index-tts`** | **情感导演语音合成（TTS）** | `yunfengwang/IndexTTS-2.5-mlx` | 8 类情绪向量控制与 `[[emo=...]]` 导演脚本、`.itts_voice` 音色库、GPT + CFM DiT + BigVGANv2 声码器 |
-| **`ace-music`** | **全曲立体声音乐生成** | `ACE-Music-V1-Flash` | 提示词与歌词驱动完整音乐生成、精选风格预设、LM + DiT + Audio VAE |
-| **`ltx`** | **音视频联合生成** | `LTX-2.5` | 同步视频与音频扩散生成、Gemma 文本编码器、INT8-ConvRot + FWHT + Tensor Core FlashAttention-2 + 3D VAE |
-| **`unlimited-svg`** | **图像语义矢量化（Image-to-SVG）** | `baidu/Unlimited-SVG` | DeepEncoder（SAM-ViT-B + CLIP-L-14）+ 64 专家 Top-6 MoE 语言模型，直接输出语义分组的矢量 `<svg>` |
+| **`index-tts`** | **情感导演语音合成（TTS）** | `yunfengwang/IndexTTS-2.5-mlx` | 8 类情绪向量控制与 `[[emo=...]]` 导演脚本、`.itts_voice` 音色库、GPT + CFM DiT + Implicit-GEMM BigVGANv2 声码器 |
+| **`ace-music`** | **全曲立体声音乐生成** | `ACE-Music-V1-Flash` | 提示词与歌词驱动 48 kHz 立体声完整音乐生成、精选风格预设、LM + DiT + 立体声 Audio VAE |
+| **`ltx`** | **音视频联合生成** | `LTX-2.5`（`22B` INT8） | 同步视频与 48 kHz 立体声 AAC 扩散生成、Gemma 文本编码器、INT8-ConvRot + FWHT + Tensor Core FlashAttention-2 + 3D VAE |
+| **`unlimited-svg`** | **图像语义矢量化（Image-to-SVG）** | `baidu/Unlimited-SVG`（`Q8`） | DeepEncoder（SAM-ViT-B + CLIP-L-14）+ 64 专家 Top-6 MoE 解码器，直接输出语义分层 `<svg>` 并支持 SSE 实时流式绘制 |
 
 ---
 
 ## 核心亮点
 
-- **单一 `tensa` CLI 与按需加载/卸载显存治理**：`tensa serve` 启动时零模型常驻（`0.00 GiB`），首请求自动并发合并加载（`singleflight`），空闲超期或触及显存预算自动 LRU 卸载，支持随时执行 `tensa unload --all` 将显存彻底归还系统。普通 CLI 命令默认安静输出（不打 `INFO` 日志），需要诊断时传入 `--verbose` 或 `RUST_LOG=info`。
+- **单一 `tensa` CLI 与零常驻按需显存治理**：`tensa serve` 启动时零模型常驻（`0.00 GiB`），首请求自动并发合并加载（`singleflight`），空闲超期或触及显存预算自动 LRU 卸载，支持随时执行 `tensa unload --all` 将显存彻底归还系统。普通 CLI 命令默认安静输出（不打 `INFO` 日志），需要诊断时传入 `--verbose` 或 `RUST_LOG=info`。
 - **Apple Metal 4 NAX 与 NVIDIA CUDA SM80+ 双后端算子复用**：
-  - **Apple Silicon**：AOT 编译 Metal 4.0 NAX（`mpp::tensor_ops::matmul2d`）+ Metal 3.2 便携回退、`MTLResidencySet` 权重锁定、直接 `pread` 并行加载。
-  - **NVIDIA CUDA**：运行期 NVRTC 即时编译（编译期无需安装 CUDA Toolkit），全仓覆盖 **249+ 个 CUDA 内核**，集成 SM80+ 3 级 `cp.async` 流水线、XOR 无 Bank 冲突共享内存、`ldmatrix.x4` 寄存器双缓冲、`mma.sync.aligned.m16n8k16`、CTA L2 swizzling、Implicit-GEMM 分块 `Conv1d`/`ConvTranspose1d` 以及自动 **CUDA Graph DAG 捕获与回放**。
+  - **Apple Silicon**：AOT 编译 Metal 4.0 NAX（`mpp::tensor_ops::matmul2d`）+ Metal 3.2 便携回退、紧凑 `BM=8/16` 批处理内核、`MTLResidencySet` 权重锁定、直接 `pread` 并行加载。
+  - **NVIDIA CUDA**：运行期 NVRTC 即时编译（编译期无需安装 CUDA Toolkit），全仓覆盖 **249+ 个 CUDA 内核**，集成 SM80+ `lop3.b32 + fma.rn.bf16x2` 向量化 4-bit 反量化、Split-Queue 混合持久 Marlin MoE（`12.16 ms` = **84.6% A100-40GB HBM2e 峰值带宽**）、3 级 `cp.async` 流水线、`ldmatrix.x4` 寄存器双缓冲、`mma.sync.aligned.m16n8k16`、Implicit-GEMM 分块 `Conv1d`/`ConvTranspose1d` 以及 100% 恒定槽表间接 **CUDA Graph DAG 捕获与回放**。
 - **面向开闭原则（OCP）的可扩展插件架构**：通过后端无关的泛型 `ModelRuntime<B>`（`crates/core/src/model_runtime.rs`）与 `CapabilityPlugin` / `PluginRegistry`（`crates/server/src/plugin.rs`）注册新模型家族，无需修改核心运行时与服务端路由。
 - **内嵌 7 标签页 Tensa Studio 工作台**：React 19 + Tailwind CSS v4 统一底座（`apps/studio`，经 `rust-embed` 内嵌进单一二进制），一处集成 **Chat / Speech / Transcribe / Music / Video / SVG / Models** 七大页面与浅色/深色主题切换。
 - **开箱即用的标准协议兼容**（默认监听 `127.0.0.1:8420`）：
   - **OpenAI**：`/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/models`
   - **Anthropic（直连 Claude Code）**：`/v1/messages`（原生 `thinking` / `redacted_thinking`）、`/v1/messages/count_tokens`
-  - **多模态媒体与运行时**：`/v1/music/generations`、`/v1/videos/generations`、`/v1/svg/vectorize`、`/v1/jobs/{id}`（SSE 进度流与取消）、`/v1/artifacts/{id}`、`/v1/state/fork`、`/v1/runtime/status`、`/v1/runtime/models`、`/v1/runtime/models/load`、`/v1/runtime/models/unload`。
+  - **多模态媒体与运行时**：`/v1/music/generations`、`/v1/videos/generations`、`/v1/svg/vectorize`、`/v1/svg/trace/stream`、`/v1/jobs/{id}`（SSE 进度流与取消）、`/v1/artifacts/{id}`（异步流式文件传输）、`/v1/state/fork`、`/v1/runtime/status`、`/v1/runtime/models`、`/v1/runtime/models/load`、`/v1/runtime/models/unload`。
 
 ---
 
-## 性能实测与主流方案横向对比
+## 性能实测（严格同口径分队列对比）
 
-完整可视化柱状图与双端横向对比图表请查看 **[Tensa GitHub Pages](https://tyrchen.github.io/tensa/#benchmarks)**。
+完整多 Tab 交互式可视化图表与各模型用法指南请查看 **[Tensa GitHub Pages](https://tyrchen.github.io/tensa/#models-hub)**。下文所有数据均在**真实硬件直接实测**并归档于 [`benchmarks/results/`](benchmarks/README.md)。
 
-### 1. 全部 7 大模型家族真机端到端实测（Apple M5 Pro Metal 4 NAX 与 NVIDIA A100-SXM4-80GB CUDA）
+> **同口径阅读原则（绝不混用口径）：**
+> - **硬件绝不混比**：`A100-SXM4-80GB`（`2,039 GB/s`）、`A100-SXM4-40GB`（`1,555 GB/s`）与 `Apple M5 Pro 64 GB`（`307 GB/s`）始终分队列独立呈现。
+> - **协议层绝不混排**：端到端 **HTTP/SSE**（`tensa serve`，含分词、Prefill、调度与流式传输）始终与 **纯引擎解码循环**（128 步微基准上限）分开制表。
+> - **并发负载绝不交叉对比**：**异构（Distinct）**指 `B` 个不同用户的独立 Prompt（MoE 专家高度分散，贴近真实多租户服务）；**同题（SamePrompt）**指 `B` 路相同 Prompt 的突发流量（专家重叠度高）。竞品基线严格匹配相同负载类型。
 
-以下 `tensa` 数据均通过单一零 Python Rust 二进制在真实硬件上直接测得，且每个模型均已验证 `tensa unload --all` 彻底回收至 `0.00 GiB`（原始日志存档于 [`benchmarks/results/2026-12-13-a100-80gb-full-7models.json`](benchmarks/results/2026-12-13-a100-80gb-full-7models.json)）：
+### 1. 全部 7 大模型家族端到端真机总览
 
-| 模型家族 | 实测负载（温启动） | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-80GB（CUDA SM80） | 显存与亮点 |
-| :--- | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与连续批处理 | **132.2（`B=1`）· 310.0 / 370.6（`B=8` MTP）· 240.8 / 338.6（HTTP）** | **257.5（`B=1`）· 1,185.1（`B=16`）· 1,648.1 / 2,275.1（`B=32` HTTP）· 3,295.2（引擎）** | `0.00 GiB` 彻底卸载 · 40GB A100 冷 MoE 达 **84.6% 带宽峰值**（`1,316 GB/s`）· 全档位大幅领先 vLLM |
-| **`VoxCPM2-8bit`** | 48 kHz 语音合成（5.3–6.4 s 音频） | **`3.04–3.28 s`（`2.06×` 实时，`3.06 GiB`）** | **`1.34–1.62 s`（`3.94–3.96×` 实时）** | `3.58 GiB -> 0.00 GiB` · 跨分组并行 QMV 使 A100 速度翻倍 |
-| **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`196.7–199.7 ms`（`31.7×` 实时，`1.17 GiB`）** | **`125.3 ms` 引擎（`39.8×`）· `390 ms` CLI 端到端** | `1.57 GiB -> 0.00 GiB` · 一字不差转写 + 双轨口癖 Diff |
-| **`IndexTTS-2.5`** | 零样本音色克隆 + BigVGANv2 | **`4.37–4.40 s`（`0.84×` 实时，`2.15 GiB`）** | **`5.19 s` / `5.50 s` 音频（`1.06×` 实时）** | `2.07 GiB -> 0.00 GiB` · A100 上零样本克隆突破实时倍率 |
-| **`Unlimited-SVG`**（`Q8`） | DeepEncoder SAM+CLIP + 64 专家 MoE | **`225.1 tok/s`（`7.25 s`，`5.03 GiB`）** | **`303.8 tok/s`（端到端 `3.02–3.22 s`）** | `5.78 GiB -> 0.00 GiB` · SM80 Tensor Core 视觉编码提速 2.4× |
-| **`ACE-Music-V1-Flash`** | 48 kHz 立体声音乐生成 | 原生 Metal 4 NAX 支持 | **`49.0 s`（15 s）· `79.6 s`（30 s，`0.38×` 实时）** | `7.35 GiB -> 0.00 GiB` · 48 kHz 立体声 WAV，LM + DiT + Audio VAE |
-| **`LTX-2.5`**（`22B INT8`） | 音视频联合扩散 + 48 kHz 立体声 AAC | 原生 Metal 4 NAX 支持 | **`14.9 s`（`draft 25f`）· `29.7 s`（`balanced 49f`）** | `37.1 GiB -> 0.00 GiB` · `384×256` 与 `768×512` @ 24 fps + 立体声 AAC MP4 |
-| **按需显存回收** | `tensa unload --all` | **`-> 0.00 GiB`**（`0` 驻留） | **`-> 0.00 GiB`**（`deviceAllocatedBytes: 0`） | 全部 7 大模型均验证零泄漏彻底回收 |
+全部 7 个模型均已通过单一纯 Rust 二进制端到端跑通，并验证 `tensa unload --all` 彻底归零显存（`-> 0.00 GiB`）：
 
-### 2. 同机实测竞品横向对比（原始 JSON 存档于 [`benchmarks/results/`](benchmarks/README.md)）
+| 模型家族 | 温态实测负载 | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-80GB（CUDA SM80） | 常驻 → 卸载显存 |
+| :--- | :--- | ---: | ---: | ---: |
+| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与异构并发 | **`132.2`**（`B=1` MTP）· **`240.8`**（`B=8` HTTP） | **`257.5`**（`B=1`）· **`1,075.0`**（`B=16`）· **`1,428.2`**（`B=32`） | `33.0 GiB -> 0.00 GiB` |
+| **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`197.6 ms`**（`29.1×`，5.76 s）· `31.7×`（6.24 s） | **`390 ms`** CLI 端到端（`13.5×`）· **`125.3 ms`** 引擎（40GB，`39.8×`） | `1.57 GiB -> 0.00 GiB` |
+| **`VoxCPM2-8bit`** | 48 kHz 语音合成（5.3–6.4 s） | **`3.04–3.28 s`**（`2.06×`，`1.19 s` 冷+首句） | **`1.34–1.62 s`**（**`3.94–3.96×` 实时**） | `3.58 GiB -> 0.00 GiB` |
+| **`IndexTTS-2.5`** | 零样本音色克隆 + BigVGANv2 | **`4.37 s`** / `3.67 s` 音频（`0.84×` 实时） | **`5.19 s`** / `5.50 s` 音频（**`1.06×` 实时**） | `2.07 GiB -> 0.00 GiB` |
+| **`ACE-Music-V1-Flash`** | 48 kHz 立体声音乐生成 | 已支持原生 Metal 4 NAX | **`49.0 s`**（15 s）· **`79.6 s`**（30 s，`0.38×` 实时） | `7.35 GiB -> 0.00 GiB` |
+| **`LTX-2.5`**（`22B INT8`） | 音视频联合扩散 + 48 kHz AAC | 已支持原生 Metal 4 NAX | **`14.9 s`**（`draft 25f`）· **`29.7 s`**（`balanced 49f`） | `37.1 GiB -> 0.00 GiB` |
+| **`Unlimited-SVG`**（`Q8`） | DeepEncoder + 64 专家 MoE | **`225.1 tok/s`**（端到端 `7.25 s`） | **`303.8 tok/s`**（CLI 端到端 `3.22 s` · 40GB `3.02 s`） | `5.78 GiB -> 0.00 GiB` |
 
-以下每一条数字均为 **2026-12-13 在真实硬件上亲自实测所得**（零估算，支持通过 `make bench-metal-shootout` / `make bench-cuda-shootout` 复测）：
+---
 
-#### NVIDIA A100-SXM4-80GB — 同机 OpenAI HTTP/SSE 并发大比拼（`tensa serve` vs `vllm serve 0.35.0`）
+### 2. 队列 A — NVIDIA A100-SXM4-80GB（`2,039 GB/s`）：同机 HTTP/SSE 对决 `vLLM 0.35.0`
 
-同一台机器（`NVIDIA A100-SXM4-80GB`，CUDA `13.0`）、同一个 OpenAI 流式 HTTP/SSE 客户端（`max_tokens=256`，`temperature=0.0`，完整归档见 [`benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json`](benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json)）：
+同一台主机（`NVIDIA A100-SXM4-80GB`，CUDA `13.0`）、同一个 OpenAI 流式 HTTP/SSE 客户端（`max_tokens=256`，`temperature=0.0`）。原始数据：[`2026-12-13-a100-80gb-marlin-batched-mtp.json`](benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json)。
 
-| 并发负载（HTTP/SSE） | **`tensa serve 0.1.0`**（Marlin + 融合单图 Batched MTP `K=1`，无损 8-bit Dense） | **`vllm serve 0.35.0`**（`AWQ-INT4` Marlin） | 对比结论 |
+| 严格同负载对比（HTTP/SSE） | **`tensa serve 0.1.0`**（无损 8b 稠密 + Marlin MoE + Batched MTP） | **`vllm serve 0.35.0`**（`AWQ-INT4` Marlin） | 同口径对比 |
 | :--- | ---: | ---: | :--- |
-| **启动 / 加载耗时** | **`19.8 s`**（含 `4.79 s` GPU Marlin 权重重排） | `176.8 s`（`131.9 s` 重排 + `44.9 s` 初始化） | **`tensa` 热加载快 8.9×** |
-| **常驻显存 / 卸载** | **`33.0 GiB -> 0.00 GiB`**（`cuMemPoolTrimTo(0)`） | `77.0 GiB`（永久锁定） | **`tensa` 可 100% 释放显存** |
-| **`B = 1` 单路** | **`231.8–257.5 tok/s`**（TTFT `16.1–23.4 ms`，MTP `K=2`） | `127.0 tok/s`（`2.015 s`） | **`tensa` 快 1.83–2.03×** |
-| **`B = 4` 异构并发** | **`495.6 tok/s`**（`123.9 /路`，TTFT `63.0 ms`） | `268.4 tok/s`（`67.1 /路`） | **`tensa` 快 1.85×** |
-| **`B = 8` 异构并发** | **`745.5 tok/s`**（`93.2 /路`，TTFT `99.1 ms`） | `501.7 tok/s`（`62.7 /路`） | **`tensa` 快 1.49×** |
-| **`B = 16` 异构并发** | **`1,075.0 tok/s`**（`67.2 /路`，TTFT `203.6 ms`） | `867.3 tok/s`（`54.2 /路`） | **`tensa` 快 1.24×** |
-| **`B = 32` 异构并发** | **`1,428.2 tok/s`**（`44.6 /路`，TTFT `378.6 ms`） | — | 端到端 HTTP/SSE 突破 1.4k tok/s |
-| **`B = 8` 同构突发** | **`1,161.0 tok/s`**（`145.1 /路`，TTFT `52.3 ms`） | `782.4 tok/s`（`97.8 /路`） | **`tensa` 快 1.48×** |
-| **`B = 16` 同构突发** | **`1,760.6 tok/s`**（`110.0 /路`，TTFT `96.8 ms`） | `1,417.5 tok/s`（`88.6 /路`） | **`tensa` 快 1.24×** |
-| **`B = 32` 同构突发** | **`2,260.8 tok/s`**（`70.7 /路`，TTFT `184.2 ms`） | — | 端到端 HTTP/SSE 突破 2.26k tok/s |
-| **`B = 32` 原生引擎峰值** | **`1,951.3` 异构 / `2,811.7 tok/s` 同构**（MTP `K=1`） | — | 非 MTP：`1,725.5` 异构 / `2,419.0` 同构（`EXACT`） |
+| **热启动 / 加载耗时** | **`19.8 s`**（含 `4.79 s` Marlin 权重重排） | `176.8 s`（`131.9 s` 重排 + `44.9 s` 初始化） | **`tensa` 快 8.9×** |
+| **常驻显存 → 卸载后** | **`33.0 GiB -> 0.00 GiB`** | `77.0 GiB`（永久锁定） | **`tensa` 100% 释放** |
+| **异构 `B = 1` 单路** | **`231.8–257.5 tok/s`**（TTFT `16.1–23.4 ms`） | `127.0 tok/s`（TTFT `62.5 ms`） | **`tensa` 快 1.83–2.03×** |
+| **异构 `B = 4` 并发** | **`495.6 tok/s`**（`123.9 /路`，TTFT `63.0 ms`） | `268.4 tok/s`（`67.1 /路`） | **`tensa` 快 1.85×** |
+| **异构 `B = 8` 并发** | **`745.5 tok/s`**（`93.2 /路`，TTFT `99.1 ms`） | `501.7 tok/s`（`62.7 /路`） | **`tensa` 快 1.49×** |
+| **异构 `B = 16` 并发** | **`1,075.0 tok/s`**（`67.2 /路`，TTFT `203.6 ms`） | `867.3 tok/s`（`54.2 /路`） | **`tensa` 快 1.24×** |
+| **异构 `B = 32` 并发** | **`1,428.2 tok/s`**（`44.6 /路`，TTFT `378.6 ms`） | — | 端到端 HTTP 突破 1.4k |
+| **同题 `B = 8` 突发** | **`1,161.0 tok/s`**（`145.1 /路`，TTFT `52.3 ms`） | `782.4 tok/s`（`97.8 /路`） | **`tensa` 快 1.48×** |
+| **同题 `B = 16` 突发** | **`1,760.6 tok/s`**（`110.0 /路`，TTFT `96.8 ms`） | `1,417.5 tok/s`（`88.6 /路`） | **`tensa` 快 1.24×** |
+| **同题 `B = 32` 突发** | **`2,260.8 tok/s`**（`70.7 /路`，TTFT `184.2 ms`） | — | 端到端 HTTP 突破 2.26k |
 
-#### NVIDIA A100-SXM4-40GB（`1,555 GB/s`）— CUDA Roofline v2（`2026-12-14`，[`benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json`](benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json)）
+---
 
-即使在带宽比 A100-80GB 低 **31%** 的 A100-40GB（`1,555 GB/s`）上，**CUDA Roofline v2**（SM80 `lop3.b32 + fma.rn.bf16x2` 向量化 4-bit 反量化、Split-Queue 4-Warp `BN_OUT=32/BN=64` Marlin MoE + L2 热点 FP32 `atomicAdd`、单图 Batched MTP `K=2`、槽表间接 `last_h` gather/scatter 永恒稳定图、Packed Multi-Prompt Batch Prefill，以及可选 `TENSA_GDN_STATE_DTYPE=fp16` 与 4-bit Dense Marlin）全面反超上一轮 80GB A100 的端到端 HTTP/SSE 与引擎峰值：
+### 3. 队列 B — NVIDIA A100-SXM4-40GB（`1,555 GB/s`）：CUDA Roofline v2
 
-| 负载（A100-SXM4-40GB，`1,555 GB/s`） | 默认无损 8b + FP32 GDN | Native 8b + FP16 GDN (`TENSA_GDN_STATE_DTYPE=fp16`) | 4b Dense Marlin + FP16 GDN | 同机 `vLLM 0.35.0`（`AWQ-INT4`） |
-| :--- | ---: | ---: | ---: | ---: |
-| **HTTP/SSE `B = 1` 单路（MTP `K=2`）** | **`238.7 tok/s`**（TTFT `29.3 ms`） | — | — | `117.1 tok/s`（`tensa` **2.04–2.15×**） |
-| **HTTP/SSE `B = 4` 异构（自动 `K=2`）** | **`504.5 tok/s`**（TTFT `68.5 ms`） | — | — | — |
-| **HTTP/SSE `B = 8` 异构（自动 `K=2`）** | **`775.7 tok/s`**（TTFT `146.0 ms`） | — | — | `697.7 tok/s` *（同题）* |
-| **HTTP/SSE `B = 16` 异构 / 同题** | **`1,132.7` / `1,589.3 tok/s`** | **`1,185.1 tok/s`**（异构） | — | `1,174.4 tok/s` *（同题）* |
-| **HTTP/SSE `B = 32` 异构 / 同题** | — | **`1,648.1` / `2,275.1 tok/s`** | — | *（vLLM 加载即占 `36.1 GiB`）* |
-| **原生引擎峰值（`B = 16 / 32 / 64`）** | **`1,361.0` 异 / `2,122.7` 同（`B=16`）** | **`2,102.4` 异 / `3,061.9` 同（`B=32`）** | **`2,365.5` 异 / `3,295.2` 同（`B=64`）** | 40 层冷 MoE **`12.16 ms`（84.6% 带宽）** |
-| **Packed Prefill（`B=16`, 443 tok）/ 卸载** | **`103.5 ms`（`6.47 ms/路`）· `0.00 GiB`** | **`0.00 GiB`**（`565 ms` 优雅退出） | **`0.00 GiB`** | 永久锁定 `36.14 GiB` |
+原始数据：[`2026-12-14-a100-40gb-roofline-v2.json`](benchmarks/results/2026-12-14-a100-40gb-roofline-v2.json) 及同机基线 [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json)。下文将 **端到端 HTTP/SSE** 与 **纯引擎峰值** 严格分离。
 
-A100-SXM4-40GB 同机基线补充：`Ollama 0.40.22`（`qwen3.5:35b` Q4_K_M 单路）：**`96.2 tok/s`**（`tensa` 快 `2.7×`）；**ASR（同一 `5.76 s` 音频）**：`tensa` Cohere 双轨 **`125.3 ms`（`39.8×` 实时）** vs `faster-whisper 1.2.1`（`beam=1`：`158.1 ms` / `36.4×`；`beam=5`：`218.9 ms` / `26.3×`）vs `PyTorch 2.14 + Transformers`（`166.1 ms` / `34.7×`，仅加载耗时 `13.11 s`）。
+#### B1. 端到端 HTTP/SSE（`256t` 贪心，`tensa serve` vs 同机 `vLLM 0.35.0` / `Ollama 0.40.22`）
 
-#### Apple M5 Pro 64 GB（Metal 4 NAX，307 GB/s LPDDR5X）
+| 负载（A100-40GB HTTP/SSE） | `tensa` 无损 8b + FP32 GDN *（默认）* | `tensa` Native 8b + FP16 GDN (`TENSA_GDN_STATE_DTYPE=fp16`) | 同机竞品（严格相同负载） |
+| :--- | ---: | ---: | :--- |
+| **单路 `B = 1`** | **`238.7 tok/s`**（TTFT `29.3 ms`，MTP `K=2`） | — | `vLLM 0.35.0`: `117.1`（**2.04×**）· `Ollama 0.40.22`: `96.2`（**2.48×**） |
+| **异构 `B = 4` / `B = 8`** | **`504.5`**（`68.5 ms`）/ **`775.7 tok/s`**（`146.0 ms`） | — | *（自动启用单图 Batched MTP `K=2`）* |
+| **异构 `B = 16`** | **`1,132.7 tok/s`**（TTFT `192.7 ms`） | **`1,185.1 tok/s`**（TTFT `211.5 ms`） | Packed Prefill `B=16`（443 tok）：**`103.5 ms`**（`6.47 ms/路`） |
+| **同题 `B = 16`** | **`1,589.3 tok/s`**（TTFT `165.6 ms`） | — | 同机 `vLLM 0.35.0` 同题 `B=16`: `1,174.4`（**`tensa` 快 1.35×**） |
+| **异构 `B = 32`** | — | **`1,648.1 tok/s`**（TTFT `356.7 ms`） | `tensa` 卸载归零 `0.00 GiB`（`565 ms` SIGINT 优雅退出） |
+| **同题 `B = 32`** | — | **`2,275.1 tok/s`**（TTFT `267.3 ms`） | 在低 31% 带宽的 40GB 卡上反超此前 80GB 成绩 |
 
-| 类别 | 引擎与版本 | 权重 / 精度 | 实测吞吐 / 延迟 | 说明 |
-| :--- | :--- | :--- | ---: | :--- |
-| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 Metal 4，MTP `K=2`） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **132.2 tok/s**（`<think>` `122.2`） | 较 `mlx-vlm` 快 **3.86×**；冷加载 `5.22 s`；`19.6 GiB` 裁剪显存 |
-| **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 Metal 4，贪心无 MTP） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **89.5 tok/s** | 不开 MTP 亦较 `mlx-vlm` 快 **2.62×** |
-| **LLM（`batch=2 / 4 / 8`）** | **`tensa 0.1.0`**（原生 Metal 4 NAX + Batched MTP `K=1`） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **176.0 / 221.4 / 310.0 tok/s**（同 Prompt **370.6**） | 较单路聚合提升 **3.63–4.33×**（非 MTP `237.3`）；HTTP/SSE `b=8`（无损 8b 稠密）实测 **`240.8` 异构 / `338.6` 同 Prompt**，卸载归零 `0.00 GiB` |
-| **LLM（`batch=1`）** | **原 Rust+MLX 0.32.5**（同机实测） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **99.4 tok/s**（`<think>` `77.0`） | 冷加载 `~15 s`；JSON Schema `65.8 tok/s` |
-| **LLM（`batch=1`）** | **`mlx-vlm 0.8.4`**（Python，mlx 0.32.5） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **31.9–34.2 tok/s** | 热缓存加载 `7.07 s`；峰值内存 `34.92 GiB` |
-| **ASR（同一 `5.76 s` 音频）** | **`tensa 0.1.0`**（原生 Metal 4 双轨） | `cohere-transcribe-2.0-nano` | **197.6–210.3 ms（`29.1×` 实时）** | `6.24 s` 音频达 `31.7×` 实时；卸载回 `0.00 GiB` |
-| **ASR（同一 `5.76 s` 音频）** | **`whisper.cpp`**（Homebrew Metal CLI） | `ggml-large-v3-turbo-q5_0.bin` | **262.8 ms 纯推理（`21.9×` 实时）** | 端到端 CLI（含 156 ms 加载）为 `547–607 ms`（`10.5×`） |
-| **48 kHz TTS** | **`mlx-audio 0.6.10`**（Python，mlx 0.32.5） | `mlx-community/VoxCPM2-8bit` | **1.72–2.44 s（`2.36–3.08×` 实时）** | 加载 `2.00 s`；峰值 `3.09 GiB`（热态略快于当前 Metal 版） |
-| **48 kHz TTS** | **`tensa 0.1.0`**（原生 Metal 4） | `mlx-community/VoxCPM2-8bit` | **3.04–3.28 s（`2.05–2.06×` 实时）** | 冷加载+首句 `1.19 s`；卸载彻底回收至 `0.00 GiB` |
+#### B2. 纯引擎解码上限（`m5_batched_decode_bench`，128 步，不含 HTTP 与 Prefill）
 
-### 3. 主流本地推理引擎架构与能力对比
+| 引擎配置（A100-40GB，`1,555 GB/s`） | Batch | 非 MTP 异构 | MTP 异构（`K=1` / `K=2`） | MTP 同题（`K=1` / `K=2`） | 硬件 Roofline 亮点 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **默认无损 8b + FP32 GDN** | `B = 16` | `1,019.9 tok/s`（`15.69 ms`） | **`1,361.0`** / `1,287.4` | `1,922.0` / **`2,122.7`** | `B=4 K=2` `606.7 tok/s`（`EXACT`），40 层 MoE `7.85 ms` |
+| **Native 8b + FP16 GDN** | `B = 32` | `1,680.0 tok/s`（`19.05 ms`） | **`2,099.0 tok/s`**（`K=1`） | **`3,061.9 tok/s`**（`K=1`） | 40 层 MoE `10.01 ms`，GDN 核心 `2.07 ms` |
+| **4-bit Dense Marlin + FP16 GDN** | `B = 64` | **`2,365.5 tok/s`**（`27.06 ms`） | — | **`3,295.2 tok/s`**（`K=1`，`EXACT`） | 40 层冷 MoE **`12.16 ms` = `1,316 GB/s`（84.6% HBM2e 峰值！）** |
 
-| 引擎 | 运行时 / 二进制 | GPU 后端 | 单运行时覆盖模态 | 空闲显存占用 |
-| :--- | :--- | :--- | :--- | ---: |
-| **`tensa`** | 纯 Rust、零 Python、单一二进制 | Apple Metal 2/3/4 NAX + NVIDIA CUDA（NVRTC） | **7 大模态**（LLM/ASR/2×TTS/音乐/视频/SVG） | **0.00 GiB**（自动卸载） |
-| **`Ollama`** | Go + llama.cpp / MLX | Metal + CUDA | LLM / VLM | TTL 卸载 |
-| **`llama.cpp`** | C++（`llama-server`） | Metal + CUDA + Vulkan | LLM / VLM | 手动 / 槽位 |
-| **`vLLM` / `SGLang`** | Python + PyTorch | CUDA（专注多卡高并发） | LLM / VLM | 预占 KV 显存池 |
-| **`mlx-lm` / `mlx-audio`** | Python + MLX | 仅 Apple Silicon | 按模态分仓库 | 进程常驻 |
-| **`LM Studio`** | Electron 桌面应用 | Metal + CUDA | LLM / VLM | 手动 |
+---
 
-### 4. 共享 `tensa-ops` CUDA 算子微基准（`cuda_bench`，A100-SXM4-40GB）
+### 4. 队列 C — Apple M5 Pro 64 GB（`307 GB/s`，Metal 4 NAX）：完全一致权重实测
 
-| 算子 | 维度 | 第 1 轮基线 | 最终优化版 | 加速比 | 核心优化手段 |
+原始数据：[`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json)。以下 LLM 行全部运行**同一份 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` 权重**：
+
+| 协议与负载（Apple M5 Pro 64 GB） | 引擎 / 配置 | 实测吞吐 | 说明 |
+| :--- | :--- | ---: | :--- |
+| **HTTP/SSE `B = 1` 单路** | **`tensa 0.1.0`**（Metal 4 NAX，MTP `K=2`） | **`132.2 tok/s`**（`<think>` `122.2`） | 较 `mlx-vlm` 快 **3.86×**；`5.22 s` 冷加载；`19.6 GiB` 裁剪显存 |
+| **HTTP/SSE `B = 1` 单路** | **`tensa 0.1.0`**（Metal 4 NAX，无 MTP 贪心） | **`89.5 tok/s`** | 不开投机解码亦较 `mlx-vlm` 快 **2.62×** |
+| **HTTP/SSE `B = 1` 单路** | **原 Rust+MLX 0.32.5** / **`mlx-vlm 0.8.4`** | `99.4 tok/s` / `31.9–34.2 tok/s` | `mlx-vlm` 加载 `7.07 s`，峰值内存 `34.92 GiB` |
+| **HTTP/SSE `B = 2 / 4 / 8` 并发** | **`tensa serve`**（无损 8b 稠密，`32.2 -> 0.00 GiB`） | **`139.3 / 166.7 / 240.8 tok/s`** *（异构）* | 同题突发：**`209.8`**（`B=4`）/ **`338.6 tok/s`**（`B=8`） |
+| **纯引擎 `B = 2 / 4 / 8` MTP `K=1`** | **`tensa`**（Metal 4 NAX 紧凑分块，`dense_bits=4`） | **`176.0 / 221.4 / 310.0 tok/s`** *（异构）* | 同题突发：**`203.4 / 270.7 / 370.6 tok/s`**（较无 MTP 单路 **4.33×**） |
+
+---
+
+### 5. 多模态同机横向对比（ASR 与 48 kHz TTS）及 `tensa-ops` 算子微基准
+
+| 模态与硬件队列 | `tensa 0.1.0` | 同机基线 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **ASR — NVIDIA A100-40GB（`5.76 s` 音频）** | **`125.3 ms`（`39.8×` 实时）** 引擎 | `faster-whisper 1.2.1`: `158.1 ms`（`beam=1`）、`218.9 ms`（`beam=5`）；`PyTorch`: `166.1 ms` | 单次编码同步输出逐字 + 净化 + 口癖 Diff |
+| **ASR — Apple M5 Pro（`5.76 s` 音频）** | **`197.6 ms`（`29.1×` 实时）** HTTP+CLI | `whisper.cpp` Metal: `262.8 ms` 纯推理（`21.9×`）、`547.0 ms` CLI 端到端（`10.5×`） | `6.24 s` 音频达 `31.7×`；卸载回 `0.00 GiB` |
+| **48 kHz TTS — Apple M5 Pro（`VoxCPM2-8bit`）** | **`2.06×` 实时**（`3.04–3.28 s`），**`1.19 s`** 冷+首句 | `mlx-audio 0.6.10`: **`2.36–3.08×`** 热态，`2.00 s` 仅加载 | M5 热态 Python MLX 更快；`tensa` 胜在冷启动、`0.00 GiB` 卸载及 **A100 `3.96×` 实时** |
+
+**共享算子库 `tensa-ops` CUDA 微基准（`cuda_bench`，A100-SXM4-40GB，`1,555 GB/s` HBM2e）：**
+
+| 算子内核 | 矩阵 / 张量形状 | 首轮基线 | 最终优化版 | 加速比 | 核心优化手段 |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **`bf16_gemm`** | `M=2048, K=4096, N=4096` | `2,255 µs`（`30.47 TFLOPS`） | **`470.0 µs`（`146.20 TFLOPS`）** | **4.80×** | `128×128×32`、3 级 `cp.async` 单同步、`ldmatrix.x4` 寄存器双缓冲、CTA L2 swizzle |
-| **`bf16_gemm`** | `M=1024, K=2048, N=4096` | `462.9 µs`（`37.11 TFLOPS`） | **`157.2 µs`（`109.32 TFLOPS`）** | **2.95×** | 同上 |
-| **`qmm_8b`** | `M=512, K=4096, N=4096` | `1,488 µs`（`11.55 TFLOPS`） | **`337.0 µs`（`50.97 TFLOPS`）** | **4.41×** | `128×128×32` 向量化 `uint2` 反量化 + `cvt.rn.bf16x2` + Tensor Core MMA |
-| **`qmm_4b`** | `M=512, K=4096, N=4096` | `900.9 µs`（`19.07 TFLOPS`） | **`283.7–317.1 µs`（`54.19–60.55 TFLOPS`）** | **2.84–3.18×** | `uint` 8-nibble 向量化反量化 + 3 级 `cp.async` + Tensor Core MMA |
-| **`qmv_8b`** | `M=1, K=4096, N=4096` | `49.86 µs`（`357.9 GB/s`） | **`18.37–18.67 µs`（`955.6–971.1 GB/s`）** | **2.67–2.71×** | 跨分组并行 `uint4`+`uint2` 读取（100% 活跃通道、零除法） |
-| **`qmv_4b`** | `M=1, K=4096, N=4096` | `35.27 µs`（`268.0 GB/s`） | **`18.00 µs`（`525.2 GB/s`）** | **1.96×** | 跨分组 16-nibble `uint2` + `uint4×2` 并行读取 |
-| **`rmsnorm_bf16`** | `R=1024, D=4096` | `20.90 µs`（`803.1 GB/s`） | **`9.92–12.89 µs`（`1,302–1,692 GB/s`）** | **1.62–2.11×** | 128-bit `uint4` 向量化读写 + `cvt.rn.bf16x2` |
-| **`bf16_gemv`** | `M=1, K=4096, N=4096` | `20.68 µs`（`1,623 GB/s`） | **`21.31 µs`（`1,575 GB/s`）** | 带宽打满 | 触及 A100 HBM2e（1,555 GB/s）+ L2 理论上限 |
+| **`bf16_gemm`** | `2048×4096×4096` | `30.47 TFLOPS` | **`146.20 TFLOPS`** | **4.80×** | `128×128×32`、3 级 `cp.async`、`ldmatrix.x4` 双缓冲、L2 swizzle |
+| **`qmm_4b` / `qmm_8b`** | `512×4096×4096` | `19.07` / `11.55` | **`60.55`** / **`50.97 TFLOPS`** | **3.18–4.41×** | 向量化反量化 + 3 级 `cp.async` + Tensor Core MMA |
+| **`qmv_8b`** | `1×4096×4096` | `357.9 GB/s` | **`971.1 GB/s`** | **2.71×** | 跨分组并行 `uint4+uint2` 加载（使 A100 VoxCPM2 提速翻倍） |
+| **`rmsnorm_bf16` / `bf16_gemv`** | `1024×4096` / `1×4096×4096` | `803.1 GB/s` | **`1,691.8`** / **`1,575.4 GB/s`** | **2.11× / 打满** | 128-bit `uint4` 向量化读写（打满 `1,555 GB/s` HBM2e + L2） |
 
 ---
 
@@ -148,67 +153,153 @@ A100-SXM4-40GB 同机基线补充：`Ollama 0.40.22`（`qwen3.5:35b` Q4_K_M 单�
 
 ### Apple Silicon（macOS — 原生 Metal 4 NAX）
 
+环境要求：Apple Silicon Mac（已安装 Xcode 命令行工具以提供 `xcrun metal`）、Rust 稳定版工具链（`rustup`）与 `pnpm`（用于构建内嵌 Studio 前端）。
+
 ```bash
 git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# 构建内嵌 7 标签页 Tensa Studio 前端并安装统一 CLI 至 ~/.cargo/bin
+# 构建内嵌 7 标签页 Tensa Studio 前端并安装 `tensa` 到 ~/.cargo/bin
 make install
 
-# 检查硬件与 Metal 4 NAX 后端（默认安静输出，无多余 INFO 日志）
+# 查看本机硬件与 Metal 4 NAX 状态（干净输出，无 INFO 刷屏）
 tensa hardware
 
-# 启动统一 API 服务（默认 127.0.0.1:8420，0.00 GiB 空闲显存）并自动打开 Studio
+# 以 0.00 GiB 空闲显存启动统一服务（127.0.0.1:8420）并自动打开 Studio 界面
 tensa serve --open
 ```
 
 ### NVIDIA GPU（Linux — 原生 CUDA SM80+ Tensor Cores）
 
-仅需 NVIDIA 显卡驱动与运行时 `libnvrtc.so` + Rust 工具链，**编译期无需安装 CUDA SDK 或 `nvcc`**。
+环境要求：NVIDIA GPU（推荐 Ampere SM80+ 以启用 BF16 Tensor Cores；最低支持 Pascal+）、NVIDIA 驱动及 NVRTC 运行库（`libnvrtc.so`）和 Rust 稳定版。**编译期无需安装 CUDA Toolkit 或 `nvcc`。**
 
 ```bash
 git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# 编译支持全部 7 个模型家族原生 CUDA 的发布版
+# 编译开启全 7 大模型原生 CUDA 能力的 Release 二进制
 cargo build --release -p tensa-cli --features cuda
 
-# 检查 NVIDIA 显卡、计算能力与 Tensor Core 支持
+# 检查 NVIDIA GPU、SM 架构版本与 Tensor Core 支持情况
 ./target/release/tensa hardware
 
-# 运行 tensa-ops CUDA 算子微基准测试
+# 在你的 GPU 上运行共享算子库 tensa-ops CUDA 微基准
 cargo run --release -p tensa-ops --features cuda --example cuda_bench
 
-# 启动统一推理服务
+# 在 NVIDIA CUDA 上启动统一推理服务
 ./target/release/tensa serve --bind 0.0.0.0:8420
 ```
 
 ---
 
-## 常用 CLI 命令
+## 统一 `tensa` CLI 常用命令
 
-`README.md`、`README.zh-CN.md` 与 `docs/index.html` 中列出的每一条 `tensa` 命令都会在 `cargo test -p tensa-cli` 时自动经过 `clap` 真实解析校验，保证文档与 CLI 始终同步。
+`README.md`、`README.zh-CN.md` 与 `docs/index.html` 中的全部 `tensa` 命令示例都会由 `cargo test -p tensa-cli` 自动交给 `clap` 校验，确保文档与二进制始终保持同步。
 
 ```bash
-# 服务与显存生命周期管理
-tensa serve --open                         # 启动统一服务（127.0.0.1:8420）并打开 Tensa Studio
-tensa hardware                             # 查看 GPU 后端、显存与硬件能力
-tensa --verbose hardware                   # 任一 CLI 命令附加 --verbose 开启 INFO 诊断日志
-tensa models                               # 查看已注册模型与驻留状态
-tensa ps                                   # 查看常驻模型、显存占用、租约与空闲时间
-tensa load qwen4-35b-a3b                   # 手动预加载指定模型
-tensa unload --all                         # 卸载全部模型并释放显存
-tensa pull --list                          # 查看内置可下载模型预设
+# 服务启动与按需显存生命周期管理
+tensa serve --open                         # 启动统一 HTTP/SSE 服务（127.0.0.1:8420）并打开 Studio UI
+tensa hardware                             # 显示 GPU 后端（Metal 4 NAX / CUDA SM）、显存与能力
+tensa --verbose hardware                   # 任意 CLI 命令可加 --verbose 开启 INFO 诊断日志
+tensa models                               # 列出全部注册模型及当前加载状态
+tensa ps                                   # 查看常驻模型、显存占用、租约与空闲时长
+tensa load qwen4-35b-a3b                   # 预加载指定模型至显存
+tensa unload --all                         # 立即卸载全部模型，将显存归零
+tensa pull --list                          # 列出内置可下载模型预设
 
-# 多模态推理命令
-tensa chat "用两句话解释 Rust 的所有权机制。"
-tensa tts --model voxcpm2-8bit "你好，这是纯 Rust 原生 GPU 推理平台 Tensa。" -o out.wav
-tensa tts --model indextts-2.5 --ref-audio out.wav --emo "happy:0.7" "支持八维情绪控制与音色克隆。" -o cloned.wav
-tensa asr out.wav --dual                   # 单次编码双轨逐字/净化转写与口癖提取
-tensa music --preset lofi-chill -o track.wav
-tensa video "金色阳光穿过秋日森林" --frames 97 -o clip.mp4
+# 1. 大语言模型对话与深度推理（Qwen4-35B-A3B）
+tensa chat "Explain Rust's borrow checker in two sentences."
+tensa chat --model qwen4-reasoner          # 启动带思考过程显示的交互式 REPL
+
+# 2. 语音合成与零样本音色克隆（VoxCPM2 & IndexTTS-2.5）
+tensa tts --model voxcpm2-8bit "Hello from Tensa native GPU inference." -o hello.wav
+tensa tts --model voxcpm2-8bit --instruct "warm radio host" "Welcome back." -o host.wav
+tensa tts --model indextts-2.5 --ref-audio hello.wav --emo "happy:0.7" "Expressive voice cloning." -o cloned.wav
+
+# 3. 语音识别、双轨口癖对比与强制对齐（Cohere Transcribe 2.0 Nano）
+tensa asr hello.wav --timestamps           # 10 ms 词级时间戳
+tensa asr hello.wav --dual                 # 单次编码双轨逐字 + 净化 + 口癖 Diff JSON
+tensa asr hello.wav --align-text "Hello from Tensa."
+
+# 4. 全曲立体声音乐生成（ACE-Music-V1-Flash）
+tensa music --preset lofi-chill --duration 30 -o track.wav
+tensa music "upbeat synthwave with warm analog bass" --lyrics "[verse] ..." -o synth.wav
+
+# 5. 音视频联合生成（LTX-2.5）
+tensa video "A golden retriever running through sunlit autumn leaves" --frames 97 -o clip.mp4
+
+# 6. 图像语义矢量化（Unlimited-SVG）
 tensa svg icon.png --max-tokens 1024 -o icon.svg
-tensa jobs                                 # 查看或管理异步生成任务
+
+# 异步媒体任务查看
+tensa jobs                                 # 列出与检查长时间运行的媒体生成任务
+```
+
+---
+
+## API 调用示例
+
+### 直连 Claude Code（Anthropic Messages API）
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8420 \
+ANTHROPIC_AUTH_TOKEN=local \
+claude --model qwen4-35b-a3b
+```
+
+```bash
+curl -N http://127.0.0.1:8420/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "qwen4-reasoner",
+    "max_tokens": 512,
+    "stream": true,
+    "thinking": { "type": "enabled", "budget_tokens": 2048 },
+    "messages": [{ "role": "user", "content": "Prove why sqrt(2) is irrational." }]
+  }'
+```
+
+### OpenAI 兼容对话、语音合成（TTS）与语音转写（ASR）
+
+```bash
+# 对话补全
+curl http://127.0.0.1:8420/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen4-instant","messages":[{"role":"user","content":"Write quicksort in Rust."}]}'
+
+# 语音合成（VoxCPM2 或 IndexTTS-2.5）
+curl http://127.0.0.1:8420/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model":"voxcpm2-8bit","input":"Native GPU inference in pure Rust.","response_format":"wav"}' \
+  --output speech.wav
+
+# 语音识别（Cohere Transcribe 2.0 Nano）
+curl -F "file=@speech.wav" -F "model=cohere-transcribe-nano" \
+  http://127.0.0.1:8420/v1/audio/transcriptions
+```
+
+### 多模态异步任务、显存治理与 6.51 ms 状态分叉
+
+```bash
+# 提交 SVG 矢量化任务并监听 SSE 实时进度
+JOB_ID=$(curl -sf -X POST -F "image=@icon.png" -F "max_tokens=1024" \
+  http://127.0.0.1:8420/v1/svg/vectorize | jq -r '.id')
+curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"
+
+# 查看实时显存占用并一键卸载全部空闲模型
+curl -s http://127.0.0.1:8420/v1/runtime/status | jq
+curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \
+  -H "Content-Type: application/json" -d '{"all":true}' | jq
+
+# 6.51 ms 零预填充 GPU 状态分叉（128K KV + DeltaNet 混合状态）
+STATE_ID=$(curl -s http://127.0.0.1:8420/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen4-instant","save_state":true,"max_tokens":1,"messages":[{"role":"user","content":"<128K doc>..."}]}' \
+  | jq -r '.state_id')
+FORK_ID=$(curl -s -X POST http://127.0.0.1:8420/v1/state/fork \
+  -H "Content-Type: application/json" \
+  -d "{\"state_id\":\"$STATE_ID\"}" | jq -r '.state_id')
 ```
 
 ---
@@ -218,18 +309,25 @@ tensa jobs                                 # 查看或管理异步生成任务
 ```text
 tensa/
 ├── crates/
-│   ├── core/          # 后端抽象 Trait、后端无关泛型 ModelRuntime<B>、ScratchArena、直接 pread SafetensorsRepo
+│   ├── core/          # 后端抽象 Trait、泛型 ModelRuntime<B>、ScratchArena、直接 pread SafetensorsRepo
 │   ├── metal/         # Apple Metal 2/3/4 NAX 后端（AOT metallib、MTLResidencySet、CommandBatch）
-│   ├── metal-build/   # 编译期 Metal 3.2 + Metal 4.0 NAX 着色器构建器
-│   ├── cuda/          # NVIDIA CUDA 后端（cudarc 驱动 API、NVRTC 即时编译、统一 HBM 管理、CUDA Graph DAG 缓存）
+│   ├── metal-build/   # 构建期 Metal 3.2 + Metal 4.0 NAX metallib 编译器
+│   ├── cuda/          # NVIDIA CUDA 后端（cudarc Driver API、NVRTC JIT、流顺序内存池、GraphCache）
 │   ├── ops/           # 共享 BF16/FP32/Q8/Q4 算子库（Metal 4 NAX + CUDA SM80 cp.async/ldmatrix MMA）
-│   ├── runtime/       # 按需 ModelManager（singleflight 加载、TTL/LRU 驱逐、租约、Jobs 与 Artifacts）
-│   ├── server/        # 统一 Axum HTTP/SSE 服务端 + 开闭原则 CapabilityPlugin / PluginRegistry
-│   └── tensa/         # 统一门面与 DefaultBackend 选择器（macOS 为 Metal，--features cuda 为 CUDA）
-├── models/            # 7 大模型家族（qwen4 / cohere-asr / voxcpm / index-tts / ace-music / ltx / unlimited-svg）
+│   ├── runtime/       # 按需 ModelManager（singleflight 并发合并、TTL/LRU 驱逐、租约、Jobs、Artifacts）
+│   ├── server/        # 统一 Axum HTTP/SSE 服务端 + 遵循 OCP 的 CapabilityPlugin 与 PluginRegistry
+│   └── tensa/         # 统一 Facade 与 DefaultBackend 自动选择器
+├── models/
+│   ├── qwen4/         # Qwen4-35B-A3B 大语言模型（GDN + QSA + HC + PLE + 256 专家 MoE + Lightning MTP）
+│   ├── cohere-asr/    # Cohere Transcribe 2.0 Nano 语音识别（Conformer + 对齐 + 双轨对比）
+│   ├── voxcpm/        # VoxCPM2 48 kHz 语音合成（LM + DiT + AudioVAE + 跨平台 WSOLA）
+│   ├── index-tts/     # IndexTTS-2.5 情感语音克隆（GPT + CFM DiT + BigVGANv2 + 导演脚本 DSL）
+│   ├── ace-music/     # ACE-Music-V1-Flash 立体声音乐生成（LM + DiT + Audio VAE）
+│   ├── ltx/           # LTX-2.5 音视频联合生成（Gemma + INT8-ConvRot DiT + 3D VAE）
+│   └── unlimited-svg/ # Unlimited-SVG 图像转 SVG（SAM-ViT-B + CLIP-L-14 + 64 专家 MoE）
 └── apps/
-    ├── cli/           # 统一 `tensa` 单二进制 CLI
-    └── studio/        # 内嵌 7 标签页 React 19 + Tailwind CSS v4 Tensa Studio
+    ├── cli/           # 单一 `tensa` 可执行文件（serve/ps/models/load/unload/chat/tts/asr/music/video/svg）
+    └── studio/        # 内嵌 7 标签页 React 19 + Tailwind CSS v4 Tensa Studio 前端
 ```
 
 ---
