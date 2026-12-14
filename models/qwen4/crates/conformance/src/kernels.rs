@@ -465,7 +465,7 @@ pub fn should_match_qmv_for_sorted_grouped_moe_prefill_s64<B: Qwen4Backend>(ctx:
     let out_ref = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;
 
     let inter_grp = ctx.alloc_buffer((s * top_k * inter) as usize * 2, Placement::Host)?;
-    let offsets = ctx.alloc_buffer((e as usize + 1) * 4, Placement::Host)?;
+    let offsets = ctx.alloc_buffer((e as usize * 2 + 2) * 4, Placement::Host)?;
     let sorted_slots = ctx.alloc_buffer((s * top_k) as usize * 4, Placement::Host)?;
     let expert_out = ctx.alloc_buffer((s * top_k * d) as usize * 2, Placement::Host)?;
     let out_grp = ctx.alloc_buffer((s * d) as usize * 2, Placement::Host)?;

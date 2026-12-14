@@ -523,6 +523,10 @@ impl DeviceView for BufferView<'_> {
             _marker: PhantomData,
         })
     }
+
+    fn gpu_address(&self) -> Option<u64> {
+        Some(self.raw.gpuAddress().wrapping_add(self.offset as u64))
+    }
 }
 
 #[cfg(test)]

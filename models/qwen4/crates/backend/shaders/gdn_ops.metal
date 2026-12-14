@@ -306,3 +306,390 @@ kernel void gdn_rms_norm_gated_native(
         out[y_base + d] = bfloat(normed * act);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4–7. Batched Pointer-Table GDN Kernels (Metal 3/4 `MTLBuffer.gpuAddress`)
+//      Matches Rust `#[repr(C)] GdnSlotDesc` (24B) & `GdnVerify2SlotDesc` (16B).
+// ---------------------------------------------------------------------------
+
+struct GdnSlotDesc {
+    const device bfloat* prev_conv;
+    device bfloat* new_conv;
+    device float* rec_state;
+};
+
+struct GdnVerify2SlotDesc {
+    device float* rec_state;
+    device float* spec_state;
+};
+
+// 4. Batched Stage 1: Conv1d(K=4) + SiLU + Q/K L2-norm + conv_state + (g, beta) across B slots.
+//    Grid: (32, ceil((2*HK + HV + 1) / 4) * 4, B), Threadgroup: (32, 4, 1).
+kernel void gdn_pre_gbeta_batched_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device GdnSlotDesc* slots [[buffer(1)]],
+    const device bfloat* conv_w [[buffer(2)]],
+    const device float* a_log [[buffer(3)]],
+    const device bfloat* dt_bias [[buffer(4)]],
+    device bfloat* q_out [[buffer(5)]],
+    device bfloat* k_out [[buffer(6)]],
+    device bfloat* v_out [[buffer(7)]],
+    device float* g_out [[buffer(8)]],
+    device float* beta_out [[buffer(9)]],
+    constant GdnParams& p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint head = gid.y;
+    uint b = gid.z;
+    uint total_heads = 2 * p.HK + p.HV;
+    if (head > total_heads || b >= p.S) {
+        return;
+    }
+
+    const device bfloat* proj_b = proj_all + size_t(b) * size_t(p.in_stride);
+    if (head == total_heads) {
+        if (lane < p.HV) {
+            size_t out_idx = size_t(b) * size_t(p.HV) + lane;
+            float av = float(proj_b[p.a_off + lane]) + float(dt_bias[lane]);
+            float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+            float a_exp = exp(float(a_log[lane]));
+            g_out[out_idx] = exp(-a_exp * sp);
+            float bv = float(proj_b[p.b_off + lane]);
+            beta_out[out_idx] = 1.0f / (1.0f + exp(-bv));
+        }
+        return;
+    }
+
+    GdnSlotDesc desc = slots[b];
+    const device bfloat* prev_conv_state = desc.prev_conv;
+    device bfloat* new_conv_state = desc.new_conv;
+    uint conv_dim = total_heads * p.D;
+    uint keep = p.conv_k - 1u;
+    uint elems = p.D >> 5;
+    uint d_base = lane * elems;
+
+    float vals[8];
+    float sum_sq = 0.0f;
+    if (elems == 4u && p.conv_k == 4u) {
+        uint ch0 = head * p.D + d_base;
+        float4 w0 = float4(*reinterpret_cast<const device bfloat4*>(conv_w + size_t(ch0 + 0u) * 4u));
+        float4 w1 = float4(*reinterpret_cast<const device bfloat4*>(conv_w + size_t(ch0 + 1u) * 4u));
+        float4 w2 = float4(*reinterpret_cast<const device bfloat4*>(conv_w + size_t(ch0 + 2u) * 4u));
+        float4 w3 = float4(*reinterpret_cast<const device bfloat4*>(conv_w + size_t(ch0 + 3u) * 4u));
+        float4 cw0 = float4(w0.x, w1.x, w2.x, w3.x);
+        float4 cw1 = float4(w0.y, w1.y, w2.y, w3.y);
+        float4 cw2 = float4(w0.z, w1.z, w2.z, w3.z);
+        float4 cw3 = float4(w0.w, w1.w, w2.w, w3.w);
+
+        bfloat4 t0 = *reinterpret_cast<const device bfloat4*>(prev_conv_state + ch0);
+        bfloat4 t1 = *reinterpret_cast<const device bfloat4*>(prev_conv_state + size_t(conv_dim) + ch0);
+        bfloat4 t2 = *reinterpret_cast<const device bfloat4*>(prev_conv_state + size_t(2u * conv_dim) + ch0);
+        bfloat4 t3 = *reinterpret_cast<const device bfloat4*>(proj_b + ch0);
+
+        float4 acc = fma(float4(t0), cw0, fma(float4(t1), cw1, fma(float4(t2), cw2, float4(t3) * cw3)));
+        *reinterpret_cast<device bfloat4*>(new_conv_state + ch0) = t1;
+        *reinterpret_cast<device bfloat4*>(new_conv_state + size_t(conv_dim) + ch0) = t2;
+        *reinterpret_cast<device bfloat4*>(new_conv_state + size_t(2u * conv_dim) + ch0) = t3;
+
+        float4 silu_v = acc / (1.0f + exp(-acc));
+        vals[0] = silu_v.x; vals[1] = silu_v.y; vals[2] = silu_v.z; vals[3] = silu_v.w;
+        if (head < 2u * p.HK) {
+            sum_sq = fma(vals[0], vals[0], fma(vals[1], vals[1], fma(vals[2], vals[2], vals[3] * vals[3])));
+        }
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            uint ch = head * p.D + d_base + i;
+            const device bfloat* cw = conv_w + size_t(ch) * size_t(p.conv_k);
+            float acc = 0.0f;
+            for (uint k = 0u; k < p.conv_k; ++k) {
+                float tap = (k < keep)
+                    ? float(prev_conv_state[size_t(k) * size_t(conv_dim) + ch])
+                    : float(proj_b[ch]);
+                acc = fma(tap, float(cw[k]), acc);
+            }
+            for (uint k = 0u; k < keep; ++k) {
+                new_conv_state[size_t(k) * size_t(conv_dim) + ch] = (k + 1u < keep)
+                    ? prev_conv_state[size_t(k + 1u) * size_t(conv_dim) + ch]
+                    : proj_b[ch];
+            }
+            float silu_v = acc / (1.0f + exp(-acc));
+            vals[i] = silu_v;
+            if (head < 2u * p.HK) {
+                sum_sq = fma(silu_v, silu_v, sum_sq);
+            }
+        }
+    }
+
+    device bfloat* dst;
+    float scale = 1.0f;
+    if (head < p.HK) {
+        scale = rsqrt(simd_sum(sum_sq) + 1e-6f) * rsqrt(float(p.D));
+        dst = q_out + (size_t(b) * size_t(p.HK) + size_t(head)) * size_t(p.D) + d_base;
+    } else if (head < 2u * p.HK) {
+        scale = rsqrt(simd_sum(sum_sq) + 1e-6f);
+        dst = k_out + (size_t(b) * size_t(p.HK) + size_t(head - p.HK)) * size_t(p.D) + d_base;
+    } else {
+        dst = v_out + (size_t(b) * size_t(p.HV) + size_t(head - 2u * p.HK)) * size_t(p.D) + d_base;
+    }
+    bool is_v = head >= 2u * p.HK;
+    if (elems == 4u) {
+        *reinterpret_cast<device bfloat4*>(dst) = bfloat4(
+            bfloat(is_v ? vals[0] : vals[0] * scale),
+            bfloat(is_v ? vals[1] : vals[1] * scale),
+            bfloat(is_v ? vals[2] : vals[2] * scale),
+            bfloat(is_v ? vals[3] : vals[3] * scale)
+        );
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            dst[i] = bfloat(is_v ? vals[i] : vals[i] * scale);
+        }
+    }
+}
+
+// 5. Batched Stage 2 (general D fallback): in-place DeltaNet step across B slots.
+//    Grid: (32, ceil(D / 4), B * HV), Threadgroup: (32, 4, 1).
+kernel void gdn_step_batched_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device GdnSlotDesc* slots [[buffer(5)]],
+    device bfloat* y_out [[buffer(6)]],
+    constant GdnParams& p [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint NR = 4u;
+    uint dv0 = gid.y * NR;
+    uint z = gid.z;
+    if (dv0 >= p.D || z >= p.S * p.HV) {
+        return;
+    }
+    uint b = z / p.HV;
+    uint hv = z - b * p.HV;
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D;
+    device float* state = slots[b].rec_state;
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+
+    float4 st[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        st[r] = *reinterpret_cast<const device float4*>(state + row_off);
+    }
+    float gt = g[size_t(b) * size_t(p.HV) + hv];
+    float bt = beta[size_t(b) * size_t(p.HV) + hv];
+    size_t qk_off = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+    float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+    size_t v_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk) + dv0;
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        st[r] *= gt;
+        float kv_part = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+        float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+        st[r] = fma(kv, float4(delta), st[r]);
+        float y_part = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
+        float y_val = simd_sum(y_part);
+        if (lane == 0u) {
+            y_out[v_base + r] = bfloat(y_val);
+        }
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        *reinterpret_cast<device float4*>(state + row_off) = st[r];
+    }
+}
+
+// 6. Fused Batched DeltaNet Step + Gated RMSNorm (`D == 128`) in ONE dispatch!
+//    Eliminates 30 dispatches, 30 barriers, and `gdn_y` DRAM round-trips per step.
+//    Grid (threadgroups): (1, HV, B), Threadgroup: (32, 8, 1).
+kernel void gdn_step_norm_gated_batched_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device GdnSlotDesc* slots [[buffer(5)]],
+    const device bfloat* proj_all [[buffer(6)]],
+    const device bfloat* norm_w [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    constant GdnParams& p [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_y[128u];
+    uint hv = tgid.y;
+    uint b = tgid.z;
+    if (hv >= p.HV || b >= p.S) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D; // 128
+    device float* state = slots[b].rec_state;
+    float gt = g[size_t(b) * size_t(p.HV) + hv];
+    float bt = beta[size_t(b) * size_t(p.HV) + hv];
+    size_t qk_off = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+    float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    size_t v_head_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    uint dv_warp_base = warp * 16u;
+
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        uint dv0 = dv_warp_base + ch * 4u;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            st[r] = *reinterpret_cast<const device float4*>(state + row_off);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            st[r] *= gt;
+            float kv_part = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+            float delta = (float(v[v_head_base + dv0 + r]) - simd_sum(kv_part)) * bt;
+            st[r] = fma(kv, float4(delta), st[r]);
+            float y_part = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
+            float y_val = simd_sum(y_part);
+            if (lane == 0u) {
+                s_y[dv0 + r] = float(bfloat(y_val));
+            }
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            *reinterpret_cast<device float4*>(state + row_off) = st[r];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        uint d_off = lane * 4u;
+        float4 xv = float4(s_y[d_off + 0u], s_y[d_off + 1u], s_y[d_off + 2u], s_y[d_off + 3u]);
+        float sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+        float inv_rms = rsqrt(simd_sum(sq) / float(dk) + p.eps);
+
+        size_t z_base = size_t(b) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        float4 gv = float4(*reinterpret_cast<const device bfloat4*>(proj_all + z_base + d_off));
+        float4 nw = float4(*reinterpret_cast<const device bfloat4*>(norm_w + d_off));
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        float4 act = (p.use_sigmoid != 0u) ? sig : (gv * sig);
+        float4 res = (xv * inv_rms * nw) * act;
+        *reinterpret_cast<device bfloat4*>(out + v_head_base + d_off) =
+            bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
+    }
+}
+
+// 7. Fused Batched K=1 MTP Verify DeltaNet Step + Gated RMSNorm (`D == 128`):
+//    Reads `rec_state` ONCE, writes accepted state in-place to `rec_state` and speculative state
+//    to `spec_state` for zero-copy O(1) pointer swap on accept / zero-cost no-op on reject!
+//    Grid (threadgroups): (1, HV, B), Threadgroup: (32, 8, 1), `p.S = B`.
+kernel void gdn_step_norm_gated_verify2_batched_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device GdnVerify2SlotDesc* slots [[buffer(5)]],
+    const device bfloat* proj_all [[buffer(6)]],
+    const device bfloat* norm_w [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    constant GdnParams& p [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_y0[128u];
+    threadgroup float s_y1[128u];
+
+    uint hv = tgid.y;
+    uint b = tgid.z;
+    uint B = p.S;
+    if (hv >= p.HV || b >= B) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D; // 128
+    GdnVerify2SlotDesc desc = slots[b];
+    device float* state = desc.rec_state;
+    device float* spec_state = desc.spec_state;
+
+    uint b1 = B + b;
+    float gt0 = g[size_t(b) * size_t(p.HV) + hv];
+    float bt0 = beta[size_t(b) * size_t(p.HV) + hv];
+    float gt1 = g[size_t(b1) * size_t(p.HV) + hv];
+    float bt1 = beta[size_t(b1) * size_t(p.HV) + hv];
+
+    size_t qk_off0 = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    size_t qk_off1 = (size_t(b1) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    float4 qv0 = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off0));
+    float4 kv0 = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off0));
+    float4 qv1 = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off1));
+    float4 kv1 = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off1));
+
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    size_t v_head_base0 = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    size_t v_head_base1 = (size_t(b1) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    uint dv_warp_base = warp * 16u;
+
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        uint dv0 = dv_warp_base + ch * 4u;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            st[r] = *reinterpret_cast<const device float4*>(state + row_off);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            // Token 0 (accepted)
+            st[r] *= gt0;
+            float kv0_part = fma(st[r].x, kv0.x, fma(st[r].y, kv0.y, fma(st[r].z, kv0.z, st[r].w * kv0.w)));
+            float delta0 = (float(v[v_head_base0 + dv0 + r]) - simd_sum(kv0_part)) * bt0;
+            st[r] = fma(kv0, float4(delta0), st[r]);
+            float y0_part = fma(st[r].x, qv0.x, fma(st[r].y, qv0.y, fma(st[r].z, qv0.z, st[r].w * qv0.w)));
+            float y0_val = simd_sum(y0_part);
+            if (lane == 0u) {
+                s_y0[dv0 + r] = float(bfloat(y0_val));
+            }
+            *reinterpret_cast<device float4*>(state + row_off) = st[r];
+
+            // Token 1 (speculative draft — directly from registers, zero extra read!)
+            st[r] *= gt1;
+            float kv1_part = fma(st[r].x, kv1.x, fma(st[r].y, kv1.y, fma(st[r].z, kv1.z, st[r].w * kv1.w)));
+            float delta1 = (float(v[v_head_base1 + dv0 + r]) - simd_sum(kv1_part)) * bt1;
+            st[r] = fma(kv1, float4(delta1), st[r]);
+            float y1_part = fma(st[r].x, qv1.x, fma(st[r].y, qv1.y, fma(st[r].z, qv1.z, st[r].w * qv1.w)));
+            float y1_val = simd_sum(y1_part);
+            if (lane == 0u) {
+                s_y1[dv0 + r] = float(bfloat(y1_val));
+            }
+            *reinterpret_cast<device float4*>(spec_state + row_off) = st[r];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp < 2u) {
+        uint tok_idx = (warp == 0u) ? b : b1;
+        threadgroup float* sy = (warp == 0u) ? s_y0 : s_y1;
+        size_t v_base = (warp == 0u) ? v_head_base0 : v_head_base1;
+        uint d_off = lane * 4u;
+        float4 xv = float4(sy[d_off + 0u], sy[d_off + 1u], sy[d_off + 2u], sy[d_off + 3u]);
+        float sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+        float inv_rms = rsqrt(simd_sum(sq) / float(dk) + p.eps);
+
+        size_t z_base = size_t(tok_idx) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        float4 gv = float4(*reinterpret_cast<const device bfloat4*>(proj_all + z_base + d_off));
+        float4 nw = float4(*reinterpret_cast<const device bfloat4*>(norm_w + d_off));
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        float4 act = (p.use_sigmoid != 0u) ? sig : (gv * sig);
+        float4 res = (xv * inv_rms * nw) * act;
+        *reinterpret_cast<device bfloat4*>(out + v_base + d_off) =
+            bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
+    }
+}

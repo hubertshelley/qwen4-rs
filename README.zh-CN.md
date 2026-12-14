@@ -57,7 +57,7 @@
 
 | 模型家族 | 实测负载（温启动） | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-80GB（CUDA SM80） | 显存与亮点 |
 | :--- | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与连续批处理 | **132.2（`B=1`）· 185.7（`B=4`）tok/s** | **257.5（`B=1`）· 1,075.0（`B=16`）· 2,260.8（`B=32` HTTP）· 2,811.7（引擎）** | `33.0 GiB -> 0.00 GiB` · `19.8 s` 含 Marlin 重排 · 全档位领先 vLLM `1.24–2.03×` |
+| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与连续批处理 | **132.2（`B=1`）· 310.0 / 370.6（`B=8` MTP）· 240.8 / 338.6（HTTP）** | **257.5（`B=1`）· 1,075.0（`B=16`）· 2,260.8（`B=32` HTTP）· 2,811.7（引擎）** | `0.00 GiB` 彻底卸载 · M5 `5.87 s` / A100 `19.8 s` 加载 · 全档位领先 vLLM `1.24–2.03×` |
 | **`VoxCPM2-8bit`** | 48 kHz 语音合成（5.3–6.4 s 音频） | **`3.04–3.28 s`（`2.06×` 实时，`3.06 GiB`）** | **`1.34–1.62 s`（`3.94–3.96×` 实时）** | `3.58 GiB -> 0.00 GiB` · 跨分组并行 QMV 使 A100 速度翻倍 |
 | **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`196.7–199.7 ms`（`31.7×` 实时，`1.17 GiB`）** | **`125.3 ms` 引擎（`39.8×`）· `390 ms` CLI 端到端** | `1.57 GiB -> 0.00 GiB` · 一字不差转写 + 双轨口癖 Diff |
 | **`IndexTTS-2.5`** | 零样本音色克隆 + BigVGANv2 | **`4.37–4.40 s`（`0.84×` 实时，`2.15 GiB`）** | **`5.19 s` / `5.50 s` 音频（`1.06×` 实时）** | `2.07 GiB -> 0.00 GiB` · A100 上零样本克隆突破实时倍率 |
@@ -96,7 +96,7 @@ A100-SXM4-40GB 同机基线补充：`Ollama 0.40.22`（`qwen3.5:35b` Q4_K_M 单�
 | :--- | :--- | :--- | ---: | :--- |
 | **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 Metal 4，MTP `K=2`） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **132.2 tok/s**（`<think>` `122.2`） | 较 `mlx-vlm` 快 **3.86×**；冷加载 `5.22 s`；`19.6 GiB` 裁剪显存 |
 | **LLM（`batch=1`）** | **`tensa 0.1.0`**（原生 Metal 4，贪心无 MTP） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **89.5 tok/s** | 不开 MTP 亦较 `mlx-vlm` 快 **2.62×** |
-| **LLM（`batch=2 / 4`）** | **`tensa 0.1.0`**（原生 Metal 4 连续批处理） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`（`dense_bits=4`） | **133.1 / 185.7 tok/s** | 较单路聚合吞吐提升 **2.20×**（16 步全一致）；HTTP/SSE `b=4` 实测 **`156.5 tok/s`**，卸载归零 `0.00 GiB` |
+| **LLM（`batch=2 / 4 / 8`）** | **`tensa 0.1.0`**（原生 Metal 4 NAX + Batched MTP `K=1`） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **176.0 / 221.4 / 310.0 tok/s**（同 Prompt **370.6**） | 较单路聚合提升 **3.63–4.33×**（非 MTP `237.3`）；HTTP/SSE `b=8`（无损 8b 稠密）实测 **`240.8` 异构 / `338.6` 同 Prompt**，卸载归零 `0.00 GiB` |
 | **LLM（`batch=1`）** | **原 Rust+MLX 0.32.5**（同机实测） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **99.4 tok/s**（`<think>` `77.0`） | 冷加载 `~15 s`；JSON Schema `65.8 tok/s` |
 | **LLM（`batch=1`）** | **`mlx-vlm 0.8.4`**（Python，mlx 0.32.5） | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **31.9–34.2 tok/s** | 热缓存加载 `7.07 s`；峰值内存 `34.92 GiB` |
 | **ASR（同一 `5.76 s` 音频）** | **`tensa 0.1.0`**（原生 Metal 4 双轨） | `cohere-transcribe-2.0-nano` | **197.6–210.3 ms（`29.1×` 实时）** | `6.24 s` 音频达 `31.7×` 实时；卸载回 `0.00 GiB` |

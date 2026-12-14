@@ -397,9 +397,9 @@
             <div class="kpi-sub" data-i18n="kpi1_sub">3.86× mlx-vlm (M5) · Beats vLLM 1.24–2.03× across B=1..16 (A100)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val"><span class="metal">185.7</span> / <span class="cuda">2,812</span></div>
-            <div class="kpi-label" data-i18n="kpi2_label">Continuous Batching Peak (M5 B=4 / A100 B=32)</div>
-            <div class="kpi-sub" data-i18n="kpi2_sub">2,260.8 tok/s A100 HTTP B=32 · 19.8 s load vs 176.8 s vLLM</div>
+            <div class="kpi-val"><span class="metal">370.6</span> / <span class="cuda">2,812</span></div>
+            <div class="kpi-label" data-i18n="kpi2_label">Continuous Batching Peak (M5 B=8 / A100 B=32)</div>
+            <div class="kpi-sub" data-i18n="kpi2_sub">M5 HTTP B=8: 240.8 / 338.6 · A100 HTTP B=32: 2,260.8 tok/s</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span>7 / 7</span> Models</div>
@@ -527,10 +527,10 @@
           <!-- Chart 1B: Full-width Apple M5 Pro 64 GB Metal 4 NAX Shootout & Continuous Batching -->
           <div class="chart-card full">
             <div class="chart-head">
-              <h3 data-i18n="sc1b_title">Apple M5 Pro 64 GB (Metal 4 NAX) — Exact Same-Weight B=1 Shootout &amp; Metal Continuous Batching</h3>
-              <span class="tag tag-blue" data-i18n="sc1b_tag">3.86× mlx-vlm · 2.20× Batch=4 Scaling · 0.00 GiB Unload</span>
+              <h3 data-i18n="sc1b_title">Apple M5 Pro 64 GB (Metal 4 NAX) — Exact Same-Weight B=1 Shootout &amp; Metal Batched MTP</h3>
+              <span class="tag tag-blue" data-i18n="sc1b_tag">3.86× mlx-vlm · 3.63–4.33× Batch=8 Scaling · 0.00 GiB Unload</span>
             </div>
-            <p class="sub" data-i18n="sc1b_sub">Left: exact same mlx-community/Qwen4-35B-A3B-oQ4e-mtp weights on M5 Pro 64 GB (307 GB/s LPDDR5X, 256t greedy). Right: tensa Metal 4 NAX iteration-level continuous batching (dense_bits=4, distinct prompts, 16-step EXACT parity).</p>
+            <p class="sub" data-i18n="sc1b_sub">Left: exact same mlx-community/Qwen4-35B-A3B-oQ4e-mtp weights on M5 Pro 64 GB (307 GB/s LPDDR5X, 256t greedy). Right: tensa Metal 4 NAX continuous batching with Compact QMV MoE, tight NAX BM=8/16 + Split-K narrow NAX, and 1-CB indirect slot-table Batched MTP K=1 (5.87 s load, 0.00 GiB unload).</p>
 
             <div class="svg-wrap">
               <svg class="chart-svg" viewBox="0 0 1320 330" role="img" aria-label="Apple M5 Pro 64 GB Metal 4 NAX Shootout and Continuous Batching">
@@ -575,46 +575,46 @@
                 <!-- Divider -->
                 <line x1="660" y1="16" x2="660" y2="318" class="svg-axis" stroke-dasharray="5 5" />
 
-                <!-- RIGHT PANEL: Apple M5 Pro Continuous Batching (scale 0..210 -> 210px, 1.0 px/tok/s) -->
-                <text x="688" y="24" class="svg-label" fill="var(--metal)">APPLE M5 PRO 64 GB — Metal 4 NAX Continuous Batching (Distinct Prompts, tok/s)</text>
+                <!-- RIGHT PANEL: Apple M5 Pro Continuous Batching + Batched MTP K=1 (scale 0..400 -> 210px, 0.525 px/tok/s) -->
+                <text x="688" y="24" class="svg-label" fill="var(--metal)">APPLE M5 PRO 64 GB — Metal 4 NAX Continuous Batching + Batched MTP K=1 (tok/s)</text>
                 <line x1="688" y1="254" x2="1296" y2="254" class="svg-axis" />
                 <line x1="688" y1="201" x2="1296" y2="201" class="svg-grid" />
                 <line x1="688" y1="149" x2="1296" y2="149" class="svg-grid" />
                 <line x1="688" y1="96" x2="1296" y2="96" class="svg-grid" />
                 <line x1="688" y1="44" x2="1296" y2="44" class="svg-grid" />
 
-                <!-- B=1: 84.4 -> h=84, y=170 -->
-                <rect x="708" y="170" width="84" height="84" rx="7" fill="var(--metal)" fill-opacity="0.62" />
-                <text x="750" y="160" text-anchor="middle" class="svg-val-metal">84.4</text>
+                <!-- B=1 no-MTP: 85.5 -> h=45, y=209 -->
+                <rect x="708" y="209" width="84" height="45" rx="7" fill="var(--metal)" fill-opacity="0.58" />
+                <text x="750" y="199" text-anchor="middle" class="svg-val-metal">85.5</text>
                 <text x="750" y="274" text-anchor="middle" class="svg-label">B = 1</text>
                 <text x="750" y="290" text-anchor="middle" class="svg-sub">Engine (no MTP)</text>
 
-                <!-- B=2: 133.1 -> h=133, y=121 -->
-                <rect x="828" y="121" width="84" height="133" rx="7" fill="var(--metal)" fill-opacity="0.78" />
-                <text x="870" y="111" text-anchor="middle" class="svg-val-metal">133.1</text>
-                <text x="870" y="274" text-anchor="middle" class="svg-label">B = 2</text>
-                <text x="870" y="290" text-anchor="middle" class="svg-sub">1.58× B=1</text>
+                <!-- B=2 MTP K=1 Distinct: 176.0 -> h=92, y=162 -->
+                <rect x="828" y="162" width="84" height="92" rx="7" fill="var(--metal)" fill-opacity="0.76" />
+                <text x="870" y="152" text-anchor="middle" class="svg-val-metal">176.0</text>
+                <text x="870" y="274" text-anchor="middle" class="svg-label">B = 2 (MTP)</text>
+                <text x="870" y="290" text-anchor="middle" class="svg-sub">88.0/u · EXACT</text>
 
-                <!-- B=4 Engine: 185.7 -> h=186, y=68 -->
-                <rect x="948" y="68" width="84" height="186" rx="7" fill="var(--metal)" />
-                <text x="990" y="58" text-anchor="middle" class="svg-val-metal">185.7</text>
-                <text x="990" y="274" text-anchor="middle" class="svg-label">B = 4 (Engine)</text>
-                <text x="990" y="290" text-anchor="middle" class="svg-sub">2.20× B=1 · Peak</text>
+                <!-- B=4 MTP K=1 Distinct: 221.4 -> h=116, y=138 -->
+                <rect x="948" y="138" width="84" height="116" rx="7" fill="var(--metal)" fill-opacity="0.88" />
+                <text x="990" y="128" text-anchor="middle" class="svg-val-metal">221.4</text>
+                <text x="990" y="274" text-anchor="middle" class="svg-label">B = 4 (MTP)</text>
+                <text x="990" y="290" text-anchor="middle" class="svg-sub">55.4/u · EXACT</text>
 
-                <!-- B=4 HTTP/SSE: 156.5 -> h=157, y=97 -->
-                <rect x="1068" y="97" width="84" height="157" rx="7" fill="var(--accent)" />
-                <text x="1110" y="87" text-anchor="middle" class="svg-val-accent">156.5</text>
-                <text x="1110" y="274" text-anchor="middle" class="svg-label">B = 4 (HTTP/SSE)</text>
-                <text x="1110" y="290" text-anchor="middle" class="svg-sub">tensa serve e2e</text>
+                <!-- B=8 MTP K=1 Distinct: 310.0 -> h=163, y=91 -->
+                <rect x="1068" y="91" width="84" height="163" rx="7" fill="var(--metal)" />
+                <text x="1110" y="81" text-anchor="middle" class="svg-val-metal">310.0</text>
+                <text x="1110" y="274" text-anchor="middle" class="svg-label">B = 8 Distinct</text>
+                <text x="1110" y="290" text-anchor="middle" class="svg-sub">HTTP 240.8 (8b)</text>
 
-                <!-- B=8 Engine: 162.5 -> h=163, y=91 -->
-                <rect x="1188" y="91" width="84" height="163" rx="7" fill="var(--metal)" fill-opacity="0.82" />
-                <text x="1230" y="81" text-anchor="middle" class="svg-val-metal">162.5</text>
-                <text x="1230" y="274" text-anchor="middle" class="svg-label">B = 8 (Engine)</text>
-                <text x="1230" y="290" text-anchor="middle" class="svg-sub">MoE BW knee</text>
+                <!-- B=8 MTP K=1 SamePrompt: 370.6 -> h=195, y=59 -->
+                <rect x="1188" y="59" width="84" height="195" rx="7" fill="var(--accent)" />
+                <text x="1230" y="49" text-anchor="middle" class="svg-val-accent">370.6</text>
+                <text x="1230" y="274" text-anchor="middle" class="svg-label">B = 8 Same</text>
+                <text x="1230" y="290" text-anchor="middle" class="svg-sub">HTTP 338.6 (8b)</text>
 
                 <text x="328" y="316" text-anchor="middle" class="svg-sub">tensa beats mlx-vlm by 2.62× (no MTP) / 3.86× (MTP K=2) &amp; prior Rust+MLX by +33.0%</text>
-                <text x="992" y="316" text-anchor="middle" class="svg-sub">Sweet spot on 307 GB/s Apple Silicon is B = 2..4 (185.7 tok/s engine / 156.5 tok/s HTTP/SSE, 7.5 s load)</text>
+                <text x="992" y="316" text-anchor="middle" class="svg-sub">Non-MTP B=8: 237.3 tok/s (+46%) · tensa serve HTTP/SSE (8b dense): 240.8 Distinct / 338.6 SamePrompt (5.87 s load)</text>
               </svg>
             </div>
           </div>
@@ -869,7 +869,7 @@
               </div>
               <p data-i18n="m1_d">40-layer hybrid DeltaNet + QSA + PLE + 256-expert MoE. Single-command-list Lightning MTP (K=2), GPU llguidance JSON Schema, 6.51 ms GPU state forking, and load-time pruning.</p>
               <div class="metric-line mono">
-                <span class="badge-metal">M5 Pro:</span> 132.2 (B=1) · 185.7 (B=4) · 19.6 GiB<br />
+                <span class="badge-metal">M5 Pro:</span> 132.2 (B=1) · 310.0 / 370.6 (B=8 MTP) · 240.8 / 338.6 (HTTP)<br />
                 <span class="badge-cuda">A100-80GB:</span> 257.5 (B=1) · 1,075.0 (B=16) · 2,260.8 (B=32 HTTP) · 2,811.7 (Eng)
               </div>
             </div>
@@ -1116,7 +1116,7 @@
               <tbody>
                 <tr>
                   <td><strong>Qwen4-35B-A3B</strong> (HTTP/SSE &amp; Batch)</td>
-                  <td class="hl-blue">132.2 (B=1) · 185.7 (B=4) tok/s</td>
+                  <td class="hl-blue">132.2 (B=1) · 310.0 / 370.6 (B=8 MTP) · 240.8 / 338.6 (HTTP)</td>
                   <td class="hl-green">257.5 (B=1) · 1,075.0 (B=16) · 2,260.8 (B=32)</td>
                   <td>33.0 GiB -&gt; 0.00 GiB · 19.8 s load · beats vLLM 1.24–2.03× across B=1..16</td>
                 </tr>
@@ -1341,8 +1341,8 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           cta_benchmarks: "Metal & CUDA 双端深潜",
           kpi1_label: "Qwen4-35B-A3B HTTP/SSE 单路（M5 / A100）",
           kpi1_sub: "3.86× mlx-vlm（M5）· A100 全档位（B=1..16）领先 vLLM 1.24–2.03×",
-          kpi2_label: "连续批处理峰值（M5 B=4 / A100 B=32）",
-          kpi2_sub: "A100 HTTP B=32 达 2,260.8 tok/s · 19.8 s 加载 vs vLLM 176.8 s",
+          kpi2_label: "连续批处理峰值（M5 B=8 / A100 B=32）",
+          kpi2_sub: "M5 HTTP B=8: 240.8 / 338.6 · A100 HTTP B=32: 2,260.8 tok/s",
           kpi3_label: "全部 7 大模态在 A100-80GB 与 Metal 真机通关",
           kpi3_sub: "LLM · ASR 39.8× · TTS 3.96× · 克隆 1.06× · 音乐 · 视频 14.9 s · SVG",
           kpi4_label: "零显存冷启动与彻底回收",
@@ -1357,9 +1357,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
           sc1_title: "NVIDIA A100-SXM4-80GB 同机 OpenAI HTTP/SSE 并发实测 — tensa serve vs vllm serve 0.35.0",
           sc1_tag: "全档位领先 vLLM（1.24–2.03×）· Marlin + 融合单图 Batched MTP",
           sc1_sub: "同一台 NVIDIA A100-SXM4-80GB（CUDA 13.0）与同一 OpenAI HTTP/SSE 客户端（max_tokens=256, temperature=0.0）。tensa 运行 Qwen4-35B-A3B-oQ4e-mtp（无损 8-bit Dense + 4-bit Marlin MoE + Batched MTP K=1，19.8 s 加载，33.0 GiB -> 0.00 GiB 卸载）；vLLM 0.35.0 运行 Qwen4-AWQ-INT4（全 4-bit Marlin，176.8 s 启动，常驻锁定 77.0 GiB）。",
-          sc1b_title: "Apple M5 Pro 64 GB（Metal 4 NAX）— 同权重单路大比拼与 Metal 连续批处理扩展性",
-          sc1b_tag: "3.86× mlx-vlm · B=4 吞吐 2.20× · 卸载归零 0.00 GiB",
-          sc1b_sub: "左：完全相同的 mlx-community/Qwen4-35B-A3B-oQ4e-mtp 权重在 M5 Pro 64 GB（307 GB/s）单路实测。右：tensa Metal 4 NAX 迭代级连续批处理（dense_bits=4，异构 Prompt，16 步精确一致）。",
+          sc1b_title: "Apple M5 Pro 64 GB（Metal 4 NAX）— 同权重单路大比拼与 Metal Batched MTP 扩展性",
+          sc1b_tag: "3.86× mlx-vlm · B=8 吞吐 3.63–4.33× · 卸载归零 0.00 GiB",
+          sc1b_sub: "左：完全相同的 mlx-community/Qwen4-35B-A3B-oQ4e-mtp 权重在 M5 Pro 64 GB（307 GB/s）单路实测。右：tensa Metal 4 NAX 紧凑分组 QMV MoE + 紧致 BM=8/16 NAX + 槽表融合单 CB Batched MTP K=1（5.87 s 加载，卸载归零 0.00 GiB）。",
           m_asr_a100_title: "A100 语音识别实测（同一 5.76 s 音频）",
           m_asr_a100_sub: "在 NVIDIA A100-SXM4-40GB 上直接对比 CUDA ASR 引擎（一字不差转写）",
           m_asr_a100_note: "tensa 在 125 ms 内单次编码输出双轨逐字+净化+口癖 Diff，零 Python；PyTorch Whisper 仅模型加载就需 13.11 s。",

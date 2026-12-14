@@ -57,7 +57,7 @@ Every `tensa` number below was measured live on real hardware through the single
 
 | Model Family | Workload (Warm) | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80) | VRAM & Highlights |
 | :--- | :--- | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Continuous Batching | **132.2 (`B=1`) · 185.7 (`B=4`) tok/s** | **257.5 (`B=1`) · 1,075.0 (`B=16`) · 2,260.8 (`B=32` HTTP) · 2,811.7 (Eng)** | `33.0 GiB -> 0.00 GiB` · `19.8 s` warm load + Marlin repack · beats vLLM `1.24–2.03×` across ALL batches |
+| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Continuous Batching | **132.2 (`B=1`) · 310.0 / 370.6 (`B=8` MTP) · 240.8 / 338.6 (`B=8` HTTP)** | **257.5 (`B=1`) · 1,075.0 (`B=16`) · 2,260.8 (`B=32` HTTP) · 2,811.7 (Eng)** | `0.00 GiB` unload · M5 `5.87 s` / A100 `19.8 s` load · beats vLLM `1.24–2.03×` across ALL batches |
 | **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (5.3–6.4 s audio) | **`3.04–3.28 s` (`2.06× RT`, `3.06 GiB`)** | **`1.34–1.62 s` (`3.94–3.96× RT`)** | `3.58 GiB -> 0.00 GiB` · parallel-group QMV doubles A100 speed |
 | **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`196.7–199.7 ms` (`31.7× RT`, `1.17 GiB`)** | **`125.3 ms` eng (`39.8× RT`) · `390 ms` CLI e2e** | `1.57 GiB -> 0.00 GiB` · exact word-for-word dual + filler diff |
 | **`IndexTTS-2.5`** | Zero-shot voice cloning + BigVGANv2 | **`4.37–4.40 s` (`0.84× RT`, `2.15 GiB`)** | **`5.19 s` / `5.50 s` audio (`1.06× RT`)** | `2.07 GiB -> 0.00 GiB` · faster-than-realtime zero-shot voice clone on A100 |
@@ -96,7 +96,7 @@ Additional NVIDIA A100-SXM4-40GB same-host baselines: `Ollama 0.40.22` (`qwen3.5
 | :--- | :--- | :--- | ---: | :--- |
 | **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native Metal 4, MTP `K=2`)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **132.2 tok/s** (`122.2` `<think>`) | **3.86× faster** than `mlx-vlm`; `5.22 s` load; `19.6 GiB` compact |
 | **LLM (`batch=1`)** | **`tensa 0.1.0`** *(Native Metal 4, Greedy)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **89.5 tok/s** | **2.62× faster** than `mlx-vlm` without MTP |
-| **LLM (`batch=2 / 4`)** | **`tensa 0.1.0`** *(Native Metal 4 Continuous Batching)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`dense_bits=4`) | **133.1 / 185.7 tok/s** | **2.20×** aggregate vs `b=1` (`parity_16=EXACT`); HTTP/SSE **`156.5 tok/s`** @ `b=4`; `0.00 GiB` unload |
+| **LLM (`batch=2 / 4 / 8`)** | **`tensa 0.1.0`** *(Native Metal 4 NAX + Batched MTP `K=1`)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **176.0 / 221.4 / 310.0 tok/s** *(SamePrompt **370.6**)* | **3.63–4.33×** vs `b=1` (`237.3` non-MTP); HTTP/SSE `b=8` (8b dense): **`240.8` Distinct / `338.6` SamePrompt**; `0.00 GiB` unload |
 | **LLM (`batch=1`)** | **Prior Rust+MLX 0.32.5** *(same host)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **99.4 tok/s** (`77.0` `<think>`) | `~15 s` cold load; `65.8 tok/s` JSON Schema |
 | **LLM (`batch=1`)** | **`mlx-vlm 0.8.4`** *(Python, mlx 0.32.5)* | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` | **31.9–34.2 tok/s** | `7.07 s` warm-cache load; `34.92 GiB` peak RAM |
 | **ASR (`5.76 s` WAV)** | **`tensa 0.1.0`** *(Native Metal 4, Dual)* | `cohere-transcribe-2.0-nano` | **197.6–210.3 ms (`29.1× RT`)** | `31.7× RT` on 6.24 s clip; `1.17 GiB -> 0.00 GiB` |

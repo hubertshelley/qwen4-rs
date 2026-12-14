@@ -605,13 +605,20 @@ kernel void moe_bucket_sort_native(
 
     if (tid == 0) {
         uint acc = 0u;
+        uint num_active = 0u;
         for (uint e = 0; e < p.E; ++e) {
             offsets[e] = acc;
             expert_offsets[e] = acc;
             atomic_store_explicit(&cursors[e], acc, memory_order_relaxed);
-            acc += atomic_load_explicit(&counts[e], memory_order_relaxed);
+            uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+            if (c > 0u) {
+                expert_offsets[p.E + 2u + num_active] = e;
+                ++num_active;
+            }
+            acc += c;
         }
         expert_offsets[p.E] = acc;
+        expert_offsets[p.E + 1u] = num_active;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -694,7 +701,11 @@ kernel void moe_grouped_gate_up_swiglu_4b(
     uint sg_idx [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    uint expert = tgid.z;
+    uint num_active = expert_offsets[p.E + 1u];
+    if (tgid.z >= num_active) {
+        return;
+    }
+    uint expert = expert_offsets[p.E + 2u + tgid.z];
     if (expert >= p.E) {
         return;
     }
@@ -710,7 +721,8 @@ kernel void moe_grouped_gate_up_swiglu_4b(
     uint sg_n = (sg_idx & 1) * 32;  // 0 or 32
     uint K = p.D;
     uint G = p.G;
-    uint n_groups = K / G;
+    uint g_shift = ctz(G);
+    uint n_groups = K >> g_shift;
     size_t row_bytes = size_t(K) >> 1;
     size_t expert_w_off = size_t(expert) * size_t(p.I) * row_bytes;
     size_t expert_sb_off = size_t(expert) * size_t(p.I) * size_t(n_groups);
@@ -914,7 +926,11 @@ kernel void moe_grouped_down_4b(
     uint sg_idx [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
-    uint expert = tgid.z;
+    uint num_active = expert_offsets[p.E + 1u];
+    if (tgid.z >= num_active) {
+        return;
+    }
+    uint expert = expert_offsets[p.E + 2u + tgid.z];
     if (expert >= p.E) {
         return;
     }
@@ -930,7 +946,8 @@ kernel void moe_grouped_down_4b(
     uint sg_n = (sg_idx & 1) * 32;  // 0 or 32
     uint K = p.I;
     uint G = p.G;
-    uint n_groups = K / G;
+    uint g_shift = ctz(G);
+    uint n_groups = K >> g_shift;
     size_t row_bytes = size_t(K) >> 1;
     size_t expert_w_off = size_t(expert) * size_t(p.D) * row_bytes;
     size_t expert_sb_off = size_t(expert) * size_t(p.D) * size_t(n_groups);
@@ -1185,6 +1202,96 @@ kernel void moe_router_gemm_bf16_tiled(
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Tight-M Intra-TG 4-Way Split-K Metal 4 NAX BF16 Router GEMM (`5 <= S < 64`)
+//     Reads `gate_w[256, 2048]` ONCE across all `S` tokens instead of `S` separate matvec reads
+//     (`40 MiB` vs `640 MiB` at `S=16`!), with 16 TGs x 4 NAX simdgroups = 64 NAX units and
+//     ZERO barriers inside the K loop!
+//     Grid (threadgroups): (ceil(E / 16), ceil(S / 16), 1), Threadgroup: (32, 4, 1).
+// ---------------------------------------------------------------------------
+
+kernel void moe_router_nax_bf16(
+    device bfloat* x [[buffer(0)]],
+    device bfloat* gate_w [[buffer(1)]],
+    device float* logits_out [[buffer(2)]],
+    constant MoeParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 16u;
+    constexpr uint BN = 16u;
+    constexpr uint BK = 64u;
+
+    uint m_block = tgid.y * BM;
+    uint n_block = tgid.x * BN;
+    if (m_block >= p.S || n_block >= p.E) {
+        return;
+    }
+    int m_rem = int(min(BM, p.S - m_block));
+    int n_rem = int(min(BN, p.E - n_block));
+    uint tid = sg_idx * 32u + lane;
+
+#if __METAL_VERSION__ >= 400
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 64,
+        false, // transpose_left
+        true,  // transpose_right: gate_w is [E, D] row-major
+        true,  // relaxed_precision
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm_op;
+    auto c = mm_op.get_destination_cooperative_tensor<DevBf16Tensor, DevBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) {
+            c[i] = 0.0f;
+        }
+    }
+
+    for (uint k_base = sg_idx * BK; k_base < p.D; k_base += 4u * BK) {
+        auto a_sub = DevBf16Tensor(
+            x + size_t(m_block) * size_t(p.D) + k_base,
+            dextents<int, 2>(64, m_rem),
+            array<int, 2>{1, int(p.D)}
+        );
+        auto b_sub = DevBf16Tensor(
+            gate_w + size_t(n_block) * size_t(p.D) + k_base,
+            dextents<int, 2>(64, n_rem),
+            array<int, 2>{1, int(p.D)}
+        );
+        mm_op.run(a_sub, b_sub, c);
+    }
+
+    threadgroup float partial[4 * BM * BN];
+    uint sg_off = sg_idx * (BM * BN);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) {
+            auto coord = c.get_multidimensional_index(i);
+            partial[sg_off + uint(coord[1]) * BN + uint(coord[0])] = c[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint TILE = BM * BN;
+    for (uint idx = tid; idx < TILE; idx += 128u) {
+        uint lm = idx >> 4;
+        uint ln = idx & 15u;
+        uint gm = m_block + lm;
+        uint gn = n_block + ln;
+        if (gm < p.S && gn < p.E) {
+            logits_out[size_t(gm) * size_t(p.E) + gn] =
+                partial[0u * TILE + idx] + partial[1u * TILE + idx]
+              + partial[2u * TILE + idx] + partial[3u * TILE + idx];
+        }
+    }
+#else
+    (void)x; (void)gate_w; (void)logits_out; (void)m_rem; (void)n_rem; (void)tid;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // 7. MEGA-FUSED Small-M (`M = 2, 3, 4` MTP Verify!) Shared Expert
 //    `gate_proj + up_proj + SwiGLU + shared_expert_gate` (`clade:RFC-69`)!
 //    Eliminates 80 dispatches AND 40 catastrophic `N=1` single-simdgroup stalls per verify cycle!
@@ -1385,3 +1492,607 @@ inline void moe_shared_fused_qmm_impl(
 DEFINE_MOE_SHARED_FUSED_SMALL_M(8)
 DEFINE_MOE_SHARED_FUSED_SMALL_M(6)
 DEFINE_MOE_SHARED_FUSED_SMALL_M(4)
+
+// ---------------------------------------------------------------------------
+// 7b. MEGA-FUSED Continuous-Batching (`S = 5..32`) Shared Expert
+//     `gate_proj + up_proj + SwiGLU + shared_expert_gate`!
+//     Eliminates 80 dispatches AND 40 single-TG `N=1` `shared_expert_gate` stalls at `S=5..32`!
+// ---------------------------------------------------------------------------
+
+struct SharedSmallMParams {
+    uint S;
+    uint D;
+    uint I;
+    uint g_gu;
+    uint g_sg;
+};
+
+template <int BITS>
+inline void moe_shared_fused_small_m_impl(
+    const device bfloat* x,
+    const device uchar* gu_w,
+    const device bfloat* gu_s,
+    const device bfloat* gu_b,
+    const device uchar* sg_w,
+    const device bfloat* sg_s,
+    const device bfloat* sg_b,
+    device bfloat* act_out,
+    device bfloat* gate_out,
+    constant SharedSmallMParams& p,
+    uint lane,
+    uint sg_id
+) {
+    constexpr uint NR = 2u;
+    uint act_sgs = (p.I + NR - 1u) / NR;
+    if (sg_id > act_sgs) {
+        return;
+    }
+
+    uint K = p.D;
+    size_t row_bytes = (size_t(K) * size_t(BITS)) >> 3;
+
+    if (sg_id == act_sgs) {
+        uint g_shift_sg = ctz(p.g_sg);
+        for (uint m0 = 0u; m0 < p.S; m0 += 8u) {
+            uint mc = min(8u, p.S - m0);
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint kb = 0u; kb < K; kb += 256u) {
+                uint ki = kb + lane * 8u;
+                if (ki < K) {
+                    float wv[8];
+                    moe_load_8<BITS>(sg_w, ki, wv);
+                    uint gi = ki >> g_shift_sg;
+                    float sc = float(sg_s[gi]);
+                    float bi = float(sg_b[gi]);
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 8u; ++m) {
+                        if (m < mc) {
+                            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(
+                                x + size_t(m0 + m) * size_t(K) + ki
+                            );
+                            bfloat4 x0 = xp[0], x1 = xp[1];
+                            float xv[8] = {
+                                float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                                float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+                            };
+                            float xs = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                                     + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                            float d0 = fma(wv[0], xv[0], fma(wv[2], xv[2], fma(wv[4], xv[4], wv[6] * xv[6])));
+                            float d1 = fma(wv[1], xv[1], fma(wv[3], xv[3], fma(wv[5], xv[5], wv[7] * xv[7])));
+                            acc[m] = fma(d0 + d1, sc, fma(xs, bi, acc[m]));
+                        }
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < 8u; ++m) {
+                if (m < mc) {
+                    float res = simd_sum(acc[m]);
+                    if (lane == 0u) {
+                        gate_out[m0 + m] = bfloat(res);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    uint row0 = sg_id * NR;
+    uint g_shift_gu = ctz(p.g_gu);
+    uint n_groups = K >> g_shift_gu;
+    const device uchar* gw_r[NR];
+    const device bfloat* gs_r[NR];
+    const device bfloat* gb_r[NR];
+    const device uchar* uw_r[NR];
+    const device bfloat* us_r[NR];
+    const device bfloat* ub_r[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        uint gr = min(row0 + r, p.I - 1u);
+        uint ur = p.I + gr;
+        gw_r[r] = gu_w + size_t(gr) * row_bytes;
+        gs_r[r] = gu_s + size_t(gr) * size_t(n_groups);
+        gb_r[r] = gu_b + size_t(gr) * size_t(n_groups);
+        uw_r[r] = gu_w + size_t(ur) * row_bytes;
+        us_r[r] = gu_s + size_t(ur) * size_t(n_groups);
+        ub_r[r] = gu_b + size_t(ur) * size_t(n_groups);
+    }
+
+    for (uint m0 = 0u; m0 < p.S; m0 += 8u) {
+        uint mc = min(8u, p.S - m0);
+        float g_acc[NR][8];
+        float u_acc[NR][8];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < 8u; ++m) {
+                g_acc[r][m] = 0.0f;
+                u_acc[r][m] = 0.0f;
+            }
+        }
+
+        for (uint kb = 0u; kb < K; kb += 256u) {
+            uint ki = kb + lane * 8u;
+            if (ki < K) {
+                uint gi = ki >> g_shift_gu;
+                float wg[NR][8];
+                float wu[NR][8];
+                float gsc[NR], gbi[NR], usc[NR], ubi[NR];
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < NR; ++r) {
+                    moe_load_8<BITS>(gw_r[r], ki, wg[r]);
+                    moe_load_8<BITS>(uw_r[r], ki, wu[r]);
+                    gsc[r] = float(gs_r[r][gi]);
+                    gbi[r] = float(gb_r[r][gi]);
+                    usc[r] = float(us_r[r][gi]);
+                    ubi[r] = float(ub_r[r][gi]);
+                }
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < 8u; ++m) {
+                    if (m < mc) {
+                        const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(
+                            x + size_t(m0 + m) * size_t(K) + ki
+                        );
+                        bfloat4 x0 = xp[0], x1 = xp[1];
+                        float xv[8] = {
+                            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+                        };
+                        float xs = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                                 + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                        #pragma clang loop unroll(full)
+                        for (uint r = 0u; r < NR; ++r) {
+                            float dg0 = fma(wg[r][0], xv[0], fma(wg[r][2], xv[2], fma(wg[r][4], xv[4], wg[r][6] * xv[6])));
+                            float dg1 = fma(wg[r][1], xv[1], fma(wg[r][3], xv[3], fma(wg[r][5], xv[5], wg[r][7] * xv[7])));
+                            float du0 = fma(wu[r][0], xv[0], fma(wu[r][2], xv[2], fma(wu[r][4], xv[4], wu[r][6] * xv[6])));
+                            float du1 = fma(wu[r][1], xv[1], fma(wu[r][3], xv[3], fma(wu[r][5], xv[5], wu[r][7] * xv[7])));
+                            g_acc[r][m] = fma(dg0 + dg1, gsc[r], fma(xs, gbi[r], g_acc[r][m]));
+                            u_acc[r][m] = fma(du0 + du1, usc[r], fma(xs, ubi[r], u_acc[r][m]));
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < 8u; ++m) {
+                if (m < mc) {
+                    float gv = simd_sum(g_acc[r][m]);
+                    float uv = simd_sum(u_acc[r][m]);
+                    if (lane == 0u && (row0 + r) < p.I) {
+                        act_out[size_t(m0 + m) * size_t(p.I) + row0 + r] =
+                            bfloat((gv / (1.0f + exp(-gv))) * uv);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_MOE_SHARED_SMALL_M(BITS)                                                    \
+    kernel void moe_shared_gate_up_swiglu_small_m_##BITS##b(                               \
+        const device bfloat* x [[buffer(0)]],                                              \
+        const device uchar* gu_w [[buffer(1)]],                                            \
+        const device bfloat* gu_s [[buffer(2)]],                                           \
+        const device bfloat* gu_b [[buffer(3)]],                                           \
+        const device uchar* sg_w [[buffer(4)]],                                            \
+        const device bfloat* sg_s [[buffer(5)]],                                           \
+        const device bfloat* sg_b [[buffer(6)]],                                           \
+        device bfloat* act_out [[buffer(7)]],                                              \
+        device bfloat* gate_out [[buffer(8)]],                                             \
+        constant SharedSmallMParams& p [[buffer(9)]],                                      \
+        uint lane [[thread_index_in_simdgroup]],                                           \
+        uint2 gid [[thread_position_in_grid]]                                              \
+    ) {                                                                                    \
+        moe_shared_fused_small_m_impl<BITS>(                                               \
+            x, gu_w, gu_s, gu_b, sg_w, sg_s, sg_b, act_out, gate_out, p, lane, gid.y);     \
+    }
+
+DEFINE_MOE_SHARED_SMALL_M(8)
+DEFINE_MOE_SHARED_SMALL_M(6)
+DEFINE_MOE_SHARED_SMALL_M(4)
+
+// ---------------------------------------------------------------------------
+// 8. Zero-TG-Memory, Zero-Spill Compact Active-Expert MoE Kernels (`S = 2..15` Continuous Batching)
+//    Replaces NAX `moe_grouped_*` for small-batch decode/verify where each active expert serves
+//    only 1..8 tokens (NAX's 13.8 KiB TG SRAM + 16x32 tile pads waste 80-94% of work).
+//    - `moe_compact_qmv_gate_up_4b`: NR=2, Grid `(32, ceil(I/2), min(E, S*top_k))`, TG `(32, 4, 1)`.
+//      Reads each active expert's 4-bit `gate_w`/`up_w` ONCE per up to 4 sharing tokens!
+//    - `moe_compact_qmv_down_4b`:    NR=4, Grid `(32, ceil(D/4), min(E, S*top_k))`, TG `(32, 4, 1)`.
+//      For `K == 512`, loads each active expert's 4-bit `down_w` (`uint2`) + `s`/`b` ONCE into
+//      registers across ALL tokens sharing that expert!
+// ---------------------------------------------------------------------------
+
+kernel void moe_compact_qmv_gate_up_4b(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* expert_offsets [[buffer(1)]],
+    const device uint* sorted_slots [[buffer(2)]],
+    const device uchar* gate_w [[buffer(3)]],
+    const device bfloat* gate_s [[buffer(4)]],
+    const device bfloat* gate_b [[buffer(5)]],
+    const device uchar* up_w [[buffer(6)]],
+    const device bfloat* up_s [[buffer(7)]],
+    const device bfloat* up_b [[buffer(8)]],
+    device bfloat* inter_out [[buffer(9)]],
+    constant MoeParams& p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint NR = 2u;
+    uint row0 = gid.y * NR;
+    uint num_active = expert_offsets[p.E + 1u];
+    if (row0 >= p.I || gid.z >= num_active) {
+        return;
+    }
+    uint expert = expert_offsets[p.E + 2u + gid.z];
+    if (expert >= p.E) {
+        return;
+    }
+    uint start = expert_offsets[expert];
+    uint end = expert_offsets[expert + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+
+    uint K = p.D;
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_bytes = size_t(K) >> 1;
+    size_t expert_w_off = size_t(expert) * size_t(p.I) * row_bytes;
+    size_t expert_sb_off = size_t(expert) * size_t(p.I) * size_t(n_groups);
+
+    const device uchar* gw_r[NR];
+    const device bfloat* gs_r[NR];
+    const device bfloat* gb_r[NR];
+    const device uchar* uw_r[NR];
+    const device bfloat* us_r[NR];
+    const device bfloat* ub_r[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        uint row = min(row0 + r, p.I - 1u);
+        gw_r[r] = gate_w + expert_w_off + size_t(row) * row_bytes;
+        gs_r[r] = gate_s + expert_sb_off + size_t(row) * size_t(n_groups);
+        gb_r[r] = gate_b + expert_sb_off + size_t(row) * size_t(n_groups);
+        uw_r[r] = up_w + expert_w_off + size_t(row) * row_bytes;
+        us_r[r] = up_s + expert_sb_off + size_t(row) * size_t(n_groups);
+        ub_r[r] = up_b + expert_sb_off + size_t(row) * size_t(n_groups);
+    }
+
+    if (cnt == 1u) {
+        uint slot = sorted_slots[start];
+        const device bfloat* xs = x + size_t(slot / p.top_k) * size_t(K);
+        float g_acc[NR] = {0.0f, 0.0f};
+        float u_acc[NR] = {0.0f, 0.0f};
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(xs + k_idx);
+                bfloat4 x0 = xp[0];
+                bfloat4 x1 = xp[1];
+                float xv0 = float(x0.x), xv1 = float(x0.y), xv2 = float(x0.z), xv3 = float(x0.w);
+                float xv4 = float(x1.x), xv5 = float(x1.y), xv6 = float(x1.z), xv7 = float(x1.w);
+                float x_sum = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
+                uint g_idx = k_idx >> g_shift;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < NR; ++r) {
+                    uint gp = *reinterpret_cast<const device uint*>(gw_r[r] + (k_idx >> 1));
+                    float wv[8];
+                    unpack_8_u4(gp, wv);
+                    float dg0 = fma(wv[0], xv0, fma(wv[2], xv2, fma(wv[4], xv4, wv[6] * xv6)));
+                    float dg1 = fma(wv[1], xv1, fma(wv[3], xv3, fma(wv[5], xv5, wv[7] * xv7)));
+                    g_acc[r] = fma(dg0 + dg1, float(gs_r[r][g_idx]), fma(x_sum, float(gb_r[r][g_idx]), g_acc[r]));
+
+                    uint up_p = *reinterpret_cast<const device uint*>(uw_r[r] + (k_idx >> 1));
+                    unpack_8_u4(up_p, wv);
+                    float du0 = fma(wv[0], xv0, fma(wv[2], xv2, fma(wv[4], xv4, wv[6] * xv6)));
+                    float du1 = fma(wv[1], xv1, fma(wv[3], xv3, fma(wv[5], xv5, wv[7] * xv7)));
+                    u_acc[r] = fma(du0 + du1, float(us_r[r][g_idx]), fma(x_sum, float(ub_r[r][g_idx]), u_acc[r]));
+                }
+            }
+        }
+        size_t out_base = size_t(slot) * size_t(p.I);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            float gv = simd_sum(g_acc[r]);
+            float uv = simd_sum(u_acc[r]);
+            if (lane == 0u && (row0 + r) < p.I) {
+                inter_out[out_base + row0 + r] = bfloat((gv / (1.0f + exp(-gv))) * uv);
+            }
+        }
+        return;
+    }
+
+    if (cnt == 2u) {
+        uint slot0 = sorted_slots[start];
+        uint slot1 = sorted_slots[start + 1u];
+        const device bfloat* xs0 = x + size_t(slot0 / p.top_k) * size_t(K);
+        const device bfloat* xs1 = x + size_t(slot1 / p.top_k) * size_t(K);
+        float g0[NR] = {0.0f, 0.0f};
+        float g1[NR] = {0.0f, 0.0f};
+        float u0[NR] = {0.0f, 0.0f};
+        float u1[NR] = {0.0f, 0.0f};
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                const device bfloat4* xp0 = reinterpret_cast<const device bfloat4*>(xs0 + k_idx);
+                const device bfloat4* xp1 = reinterpret_cast<const device bfloat4*>(xs1 + k_idx);
+                bfloat4 a0 = xp0[0], a1 = xp0[1];
+                bfloat4 b0 = xp1[0], b1 = xp1[1];
+                float xs0_sum = ((float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w)))
+                              + ((float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w)));
+                float xs1_sum = ((float(b0.x) + float(b0.y)) + (float(b0.z) + float(b0.w)))
+                              + ((float(b1.x) + float(b1.y)) + (float(b1.z) + float(b1.w)));
+                uint g_idx = k_idx >> g_shift;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < NR; ++r) {
+                    uint gp = *reinterpret_cast<const device uint*>(gw_r[r] + (k_idx >> 1));
+                    float wv[8];
+                    unpack_8_u4(gp, wv);
+                    float gsc = float(gs_r[r][g_idx]);
+                    float gbi = float(gb_r[r][g_idx]);
+                    float d0a = fma(wv[0], float(a0.x), fma(wv[2], float(a0.z), fma(wv[4], float(a1.x), wv[6] * float(a1.z))));
+                    float d0b = fma(wv[1], float(a0.y), fma(wv[3], float(a0.w), fma(wv[5], float(a1.y), wv[7] * float(a1.w))));
+                    g0[r] = fma(d0a + d0b, gsc, fma(xs0_sum, gbi, g0[r]));
+                    float d1a = fma(wv[0], float(b0.x), fma(wv[2], float(b0.z), fma(wv[4], float(b1.x), wv[6] * float(b1.z))));
+                    float d1b = fma(wv[1], float(b0.y), fma(wv[3], float(b0.w), fma(wv[5], float(b1.y), wv[7] * float(b1.w))));
+                    g1[r] = fma(d1a + d1b, gsc, fma(xs1_sum, gbi, g1[r]));
+
+                    uint up_p = *reinterpret_cast<const device uint*>(uw_r[r] + (k_idx >> 1));
+                    unpack_8_u4(up_p, wv);
+                    float usc = float(us_r[r][g_idx]);
+                    float ubi = float(ub_r[r][g_idx]);
+                    float e0a = fma(wv[0], float(a0.x), fma(wv[2], float(a0.z), fma(wv[4], float(a1.x), wv[6] * float(a1.z))));
+                    float e0b = fma(wv[1], float(a0.y), fma(wv[3], float(a0.w), fma(wv[5], float(a1.y), wv[7] * float(a1.w))));
+                    u0[r] = fma(e0a + e0b, usc, fma(xs0_sum, ubi, u0[r]));
+                    float e1a = fma(wv[0], float(b0.x), fma(wv[2], float(b0.z), fma(wv[4], float(b1.x), wv[6] * float(b1.z))));
+                    float e1b = fma(wv[1], float(b0.y), fma(wv[3], float(b0.w), fma(wv[5], float(b1.y), wv[7] * float(b1.w))));
+                    u1[r] = fma(e1a + e1b, usc, fma(xs1_sum, ubi, u1[r]));
+                }
+            }
+        }
+        size_t ob0 = size_t(slot0) * size_t(p.I);
+        size_t ob1 = size_t(slot1) * size_t(p.I);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            float gv0 = simd_sum(g0[r]);
+            float uv0 = simd_sum(u0[r]);
+            float gv1 = simd_sum(g1[r]);
+            float uv1 = simd_sum(u1[r]);
+            if (lane == 0u && (row0 + r) < p.I) {
+                inter_out[ob0 + row0 + r] = bfloat((gv0 / (1.0f + exp(-gv0))) * uv0);
+                inter_out[ob1 + row0 + r] = bfloat((gv1 / (1.0f + exp(-gv1))) * uv1);
+            }
+        }
+        return;
+    }
+
+    for (uint m0 = start; m0 < end; m0 += 4u) {
+        uint c = min(4u, end - m0);
+        uint s_ids[4];
+        const device bfloat* x_ptrs[4];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < 4u; ++m) {
+            uint slot = sorted_slots[m0 + min(m, c - 1u)];
+            s_ids[m] = slot;
+            x_ptrs[m] = x + size_t(slot / p.top_k) * size_t(K);
+        }
+        float g_acc[NR][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        float u_acc[NR][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                bfloat4 xa[4];
+                bfloat4 xb[4];
+                float x_sum[4];
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (m < c) {
+                        const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x_ptrs[m] + k_idx);
+                        bfloat4 v0 = xp[0];
+                        bfloat4 v1 = xp[1];
+                        xa[m] = v0;
+                        xb[m] = v1;
+                        x_sum[m] = ((float(v0.x) + float(v0.y)) + (float(v0.z) + float(v0.w)))
+                                 + ((float(v1.x) + float(v1.y)) + (float(v1.z) + float(v1.w)));
+                    }
+                }
+                uint g_idx = k_idx >> g_shift;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < NR; ++r) {
+                    uint gp = *reinterpret_cast<const device uint*>(gw_r[r] + (k_idx >> 1));
+                    float wv[8];
+                    unpack_8_u4(gp, wv);
+                    float gsc = float(gs_r[r][g_idx]);
+                    float gbi = float(gb_r[r][g_idx]);
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 4u; ++m) {
+                        if (m < c) {
+                            bfloat4 v0 = xa[m];
+                            bfloat4 v1 = xb[m];
+                            float d0 = fma(wv[0], float(v0.x), fma(wv[2], float(v0.z),
+                                       fma(wv[4], float(v1.x), wv[6] * float(v1.z))));
+                            float d1 = fma(wv[1], float(v0.y), fma(wv[3], float(v0.w),
+                                       fma(wv[5], float(v1.y), wv[7] * float(v1.w))));
+                            g_acc[r][m] = fma(d0 + d1, gsc, fma(x_sum[m], gbi, g_acc[r][m]));
+                        }
+                    }
+
+                    uint up_p = *reinterpret_cast<const device uint*>(uw_r[r] + (k_idx >> 1));
+                    unpack_8_u4(up_p, wv);
+                    float usc = float(us_r[r][g_idx]);
+                    float ubi = float(ub_r[r][g_idx]);
+                    #pragma clang loop unroll(full)
+                    for (uint m = 0u; m < 4u; ++m) {
+                        if (m < c) {
+                            bfloat4 v0 = xa[m];
+                            bfloat4 v1 = xb[m];
+                            float d0 = fma(wv[0], float(v0.x), fma(wv[2], float(v0.z),
+                                       fma(wv[4], float(v1.x), wv[6] * float(v1.z))));
+                            float d1 = fma(wv[1], float(v0.y), fma(wv[3], float(v0.w),
+                                       fma(wv[5], float(v1.y), wv[7] * float(v1.w))));
+                            u_acc[r][m] = fma(d0 + d1, usc, fma(x_sum[m], ubi, u_acc[r][m]));
+                        }
+                    }
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            if ((row0 + r) < p.I) {
+                #pragma clang loop unroll(full)
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (m < c) {
+                        float gv = simd_sum(g_acc[r][m]);
+                        float uv = simd_sum(u_acc[r][m]);
+                        if (lane == 0u) {
+                            inter_out[size_t(s_ids[m]) * size_t(p.I) + row0 + r] =
+                                bfloat((gv / (1.0f + exp(-gv))) * uv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void moe_compact_qmv_down_4b(
+    const device bfloat* inter [[buffer(0)]],
+    const device uint* expert_offsets [[buffer(1)]],
+    const device uint* sorted_slots [[buffer(2)]],
+    const device float* top_weights [[buffer(3)]],
+    const device uchar* down_w [[buffer(4)]],
+    const device bfloat* down_s [[buffer(5)]],
+    const device bfloat* down_b [[buffer(6)]],
+    device bfloat* expert_out [[buffer(7)]],
+    constant MoeParams& p [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint NR = 4u;
+    uint row0 = gid.y * NR;
+    uint num_active = expert_offsets[p.E + 1u];
+    if (row0 >= p.D || gid.z >= num_active) {
+        return;
+    }
+    uint expert = expert_offsets[p.E + 2u + gid.z];
+    if (expert >= p.E) {
+        return;
+    }
+    uint start = expert_offsets[expert];
+    uint end = expert_offsets[expert + 1u];
+    if (start >= end) {
+        return;
+    }
+
+    uint K = p.I;
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_bytes = size_t(K) >> 1;
+    size_t expert_w_off = size_t(expert) * size_t(p.D) * row_bytes;
+    size_t expert_sb_off = size_t(expert) * size_t(p.D) * size_t(n_groups);
+
+    // Zero-K-loop optimal path for `K == 512`: loads 4-bit weights (`uint2`) + `s`/`b` ONCE into
+    // registers for the ENTIRE expert and reuses them across every sharing token (`cnt = 1..S`)!
+    if (K == 512u) {
+        uint k_idx = lane * 16u;
+        uint g_idx = k_idx >> g_shift;
+        uint k_byte = k_idx >> 1;
+        const device uchar* ew_base = down_w + expert_w_off + k_byte;
+        const device bfloat* es_base = down_s + expert_sb_off + g_idx;
+        const device bfloat* eb_base = down_b + expert_sb_off + g_idx;
+
+        uint2 dp[NR];
+        float sc[NR];
+        float bi[NR];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            uint row = min(row0 + r, p.D - 1u);
+            dp[r] = *reinterpret_cast<const device uint2*>(ew_base + size_t(row) * row_bytes);
+            sc[r] = float(es_base[size_t(row) * size_t(n_groups)]);
+            bi[r] = float(eb_base[size_t(row) * size_t(n_groups)]);
+        }
+
+        for (uint m = start; m < end; ++m) {
+            uint slot = sorted_slots[m];
+            float wt = top_weights[slot];
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(
+                inter + size_t(slot) * 512u + k_idx
+            );
+            bfloat4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            float xa0 = float(x0.x), xa1 = float(x0.y), xa2 = float(x0.z), xa3 = float(x0.w);
+            float xa4 = float(x1.x), xa5 = float(x1.y), xa6 = float(x1.z), xa7 = float(x1.w);
+            float xb0 = float(x2.x), xb1 = float(x2.y), xb2 = float(x2.z), xb3 = float(x2.w);
+            float xb4 = float(x3.x), xb5 = float(x3.y), xb6 = float(x3.z), xb7 = float(x3.w);
+            float x_sum = ((xa0 + xa1) + (xa2 + xa3)) + ((xa4 + xa5) + (xa6 + xa7))
+                        + ((xb0 + xb1) + (xb2 + xb3)) + ((xb4 + xb5) + (xb6 + xb7));
+
+            size_t out_base = size_t(slot) * size_t(p.D);
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < NR; ++r) {
+                float wa[8], wb[8];
+                unpack_8_u4(dp[r].x, wa);
+                unpack_8_u4(dp[r].y, wb);
+                float d0 = fma(wa[0], xa0, fma(wa[2], xa2, fma(wa[4], xa4, wa[6] * xa6)));
+                float d1 = fma(wa[1], xa1, fma(wa[3], xa3, fma(wa[5], xa5, wa[7] * xa7)));
+                float d2 = fma(wb[0], xb0, fma(wb[2], xb2, fma(wb[4], xb4, wb[6] * xb6)));
+                float d3 = fma(wb[1], xb1, fma(wb[3], xb3, fma(wb[5], xb5, wb[7] * xb7)));
+                float val = fma((d0 + d1) + (d2 + d3), sc[r], x_sum * bi[r]);
+                float dv = simd_sum(val);
+                if (lane == 0u && (row0 + r) < p.D) {
+                    expert_out[out_base + row0 + r] = bfloat(dv * wt);
+                }
+            }
+        }
+        return;
+    }
+
+    const device uchar* dw_r[NR];
+    const device bfloat* ds_r[NR];
+    const device bfloat* db_r[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        uint row = min(row0 + r, p.D - 1u);
+        dw_r[r] = down_w + expert_w_off + size_t(row) * row_bytes;
+        ds_r[r] = down_s + expert_sb_off + size_t(row) * size_t(n_groups);
+        db_r[r] = down_b + expert_sb_off + size_t(row) * size_t(n_groups);
+    }
+    for (uint m = start; m < end; ++m) {
+        uint slot = sorted_slots[m];
+        float wt = top_weights[slot];
+        const device bfloat* xs = inter + size_t(slot) * size_t(K);
+        float acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(xs + k_idx);
+                bfloat4 x0 = xp[0];
+                bfloat4 x1 = xp[1];
+                float xv0 = float(x0.x), xv1 = float(x0.y), xv2 = float(x0.z), xv3 = float(x0.w);
+                float xv4 = float(x1.x), xv5 = float(x1.y), xv6 = float(x1.z), xv7 = float(x1.w);
+                float x_sum = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
+                uint g_idx = k_idx >> g_shift;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < NR; ++r) {
+                    uint dp = *reinterpret_cast<const device uint*>(dw_r[r] + (k_idx >> 1));
+                    float wv[8];
+                    unpack_8_u4(dp, wv);
+                    float d0 = fma(wv[0], xv0, fma(wv[2], xv2, fma(wv[4], xv4, wv[6] * xv6)));
+                    float d1 = fma(wv[1], xv1, fma(wv[3], xv3, fma(wv[5], xv5, wv[7] * xv7)));
+                    acc[r] = fma(d0 + d1, float(ds_r[r][g_idx]), fma(x_sum, float(db_r[r][g_idx]), acc[r]));
+                }
+            }
+        }
+        size_t out_base = size_t(slot) * size_t(p.D);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            float dv = simd_sum(acc[r]);
+            if (lane == 0u && (row0 + r) < p.D) {
+                expert_out[out_base + row0 + r] = bfloat(dv * wt);
+            }
+        }
+    }
+}

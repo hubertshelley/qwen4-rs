@@ -50,8 +50,20 @@ pub struct LaunchTuning {
     /// register-resident half-warp-per-row grouped MoE).
     pub grouped_moe_down_bn: u32,
     /// Use compact active-expert list (`expert_offsets[E+1..]`) and `grid.z = min(E, S*top_k)` in
-    /// `moe_grouped_prefill_4b` (`true` on CUDA, `false` on Metal).
+    /// `moe_grouped_prefill_4b`.
     pub grouped_moe_compact_experts: bool,
+    /// Maximum `S` where `moe_grouped_prefill_4b` dispatches zero-TG-memory compact active-expert
+    /// QMV kernels (`moe_compact_qmv_gate_up_4b` / `moe_compact_qmv_down_4b`) instead of tiled NAX
+    /// `moe_grouped_*` (`15` on Metal so `S = 2..15` avoids NAX 16x32 padding waste, `0` on CUDA).
+    pub compact_moe_qmv_max_s: u32,
+    /// Maximum `S` where fused small-M HC (`hc_up_post_mix_small_m_*`) and MoE shared expert
+    /// (`moe_shared_gate_up_swiglu_small_m_*`) kernels handle `5 <= S <= small_m_fused_max_s`
+    /// (`16` on Metal, `0` on CUDA).
+    pub small_m_fused_max_s: u32,
+    /// Use Metal 4 NAX tight-M `qmm_nax8` (`BM=8`) / `qmm_nax16` (`BM=16`) kernels for
+    /// `5 <= M <= 16` wide projections (`N >= tiled_qmm_min_n`) instead of scalar `qmm_small_m`
+    /// or padded `64x64` `qmm_tiled` (`true` on Metal 4 NAX, `false` otherwise).
+    pub nax_cb_qmm: bool,
     /// Use SM80+ BF16 Tensor Core `qmm_tc16`/`qmm_tc32` (`BN=16, BK=128`, 2-stage SMEM, optional
     /// Split-K) for continuous batching `5 <= M <= 32, N > 32` (`true` on SM80+ CUDA, `false` on
     /// Metal).
@@ -135,21 +147,24 @@ mod metal_impl {
                 moe_shared: 2,
                 hc_up: [4, 4, 4, 2],
             },
-            concurrent_decode: false,
+            concurrent_decode: true,
             fuse_hc_inject_norm_down: false,
             fuse_moe_router_topk: false,
             fuse_moe_shared_down: false,
             multiblock_argmax: false,
-            grouped_moe_min_s: 16,
-            tiled_qmm_min_m: if profile.has_nax { 8 } else { 9 },
-            tiled_qmm_min_n: 0,
+            grouped_moe_min_s: 4,
+            tiled_qmm_min_m: 9,
+            tiled_qmm_min_n: 1024,
             small_m_nr: 2,
             splitk_small_m_max_n: 0,
             grouped_moe_gate_up_bn: 64,
             grouped_moe_down_bn: 64,
-            grouped_moe_compact_experts: false,
+            grouped_moe_compact_experts: true,
+            compact_moe_qmv_max_s: 16,
+            small_m_fused_max_s: 16,
+            nax_cb_qmm: profile.has_nax,
             tc_cb_qmm: false,
-            batched_slot_tables: false,
+            batched_slot_tables: true,
             marlin_sm80: false,
             sm_count: 0,
         }
@@ -259,6 +274,9 @@ mod cuda_impl {
                 grouped_moe_gate_up_bn: 8,
                 grouped_moe_down_bn: 32,
                 grouped_moe_compact_experts: true,
+                compact_moe_qmv_max_s: 0,
+                small_m_fused_max_s: 0,
+                nax_cb_qmm: false,
                 tc_cb_qmm: self.compute_capability().0 >= 8,
                 batched_slot_tables: true,
                 marlin_sm80: self.compute_capability().0 >= 8,

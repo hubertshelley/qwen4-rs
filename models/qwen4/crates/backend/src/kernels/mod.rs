@@ -170,6 +170,14 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional multi-block BF16 argmax (`S <= 16`), loaded when
     /// `LaunchTuning::multiblock_argmax` is set.
     pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Optional zero-TG-memory compact active-expert MoE kernels (`gate_up`, `down`) for small-S
+    /// grouped batching (`S <= LaunchTuning::compact_moe_qmv_max_s`), loaded on Metal.
+    pub moe_compact_qmv_4b: Option<(B::Kernel, B::Kernel)>,
+    /// Optional tight-M 4-way Split-K Metal 4 NAX BF16 router GEMM (`5 <= S < 64`).
+    pub moe_router_nax: Option<B::Kernel>,
+    /// Optional fused small-M (`5 <= S <= small_m_fused_max_s`) MoE shared expert `gate_up +
+    /// SwiGLU + shared_gate` (`[8b/6b/4b]`), loaded on Metal.
+    pub moe_shared_fused_small_m: Option<[B::Kernel; 3]>,
     /// Optional indirect pointer-table batched kernels for GDN/QSA/PLE continuous batching,
     /// loaded when `LaunchTuning::batched_slot_tables` is set.
     batched_slots: Option<BatchedSlotKernels<B>>,
@@ -281,6 +289,28 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             } else {
                 (None, None, None, None)
             };
+        let moe_compact_qmv_4b = if tuning.compact_moe_qmv_max_s > 0 {
+            Some((
+                lib.kernel("moe_compact_qmv_gate_up_4b")?,
+                lib.kernel("moe_compact_qmv_down_4b")?,
+            ))
+        } else {
+            None
+        };
+        let moe_router_nax = if tuning.nax_cb_qmm {
+            Some(lib.kernel("moe_router_nax_bf16")?)
+        } else {
+            None
+        };
+        let moe_shared_fused_small_m = if tuning.small_m_fused_max_s >= 5 {
+            Some([
+                lib.kernel("moe_shared_gate_up_swiglu_small_m_8b")?,
+                lib.kernel("moe_shared_gate_up_swiglu_small_m_6b")?,
+                lib.kernel("moe_shared_gate_up_swiglu_small_m_4b")?,
+            ])
+        } else {
+            None
+        };
         let batched_slots = if tuning.batched_slot_tables {
             Some(BatchedSlotKernels {
                 gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
@@ -394,6 +424,9 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             marlin,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
+            moe_compact_qmv_4b,
+            moe_router_nax,
+            moe_shared_fused_small_m,
             batched_slots,
             moe_router_done,
             argmax_partial_vals,
@@ -815,9 +848,15 @@ impl<B: Backend> Qwen4Kernels<B> {
         )
     }
 
+    /// Whether [`Self::hc_up_post_mix_fused_m`] supports this sequence length and bit-width.
+    #[must_use]
+    pub const fn can_fuse_hc_up_post_mix_m(&self, s: u32, bits: u32) -> bool {
+        matches!(bits, 8 | 6 | 4) && matches!(s, 1..=4)
+    }
+
     /// Encodes mega-fused `S = 1..4` Hyper-Connections `scale_silu + up_proj + post_mix + inject`
     /// in ONE single dispatch (`clade:RFC-69`), eliminating 162 dispatches/cycle and `[S, 8192]`
-    /// DRAM writes during both `S=1` decode and `S=2..4` MTP verify.
+    /// DRAM writes.
     ///
     /// # Errors
     ///
@@ -848,12 +887,6 @@ impl<B: Backend> Qwen4Kernels<B> {
             g: u32,
             emit_inject: u32,
         }
-        if !(1..=4).contains(&s) {
-            return Err(BackendError::InvalidArgs {
-                kernel: "hc_up_post_mix_fused",
-                reason: format!("unsupported s={s} (expected 1..=4)"),
-            });
-        }
         let slot = match up.bits {
             8 => 0,
             6 => 1,
@@ -865,6 +898,12 @@ impl<B: Backend> Qwen4Kernels<B> {
                 });
             }
         };
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_post_mix_fused",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
         batch.set_kernel(&self.hc_up_post_mix_fused[(s - 1) as usize][slot])?;
         batch.set_buffer(0, down)?;
         batch.set_buffer(1, normed)?;
@@ -1098,14 +1137,24 @@ impl<B: Backend> Qwen4Kernels<B> {
         )
     }
 
-    /// Encodes mega-fused `S = 1..4` MoE shared expert `gate_proj + up_proj + SwiGLU +
-    /// shared_expert_gate` in ONE single dispatch (`clade:RFC-69`), eliminating 80 dispatches AND
-    /// 40 catastrophic `N=1` single-simdgroup stalls per MTP verify cycle.
+    /// Whether [`Self::moe_shared_fused_m`] supports this sequence length and bit-width pair.
+    #[must_use]
+    pub const fn can_fuse_moe_shared_m(&self, s: u32, gu_bits: u32, sg_bits: u32) -> bool {
+        if gu_bits != sg_bits || !matches!(gu_bits, 8 | 6 | 4) {
+            return false;
+        }
+        matches!(s, 1..=4)
+            || (self.moe_shared_fused_small_m.is_some()
+                && s >= 5
+                && s <= self.quant.tuning().small_m_fused_max_s)
+    }
+
+    /// Encodes mega-fused `S = 1..4` (or `5..=small_m_fused_max_s` on Metal) MoE shared expert
+    /// `gate_proj + up_proj + SwiGLU + shared_expert_gate` in one dispatch.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::BackendError::InvalidArgs`] if `s` is not in `1..=4`, bits mismatch, or
-    /// unsupported.
+    /// Returns [`crate::BackendError::InvalidArgs`] if `s` or bit-widths are unsupported.
     pub fn moe_shared_fused_m(
         &self,
         batch: &mut B::Batch,
@@ -1126,11 +1175,14 @@ impl<B: Backend> Qwen4Kernels<B> {
             g_gu: u32,
             g_sg: u32,
         }
-        if !(1..=4).contains(&s) {
-            return Err(BackendError::InvalidArgs {
-                kernel: "moe_shared_fused",
-                reason: format!("unsupported s={s} (expected 1..=4)"),
-            });
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SharedSmallMParams {
+            s: u32,
+            d: u32,
+            i: u32,
+            g_gu: u32,
+            g_sg: u32,
         }
         if gate_up.bits != shared_gate.bits {
             return Err(BackendError::InvalidArgs {
@@ -1152,6 +1204,40 @@ impl<B: Backend> Qwen4Kernels<B> {
                 });
             }
         };
+        if s >= 5
+            && s <= self.quant.tuning().small_m_fused_max_s
+            && let Some(kernels) = &self.moe_shared_fused_small_m
+        {
+            batch.set_kernel(&kernels[slot])?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_up.w_q)?;
+            batch.set_buffer(2, gate_up.scales)?;
+            batch.set_buffer(3, gate_up.biases)?;
+            batch.set_buffer(4, shared_gate.w_q)?;
+            batch.set_buffer(5, shared_gate.scales)?;
+            batch.set_buffer(6, shared_gate.biases)?;
+            batch.set_buffer(7, act_out)?;
+            batch.set_buffer(8, gate_out)?;
+            batch.set_bytes(
+                9,
+                &SharedSmallMParams {
+                    s,
+                    d,
+                    i: inter_dim,
+                    g_gu: gate_up.group_size,
+                    g_sg: shared_gate.group_size,
+                },
+            )?;
+            let num_sgs = (inter_dim as usize).div_ceil(2) + 1;
+            let grid_y = num_sgs.div_ceil(4) * 4;
+            return batch.dispatch_threads((32, grid_y, 1), (32, 4, 1));
+        }
+        if !(1..=4).contains(&s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_shared_fused",
+                reason: format!("unsupported s={s} (expected 1..=4)"),
+            });
+        }
         batch.set_kernel(&self.moe_shared_fused[(s - 1) as usize][slot])?;
         batch.set_buffer(0, x)?;
         batch.set_buffer(1, gate_up.w_q)?;
@@ -1334,6 +1420,23 @@ impl<B: Backend> Qwen4Kernels<B> {
                 (
                     (params.e as usize).div_ceil(64),
                     (params.s as usize).div_ceil(64),
+                    1,
+                ),
+                (32, 4, 1),
+            )
+        } else if params.s >= 5
+            && params.d.is_multiple_of(256)
+            && let Some(router_nax) = &self.moe_router_nax
+        {
+            batch.set_kernel(router_nax)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, gate_w_bf16)?;
+            batch.set_buffer(2, logits_scratch)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups(
+                (
+                    (params.e as usize).div_ceil(16),
+                    (params.s as usize).div_ceil(16),
                     1,
                 ),
                 (32, 4, 1),
@@ -1706,44 +1809,100 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
         batch.barrier()?;
 
-        // 2. Expert-grouped tiled fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
-        batch.set_kernel(&self.moe_grouped_gate_up_4b)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, expert_offsets)?;
-        batch.set_buffer(2, sorted_slots)?;
-        batch.set_buffer(3, gate_w)?;
-        batch.set_buffer(4, gate_s)?;
-        batch.set_buffer(5, gate_b)?;
-        batch.set_buffer(6, up_w)?;
-        batch.set_buffer(7, up_s)?;
-        batch.set_buffer(8, up_b)?;
-        batch.set_buffer(9, inter_buf)?;
-        batch.set_bytes(10, &params)?;
-        let gu_bn = self.quant.tuning().grouped_moe_gate_up_bn.max(1) as usize;
         let grid_z = if self.quant.tuning().grouped_moe_compact_experts {
             (params.e as usize).min((params.s as usize).saturating_mul(params.top_k as usize))
         } else {
             params.e as usize
         };
-        batch
-            .dispatch_threadgroups(((params.i as usize).div_ceil(gu_bn), 1, grid_z), (32, 4, 1))?;
-        batch.barrier()?;
 
-        // 3. Expert-grouped tiled `down_proj` (`TM=32, BN=64, BK=64`).
-        batch.set_kernel(&self.moe_grouped_down_4b)?;
-        batch.set_buffer(0, inter_buf)?;
-        batch.set_buffer(1, expert_offsets)?;
-        batch.set_buffer(2, sorted_slots)?;
-        batch.set_buffer(3, top_weights)?;
-        batch.set_buffer(4, down_w)?;
-        batch.set_buffer(5, down_s)?;
-        batch.set_buffer(6, down_b)?;
-        batch.set_buffer(7, expert_out_buf)?;
-        batch.set_bytes(8, &params)?;
-        let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
-        batch
-            .dispatch_threadgroups(((params.d as usize).div_ceil(dn_bn), 1, grid_z), (32, 4, 1))?;
-        batch.barrier()?;
+        if params.s <= self.quant.tuning().compact_moe_qmv_max_s
+            && let Some((compact_gu, compact_dn)) = &self.moe_compact_qmv_4b
+        {
+            // 2. Zero-TG-memory compact active-expert fused `gate_proj + up_proj + SwiGLU` (NR=2).
+            let gu_grid_y = (params.i as usize)
+                .div_ceil(2)
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "moe_compact_qmv_gate_up_4b",
+                    reason: format!("grid_y overflow for i={}", params.i),
+                })?;
+            batch.set_kernel(compact_gu)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, gate_w)?;
+            batch.set_buffer(4, gate_s)?;
+            batch.set_buffer(5, gate_b)?;
+            batch.set_buffer(6, up_w)?;
+            batch.set_buffer(7, up_s)?;
+            batch.set_buffer(8, up_b)?;
+            batch.set_buffer(9, inter_buf)?;
+            batch.set_bytes(10, &params)?;
+            batch.dispatch_threads((32, gu_grid_y, grid_z), (32, 4, 1))?;
+            batch.barrier()?;
+
+            // 3. Zero-TG-memory compact active-expert `down_proj` (NR=4, single weight load for
+            //    K=512).
+            let dn_grid_y = (params.d as usize)
+                .div_ceil(4)
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "moe_compact_qmv_down_4b",
+                    reason: format!("grid_y overflow for d={}", params.d),
+                })?;
+            batch.set_kernel(compact_dn)?;
+            batch.set_buffer(0, inter_buf)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, top_weights)?;
+            batch.set_buffer(4, down_w)?;
+            batch.set_buffer(5, down_s)?;
+            batch.set_buffer(6, down_b)?;
+            batch.set_buffer(7, expert_out_buf)?;
+            batch.set_bytes(8, &params)?;
+            batch.dispatch_threads((32, dn_grid_y, grid_z), (32, 4, 1))?;
+            batch.barrier()?;
+        } else {
+            // 2. Expert-grouped tiled fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
+            batch.set_kernel(&self.moe_grouped_gate_up_4b)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, gate_w)?;
+            batch.set_buffer(4, gate_s)?;
+            batch.set_buffer(5, gate_b)?;
+            batch.set_buffer(6, up_w)?;
+            batch.set_buffer(7, up_s)?;
+            batch.set_buffer(8, up_b)?;
+            batch.set_buffer(9, inter_buf)?;
+            batch.set_bytes(10, &params)?;
+            let gu_bn = self.quant.tuning().grouped_moe_gate_up_bn.max(1) as usize;
+            batch.dispatch_threadgroups(
+                ((params.i as usize).div_ceil(gu_bn), 1, grid_z),
+                (32, 4, 1),
+            )?;
+            batch.barrier()?;
+
+            // 3. Expert-grouped tiled `down_proj` (`TM=32, BN=64, BK=64`).
+            batch.set_kernel(&self.moe_grouped_down_4b)?;
+            batch.set_buffer(0, inter_buf)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, top_weights)?;
+            batch.set_buffer(4, down_w)?;
+            batch.set_buffer(5, down_s)?;
+            batch.set_buffer(6, down_b)?;
+            batch.set_buffer(7, expert_out_buf)?;
+            batch.set_bytes(8, &params)?;
+            let dn_bn = self.quant.tuning().grouped_moe_down_bn.max(1) as usize;
+            batch.dispatch_threadgroups(
+                ((params.d as usize).div_ceil(dn_bn), 1, grid_z),
+                (32, 4, 1),
+            )?;
+            batch.barrier()?;
+        }
 
         // 4. Vectorized `bfloat4` reduction across `top_k` slots + `sigmoid(shared_gate) *
         //    shared_out`.

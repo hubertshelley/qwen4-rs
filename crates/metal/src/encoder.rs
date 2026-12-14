@@ -11,7 +11,8 @@ use objc2::{
 };
 use objc2_metal::{
     MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLSize,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLResource,
+    MTLResourceUsage, MTLSize,
 };
 use tensa_core::{BackendError, CommandList, KernelEncoder, PendingWork, Result};
 
@@ -129,6 +130,13 @@ impl KernelEncoder<MetalContext> for CommandBatch {
         unsafe {
             enc.setBuffer_offset_atIndex(Some(view.raw()), view.offset(), index);
         }
+        Ok(())
+    }
+
+    fn use_buffer_rw(&mut self, view: BufferView<'_>) -> Result<()> {
+        let enc = self.enc()?;
+        let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(view.raw());
+        enc.useResource_usage(resource, MTLResourceUsage::Read | MTLResourceUsage::Write);
         Ok(())
     }
 

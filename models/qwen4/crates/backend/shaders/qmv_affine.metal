@@ -284,7 +284,7 @@ inline void qmm_fixed_m_impl(
     }
 }
 
-// Generic 5 <= M <= 8 fallback (NR = 2).
+// Generic M >= 5 small-M weight-reusing kernel (NR = 2, chunks of 8 tokens -> supports any M <= 32).
 template <int BITS>
 inline void qmm_small_m_impl(
     const device bfloat* x,
@@ -301,64 +301,81 @@ inline void qmm_small_m_impl(
     if (row0 >= p.N) {
         return;
     }
-    uint M = min(p.M, 8u);
     uint K = p.K;
     uint g_shift = ctz(p.G);
     uint n_groups = K >> g_shift;
     size_t row_stride_bytes = (size_t(K) * size_t(BITS)) >> 3;
 
-    float acc[NR][8];
     const device uchar* w_rows[NR];
     const device bfloat* s_rows[NR];
     const device bfloat* b_rows[NR];
+    #pragma clang loop unroll(full)
     for (uint r = 0; r < NR; ++r) {
-        for (uint m = 0; m < 8; ++m) {
-            acc[r][m] = 0.0f;
-        }
         uint row = min(row0 + r, p.N - 1);
         w_rows[r] = w_q + size_t(row) * row_stride_bytes;
         s_rows[r] = scales + size_t(row) * size_t(n_groups);
         b_rows[r] = biases + size_t(row) * size_t(n_groups);
     }
 
-    for (uint k_base = 0; k_base < K; k_base += 256) {
-        uint k_idx = k_base + lane * 8;
-        if (k_idx < K) {
-            uint g_idx = k_idx >> g_shift;
-            float wv[NR][8];
-            float sc[NR];
-            float bi[NR];
+    for (uint m0 = 0u; m0 < p.M; m0 += 8u) {
+        uint mc = min(8u, p.M - m0);
+        float acc[NR][8];
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
             #pragma clang loop unroll(full)
-            for (uint r = 0; r < NR; ++r) {
-                load_8_weights<BITS>(w_rows[r], k_idx, wv[r]);
-                sc[r] = float(s_rows[r][g_idx]);
-                bi[r] = float(b_rows[r][g_idx]);
+            for (uint m = 0; m < 8; ++m) {
+                acc[r][m] = 0.0f;
             }
-            for (uint m = 0; m < M; ++m) {
-                const device bfloat4* xp =
-                    reinterpret_cast<const device bfloat4*>(x + size_t(m) * size_t(K) + k_idx);
-                bfloat4 x0 = xp[0], x1 = xp[1];
-                float xv[8] = {
-                    float(x0.x), float(x0.y), float(x0.z), float(x0.w),
-                    float(x1.x), float(x1.y), float(x1.z), float(x1.w)
-                };
-                float xs = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
-                         + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+        }
+
+        for (uint k_base = 0; k_base < K; k_base += 256) {
+            uint k_idx = k_base + lane * 8;
+            if (k_idx < K) {
+                uint g_idx = k_idx >> g_shift;
+                float wv[NR][8];
+                float sc[NR];
+                float bi[NR];
                 #pragma clang loop unroll(full)
                 for (uint r = 0; r < NR; ++r) {
-                    float dot = dot8_ilp(wv[r], xv);
-                    acc[r][m] = fma(dot, sc[r], fma(xs, bi[r], acc[r][m]));
+                    load_8_weights<BITS>(w_rows[r], k_idx, wv[r]);
+                    sc[r] = float(s_rows[r][g_idx]);
+                    bi[r] = float(b_rows[r][g_idx]);
+                }
+                // Static unroll over 0..8 keeps `acc[NR][8]` 100% in hardware registers (zero stack spill!).
+                #pragma clang loop unroll(full)
+                for (uint m = 0; m < 8; ++m) {
+                    if (m < mc) {
+                        const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(
+                            x + size_t(m0 + m) * size_t(K) + k_idx
+                        );
+                        bfloat4 x0 = xp[0], x1 = xp[1];
+                        float xv[8] = {
+                            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+                        };
+                        float xs = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                                 + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                        #pragma clang loop unroll(full)
+                        for (uint r = 0; r < NR; ++r) {
+                            float dot = dot8_ilp(wv[r], xv);
+                            acc[r][m] = fma(dot, sc[r], fma(xs, bi[r], acc[r][m]));
+                        }
+                    }
                 }
             }
         }
-    }
 
-    for (uint r = 0; r < NR; ++r) {
-        uint row = row0 + r;
-        for (uint m = 0; m < M; ++m) {
-            float total = simd_sum(acc[r][m]);
-            if (lane == 0 && row < p.N) {
-                y[size_t(m) * size_t(p.N) + row] = bfloat(total);
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
+            uint row = row0 + r;
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < 8; ++m) {
+                if (m < mc) {
+                    float total = simd_sum(acc[r][m]);
+                    if (lane == 0 && row < p.N) {
+                        y[size_t(m0 + m) * size_t(p.N) + row] = bfloat(total);
+                    }
+                }
             }
         }
     }
@@ -569,7 +586,7 @@ inline void dequant_b_32_fast<3>(
     }
 }
 
-template <int BITS>
+template <int BITS, uint BM>
 inline void qmm_nax_impl(
     device bfloat* x,
     const device uchar* w_q,
@@ -582,7 +599,6 @@ inline void qmm_nax_impl(
     uint sg_idx,
     threadgroup bfloat* Bs
 ) {
-    constexpr uint BM = NAX_BM;
     constexpr uint BN = NAX_BN;
     constexpr uint BK = NAX_BK;
     constexpr uint B_STRIDE = NAX_B_STRIDE;
@@ -602,14 +618,14 @@ inline void qmm_nax_impl(
     using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        64, 64, 64,
+        int(BM), 64, 64,
         false, // transpose_left
         true,  // transpose_right: B is [64, 64] row-major (N x K)
         true,  // relaxed_precision
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> mm_op;
-    auto c = mm_op.get_destination_cooperative_tensor<DevBf16Tensor, TgBf16Tensor, float>();
+    auto c = mm_op.template get_destination_cooperative_tensor<DevBf16Tensor, TgBf16Tensor, float>();
     #pragma clang loop unroll(full)
     for (int i = 0; i < c.get_capacity(); ++i) {
         if (c.is_valid_element(i)) {
@@ -617,10 +633,11 @@ inline void qmm_nax_impl(
         }
     }
 #else
-    uint sg_m = (sg_idx >> 1) * 32;
+    constexpr uint SG_ROWS = (BM + 1u) / 2u;
+    uint sg_m = (sg_idx >> 1) * SG_ROWS;
     uint sg_n = (sg_idx & 1) * 32;
-    float acc_fb[32];
-    for (uint m = 0; m < 32; ++m) {
+    float acc_fb[SG_ROWS];
+    for (uint m = 0; m < SG_ROWS; ++m) {
         acc_fb[m] = 0.0f;
     }
 #endif
@@ -666,7 +683,7 @@ inline void qmm_nax_impl(
 #else
             uint bn_local = sg_n + lane;
             const threadgroup bfloat* br = Bs + bn_local * B_STRIDE;
-            for (uint m = 0; m < 32; ++m) {
+            for (uint m = 0; m < SG_ROWS; ++m) {
                 uint gm = m_block + sg_m + m;
                 if (gm < p.M) {
                     float s = acc_fb[m];
@@ -696,15 +713,16 @@ inline void qmm_nax_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint o_row = tid >> 1;
-            uint o_col = (tid & 1) * 32;
-            const threadgroup bfloat4* src4 =
-                reinterpret_cast<const threadgroup bfloat4*>(Bs + o_row * 64 + o_col);
-            device bfloat4* dst4 =
-                reinterpret_cast<device bfloat4*>(y + size_t(m_block + o_row) * size_t(p.N) + n_block + o_col);
-            #pragma clang loop unroll(full)
-            for (uint j = 0; j < 8; ++j) {
-                dst4[j] = src4[j];
+            uint total_v4 = (BM * 64u) >> 2; // BM * 16 bfloat4s
+            for (uint idx = tid; idx < total_v4; idx += 128u) {
+                uint o_row = idx >> 4;        // 0..BM-1
+                uint o_col4 = idx & 15u;      // 0..15
+                const threadgroup bfloat4* src4 =
+                    reinterpret_cast<const threadgroup bfloat4*>(Bs + o_row * 64u);
+                device bfloat4* dst4 = reinterpret_cast<device bfloat4*>(
+                    y + size_t(m_block + o_row) * size_t(p.N) + n_block
+                );
+                dst4[o_col4] = src4[o_col4];
             }
         } else {
             #pragma clang loop unroll(full)
@@ -722,7 +740,7 @@ inline void qmm_nax_impl(
 #else
         uint gn = n_block + sg_n + lane;
         if (gn < p.N) {
-            for (uint m = 0; m < 32; ++m) {
+            for (uint m = 0; m < SG_ROWS; ++m) {
                 uint gm = m_block + sg_m + m;
                 if (gm < p.M) {
                     y[size_t(gm) * size_t(p.N) + gn] = bfloat(acc_fb[m]);
@@ -734,7 +752,7 @@ inline void qmm_nax_impl(
 }
 
 #define DEFINE_QMM_NAX_KERNEL(BITS)                                                    \
-    kernel void qmm_tiled_##BITS##b(                                                     \
+    kernel void qmm_tiled_##BITS##b(                                                   \
         device bfloat* x [[buffer(0)]],                                                \
         const device uchar* w_q [[buffer(1)]],                                         \
         const device bfloat* scales [[buffer(2)]],                                     \
@@ -746,7 +764,39 @@ inline void qmm_nax_impl(
         uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
     ) {                                                                                \
         threadgroup bfloat Bs[NAX_BN * NAX_B_STRIDE];                                  \
-        qmm_nax_impl<BITS>(                                                            \
+        qmm_nax_impl<BITS, NAX_BM>(                                                    \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs                       \
+        );                                                                             \
+    }                                                                                  \
+    kernel void qmm_nax16_##BITS##b(                                                   \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        threadgroup bfloat Bs[NAX_BN * NAX_B_STRIDE];                                  \
+        qmm_nax_impl<BITS, 16u>(                                                       \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs                       \
+        );                                                                             \
+    }                                                                                  \
+    kernel void qmm_nax8_##BITS##b(                                                    \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        threadgroup bfloat Bs[NAX_BN * NAX_B_STRIDE];                                  \
+        qmm_nax_impl<BITS, 8u>(                                                        \
             x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs                       \
         );                                                                             \
     }
@@ -755,3 +805,171 @@ DEFINE_QMM_NAX_KERNEL(8)
 DEFINE_QMM_NAX_KERNEL(6)
 DEFINE_QMM_NAX_KERNEL(4)
 DEFINE_QMM_NAX_KERNEL(3)
+
+// ---------------------------------------------------------------------------
+// 4. Narrow-N Intra-TG 4-Way Split-K Metal 4 NAX QMM (`5 <= M <= 16`, `32 <= N < 1024`)
+//    Targets `hc.down` (`N = 260, K = 8192`, 81 layers/step!): `BN = 16` launches 17 TGs x 4
+//    independent NAX simdgroups (splitting K by 4 with ZERO `threadgroup_barrier` inside the K
+//    loop and ZERO global Split-K buffers!), reducing into `Bs` once at epilogue.
+//    Grid (threadgroups): (ceil(N / 16), ceil(M / BM), 1), Threadgroup: (32, 4, 1).
+// ---------------------------------------------------------------------------
+
+template <int BITS, uint BM>
+inline void qmm_nax_narrow_impl(
+    device bfloat* x,
+    const device uchar* w_q,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    device bfloat* y,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint lane,
+    uint sg_idx,
+    threadgroup bfloat* Bs
+) {
+    constexpr uint BN = 16u;
+    constexpr uint BK = 64u;
+    constexpr uint B_STRIDE = 72u; // 16 * 72 * 2 = 2304 B per simdgroup -> 9216 B total
+
+    uint m_block = tgid.y * BM;
+    uint n_block = tgid.x * BN;
+    uint tid = sg_idx * 32u + lane; // 0..127
+    uint K = p.K;
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_stride_bytes = (size_t(K) * size_t(BITS)) >> 3;
+    int m_rem = (m_block < p.M) ? int(min(BM, p.M - m_block)) : 0;
+
+    threadgroup bfloat* my_bs = Bs + sg_idx * (BN * B_STRIDE);
+    uint b_row = lane >> 1;          // 0..15
+    uint b_col0 = (lane & 1u) * 32u; // 0 or 32
+    uint gn_b = n_block + b_row;
+    bool b_valid = (gn_b < p.N);
+    const device uchar* b_wr = b_valid ? (w_q + size_t(gn_b) * row_stride_bytes) : w_q;
+    const device bfloat* b_sr = b_valid ? (scales + size_t(gn_b) * size_t(n_groups)) : scales;
+    const device bfloat* b_br = b_valid ? (biases + size_t(gn_b) * size_t(n_groups)) : biases;
+    threadgroup bfloat4* b_dst4 =
+        reinterpret_cast<threadgroup bfloat4*>(my_bs + b_row * B_STRIDE + b_col0);
+
+#if __METAL_VERSION__ >= 400
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BM), 16, 64,
+        false, // transpose_left
+        true,  // transpose_right: B is [16, 64] row-major (N x K)
+        true,  // relaxed_precision
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm_op;
+    auto c = mm_op.template get_destination_cooperative_tensor<DevBf16Tensor, TgBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) {
+            c[i] = 0.0f;
+        }
+    }
+
+    for (uint k_base = sg_idx * BK; k_base < K; k_base += 4u * BK) {
+        uint gk_b = k_base + b_col0;
+        if (b_valid && gk_b < K) {
+            uint g_idx = gk_b >> g_shift;
+            dequant_b_32_fast<BITS>(b_wr, gk_b, float(b_sr[g_idx]), float(b_br[g_idx]), b_dst4);
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) {
+                b_dst4[j] = bfloat4(bfloat(0.0f));
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (m_rem > 0) {
+            auto a_sub = DevBf16Tensor(
+                x + size_t(m_block) * size_t(K) + k_base,
+                dextents<int, 2>(64, m_rem),
+                array<int, 2>{1, int(K)}
+            );
+            auto b_sub = TgBf16Tensor(
+                my_bs,
+                dextents<int, 2>(64, 16),
+                array<int, 2>{1, int(B_STRIDE)}
+            );
+            mm_op.run(a_sub, b_sub, c);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Reuse `Bs` (`9216 B`) as `float partial[4][BM * 16]` (`<= 4096 B`) for final 4-way Split-K sum.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* partial = reinterpret_cast<threadgroup float*>(Bs);
+    uint sg_off = sg_idx * (BM * BN);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c.get_capacity(); ++i) {
+        if (c.is_valid_element(i)) {
+            auto coord = c.get_multidimensional_index(i);
+            partial[sg_off + uint(coord[1]) * BN + uint(coord[0])] = c[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (m_rem > 0) {
+        uint tile_elems = BM * BN;
+        for (uint idx = tid; idx < tile_elems; idx += 128u) {
+            uint lm = idx >> 4;
+            uint ln = idx & 15u;
+            uint gm = m_block + lm;
+            uint gn = n_block + ln;
+            if (gm < p.M && gn < p.N) {
+                float sum = partial[0u * tile_elems + idx]
+                          + partial[1u * tile_elems + idx]
+                          + partial[2u * tile_elems + idx]
+                          + partial[3u * tile_elems + idx];
+                y[size_t(gm) * size_t(p.N) + gn] = bfloat(sum);
+            }
+        }
+    }
+#else
+    // Portable Metal 3.2 fallback: unused on pre-M5 GPUs (`nax_cb_qmm == false`).
+    (void)x; (void)y; (void)b_wr; (void)b_sr; (void)b_br; (void)b_dst4; (void)m_rem; (void)tid;
+#endif
+}
+
+#define DEFINE_QMM_NAX_NARROW_KERNEL(BITS)                                             \
+    kernel void qmm_nax8_narrow_##BITS##b(                                             \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        threadgroup bfloat Bs[4 * 16 * 72];                                            \
+        qmm_nax_narrow_impl<BITS, 8u>(                                                 \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs                       \
+        );                                                                             \
+    }                                                                                  \
+    kernel void qmm_nax16_narrow_##BITS##b(                                            \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        threadgroup bfloat Bs[4 * 16 * 72];                                            \
+        qmm_nax_narrow_impl<BITS, 16u>(                                                \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs                       \
+        );                                                                             \
+    }
+
+DEFINE_QMM_NAX_NARROW_KERNEL(8)
+DEFINE_QMM_NAX_NARROW_KERNEL(6)
+DEFINE_QMM_NAX_NARROW_KERNEL(4)
+DEFINE_QMM_NAX_NARROW_KERNEL(3)
