@@ -311,7 +311,7 @@ enum Command {
     Music {
         /// Musical prompt / caption (omit when using `--preset` or `--list-presets`).
         prompt: Option<String>,
-        /// Built-in style preset ID (e.g. `motif-tech`, `lofi-chill`).
+        /// Built-in style preset ID (e.g. `motif-tech`, `lofi-rain`).
         #[arg(long)]
         preset: Option<String>,
         /// List curated built-in music presets and exit.

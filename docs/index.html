@@ -1661,7 +1661,7 @@ curl http://127.0.0.1:8420/v1/audio/speech \
                   <button class="copy-btn" type="button" data-copy="mus-cli" data-i18n="copy">Copy</button>
                 </div>
                 <pre><code id="mus-cli"># Generate from a curated style preset
-tensa music --preset lofi-chill --duration 30 -o track.wav
+tensa music --preset lofi-rain --duration 30 -o track.wav
 
 # Generate with custom prompt and lyrics
 tensa music "upbeat synthwave with warm analog bass" --lyrics "[verse] ..." -o synth.wav
@@ -2051,7 +2051,7 @@ tensa unload --all
 tensa chat "Explain Rust's borrow checker in two sentences."
 tensa tts --model voxcpm2-8bit "Hello from Tensa native GPU inference." -o hello.wav
 tensa asr hello.wav --dual
-tensa music --preset lofi-chill --duration 30 -o track.wav
+tensa music --preset lofi-rain --duration 30 -o track.wav
 tensa video "A golden retriever running through sunlit autumn leaves" --frames 97 -o clip.mp4
 tensa svg icon.png --max-tokens 1024 -o icon.svg`,
         },

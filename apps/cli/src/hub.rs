@@ -1371,13 +1371,16 @@ fn should_download_file(name: &str, filter: DownloadFilter) -> bool {
         }
         DownloadFilter::ExactFiles(files) => files.contains(&name),
         DownloadFilter::FullModel => {
+            let basename = name.rsplit('/').next().unwrap_or(name);
             name.ends_with(".safetensors")
                 || matches!(
-                    name,
+                    basename,
                     "config.json"
                         | "model.safetensors.index.json"
                         | "tokenizer.json"
                         | "tokenizer_config.json"
+                        | "special_tokens_map.json"
+                        | "processor_config.json"
                         | "chat_template.jinja"
                         | "generation_config.json"
                 )
