@@ -4,6 +4,9 @@ Every number published in `README.md`, `README.zh-CN.md`, and GitHub Pages (`doc
 
 ## Archived Hardware Runs
 
+- **[`results/2026-12-14-l4-cuda-kernel-verify.json`](results/2026-12-14-l4-cuda-kernel-verify.json)** — NVIDIA L4 (`SM 8.9`, `58` SMs, `22.5 GiB` VRAM, CUDA `13.0` / `libnvrtc.so.13.0.88`, **Post-PR #43–#48 Full CUDA NVRTC Kernel & Build Verification**):
+  - All 7 model families (`tensa-ops`, `voxcpm`, `index-tts`, `unlimited-svg`, `cohere-asr`, `ace-music` 16/16, `ltx` 9/9 + DiT/Gemma/VAE 4/4) compiled cleanly via NVRTC with zero syntax/PTX errors and passed GPU numerical parity (fixing 2 SM80 TF32 tolerance assertions in `index-tts` in PR #50).
+  - `tensa-ops` `cuda_bench` on 72W L4: `bf16_gemm` **`83.75 TFLOPS`**, `qmm_4b` **`39.74 TFLOPS`**, `qmm_8b` **`34.65 TFLOPS`**, `qmv_8b` **`1,006.8 GB/s`** (L2-hot), `bf16_gemv` **`1,583.9 GB/s`** (L2-hot).
 - **[`results/2026-12-14-m5-pro-metal-multimodal-opt.json`](results/2026-12-14-m5-pro-metal-multimodal-opt.json)** — Apple M5 Pro 64 GB (`307 GB/s` LPDDR5X, Metal 4 NAX, **All-Model Deep Optimization Wave PR #43–#48**):
   - **`VoxCPM2-8bit`** (48 kHz TTS, identical checkpoint vs Python `mlx-audio 0.6.10`): **`4.36–4.42× RT`** (`1.055–1.643 s`, **`2.15×`** vs prior `2.06×` baseline, **`1.44×`** faster than `mlx-audio 0.6.10` `3.08× RT`; `0.65 s` cold load + 1st clip; `3.06 -> 0.00 GiB`).
   - **`IndexTTS-2.5`** (Zero-shot cloning, `6.40 s` audio): `7.006 s (0.91× RT)` -> **`1.992 s (3.21× RT, 3.52× speedup)`** (CFM DiT `4,262.8 -> 817.7 ms`, **5.21×**; BigVGANv2 `1,578.4 -> 223.8 ms`, **7.05×**; 162/162 tests pass).
