@@ -374,3 +374,86 @@ kernel void qsa_indexer_select_topk_native(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4. Batched Pointer-Table Indexer Block-Key Update across B slots in ONE launch.
+//    Grid: (32, B, 1), Threadgroup: (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct QsaIndexerSlotDesc {
+    device bfloat* k_cache;
+    device bfloat* v_cache;
+    device bfloat* pending_k;
+    device bfloat* block_keys;
+    uint offset;
+    uint max_ctx;
+    uint n_blocks;
+    uint _pad;
+};
+
+kernel void qsa_indexer_update_blocks_batched_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    const device QsaIndexerSlotDesc* slots [[buffer(2)]],
+    constant IndexerParams& p [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint b = gid.y;
+    if (b >= p.S) {
+        return;
+    }
+
+    QsaIndexerSlotDesc desc = slots[b];
+    uint prev_offset = desc.offset;
+    uint n_blocks = desc.n_blocks;
+    uint prev_blocks = prev_offset / p.r;
+    uint new_blocks = n_blocks - prev_blocks;
+    uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
+    uint elems = p.head_dim >> 5;
+    const device bfloat* src_row = proj_all + size_t(b) * size_t(p.in_stride) + k_col_off;
+
+    if (new_blocks > 0u) {
+        uint block_idx = prev_blocks;
+        uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float inv_r = 1.0f / float(p.r);
+        for (uint j = 0u; j < p.r; ++j) {
+            uint global_t = first_tok + j;
+            const device bfloat* src_ptr = (global_t < prev_offset)
+                ? (desc.pending_k + size_t(global_t - prev_blocks * p.r) * size_t(p.head_dim))
+                : src_row;
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) {
+            sq = fma(pooled[i], pooled[i], sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+        device bfloat* dst = desc.block_keys + size_t(block_idx) * size_t(p.head_dim);
+        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+        float pos = float(block_idx) * float(p.r);
+        float angle = pos * exp2(float(lane) * p.log_theta_inv);
+        float cv;
+        float sv = sincos(angle, cv);
+        dst[lane]        = bfloat(n0 * cv - n1 * sv);
+        dst[lane + 32u]  = bfloat(n0 * sv + n1 * cv);
+        dst[lane + 64u]  = bfloat(n2);
+        dst[lane + 96u]  = bfloat(n3);
+    }
+
+    uint new_offset = prev_offset + 1u;
+    uint tail_start = n_blocks * p.r;
+    if (new_offset > tail_start) {
+        uint j = prev_offset - tail_start;
+        device bfloat* dst_p = desc.pending_k + size_t(j) * size_t(p.head_dim);
+        for (uint i = 0u; i < elems; ++i) {
+            dst_p[lane + i * 32u] = src_row[lane + i * 32u];
+        }
+    }
+}

@@ -299,3 +299,137 @@ kernel void gpu_argmax_bf16_native(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5–6. Batched Pointer-Table PLE Kernels (Metal 3/4 `MTLBuffer.gpuAddress`)
+//      Matches Rust `#[repr(C)] PleSlotDesc` (32 bytes, 8-byte aligned).
+// ---------------------------------------------------------------------------
+
+struct PleSlotDesc {
+    const device int* prev_tail;
+    device int* new_tail;
+    const device bfloat* prev_conv;
+    device bfloat* new_conv;
+};
+
+// 5. Batched PLE n-gram hash lookup across B slots in ONE launch.
+//    Grid: (head_dim, num_heads, B), Threadgroup: (min(head_dim, 128), 1, 1).
+kernel void ple_ngram_hash_lookup_batched_native(
+    const device PleSlotDesc* slots [[buffer(0)]],
+    const device int* token_ids [[buffer(1)]],
+    const device long* mults [[buffer(2)]],
+    const device long* head_sizes [[buffer(3)]],
+    const device long* head_row_offs [[buffer(4)]],
+    const device uchar* table_w [[buffer(5)]],
+    const device bfloat* table_s [[buffer(6)]],
+    const device bfloat* table_b [[buffer(7)]],
+    device bfloat* emb_out [[buffer(8)]],
+    constant PleHashParams& p [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint b = gid.z;
+    if (d >= p.head_dim || h >= p.num_heads || b >= p.S) {
+        return;
+    }
+
+    PleSlotDesc desc = slots[b];
+    const device int* prev_tail = desc.prev_tail;
+    device int* new_tail = desc.new_tail;
+    uint prev_len = p.ngram_size - 1u;
+    int tok_b = token_ids[b];
+
+    if (h == 0u && d < prev_len) {
+        int src_idx = 1 - int(prev_len) + int(d);
+        new_tail[d] = (src_idx < 0) ? prev_tail[src_idx + int(prev_len)] : tok_b;
+    }
+
+    uint target_order = 1u + (h / p.heads_per_ngram);
+    long t0 = long(tok_b);
+    long mixed = t0 * mults[0];
+    long prev_tok = t0;
+    for (uint order = 1u; order <= target_order; ++order) {
+        int src_idx = -int(order);
+        long raw_older = long(prev_tail[src_idx + int(prev_len)]);
+        long tok = (order >= 2u && prev_tok == p.eos_token_id) ? p.eos_token_id : raw_older;
+        prev_tok = tok;
+        mixed = mixed ^ (tok * mults[order]);
+    }
+    long sz = head_sizes[h];
+    long r = mixed % sz;
+    if (r < 0) {
+        r += sz;
+    }
+
+    size_t global_row = size_t(head_row_offs[h] + r);
+    size_t row_bytes = (size_t(p.head_dim) * size_t(p.bits)) >> 3;
+    uint n_groups = p.head_dim / p.group_size;
+    uint g_idx = d / p.group_size;
+
+    const device uchar* wp = table_w + global_row * row_bytes;
+    uint q = 0u;
+    if (p.bits == 4u) {
+        uchar bv = wp[d >> 1];
+        q = (d & 1u) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
+    } else if (p.bits == 3u) {
+        uint grp = d >> 3;
+        uint rem = d & 7u;
+        const device uchar* ptr = wp + grp * 3u;
+        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
+        q = (bits24 >> (rem * 3u)) & 0x7u;
+    } else if (p.bits == 8u) {
+        q = uint(wp[d]);
+    }
+    float sc = float(table_s[global_row * size_t(n_groups) + g_idx]);
+    float bi = float(table_b[global_row * size_t(n_groups) + g_idx]);
+    float val = fma(float(q), sc, bi) * p.weight_scale;
+
+    emb_out[size_t(b) * size_t(p.num_heads * p.head_dim) + size_t(h) * size_t(p.head_dim) + d] =
+        bfloat(val);
+}
+
+// 6. Batched PLE dilated short-conv1d + SiLU + residual add across B slots in ONE launch.
+//    Grid: (HC * D, B, 1), Threadgroup: (min(HC * D, 256), 1, 1).
+kernel void ple_short_conv_add_batched_native(
+    const device bfloat* conv_in [[buffer(0)]],
+    const device bfloat* gated [[buffer(1)]],
+    const device PleSlotDesc* slots [[buffer(2)]],
+    const device bfloat* conv_w [[buffer(3)]],
+    device bfloat* hidden_inout [[buffer(4)]],
+    constant PleGateParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint ch = gid.x;
+    uint b = gid.y;
+    uint dim = p.HC * p.D;
+    if (ch >= dim || b >= p.S) {
+        return;
+    }
+
+    PleSlotDesc desc = slots[b];
+    const device bfloat* prev_conv = desc.prev_conv;
+    device bfloat* new_conv = desc.new_conv;
+    uint keep = (p.conv_k - 1u) * p.dilation;
+    const device bfloat* cw = conv_w + size_t(ch) * size_t(p.conv_k);
+    size_t idx = size_t(b) * size_t(dim) + ch;
+    bfloat cur_in = conv_in[idx];
+
+    float acc = 0.0f;
+    for (uint k = 0u; k < p.conv_k; ++k) {
+        int t_in = -int((p.conv_k - 1u - k) * p.dilation);
+        float tap = (t_in < 0)
+            ? float(prev_conv[size_t(t_in + int(keep)) * size_t(dim) + ch])
+            : float(cur_in);
+        acc = fma(tap, float(cw[k]), acc);
+    }
+    float sc_v = acc / (1.0f + exp(-acc));
+    hidden_inout[idx] = bfloat(float(hidden_inout[idx]) + float(gated[idx]) + sc_v);
+
+    for (uint j = 0u; j < keep; ++j) {
+        int t_src = 1 - int(keep) + int(j);
+        new_conv[size_t(j) * size_t(dim) + ch] = (t_src < 0)
+            ? prev_conv[size_t(t_src + int(keep)) * size_t(dim) + ch]
+            : cur_in;
+    }
+}

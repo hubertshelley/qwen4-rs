@@ -20,9 +20,9 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView,
-    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MarlinWeight, MoeParams,
-    PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Backend,
-    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, KernelEncoder, MarlinWeight,
+    MoeParams, PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight,
+    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
@@ -1481,6 +1481,9 @@ impl<B: Backend> Qwen4Model<B> {
         // solo `b == 1` has a tiny static graph with zero host pointer-table writes or PCIe reads.
         let use_slot_table = b >= 2 && self.fill_batched_slot_table(ws, caches)?;
         let mut batch = self.ctx.begin_concurrent_batch(false)?;
+        if use_slot_table {
+            Self::register_indirect_caches(&mut batch, caches, None)?;
+        }
         let slot_table_arg = if use_slot_table {
             ws.slot_table.as_ref().map(|buf| {
                 (
@@ -1511,7 +1514,7 @@ impl<B: Backend> Qwen4Model<B> {
     }
 
     /// Returns `true` when zero-copy pointer-swap `K = 1` Batched MTP speculative decoding can run
-    /// on all `caches` (requires embedded MTP head, SM80+ pointer-table batched kernels, `D ==
+    /// on all `caches` (requires embedded MTP head, Metal/CUDA pointer-table batched kernels, `D ==
     /// 128`, `B >= 2`, aligned `mtp_layer` + `last_h` on every cache, and dense QSA context `<=
     /// indexer_budget`).
     #[must_use]
@@ -1988,6 +1991,7 @@ impl<B: Backend> Qwen4Model<B> {
             let st_v = mtp_ws.slot_table.view();
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_caches(&mut batch, caches, Some(mtp_ws))?;
             for (slot_i, cache) in caches.iter().enumerate() {
                 let Some(last_h) = cache.last_h.as_ref() else {
                     return Err(EngineError::InvalidInput(
@@ -2597,6 +2601,9 @@ impl<B: Backend> Qwen4Model<B> {
         }
         {
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            if n_acc > 0 {
+                Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
+            }
             for (slot_i, cache) in caches.iter().enumerate() {
                 if let Some(last_h) = cache.last_h.as_ref() {
                     self.pipes.copy_bf16_slice(
@@ -2638,6 +2645,126 @@ impl<B: Backend> Qwen4Model<B> {
         }
 
         Ok(outcomes)
+    }
+
+    /// Declares all cache and speculative scratch buffers referenced indirectly through
+    /// `slot_table` GPU virtual addresses as resident on `batch` (required by Metal compute
+    /// encoders; zero-cost no-op on CUDA).
+    fn register_indirect_caches(
+        batch: &mut B::Batch,
+        caches: &[&mut ModelCache<B>],
+        mtp_ws: Option<&BatchedMtpWorkspace<B>>,
+    ) -> Result<()> {
+        for cache in caches {
+            for layer in &cache.layers {
+                match layer {
+                    LayerCache::DeltaNet {
+                        conv_state,
+                        recurrent_state,
+                        ple_conv_state,
+                        ple_ngram_tail,
+                        ..
+                    } => {
+                        batch.use_buffer_rw(conv_state[0].view())?;
+                        batch.use_buffer_rw(conv_state[1].view())?;
+                        batch.use_buffer_rw(recurrent_state.view())?;
+                        if let Some(pcs) = ple_conv_state {
+                            batch.use_buffer_rw(pcs[0].view())?;
+                            batch.use_buffer_rw(pcs[1].view())?;
+                        }
+                        if let Some(pnt) = ple_ngram_tail {
+                            batch.use_buffer_rw(pnt[0].view())?;
+                            batch.use_buffer_rw(pnt[1].view())?;
+                        }
+                    }
+                    LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        ..
+                    } => {
+                        batch.use_buffer_rw(k_cache.view())?;
+                        batch.use_buffer_rw(v_cache.view())?;
+                        batch.use_buffer_rw(pending_k.view())?;
+                        batch.use_buffer_rw(block_keys.view())?;
+                    }
+                }
+            }
+            if let Some(LayerCache::Qsa {
+                k_cache,
+                v_cache,
+                pending_k,
+                block_keys,
+                ..
+            }) = cache.mtp_layer.as_ref()
+            {
+                batch.use_buffer_rw(k_cache.view())?;
+                batch.use_buffer_rw(v_cache.view())?;
+                batch.use_buffer_rw(pending_k.view())?;
+                batch.use_buffer_rw(block_keys.view())?;
+            }
+        }
+        if let Some(ws) = mtp_ws {
+            for layer_bufs in &ws.spec_gdn_rec {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
+            for layer_bufs in &ws.spec_gdn_conv {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
+            for layer_bufs in &ws.spec_ple_conv {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
+            for layer_bufs in &ws.spec_ple_tail {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declares active `mtp_layer` + `dummy_mtp_qsa` buffers resident for the Prime batch.
+    fn register_indirect_mtp_qsa(
+        batch: &mut B::Batch,
+        caches: &[&mut ModelCache<B>],
+        mtp_ws: &BatchedMtpWorkspace<B>,
+    ) -> Result<()> {
+        for cache in caches {
+            if let Some(LayerCache::Qsa {
+                k_cache,
+                v_cache,
+                pending_k,
+                block_keys,
+                ..
+            }) = cache.mtp_layer.as_ref()
+            {
+                batch.use_buffer_rw(k_cache.view())?;
+                batch.use_buffer_rw(v_cache.view())?;
+                batch.use_buffer_rw(pending_k.view())?;
+                batch.use_buffer_rw(block_keys.view())?;
+            }
+        }
+        if let LayerCache::Qsa {
+            k_cache,
+            v_cache,
+            pending_k,
+            block_keys,
+            ..
+        } = &mtp_ws.dummy_mtp_qsa
+        {
+            batch.use_buffer_rw(k_cache.view())?;
+            batch.use_buffer_rw(v_cache.view())?;
+            batch.use_buffer_rw(pending_k.view())?;
+            batch.use_buffer_rw(block_keys.view())?;
+        }
+        Ok(())
     }
 
     /// Populates `ws.slot_table` with every active slot's device pointers and QSA positions for
@@ -6467,7 +6594,7 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
         return Ok(h_view);
     }
     if let LinearWeight::Raw(up_q) = &hc.up {
-        if matches!(norm_p.s, 1..=4) && matches!(up_q.bits, 8 | 6 | 4) {
+        if pipes.can_fuse_hc_up_post_mix_m(norm_p.s, up_q.bits) {
             pipes.hc_up_post_mix_fused_m(
                 batch,
                 hc_down_v,
@@ -6821,9 +6948,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     };
 
     let use_fused_shared = match &mlp.shared_gate_up {
-        LinearWeight::Raw(q) => {
-            matches!(s, 1..=4) && q.bits == mlp.shared_gate.bits && matches!(q.bits, 8 | 6 | 4)
-        }
+        LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
         LinearWeight::Marlin(_) => false,
     };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);

@@ -52,6 +52,15 @@ struct TcCbKernels<B: Backend> {
     done: B::Buffer,
 }
 
+/// Metal 4 NAX tight-M continuous-batching QMM kernels (`BM=8/16`, wide `BN=64` & narrow `BN=16`).
+#[derive(Debug)]
+struct NaxCbKernels<B: Backend> {
+    wide8: [B::Kernel; 4],
+    wide16: [B::Kernel; 4],
+    narrow8: [B::Kernel; 4],
+    narrow16: [B::Kernel; 4],
+}
+
 /// Kernels for every affine quantized matmul regime (`3/4/6/8-bit`).
 #[derive(Debug)]
 pub(crate) struct QuantKernels<B: Backend> {
@@ -71,6 +80,9 @@ pub(crate) struct QuantKernels<B: Backend> {
     /// SM80+ continuous-batching Tensor Core QMM (`BM=16` for `5 <= M <= 16`, `BM=32` for
     /// `17 <= M <= 32`, `BN=16`, `BK=128`, 2-stage SMEM, optional Split-K).
     tc_cb: Option<TcCbKernels<B>>,
+    /// Metal 4 NAX tight-M continuous-batching QMM (`BM=8` for `5 <= M <= 8`, `BM=16` for
+    /// `9 <= M <= 16`, wide `BN=64` and narrow 4-way Split-K `BN=16`).
+    nax_cb: Option<NaxCbKernels<B>>,
     tuning: LaunchTuning,
 }
 
@@ -132,6 +144,16 @@ impl<B: Backend> QuantKernels<B> {
                 None
             },
             tc_cb,
+            nax_cb: if tuning.nax_cb_qmm {
+                Some(NaxCbKernels {
+                    wide8: load4("qmm_nax8")?,
+                    wide16: load4("qmm_nax16")?,
+                    narrow8: load4("qmm_nax8_narrow")?,
+                    narrow16: load4("qmm_nax16_narrow")?,
+                })
+            } else {
+                None
+            },
             tuning,
         })
     }
@@ -369,6 +391,36 @@ impl<B: Backend> QuantKernels<B> {
             batch.set_bytes(7, &sp)?;
             batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 4, 1))?;
             return Ok(());
+        }
+        if (5..=16).contains(&m)
+            && let Some(nax) = &self.nax_cb
+        {
+            if w.out_dim >= self.tuning.tiled_qmm_min_n {
+                let (bm, pipe) = if m <= 8 {
+                    (8_usize, &nax.wide8[slot])
+                } else {
+                    (16_usize, &nax.wide16[slot])
+                };
+                batch.set_kernel(pipe)?;
+                Self::bind(batch, x, w, y, &params)?;
+                let tg_x = (w.out_dim as usize).div_ceil(64);
+                let tg_y = (m as usize).div_ceil(bm);
+                batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))?;
+                return Ok(());
+            }
+            if w.out_dim >= 32 && w.in_dim >= 256 && w.in_dim.is_multiple_of(256) {
+                let (bm, pipe) = if m <= 8 {
+                    (8_usize, &nax.narrow8[slot])
+                } else {
+                    (16_usize, &nax.narrow16[slot])
+                };
+                batch.set_kernel(pipe)?;
+                Self::bind(batch, x, w, y, &params)?;
+                let tg_x = (w.out_dim as usize).div_ceil(16);
+                let tg_y = (m as usize).div_ceil(bm);
+                batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))?;
+                return Ok(());
+            }
         }
         let prefer_small_m_narrow = (5..=32).contains(&m)
             && self.tuning.tiled_qmm_min_n > 0

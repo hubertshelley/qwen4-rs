@@ -185,7 +185,7 @@ fn main() -> Result<()> {
             Placement::Device,
         )?;
         let out_buf = ctx.alloc_buffer((s as usize) * (d as usize) * 2, Placement::Device)?;
-        let offsets = ctx.alloc_buffer((e as usize + 1) * 4, Placement::Device)?;
+        let offsets = ctx.alloc_buffer((e as usize * 2 + 2) * 4, Placement::Device)?;
         let sorted_slots =
             ctx.alloc_buffer((s as usize) * (top_k as usize) * 4, Placement::Device)?;
         let expert_out = ctx.alloc_buffer(

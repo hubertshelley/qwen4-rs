@@ -466,6 +466,17 @@ pub trait KernelEncoder<B: Backend> {
     /// Returns an error when the recorder is no longer open or `index` is out of range.
     fn set_buffer(&mut self, index: usize, view: B::View<'_>) -> Result<()>;
 
+    /// Declares that subsequent dispatches in this batch may read/write `view` indirectly via its
+    /// 64-bit [`DeviceView::gpu_address`] (required by Metal residency tracking for pointer-table
+    /// kernels; no-op on CUDA unified virtual addressing).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn use_buffer_rw(&mut self, _view: B::View<'_>) -> Result<()> {
+        Ok(())
+    }
+
     /// Binds a small `Copy` uniform (at most 4 KiB) by value as argument `index`.
     ///
     /// # Errors
