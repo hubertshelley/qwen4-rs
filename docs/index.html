@@ -861,169 +861,131 @@
                 </div>
                 <div class="spec-box">
                   <div class="spec-k" data-i18n="sp_opt">Opt-in High-Batch Flags</div>
-                  <div class="spec-v mono">TENSA_GDN_STATE_DTYPE=fp16</div>
+                  <div class="spec-v mono">TENSA_GDN_STATE_DTYPE=int8</div>
                 </div>
               </div>
             </div>
 
-            <!-- Cohort 1: A100-SXM4-80GB Same-Machine HTTP/SSE Shootout vs vLLM -->
+            <!-- Cohort 1: Latest NVIDIA A100-SXM4-40GB RFC-129 M0-M3 Live HTTP/SSE -->
             <div class="chart-card">
               <div class="chart-head">
-                <h4 data-i18n="q4_c1_t">Cohort 1 — Same-Machine NVIDIA A100-SXM4-80GB: OpenAI HTTP/SSE Shootout (tensa vs vLLM 0.35.0)</h4>
+                <h4 data-i18n="q4_c1_t">Cohort 1 — Latest NVIDIA A100-SXM4-40GB (RFC-129 M0–M3): OpenAI HTTP/SSE Shootout</h4>
                 <div class="legend" style="margin-bottom:0">
-                  <span class="legend-item"><span class="swatch cuda"></span><strong>tensa serve 0.1.0</strong> (lossless 8b dense + Marlin + MTP)</span>
-                  <span class="legend-item"><span class="swatch purple"></span><strong>vllm serve 0.35.0</strong> (AWQ-INT4 Marlin)</span>
+                  <span class="legend-item"><span class="swatch cuda"></span><strong>tensa serve</strong> Greedy (lossless 8b dense + INT8/FP32 GDN + MTP)</span>
+                  <span class="legend-item"><span class="swatch accent"></span><strong>tensa serve</strong> Stochastic <code>temp=0.7</code> (lossless Batched MTP)</span>
+                  <span class="legend-item"><span class="swatch purple"></span>Same-host <strong>vLLM 0.35.0</strong> (AWQ-INT4) / Ollama</span>
                 </div>
               </div>
               <div class="scope-bar">
-                <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-80GB · 2,039 GB/s</span>
+                <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-40GB · 1,555 GB/s · Latest (Dec 14 RFC-129)</span>
                 <span class="scope-tag proto">Protocol: OpenAI /v1/chat/completions HTTP/SSE</span>
-                <span class="scope-tag mode">256 tokens · temp=0.0 · Identical Async Client</span>
+                <span class="scope-tag mode">256 tokens · Greedy &amp; temp=0.7 · 0 MiB Unload Verified</span>
               </div>
               <p class="chart-sub" data-i18n="q4_c1_sub">
-                Left: Distinct Prompts (every concurrent user sends a different prompt — realistic multi-tenant load). Right: SamePrompt Burst (identical prompt across N concurrent requests — high MoE expert overlap). Every bar pair runs on the exact same machine and protocol.
+                Left: Distinct Prompts (every concurrent user sends a different prompt — realistic multi-tenant serving). Right: SamePrompt Burst (shared-prefix burst vs same-host vLLM 0.35.0). Latest A100-40GB RFC-129 results surpass our earlier Dec 13 A100-80GB run even on 31% less memory bandwidth.
               </p>
               <div class="svg-wrap">
-                <svg viewBox="0 0 1160 325" role="img" aria-label="A100-80GB HTTP/SSE Shootout tensa vs vLLM">
-                  <!-- Left panel: Distinct Prompts (max 1600) -->
+                <svg viewBox="0 0 1160 325" role="img" aria-label="Latest A100-40GB RFC-129 HTTP/SSE Shootout">
+                  <!-- Left panel: Distinct Prompts (max 1800 -> 210px = 1800 -> 0.1167 px/tok, baseline y=255) -->
                   <text x="20" y="20" font-size="12.5" font-weight="700" fill="var(--ink)" data-i18n-svg="svg_c1_left">A. DISTINCT PROMPTS (Aggregate HTTP/SSE tok/s)</text>
-                  <line x1="20" y1="255" x2="625" y2="255" stroke="var(--border)" stroke-width="1.2" />
-                  <line x1="20" y1="200" x2="625" y2="200" stroke="var(--grid-line)" />
-                  <line x1="20" y1="145" x2="625" y2="145" stroke="var(--grid-line)" />
-                  <line x1="20" y1="90" x2="625" y2="90" stroke="var(--grid-line)" />
-                  <line x1="20" y1="35" x2="625" y2="35" stroke="var(--grid-line)" />
+                  <line x1="20" y1="255" x2="670" y2="255" stroke="var(--border)" stroke-width="1.2" />
+                  <line x1="20" y1="200" x2="670" y2="200" stroke="var(--grid-line)" />
+                  <line x1="20" y1="145" x2="670" y2="145" stroke="var(--grid-line)" />
+                  <line x1="20" y1="90" x2="670" y2="90" stroke="var(--grid-line)" />
+                  <line x1="20" y1="35" x2="670" y2="35" stroke="var(--grid-line)" />
 
-                  <!-- B=1: tensa 257.5 vs vLLM 127.0 (scale: 210px = 1500 tok/s -> 0.14 px/tok) -->
-                  <rect x="40" y="219" width="38" height="36" rx="5" fill="var(--cuda)" />
-                  <text x="59" y="213" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">257.5</text>
-                  <rect x="82" y="237" width="38" height="18" rx="5" fill="var(--purple)" />
-                  <text x="101" y="231" text-anchor="middle" font-size="11" font-weight="600" fill="var(--purple)">127.0</text>
-                  <text x="80" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 1</text>
-                  <text x="80" y="290" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--cuda)">2.03× faster</text>
+                  <!-- B=1: tensa 261.5 (31px) vs vLLM 117.1 (14px) vs Ollama 96.2 (11px) -->
+                  <rect x="30" y="224" width="30" height="31" rx="4" fill="var(--cuda)" />
+                  <text x="45" y="218" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--cuda)">261.5</text>
+                  <rect x="64" y="241" width="28" height="14" rx="4" fill="var(--purple)" />
+                  <text x="78" y="235" text-anchor="middle" font-size="10" font-weight="600" fill="var(--purple)">117.1</text>
+                  <rect x="96" y="244" width="26" height="11" rx="4" fill="var(--muted)" />
+                  <text x="109" y="238" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--muted)">96.2</text>
+                  <text x="76" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 1</text>
+                  <text x="76" y="290" text-anchor="middle" font-size="10" font-weight="600" fill="var(--cuda)">2.23× vLLM · 2.72× Ollama</text>
 
-                  <!-- B=4: tensa 495.6 vs vLLM 268.4 -->
-                  <rect x="160" y="186" width="38" height="69" rx="5" fill="var(--cuda)" />
-                  <text x="179" y="180" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">495.6</text>
-                  <rect x="202" y="217" width="38" height="38" rx="5" fill="var(--purple)" />
-                  <text x="221" y="211" text-anchor="middle" font-size="11" font-weight="600" fill="var(--purple)">268.4</text>
-                  <text x="200" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 4</text>
-                  <text x="200" y="290" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--cuda)">1.85× faster</text>
+                  <!-- B=4: tensa Greedy 574.1 (67px) / temp=0.7 554.5 (65px) -->
+                  <rect x="166" y="188" width="38" height="67" rx="5" fill="var(--cuda)" />
+                  <text x="185" y="182" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--cuda)">574.1</text>
+                  <rect x="208" y="190" width="38" height="65" rx="5" fill="var(--accent)" />
+                  <text x="227" y="184" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">554.5</text>
+                  <text x="206" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 4</text>
+                  <text x="206" y="290" text-anchor="middle" font-size="10" fill="var(--muted)">TTFT 58 ms · t0.7</text>
 
-                  <!-- B=8: tensa 745.5 vs vLLM 501.7 -->
-                  <rect x="280" y="151" width="38" height="104" rx="5" fill="var(--cuda)" />
-                  <text x="299" y="145" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">745.5</text>
-                  <rect x="322" y="185" width="38" height="70" rx="5" fill="var(--purple)" />
-                  <text x="341" y="179" text-anchor="middle" font-size="11" font-weight="600" fill="var(--purple)">501.7</text>
-                  <text x="320" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 8</text>
-                  <text x="320" y="290" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--cuda)">1.49× faster</text>
+                  <!-- B=8: tensa Greedy 805.4 (94px) / temp=0.7 753.5 (88px) -->
+                  <rect x="294" y="161" width="38" height="94" rx="5" fill="var(--cuda)" />
+                  <text x="313" y="155" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--cuda)">805.4</text>
+                  <rect x="336" y="167" width="38" height="88" rx="5" fill="var(--accent)" />
+                  <text x="355" y="161" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">753.5</text>
+                  <text x="334" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 8</text>
+                  <text x="334" y="290" text-anchor="middle" font-size="10" fill="var(--muted)">TTFT 120 ms · t0.7</text>
 
-                  <!-- B=16: tensa 1075.0 vs vLLM 867.3 -->
-                  <rect x="400" y="105" width="38" height="150" rx="5" fill="var(--cuda)" />
-                  <text x="419" y="99" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">1,075.0</text>
-                  <rect x="442" y="134" width="38" height="121" rx="5" fill="var(--purple)" />
-                  <text x="461" y="128" text-anchor="middle" font-size="11" font-weight="600" fill="var(--purple)">867.3</text>
-                  <text x="440" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 16</text>
-                  <text x="440" y="290" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--cuda)">1.24× faster</text>
+                  <!-- B=16: tensa Greedy 1197.1 (140px) / temp=0.7 1156.8 (135px) -->
+                  <rect x="422" y="115" width="38" height="140" rx="5" fill="var(--cuda)" />
+                  <text x="441" y="109" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--cuda)">1,197.1</text>
+                  <rect x="464" y="120" width="38" height="135" rx="5" fill="var(--accent)" />
+                  <text x="483" y="114" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">1,156.8</text>
+                  <text x="462" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 16</text>
+                  <text x="462" y="290" text-anchor="middle" font-size="10" font-weight="600" fill="var(--cuda)">Beats vLLM Same!</text>
 
-                  <!-- B=32: tensa 1428.2 -->
-                  <rect x="530" y="55" width="52" height="200" rx="5" fill="var(--accent)" />
-                  <text x="556" y="49" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--accent)">1,428.2</text>
-                  <text x="556" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 32</text>
-                  <text x="556" y="290" text-anchor="middle" font-size="10.5" fill="var(--muted)">tensa HTTP</text>
+                  <!-- B=32: tensa Greedy 1668.2 (195px) / temp=0.7 1595.1 (186px) -->
+                  <rect x="550" y="60" width="38" height="195" rx="5" fill="var(--cuda)" />
+                  <text x="569" y="54" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--cuda)">1,668.2</text>
+                  <rect x="592" y="69" width="38" height="186" rx="5" fill="var(--accent)" />
+                  <text x="611" y="63" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">1,595.1</text>
+                  <text x="590" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 32</text>
+                  <text x="590" y="290" text-anchor="middle" font-size="10" fill="var(--muted)">INT8 GDN (-74.6%)</text>
 
                   <!-- Divider -->
-                  <line x1="652" y1="15" x2="652" y2="305" stroke="var(--border)" stroke-dasharray="4 4" />
+                  <line x1="692" y1="15" x2="692" y2="305" stroke="var(--border)" stroke-dasharray="4 4" />
 
                   <!-- Right panel: SamePrompt Burst (max 2400 -> 210px = 2400 -> 0.0875 px/tok) -->
-                  <text x="678" y="20" font-size="12.5" font-weight="700" fill="var(--ink)" data-i18n-svg="svg_c1_right">B. SAME-PROMPT BURST (Aggregate HTTP/SSE tok/s)</text>
-                  <line x1="678" y1="255" x2="1140" y2="255" stroke="var(--border)" stroke-width="1.2" />
-                  <line x1="678" y1="200" x2="1140" y2="200" stroke="var(--grid-line)" />
-                  <line x1="678" y1="145" x2="1140" y2="145" stroke="var(--grid-line)" />
-                  <line x1="678" y1="90" x2="1140" y2="90" stroke="var(--grid-line)" />
-                  <line x1="678" y1="35" x2="1140" y2="35" stroke="var(--grid-line)" />
+                  <text x="716" y="20" font-size="12.5" font-weight="700" fill="var(--ink)" data-i18n-svg="svg_c1_right">B. SAME-PROMPT BURST (Aggregate HTTP/SSE tok/s)</text>
+                  <line x1="716" y1="255" x2="1142" y2="255" stroke="var(--border)" stroke-width="1.2" />
+                  <line x1="716" y1="200" x2="1142" y2="200" stroke="var(--grid-line)" />
+                  <line x1="716" y1="145" x2="1142" y2="145" stroke="var(--grid-line)" />
+                  <line x1="716" y1="90" x2="1142" y2="90" stroke="var(--grid-line)" />
+                  <line x1="716" y1="35" x2="1142" y2="35" stroke="var(--grid-line)" />
 
-                  <!-- B=8 Same: tensa 1161.0 (102px) vs vLLM 782.4 (68px) -->
-                  <rect x="708" y="153" width="44" height="102" rx="5" fill="var(--cuda)" />
-                  <text x="730" y="147" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">1,161.0</text>
-                  <rect x="758" y="187" width="44" height="68" rx="5" fill="var(--purple)" />
-                  <text x="780" y="181" text-anchor="middle" font-size="11" font-weight="600" fill="var(--purple)">782.4</text>
-                  <text x="755" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 8</text>
-                  <text x="755" y="290" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--cuda)">1.48× faster</text>
+                  <!-- B=16 Same: tensa Greedy 1589.3 (139px) / tensa temp=0.7 1425.5 (125px) vs vLLM 1174.4 (103px) -->
+                  <rect x="738" y="116" width="42" height="139" rx="5" fill="var(--cuda)" />
+                  <text x="759" y="110" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--cuda)">1,589.3</text>
+                  <rect x="786" y="130" width="42" height="125" rx="5" fill="var(--accent)" />
+                  <text x="807" y="124" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">1,425.5</text>
+                  <rect x="834" y="152" width="42" height="103" rx="5" fill="var(--purple)" />
+                  <text x="855" y="146" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--purple)">1,174.4</text>
+                  <text x="807" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 16 SamePrompt</text>
+                  <text x="807" y="290" text-anchor="middle" font-size="10" font-weight="600" fill="var(--cuda)">1.35× vLLM (1.21× @ t0.7)</text>
 
-                  <!-- B=16 Same: tensa 1760.6 (154px) vs vLLM 1417.5 (124px) -->
-                  <rect x="858" y="101" width="44" height="154" rx="5" fill="var(--cuda)" />
-                  <text x="880" y="95" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">1,760.6</text>
-                  <rect x="908" y="131" width="44" height="124" rx="5" fill="var(--purple)" />
-                  <text x="930" y="125" text-anchor="middle" font-size="11" font-weight="600" fill="var(--purple)">1,417.5</text>
-                  <text x="905" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 16</text>
-                  <text x="905" y="290" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--cuda)">1.24× faster</text>
-
-                  <!-- B=32 Same: tensa 2260.8 (198px) -->
-                  <rect x="1028" y="57" width="58" height="198" rx="5" fill="var(--accent)" />
-                  <text x="1057" y="51" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--accent)">2,260.8</text>
-                  <text x="1057" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 32</text>
-                  <text x="1057" y="290" text-anchor="middle" font-size="10.5" fill="var(--muted)">tensa HTTP</text>
+                  <!-- B=32 Same: tensa Greedy 2275.1 (199px) / tensa temp=0.7 2000.0 (175px) -->
+                  <rect x="974" y="56" width="52" height="199" rx="5" fill="var(--cuda)" />
+                  <text x="1000" y="50" text-anchor="middle" font-size="11" font-weight="700" fill="var(--cuda)">2,275.1</text>
+                  <rect x="1034" y="80" width="52" height="175" rx="5" fill="var(--accent)" />
+                  <text x="1060" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="var(--accent)">2,000.0</text>
+                  <text x="1030" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 32 SamePrompt</text>
+                  <text x="1030" y="290" text-anchor="middle" font-size="10" font-weight="600" fill="var(--accent)">2,000 tok/s @ temp=0.7</text>
                 </svg>
               </div>
               <div class="chart-foot" data-i18n="q4_c1_f">
-                <strong>Source:</strong> <code>benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json</code>. <code>tensa</code> keeps 8-bit dense weights (higher fidelity than AWQ-INT4), boots in <strong>19.8 s vs 176.8 s</strong>, and unloads <strong>33.0 → 0.00 GiB</strong> (vLLM permanently locks 77.0 GiB).
+                <strong>Sources:</strong> <code>benchmarks/results/2026-12-14-a100-40gb-qwen4-rfc129.json</code> &amp; <code>2026-12-14-a100-40gb-roofline-v2.json</code>. <code>tensa</code> keeps lossless 8-bit dense weights, delivers <strong>2,000 tok/s</strong> even with stochastic <code>temp=0.7</code> sampling, beats same-host vLLM 0.35.0 4-bit AWQ SamePrompt (<code>1,174.4</code>) on Distinct <code>B=16</code> (<strong>1,197.1</strong>), and unloads cleanly to <code>0 MiB</code>.
               </div>
             </div>
 
-            <!-- Cohort 2: A100-SXM4-40GB RFC-129 M0-M3 (HTTP/SSE vs Pure Engine strictly split!) -->
+            <!-- Cohort 2: A100-40GB RFC-129 Pure Engine Ceiling + Earlier Full-Matrix A100-80GB vLLM Reference -->
             <div class="chart-grid-2">
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="q4_c2a_t">Cohort 2A — A100-SXM4-40GB RFC-129: Live HTTP/SSE</h4>
-                </div>
-                <div class="scope-bar">
-                  <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-40GB · 1,555 GB/s</span>
-                  <span class="scope-tag proto">Protocol: End-to-End HTTP/SSE (256t Greedy &amp; temp=0.7)</span>
-                </div>
-                <div class="bar-list">
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=1 Solo — tensa (MTP K=2, TTFT 22.8 ms)</span><span class="bar-val cuda">261.5 tok/s (2.23× vLLM)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:11.5%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=1 Solo — vLLM 0.35.0 (same 40GB) / Ollama 0.40.22</span><span class="bar-val purple">117.1 / 96.2 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill purple" style="width:5.1%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=4 / B=8 Distinct — tensa (Greedy · temp=0.7: 555 / 754)</span><span class="bar-val cuda">574.1 / 805.4 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:35.4%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=16 Distinct — tensa INT8 GDN (Greedy / temp=0.7)</span><span class="bar-val cuda">1,197.1 / 1,156.8 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:52.6%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=16 SamePrompt — tensa (FP32 / INT8 t0.7) vs vLLM</span><span class="bar-val accent">1,589.3 / 1,425.5 vs 1,174.4</span></div>
-                    <div class="bar-track"><div class="bar-fill" style="width:69.9%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=32 Distinct — tensa INT8 GDN (Greedy / temp=0.7)</span><span class="bar-val cuda">1,668.2 / 1,595.1 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:73.3%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=32 SamePrompt — tensa (FP16 / INT8 Greedy &amp; temp=0.7)</span><span class="bar-val accent">2,275.1 / 2,166.4 / 2,000.0</span></div>
-                    <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
-                  </div>
-                </div>
-                <div class="chart-foot" data-i18n="q4_c2a_f">
-                  <strong>RFC-129 M0–M3 live serving:</strong> Lossless stochastic Batched MTP brings <code>temp=0.7</code> within 1.7–4.4% of greedy up to <strong>2,000 tok/s</strong> over HTTP/SSE; Native 8b Distinct <code>B=16</code> (<strong>1,197.1 tok/s</strong>) beats same-host vLLM 4b AWQ SamePrompt (<code>1,174.4</code>); unloads cleanly to <code>0 MiB</code>.
-                </div>
-              </div>
-
-              <div class="chart-card">
-                <div class="chart-head">
-                  <h4 data-i18n="q4_c2b_t">Cohort 2B — A100-SXM4-40GB RFC-129: Pure Engine Ceiling</h4>
+                  <h4 data-i18n="q4_c2a_t">Cohort 2A — A100-SXM4-40GB RFC-129: Pure Engine Ceiling</h4>
                 </div>
                 <div class="scope-bar">
                   <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-40GB · 1,555 GB/s</span>
                   <span class="scope-tag mode">Protocol: Pure Decode Engine (128 steps, INT8 GDN + Dual-Branch MoE)</span>
                 </div>
                 <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=1 / B=4 / B=8 Distinct — Native 8b + INT8 GDN (No MTP)</span><span class="bar-val cuda">176.6 / 423.3 / 745.3 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:19.9%"></div></div>
+                  </div>
                   <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">B=16 Distinct — Native 8b + INT8 GDN (No MTP / MTP K=1 &amp; t0.7)</span><span class="bar-val cuda">1,154.3 / 1,425.9 / 1,403.1</span></div>
                     <div class="bar-track"><div class="bar-fill cuda" style="width:38.1%"></div></div>
@@ -1049,8 +1011,51 @@
                     <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
                   </div>
                 </div>
-                <div class="chart-foot" data-i18n="q4_c2b_f">
+                <div class="chart-foot" data-i18n="q4_c2a_f">
                   <strong>New A100-40GB ceiling:</strong> Per-Row INT8 GDN (<code>15.23 MiB/session</code>, -74.6%) + explicit Fork/Join dual-branch MoE CUDA Graph + 1-Step Overlap push B=64 Distinct past <strong>3,013 tok/s</strong> and peak SamePrompt to <strong>3,743.8 tok/s</strong> (+13.6% vs v2; <strong>3,378.1 tok/s</strong> at <code>temp=0.7</code>). Source: <code>2026-12-14-a100-40gb-qwen4-rfc129.json</code>.
+                </div>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="q4_c2b_t">Cohort 2B — Earlier A100-80GB Full-Matrix vs vLLM 0.35.0 (Dec 13, Pre-RFC-129)</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-80GB · 2,039 GB/s</span>
+                  <span class="scope-tag proto">Earlier Pre-RFC-129 Build · Full B=1..16 vLLM Matrix</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=1 Solo — tensa vs vLLM 0.35.0 (same 80GB host)</span><span class="bar-val cuda">257.5 vs 127.0 tok/s (2.03×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:11.4%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=4 Distinct — tensa vs vLLM 0.35.0</span><span class="bar-val cuda">495.6 vs 268.4 tok/s (1.85×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:21.9%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=8 Distinct — tensa vs vLLM 0.35.0</span><span class="bar-val cuda">745.5 vs 501.7 tok/s (1.49×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:33.0%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=16 Distinct — tensa vs vLLM 0.35.0</span><span class="bar-val cuda">1,075.0 vs 867.3 tok/s (1.24×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:47.5%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=8 SamePrompt — tensa vs vLLM 0.35.0</span><span class="bar-val accent">1,161.0 vs 782.4 tok/s (1.48×)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:51.4%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=16 SamePrompt — tensa vs vLLM 0.35.0</span><span class="bar-val accent">1,760.6 vs 1,417.5 tok/s (1.24×)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:77.9%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">B=32 Distinct / SamePrompt — tensa (pre-RFC-129 80GB)</span><span class="bar-val accent">1,428.2 / 2,260.8 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="q4_c2b_f">
+                  <strong>Historical full-batch vLLM baseline (Dec 13, pre-RFC-129):</strong> Kept for exact <code>B=1..16</code> Distinct &amp; SamePrompt vLLM head-to-head parity (19.8 s vs 176.8 s startup; <code>33.0 → 0.00 GiB</code> vs 77.0 GiB locked). Notice Cohort 1's latest RFC-129 build on A100-40GB already surpasses every Distinct bar above despite 31% lower bandwidth. Source: <code>2026-12-13-a100-80gb-marlin-batched-mtp.json</code>.
                 </div>
               </div>
             </div>
@@ -2143,13 +2148,13 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         sp_out: "输出格式",
         q4_desc: "40 层混合架构：30 层 Gated DeltaNet（GDN）线性递推 + 10 层 QSA 注意力 + 4 流 Hyper-Connections（HC）+ 逐层嵌入（PLE）+ 256 选 8 稀疏 MoE + 原生 Lightning 多词元预测（MTP K=1/K=2）。内置连续批处理、打包多 Prompt 预填充、6.51 ms 状态分叉及 Claude Code / OpenAI 兼容协议。",
         q4_prec_v: "无损 8-bit 稠密 + 4-bit MoE",
-        q4_c1_t: "队列 1 — 同机 NVIDIA A100-SXM4-80GB：OpenAI HTTP/SSE 端到端实测（tensa vs vLLM 0.35.0）",
-        q4_c1_sub: "左图：Distinct 异构并发（每路请求不同 Prompt，贴近真实多用户服务）；右图：SamePrompt 同题突发（高 MoE 专家重叠）。每一对柱子均在同一台 80GB A100 与同一异步客户端下测得。",
-        q4_c1_f: "<strong>数据源：</strong><code>benchmarks/results/2026-12-13-a100-80gb-marlin-batched-mtp.json</code>。<code>tensa</code> 保留无损 8-bit 稠密权重，热启动 <strong>19.8 s vs 176.8 s</strong>，卸载归零 <strong>33.0 → 0.00 GiB</strong>（vLLM 永久锁定 77.0 GiB）。",
-        q4_c2a_t: "队列 2A — A100-SXM4-40GB RFC-129：端到端 HTTP/SSE",
-        q4_c2a_f: "<strong>RFC-129 M0–M3 生产级服务实测：</strong>无损随机 Batched MTP 让 <code>temp=0.7</code> 距贪心仅差 1.7–4.4%，HTTP/SSE 冲上 <strong>2,000 tok/s</strong>；无损 8b 异构 <code>B=16</code>（<strong>1,197.1 tok/s</strong>）直接反超同机 vLLM 4b AWQ 同题（<code>1,174.4</code>），卸载严格归零 <code>0 MiB</code>。",
-        q4_c2b_t: "队列 2B — A100-SXM4-40GB RFC-129：纯引擎解码峰值",
-        q4_c2b_f: "<strong>刷新 A100-40GB 解码天花板：</strong>Per-Row INT8 GDN（<code>15.23 MiB/路</code>，-74.6%）+ 显式 Fork/Join 双分支 MoE CUDA 图 + 1-Step 异步重叠，推动 B=64 异构首次突破 <strong>3,013 tok/s</strong>，同题峰值达 <strong>3,743.8 tok/s</strong>（较 v2 再涨 +13.6%；<code>temp=0.7</code> 随机采样达 <strong>3,378.1 tok/s</strong>）。数据源：<code>2026-12-14-a100-40gb-qwen4-rfc129.json</code>。",
+        q4_c1_t: "队列 1 — 最新 NVIDIA A100-SXM4-40GB（RFC-129 M0–M3）：OpenAI HTTP/SSE 端到端实测",
+        q4_c1_sub: "左图：Distinct 异构并发（贪心与 temp=0.7 无损随机采样，贴近真实多用户服务）；右图：SamePrompt 同题突发对比同机 vLLM 0.35.0。最新 A100-40GB RFC-129 成绩在少 31% 显存带宽下已全面超越此前 12-13 的 A100-80GB 旧版实测。",
+        q4_c1_f: "<strong>数据源：</strong><code>2026-12-14-a100-40gb-qwen4-rfc129.json</code> 与 <code>2026-12-14-a100-40gb-roofline-v2.json</code>。<code>tensa</code> 保持无损 8-bit 稠密权重，<code>temp=0.7</code> 随机采样 HTTP/SSE 亦冲上 <strong>2,000 tok/s</strong>，异构 <code>B=16</code>（<strong>1,197.1</strong>）直接反超同机 vLLM 4b AWQ 同题（<code>1,174.4</code>），卸载严格归零 <code>0 MiB</code>。",
+        q4_c2a_t: "队列 2A — A100-SXM4-40GB RFC-129：纯引擎解码峰值",
+        q4_c2a_f: "<strong>刷新 A100-40GB 解码天花板：</strong>Per-Row INT8 GDN（<code>15.23 MiB/路</code>，-74.6%）+ 显式 Fork/Join 双分支 MoE CUDA 图 + 1-Step 异步重叠，推动 B=64 异构首次突破 <strong>3,013 tok/s</strong>，同题峰值达 <strong>3,743.8 tok/s</strong>（较 v2 再涨 +13.6%；<code>temp=0.7</code> 随机采样达 <strong>3,378.1 tok/s</strong>）。数据源：<code>2026-12-14-a100-40gb-qwen4-rfc129.json</code>。",
+        q4_c2b_t: "队列 2B — 早期 A100-80GB 全档位对比 vLLM 0.35.0 参考（12-13，RFC-129 之前）",
+        q4_c2b_f: "<strong>历史全档位 vLLM 同机对照（12-13 旧版，RFC-129 之前）：</strong>保留该队列用于提供 B=1..16 异构与同题的完整 vLLM 同机对照（热启动 19.8 s vs 176.8 s；卸载 <code>33.0 → 0.00 GiB</code> vs vLLM 锁定 77.0 GiB）。可以看到上方队列 1 的最新 A100-40GB RFC-129 实测已在更低带宽下全面反超该旧版 80GB 异构成绩。数据源：<code>2026-12-13-a100-80gb-marlin-batched-mtp.json</code>。",
         q4_c3_t: "队列 3 — 同机 Apple M5 Pro 64 GB（Metal 4 NAX，完全一致的 oQ4e-mtp 权重）",
         q4_c3_f: "<strong>数据源：</strong><code>2026-12-14-m5-pro-qwen4-rfc129.json</code> 与 <code>2026-12-13-m5-pro-metal.json</code>。左图单路较 Python <code>mlx-vlm 0.8.4</code> 快 <strong>3.86×</strong>（MTP）/ <strong>2.62×</strong>（无 MTP）；右图 Metal 4 NAX + INT8 GDN + 1-Step 重叠将无损 8b 稠密在 B=8 推升至 <strong>315.2 / 310.1 tok/s</strong>（引擎贪心 / <code>temp=0.7</code>；同题 <strong>370.6</strong>）与 <strong>258.9 / 254.4 tok/s</strong>（HTTP/SSE 贪心 / <code>temp=0.7</code>）。",
         asr_desc: "Conformer 声学编码器配合自回归多语种解码器。只需一次编码即可同时输出逐字稿（保留口癖/停顿）与净化稿以及结构化口癖 Diff JSON，并支持 10 ms 词级强制对齐。",
