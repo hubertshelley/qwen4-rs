@@ -4,6 +4,19 @@ Every number published in `README.md`, `README.zh-CN.md`, and GitHub Pages (`doc
 
 ## Archived Hardware Runs
 
+- **[`results/2026-12-14-a100-40gb-qwen4-rfc129.json`](results/2026-12-14-a100-40gb-qwen4-rfc129.json)** — NVIDIA A100-SXM4-40GB (`SM 8.0`, `1,555 GB/s` HBM2e, CUDA `13.0`, **Qwen4 RFC-129 M0–M3**: Inline Per-Row INT8 GDN state `-74.6%`, CUDA Graph explicit Fork/Join dual-branch MoE overlap + `S>=3` fused Marlin HC, lossless GPU-resident stochastic Batched MTP `K∈{0,1,2}`, 1-step CPU-GPU async overlap + async MTP Prime; all 3 new CUDA parity tests verified `PASS` on A100):
+  - **End-to-End `tensa serve` HTTP/SSE (`256t` streaming, Native 8-bit Dense, `0 MiB` unload verified via API + `nvidia-smi`)**:
+    - `B=1` Solo Greedy (FP32 GDN): **`261.5 tok/s`** (`22.8 ms` TTFT — **2.23×** same-host `vLLM 0.35.0` `117.1`, **+9.6%** vs Roofline v2 `238.7`)
+    - `B=4` Distinct Greedy / `temp=0.7`: **`574.1 tok/s`** (FP32, **+13.8%** vs `504.5`) / **`554.5 tok/s`** (INT8, `58.4 ms` TTFT)
+    - `B=8` Distinct Greedy / `temp=0.7` (INT8): **`805.4 tok/s`** (`119.8 ms`) / **`753.5 tok/s`** (`132.6 ms`)
+    - `B=16` Distinct Greedy / `temp=0.7` (INT8): **`1,197.1 tok/s`** (`181.1 ms` — Native 8b Distinct beats same-host `vLLM` 4b AWQ SamePrompt `1,174.4`!) / **`1,156.8 tok/s`** (`184.4 ms`)
+    - `B=32` Distinct Greedy / `temp=0.7` (INT8): **`1,668.2 tok/s`** (`353.5 ms`) / **`1,595.1 tok/s`** (`355.4 ms`); SamePrompt **`2,166.4 / 2,000.0 tok/s`** (`185.9 / 191.8 ms`).
+  - **Native CUDA Engine Peak (`128` steps)**:
+    - **Native 8-bit Dense + INT8 GDN**: Non-MTP `176.6` (`B=1`, `5.66 ms`, `EXACT`) -> `293.9` (`B=2`, `EXACT`) -> `423.3` (`B=4`, `EXACT`) -> `745.3` (`B=8`) -> `1,154.3` (`B=16`) -> **`1,808.6 tok/s`** (`B=32`, `17.69 ms/step`). Batched MTP Distinct Greedy / `temp=0.7`: `B=8 K=2` **`1,002.1 / 965.9`**, `B=16 K=1` **`1,425.9 / 1,403.1`**, `B=32 K=1` **`2,130.0 / 2,068.1 tok/s`**; SamePrompt `B=32 K=1` **`3,285.3 tok/s`** (`18.52 ms/cyc`).
+    - **4-bit Dense Marlin + INT8 GDN (`B=64`)**: Distinct Non-MTP **`2,651.6 tok/s`** (`24.14 ms/step`, **+12.1%**), Distinct MTP `K=1` **`3,013.4 tok/s`** (`37.29 ms/cyc`), SamePrompt MTP `K=1` Greedy **`3,743.8 tok/s`** (`32.41 ms/cyc`, **+13.6%** vs Roofline v2 `3,295.2`!), SamePrompt MTP `K=1` Stochastic `temp=0.7` **`3,378.1 tok/s`** (`36.25 ms/cyc`, `91.3%` accept rate!).
+- **[`results/2026-12-14-m5-pro-qwen4-rfc129.json`](results/2026-12-14-m5-pro-qwen4-rfc129.json)** — Apple M5 Pro 64 GB (`307 GB/s`, Metal 4 NAX, **Qwen4 RFC-129 M0–M3**, Lossless Native 8-bit Dense + INT8 GDN `15.23 MiB/session`):
+  - **Pure Engine (`128` steps, Distinct)**: Non-MTP `78.1` (`B=1`, `EXACT`) -> `128.6` (`B=2`, `EXACT`) -> `194.1` (`B=4`, `EXACT`) -> **`251.6 tok/s`** (`B=8`, beats prior 4-bit Dense `237.3`!). Batched MTP `K=1` Greedy / `temp=0.7`: `B=2` **`164.1 / 167.3`**, `B=4` **`213.8 / 214.6`**, `B=8` **`315.2 / 310.1 tok/s`** (lossless 8b beats prior 4b `310.0`, and stochastic `temp=0.7` runs within `1.6%` of greedy!).
+  - **End-to-End `tensa serve` HTTP/SSE (`128t`, Distinct, `TENSA_GDN_STATE_DTYPE=int8`)**: `B=4` Greedy / `temp=0.7` **`190.5 / 178.2 tok/s`** (`197.8 / 199.0 ms` TTFT); `B=8` Greedy / `temp=0.7` **`258.9 / 254.4 tok/s`** (`352.9 / 353.6 ms` TTFT).
 - **[`results/2026-12-14-a100-80gb-multimodal-opt.json`](results/2026-12-14-a100-80gb-multimodal-opt.json)** — NVIDIA A100-SXM4-80GB (`SM 8.0`, `2,039 GB/s` HBM2e, CUDA `13.0` / NVRTC, **Post-PR #43–#52 All-Model CUDA Optimization E2E Verification**; cross-checked on A100-SXM4-40GB):
   - **`ACE-Music-V1-Flash`** (48 kHz Stereo WAV, `--preset lofi-rain --bpm 90 --seed 42`):
     - `10 s` Warm: **`7.25 s` (`1.38× RT`, `rms=0.1184`)**
