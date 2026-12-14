@@ -15,6 +15,8 @@ pub mod asr;
 pub mod image;
 #[cfg(feature = "indextts")]
 pub mod indextts;
+#[cfg(feature = "kids")]
+pub mod kids;
 #[cfg(feature = "music")]
 pub mod music;
 pub mod plugin;
@@ -246,6 +248,11 @@ pub fn build_unified_router_with_extensions(
     #[cfg(feature = "image")]
     {
         v1 = v1.merge(image::build_image_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "kids")]
+    {
+        v1 = v1.merge(kids::build_kids_v1_router(state.clone()));
     }
 
     #[cfg(feature = "svg")]
