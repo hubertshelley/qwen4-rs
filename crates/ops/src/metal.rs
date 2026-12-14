@@ -84,6 +84,7 @@ pub struct SharedBf16Ops {
     bf16_gemv: ComputePipeline,
     bf16_gemm: ComputePipeline,
     bf16_gemm_nax: Option<ComputePipeline>,
+    bf16_gemm_nax_bm64: Option<ComputePipeline>,
     bf16_gemm_nax_bm32_bn32: Option<ComputePipeline>,
     bf16_gemm_nax_splitk_bm32: Option<ComputePipeline>,
     bf16_gemm_nax_bm16: Option<ComputePipeline>,
@@ -160,6 +161,11 @@ impl SharedBf16Ops {
             bf16_gemm: lib.pipeline("bf16_gemm")?,
             bf16_gemm_nax: if use_nax {
                 Some(lib.pipeline("bf16_gemm_nax")?)
+            } else {
+                None
+            },
+            bf16_gemm_nax_bm64: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax_bm64")?)
             } else {
                 None
             },
@@ -320,6 +326,11 @@ impl SharedBf16Ops {
                 && let Some(p) = &self.bf16_gemm_nax_bm32_bn32
             {
                 (p, (n.div_ceil(32), m.div_ceil(32), 1))
+            } else if m >= 64
+                && n >= 64
+                && let Some(p) = &self.bf16_gemm_nax_bm64
+            {
+                (p, (n.div_ceil(64), m.div_ceil(64), 1))
             } else {
                 (nax_32, (n.div_ceil(64), m.div_ceil(32), 1))
             };
@@ -1230,6 +1241,106 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_for_f32_gemm_nax_and_qmv_affine_8b_f32() {
+        let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "f32_gemm", None)
+            .expect("open Metal runtime");
+        let f32_ops = SharedF32Ops::for_runtime(&rt).expect("init SharedF32Ops");
+
+        // 1. Non-aligned f32_gemm_nax with bias
+        if let Some(nax) = f32_ops.f32_gemm_nax() {
+            let (m, k, n) = (71usize, 75usize, 73usize);
+            let x: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+            let w: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 30.0) * 0.02).collect();
+            let x_buf = rt.buffer_from_slice(&x).expect("x");
+            let w_buf = rt.buffer_from_slice(&w).expect("w");
+            let b_buf = rt.buffer_from_slice(&bias).expect("b");
+            let y_buf = rt.alloc_buffer(m * n * 4).expect("y");
+
+            let batch = rt.begin_batch().expect("batch");
+            batch.set_pipeline(nax);
+            batch.set_buffer(0, &x_buf, 0);
+            batch.set_buffer(1, &w_buf, 0);
+            batch.set_buffer(2, &b_buf, 0);
+            batch.set_buffer(3, &y_buf, 0);
+            batch.set_bytes(4, &(m as u32));
+            batch.set_bytes(5, &(k as u32));
+            batch.set_bytes(6, &(n as u32));
+            batch.set_bytes(7, &1u32);
+            batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+            batch.commit_and_wait().expect("commit");
+
+            let y_out: Vec<f32> = y_buf.read_vec(0, m * n).expect("read y");
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ref_val = bias[c];
+                    for j in 0..k {
+                        ref_val += x[r * k + j] * w[c * k + j];
+                    }
+                    let got = y_out[r * n + c];
+                    assert!(
+                        (got - ref_val).abs() < 2e-3,
+                        "f32_gemm_nax mismatch at ({r},{c}): got={got} ref={ref_val}"
+                    );
+                }
+            }
+        }
+
+        // 2. Parallel-across-groups qmv_affine_8b_f32 for group_size in {32, 64, 128}
+        for &gs in &[32usize, 64, 128] {
+            let (k, n) = (256usize, 70usize);
+            let num_groups = k / gs;
+            let x: Vec<f32> = (0..k).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+            let wq: Vec<u8> = (0..n * k).map(|i| ((i * 19 + 7) % 256) as u8).collect();
+            let scales: Vec<f32> = (0..n * num_groups)
+                .map(|i| 0.01 + (i % 5) as f32 * 0.005)
+                .collect();
+            let zeros: Vec<f32> = (0..n * num_groups)
+                .map(|i| -0.2 + (i % 7) as f32 * 0.04)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01).collect();
+
+            let x_buf = rt.buffer_from_slice(&x).expect("x");
+            let w_buf = rt.buffer_from_slice(&wq).expect("wq");
+            let s_buf = rt.buffer_from_slice(&scales).expect("s");
+            let z_buf = rt.buffer_from_slice(&zeros).expect("z");
+            let b_buf = rt.buffer_from_slice(&bias).expect("b");
+            let y_buf = rt.alloc_buffer(n * 4).expect("y");
+
+            let batch = rt.begin_batch().expect("batch");
+            batch.set_pipeline(f32_ops.qmv_affine_8b_f32());
+            batch.set_buffer(0, &x_buf, 0);
+            batch.set_buffer(1, &w_buf, 0);
+            batch.set_buffer(2, &s_buf, 0);
+            batch.set_buffer(3, &z_buf, 0);
+            batch.set_buffer(4, &b_buf, 0);
+            batch.set_buffer(5, &y_buf, 0);
+            batch.set_bytes(6, &(k as u32));
+            batch.set_bytes(7, &(n as u32));
+            batch.set_bytes(8, &(gs as u32));
+            batch.set_bytes(9, &1u32);
+            batch.dispatch_threadgroups((n.div_ceil(16), 1, 1), (128, 1, 1));
+            batch.commit_and_wait().expect("commit");
+
+            let y_out: Vec<f32> = y_buf.read_vec(0, n).expect("read y");
+            for c in 0..n {
+                let mut ref_val = bias[c];
+                for j in 0..k {
+                    let g = j / gs;
+                    let w = f32::from(wq[c * k + j]) * scales[c * num_groups + g]
+                        + zeros[c * num_groups + g];
+                    ref_val += x[j] * w;
+                }
+                assert!(
+                    (y_out[c] - ref_val).abs() < 1e-3,
+                    "qmv_affine_8b_f32 gs={gs} c={c}: got={} ref={ref_val}",
+                    y_out[c]
+                );
             }
         }
     }

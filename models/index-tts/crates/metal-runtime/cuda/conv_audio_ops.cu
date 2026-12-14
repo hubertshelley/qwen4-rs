@@ -293,6 +293,100 @@ TENSA_KERNEL kaiser_downsample_2x_f32(
         * static_cast<ulong>(channels) + static_cast<ulong>(c)] = acc;
 }
 
+// Fully fused BigVGAN Activation1d(SnakeBeta) in shared memory (zero 2*T*C DRAM traffic).
+// Grid: (ceil(C / 32), ceil(T / 32), B), Block: (32, 8, 1).
+TENSA_KERNEL kaiser_act1d_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w_up_even,
+    const float* w_up_odd,
+    const float* w_dn,
+    const float* exp_alpha,
+    const float* inv_beta,
+    float* y,
+    uint batch,
+    uint t_len,
+    uint channels
+) {
+    constexpr uint BT = 32u;
+    constexpr uint BC = 32u;
+    constexpr uint NX = BT + 12u;
+    constexpr uint NU = 2u * BT + 10u;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint3 tid = make_uint3(threadIdx.x, threadIdx.y, threadIdx.z);
+    const uint b = tgid.z;
+    const uint c = tgid.x * BC + tid.x;
+    const uint t0 = tgid.y * BT;
+    if (b >= batch || t0 >= t_len) return;
+
+    const bool valid_c = (c < channels);
+    const int max_x = static_cast<int>(t_len) - 1;
+    const int max_u = static_cast<int>(2u * t_len) - 1;
+    const int x_base = static_cast<int>(t0) - 6;
+    const int u_base = static_cast<int>(2u * t0) - 5;
+
+    const float* xb = x + static_cast<ulong>(b) * static_cast<ulong>(t_len) * static_cast<ulong>(channels);
+    float* yb = y + static_cast<ulong>(b) * static_cast<ulong>(t_len) * static_cast<ulong>(channels);
+
+    __shared__ float sX[NX][BC];
+    __shared__ float sU[NU][BC];
+
+    for (uint xi = tid.y; xi < NX; xi += 8u) {
+        if (valid_c) {
+            int ti = itts_audio_detail::clamp_i32(x_base + static_cast<int>(xi), 0, max_x);
+            sX[xi][tid.x] = __ldg(xb + static_cast<ulong>(ti) * static_cast<ulong>(channels) + static_cast<ulong>(c));
+        }
+    }
+    __syncthreads();
+
+    const float ea = valid_c ? __ldg(exp_alpha + c) : 0.f;
+    const float ib = valid_c ? __ldg(inv_beta + c) : 0.f;
+    float we[6], wo[6];
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        we[k] = __ldg(w_up_even + k);
+        wo[k] = __ldg(w_up_odd + k);
+    }
+
+    for (uint ui = tid.y; ui < NU; ui += 8u) {
+        if (valid_c) {
+            int u_clamped = itts_audio_detail::clamp_i32(u_base + static_cast<int>(ui), 0, max_u);
+            int t_base = u_clamped >> 1;
+            bool is_odd = (u_clamped & 1) != 0;
+            int start = t_base + (is_odd ? -2 : -3);
+            float v = 0.f;
+#pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                int ti = itts_audio_detail::clamp_i32(start + k, 0, max_x);
+                int xi = ti - x_base;
+                v = fmaf(sX[xi][tid.x], is_odd ? wo[k] : we[k], v);
+            }
+            float s = sinf(v * ea);
+            sU[ui][tid.x] = fmaf(ib, s * s, v);
+        }
+    }
+    __syncthreads();
+
+    float wd[12];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        wd[k] = __ldg(w_dn + k);
+    }
+    for (uint ti_local = tid.y; ti_local < BT; ti_local += 8u) {
+        uint to = t0 + ti_local;
+        if (valid_c && to < t_len) {
+            uint u0 = 2u * ti_local;
+            float acc = 0.f;
+#pragma unroll
+            for (uint k = 0; k < 12u; ++k) {
+                acc = fmaf(sU[u0 + k][tid.x], wd[k], acc);
+            }
+            yb[static_cast<ulong>(to) * static_cast<ulong>(channels) + static_cast<ulong>(c)] = acc;
+        }
+    }
+}
+
 // Implicit-GEMM tiled dense 1D convolution (groups == 1): 64x64x16 exact IEEE FP32
 // (8x4 outputs/thread, 64x weight reuse across time steps, 100% active warp lanes).
 // Grid: (ceil(C_out / 64), ceil(T_out / 64), B) blocks, Block: (128, 1, 1).

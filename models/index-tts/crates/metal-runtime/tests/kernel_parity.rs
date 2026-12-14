@@ -637,3 +637,197 @@ fn test_layernorm_and_dw_conv1d_parity() {
     let err_s = max_abs_diff(&got_s, &exp_s);
     assert!(err_s < 1e-5, "small-K matmul_f32 err={err_s}");
 }
+
+#[test]
+fn test_fused_kaiser_act1d_and_bf16_cfm_kernels_parity() {
+    let ctx = MetalContext::new().expect("metal ctx");
+    let ops = MetalOps::new(&ctx).expect("ops");
+    let audio = AudioMetalOps::new(&ctx).expect("audio");
+
+    let f32_to_bf16 = |f: f32| -> u16 {
+        let bits = f.to_bits();
+        ((bits.wrapping_add(0x7FFF_u32 + ((bits >> 16) & 1))) >> 16) as u16
+    };
+    let bf16_to_f32 = |v: u16| -> f32 { f32::from_bits(u32::from(v) << 16) };
+
+    // 1. Fused kaiser_act1d_f32 vs unfused upsample+snake + downsample on non-aligned (B=2, T=71,
+    //    C=37)
+    let (b, t, c) = (2usize, 71usize, 37usize);
+    let x = lcg_vec(b * t * c, 801, 1.0);
+    let w_even = lcg_vec(6, 802, 0.4);
+    let w_odd = lcg_vec(6, 803, 0.4);
+    let w_dn = lcg_vec(12, 804, 0.25);
+    let exp_alpha: Vec<f32> = lcg_vec(c, 805, 0.5)
+        .into_iter()
+        .map(|v| v.abs() + 0.5)
+        .collect();
+    let inv_beta: Vec<f32> = lcg_vec(c, 806, 0.5)
+        .into_iter()
+        .map(|v| v.abs() + 0.2)
+        .collect();
+
+    let xb = ctx.buffer_from_slice(&x).unwrap();
+    let web = ctx.buffer_from_slice(&w_even).unwrap();
+    let wob = ctx.buffer_from_slice(&w_odd).unwrap();
+    let wdb = ctx.buffer_from_slice(&w_dn).unwrap();
+    let eab = ctx.buffer_from_slice(&exp_alpha).unwrap();
+    let ibb = ctx.buffer_from_slice(&inv_beta).unwrap();
+    let up_tmp = ctx.alloc_buffer(b * 2 * t * c * 4).unwrap();
+    let y_ref = ctx.alloc_buffer(b * t * c * 4).unwrap();
+    let y_fused = ctx.alloc_buffer(b * t * c * 4).unwrap();
+
+    let batch = ctx.begin_batch().unwrap();
+    audio.kaiser_upsample_2x_snake_f32(
+        &batch,
+        xb.as_slice(),
+        web.as_slice(),
+        wob.as_slice(),
+        eab.as_slice(),
+        ibb.as_slice(),
+        up_tmp.as_slice(),
+        b,
+        t,
+        c,
+    );
+    audio.kaiser_downsample_2x_f32(
+        &batch,
+        up_tmp.as_slice(),
+        wdb.as_slice(),
+        y_ref.as_slice(),
+        b,
+        t,
+        c,
+    );
+    audio.kaiser_act1d_f32(
+        &batch,
+        xb.as_slice(),
+        web.as_slice(),
+        wob.as_slice(),
+        wdb.as_slice(),
+        eab.as_slice(),
+        ibb.as_slice(),
+        y_fused.as_slice(),
+        b,
+        t,
+        c,
+    );
+    batch.commit_and_wait().unwrap();
+    let got_ref: Vec<f32> = y_ref.read_vec(0, b * t * c).unwrap();
+    let got_fused: Vec<f32> = y_fused.read_vec(0, b * t * c).unwrap();
+    let err_kaiser = max_abs_diff(&got_ref, &got_fused);
+    assert!(err_kaiser < 1e-5, "kaiser_act1d_f32 err={err_kaiser}");
+
+    // 2. BF16 split_qkv_rope_traditional_bf16 + sdpa_full_d64_bf16 (Metal 4 NAX FlashAttention-2)
+    //    compared against FP32 CPU reference on non-aligned (B=2, L=71, H=4, D=64).
+    let (ab, al, ah, ad) = (2usize, 71usize, 4usize, 64usize);
+    let qkv_f = lcg_vec(ab * al * 3 * ah * ad, 810, 0.5);
+    let qkv_b: Vec<u16> = qkv_f.iter().map(|&v| f32_to_bf16(v)).collect();
+    let mut cos_t = vec![0.0_f32; al * (ad / 2)];
+    let mut sin_t = vec![0.0_f32; al * (ad / 2)];
+    for l in 0..al {
+        for p in 0..(ad / 2) {
+            let ang = (l as f32) * 0.13 + (p as f32) * 0.07;
+            cos_t[l * (ad / 2) + p] = ang.cos();
+            sin_t[l * (ad / 2) + p] = ang.sin();
+        }
+    }
+    let qkv_buf = ctx.buffer_from_slice(&qkv_b).unwrap();
+    let cos_buf = ctx.buffer_from_slice(&cos_t).unwrap();
+    let sin_buf = ctx.buffer_from_slice(&sin_t).unwrap();
+    let q_buf = ctx.alloc_buffer(ab * al * ah * ad * 2).unwrap();
+    let k_buf = ctx.alloc_buffer(ab * al * ah * ad * 2).unwrap();
+    let v_buf = ctx.alloc_buffer(ab * al * ah * ad * 2).unwrap();
+    let o_buf = ctx.alloc_buffer(ab * al * ah * ad * 2).unwrap();
+    let scale = 1.0_f32 / (ad as f32).sqrt();
+
+    let batch = ctx.begin_batch().unwrap();
+    ops.split_qkv_rope_traditional_bf16(
+        &batch,
+        qkv_buf.as_slice(),
+        q_buf.as_slice(),
+        k_buf.as_slice(),
+        v_buf.as_slice(),
+        cos_buf.as_slice(),
+        sin_buf.as_slice(),
+        ab,
+        al,
+        ah,
+        ad,
+    );
+    ops.sdpa_full_d64_bf16(
+        &batch,
+        q_buf.as_slice(),
+        k_buf.as_slice(),
+        v_buf.as_slice(),
+        o_buf.as_slice(),
+        ab,
+        al,
+        al,
+        ah,
+        ah,
+        scale,
+    );
+    batch.commit_and_wait().unwrap();
+
+    let got_q: Vec<f32> = q_buf
+        .read_vec::<u16>(0, ab * al * ah * ad)
+        .unwrap()
+        .into_iter()
+        .map(bf16_to_f32)
+        .collect();
+    let got_k: Vec<f32> = k_buf
+        .read_vec::<u16>(0, ab * al * ah * ad)
+        .unwrap()
+        .into_iter()
+        .map(bf16_to_f32)
+        .collect();
+    let got_v: Vec<f32> = v_buf
+        .read_vec::<u16>(0, ab * al * ah * ad)
+        .unwrap()
+        .into_iter()
+        .map(bf16_to_f32)
+        .collect();
+    let got_o: Vec<f32> = o_buf
+        .read_vec::<u16>(0, ab * al * ah * ad)
+        .unwrap()
+        .into_iter()
+        .map(bf16_to_f32)
+        .collect();
+
+    // CPU reference SDPA over the rotated Q/K/V
+    let mut max_sdpa_err = 0.0_f32;
+    for bi in 0..ab {
+        for h in 0..ah {
+            for qi in [0usize, 31, 32, 70] {
+                let mut scores = vec![0.0_f32; al];
+                let mut mx = f32::NEG_INFINITY;
+                for ki in 0..al {
+                    let mut dot = 0.0_f32;
+                    for d in 0..ad {
+                        let qv = got_q[((bi * al + qi) * ah + h) * ad + d];
+                        let kv = got_k[((bi * al + ki) * ah + h) * ad + d];
+                        dot += qv * kv;
+                    }
+                    let sc = dot * scale;
+                    scores[ki] = sc;
+                    mx = mx.max(sc);
+                }
+                let mut sum = 0.0_f32;
+                for sc in &mut scores {
+                    *sc = (*sc - mx).exp();
+                    sum += *sc;
+                }
+                for d in 0..ad {
+                    let mut acc = 0.0_f32;
+                    for ki in 0..al {
+                        let vv = got_v[((bi * al + ki) * ah + h) * ad + d];
+                        acc += (scores[ki] / sum) * vv;
+                    }
+                    let got = got_o[((bi * al + qi) * ah + h) * ad + d];
+                    max_sdpa_err = max_sdpa_err.max((got - acc).abs());
+                }
+            }
+        }
+    }
+    assert!(max_sdpa_err < 2e-2, "sdpa_full_d64_bf16 err={max_sdpa_err}");
+}

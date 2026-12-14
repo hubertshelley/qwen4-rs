@@ -7,7 +7,7 @@
     reason = "Metal shader `uint` dimensions and tensor axes"
 )]
 
-use tensa_ops::SharedF32Ops;
+use tensa_ops::{SharedBf16Ops, SharedF32Ops};
 
 use crate::{
     MetalError,
@@ -68,6 +68,7 @@ pub enum BinaryOp {
 /// Precompiled FP32 compute pipelines for TTS and general Transformer workloads.
 pub struct MetalOps {
     shared: SharedF32Ops,
+    shared_bf16: SharedBf16Ops,
     groupnorm1_f32: ComputePipeline,
     eval_batchnorm_f32: ComputePipeline,
     l2_norm_f32: ComputePipeline,
@@ -96,6 +97,14 @@ pub struct MetalOps {
     sdpa_full_d64_f32: ComputePipeline,
     rel_key_attn_f32: ComputePipeline,
     rel_pos_attn_f32: ComputePipeline,
+    rmsnorm_adaln_bf16: ComputePipeline,
+    concat_last_dim_bf16: ComputePipeline,
+    wavenet_act_bf16: ComputePipeline,
+    wavenet_rs_add_bf16: ComputePipeline,
+    im2col_1d_bf16: ComputePipeline,
+    copy_bf16: ComputePipeline,
+    split_qkv_rope_traditional_bf16: ComputePipeline,
+    sdpa_full_d64_bf16: ComputePipeline,
     dummy_buf: MetalBuffer,
 }
 
@@ -114,8 +123,10 @@ impl MetalOps {
     /// Returns [`MetalError`] if any kernel is missing or pipeline compilation fails.
     pub fn new(ctx: &MetalContext) -> Result<Self, MetalError> {
         let shared = SharedF32Ops::for_runtime(ctx)?;
+        let shared_bf16 = SharedBf16Ops::for_runtime(ctx)?;
         Ok(Self {
             shared,
+            shared_bf16,
             groupnorm1_f32: ctx.pipeline("groupnorm1_f32")?,
             eval_batchnorm_f32: ctx.pipeline("eval_batchnorm_f32")?,
             l2_norm_f32: ctx.pipeline("l2_norm_f32")?,
@@ -144,6 +155,14 @@ impl MetalOps {
             sdpa_full_d64_f32: ctx.pipeline("sdpa_full_d64_f32")?,
             rel_key_attn_f32: ctx.pipeline("rel_key_attn_f32")?,
             rel_pos_attn_f32: ctx.pipeline("rel_pos_attn_f32")?,
+            rmsnorm_adaln_bf16: ctx.pipeline("rmsnorm_adaln_bf16")?,
+            concat_last_dim_bf16: ctx.pipeline("concat_last_dim_bf16")?,
+            wavenet_act_bf16: ctx.pipeline("wavenet_act_bf16")?,
+            wavenet_rs_add_bf16: ctx.pipeline("wavenet_rs_add_bf16")?,
+            im2col_1d_bf16: ctx.pipeline("im2col_1d_bf16")?,
+            copy_bf16: ctx.pipeline("copy_bf16")?,
+            split_qkv_rope_traditional_bf16: ctx.pipeline("split_qkv_rope_traditional_bf16")?,
+            sdpa_full_d64_bf16: ctx.pipeline("sdpa_full_d64_bf16")?,
             dummy_buf: ctx.alloc_buffer(64)?,
         })
     }
@@ -214,22 +233,11 @@ impl MetalOps {
             batch.set_bytes(6, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
         } else {
-            #[cfg(feature = "cuda")]
             let (pso, tile) = if let Some(nax) = self.shared.f32_gemm_nax()
                 && m >= 32
                 && n >= 32
             {
                 (nax, 64usize)
-            } else {
-                (self.shared.f32_gemm(), 32usize)
-            };
-            #[cfg(not(feature = "cuda"))]
-            let (pso, tile) = if let Some(nax) = self.shared.f32_gemm_nax()
-                && m >= 32
-                && n >= 32
-                && k.is_multiple_of(32)
-            {
-                (nax, 32usize)
             } else {
                 (self.shared.f32_gemm(), 32usize)
             };
@@ -1142,5 +1150,317 @@ impl MetalOps {
         batch.set_bytes(12, &scale);
         batch.set_bytes(13, &has_bias);
         batch.dispatch_threadgroups((num_heads, seq_len, b), (32, 1, 1));
+    }
+
+    // ------------------------------------------------------------------------
+    // BF16 Hardware-Accelerated CFM DiT & WaveNet Dispatchers
+    // ------------------------------------------------------------------------
+
+    /// Encodes BF16 dense linear `Y[m, n] = X[m, k] @ W[n, k]^T + optional bias[n]` via shared
+    /// `tensa-ops` Metal 4 NAX / CUDA SM80 Tensor Cores.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w: &MetalBuffer,
+        bias: Option<&MetalBuffer>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        self.shared_bf16
+            .linear_bf16(batch, x, w, bias, y, m, k, n, true)?;
+        Ok(())
+    }
+
+    /// Encodes fused split SwiGLU from concatenated `[rows, 2 * inter]` Gate+Up BF16 buffer.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds violation.
+    pub fn swiglu_split_bf16(
+        &self,
+        batch: &CommandBatch,
+        gate_up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        inter: usize,
+    ) -> Result<(), MetalError> {
+        self.shared_bf16
+            .swiglu_split_bf16(batch, gate_up, out, rows, inter)?;
+        Ok(())
+    }
+
+    /// Encodes `dst[i] = a[i] + scale * b[i]` in BF16.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds violation.
+    pub fn add_scaled_bf16(
+        &self,
+        batch: &CommandBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        scale: f32,
+        count: usize,
+    ) -> Result<(), MetalError> {
+        self.shared_bf16
+            .add_scaled_bf16(batch, a, b, dst, scale, count)?;
+        Ok(())
+    }
+
+    /// Converts `count` elements from FP32 to BF16 on GPU.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds violation.
+    pub fn f32_to_bf16(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<(), MetalError> {
+        self.shared_bf16.f32_to_bf16(batch, src, dst, count)?;
+        Ok(())
+    }
+
+    /// Converts `count` elements from BF16 to FP32 on GPU.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds violation.
+    pub fn bf16_to_f32(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<(), MetalError> {
+        self.shared_bf16.bf16_to_f32(batch, src, dst, count)?;
+        Ok(())
+    }
+
+    /// Fused CFM AdaLN: `dst = bf16(w * norm_w * rmsnorm(x, eps) + b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_adaln_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        norm_w: BufferSlice<'_>,
+        wb_f32: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) {
+        if rows == 0 || d_dim == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.rmsnorm_adaln_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, norm_w);
+        batch.set_slice(2, wb_f32);
+        batch.set_slice(3, dst);
+        batch.set_bytes(4, &(d_dim as u32));
+        batch.set_bytes(5, &eps);
+        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+    }
+
+    /// Concatenates `a[rows, dim_a]` and `b[rows, dim_b]` into `dst[rows, dim_a + dim_b]` in BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn concat_last_dim_bf16(
+        &self,
+        batch: &CommandBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        rows: usize,
+        dim_a: usize,
+        dim_b: usize,
+    ) {
+        let total = dim_a + dim_b;
+        if rows == 0 || total == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.concat_last_dim_bf16);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_slice(2, dst);
+        batch.set_bytes(3, &(rows as u32));
+        batch.set_bytes(4, &(dim_a as u32));
+        batch.set_bytes(5, &(dim_b as u32));
+        batch.dispatch_threads((total, rows, 1), (total.min(64), rows.min(4), 1));
+    }
+
+    /// Fused WaveNet conditioning add + `tanh(a) * sigmoid(b)` in BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wavenet_act_bf16(
+        &self,
+        batch: &CommandBatch,
+        acts: BufferSlice<'_>,
+        g_i_f32: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        rows: usize,
+        half_dim: usize,
+    ) {
+        if rows == 0 || half_dim == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.wavenet_act_bf16);
+        batch.set_slice(0, acts);
+        batch.set_slice(1, g_i_f32);
+        batch.set_slice(2, dst);
+        batch.set_bytes(3, &(rows as u32));
+        batch.set_bytes(4, &(half_dim as u32));
+        batch.dispatch_threads((half_dim, rows, 1), (half_dim.min(64), rows.min(4), 1));
+    }
+
+    /// Fused WaveNet residual + skip split-accumulate in BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wavenet_rs_add_bf16(
+        &self,
+        batch: &CommandBatch,
+        rs: BufferSlice<'_>,
+        h: BufferSlice<'_>,
+        out_dst: BufferSlice<'_>,
+        rows: usize,
+        dim: usize,
+        is_first: bool,
+    ) {
+        if rows == 0 || dim == 0 {
+            return;
+        }
+        let first_u = u32::from(is_first);
+        batch.set_pipeline(&self.wavenet_rs_add_bf16);
+        batch.set_slice(0, rs);
+        batch.set_slice(1, h);
+        batch.set_slice(2, out_dst);
+        batch.set_bytes(3, &(rows as u32));
+        batch.set_bytes(4, &(dim as u32));
+        batch.set_bytes(5, &first_u);
+        batch.dispatch_threads((dim, rows, 1), (dim.min(64), rows.min(4), 1));
+    }
+
+    /// BF16 1D im2col `[B, T_in, C_in] -> [B * T_out, K * C_in]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn im2col_1d_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        col: BufferSlice<'_>,
+        b: usize,
+        t_in: usize,
+        t_out: usize,
+        c_in: usize,
+        kernel_size: usize,
+        stride: usize,
+        dilation: usize,
+        pad_left: i32,
+    ) {
+        let total_kc = kernel_size.saturating_mul(c_in);
+        if b == 0 || t_out == 0 || total_kc == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.im2col_1d_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, col);
+        batch.set_bytes(2, &(b as u32));
+        batch.set_bytes(3, &(t_in as u32));
+        batch.set_bytes(4, &(t_out as u32));
+        batch.set_bytes(5, &(c_in as u32));
+        batch.set_bytes(6, &(kernel_size as u32));
+        batch.set_bytes(7, &(stride as u32));
+        batch.set_bytes(8, &(dilation as u32));
+        batch.set_bytes(9, &pad_left);
+        batch.dispatch_threads((total_kc, t_out, b), (total_kc.min(64), t_out.min(4), 1));
+    }
+
+    /// Copies `count` BF16 elements from `src` to `dst`.
+    pub fn copy_bf16(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.copy_bf16);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &(count as u32));
+        batch.dispatch_threads((count, 1, 1), (256, 1, 1));
+    }
+
+    /// Fused split of `qkv[B * L, 3 * H * D]` (BF16) into `q`, `k`, `v` with traditional
+    /// interleaved-pair RoPE applied to `q` and `k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_rope_traditional_bf16(
+        &self,
+        batch: &CommandBatch,
+        qkv: BufferSlice<'_>,
+        q_out: BufferSlice<'_>,
+        k_out: BufferSlice<'_>,
+        v_out: BufferSlice<'_>,
+        cos_table: BufferSlice<'_>,
+        sin_table: BufferSlice<'_>,
+        b: usize,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) {
+        let bl = b * seq_len;
+        let half_d = head_dim / 2;
+        if bl == 0 || num_heads == 0 || half_d == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.split_qkv_rope_traditional_bf16);
+        batch.set_slice(0, qkv);
+        batch.set_slice(1, q_out);
+        batch.set_slice(2, k_out);
+        batch.set_slice(3, v_out);
+        batch.set_slice(4, cos_table);
+        batch.set_slice(5, sin_table);
+        batch.set_bytes(6, &(seq_len as u32));
+        batch.set_bytes(7, &(num_heads as u32));
+        batch.set_bytes(8, &(head_dim as u32));
+        batch.dispatch_threads((half_d, 3 * num_heads, bl), (half_d.min(32), 4, 1));
+    }
+
+    /// Hardware-accelerated tiled bidirectional FlashAttention-2 in BF16 for `head_dim == 64`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_full_d64_bf16(
+        &self,
+        batch: &CommandBatch,
+        q: BufferSlice<'_>,
+        k: BufferSlice<'_>,
+        v: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        b: usize,
+        l_q: usize,
+        l_k: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        scale: f32,
+    ) {
+        if b == 0 || l_q == 0 || l_k == 0 || num_heads == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.sdpa_full_d64_bf16);
+        batch.set_slice(0, q);
+        batch.set_slice(1, k);
+        batch.set_slice(2, v);
+        batch.set_slice(3, out);
+        batch.set_bytes(4, &(b as u32));
+        batch.set_bytes(5, &(l_q as u32));
+        batch.set_bytes(6, &(l_k as u32));
+        batch.set_bytes(7, &(num_heads as u32));
+        batch.set_bytes(8, &(num_kv_heads as u32));
+        batch.set_bytes(9, &scale);
+        batch.dispatch_threadgroups((num_heads, l_q.div_ceil(32), b), (128, 1, 1));
     }
 }
