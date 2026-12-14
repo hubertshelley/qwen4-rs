@@ -304,6 +304,9 @@ impl CachedGraph {
 
     /// Rewrites the nodes whose parameter words differ from `rec`.
     fn update(&mut self, rec: &mut Recorded<'_>) -> Result<usize> {
+        if self.words == rec.args {
+            return Ok(0);
+        }
         let mut stack_params = [ptr::null_mut::<c_void>(); 32];
         let mut overflow_params: Vec<*mut c_void> = Vec::new();
         let mut updated = 0;
@@ -396,7 +399,7 @@ impl GraphCache {
         if let Some(index) = self
             .entries
             .iter()
-            .position(|e| e.key == key && e.matches(rec))
+            .rposition(|e| e.key == key && e.matches(rec))
         {
             let mut entry = self.entries.remove(index);
             let launched = entry.update(rec).and_then(|_| Self::replay(&entry, stream));

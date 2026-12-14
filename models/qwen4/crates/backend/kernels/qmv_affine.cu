@@ -331,8 +331,9 @@ __device__ __forceinline__ void qmm_splitk_small_m_impl(
     const bfloat* __restrict__ biases,
     bfloat* __restrict__ y,
     const QuantParams& p,
-    uint row
+    uint3 tgid
 ) {
+    const uint row = tgid.x;
     if (row >= p.N) {
         return;
     }
@@ -348,6 +349,49 @@ __device__ __forceinline__ void qmm_splitk_small_m_impl(
     const uint k0 = warp * k_len;
 
     const q4q::Row rptr = q4q::row_of<BITS>(w_q, scales, biases, row, K, g_shift);
+
+    // Multi-CTA 1-token-per-block fast path (`grid.y == M`, e.g. `shared_gate` N=1 across B=16..96,
+    // `clade:RFC-131`): distributes M tokens across M SMs instead of serializing on 1 CTA!
+    if (gridDim.y > 1u) {
+        const uint m_idx = tgid.y;
+        if (m_idx >= p.M) {
+            return;
+        }
+        float acc = 0.0f;
+        const q4q::XBf16 xm{x + static_cast<size_t>(m_idx) * static_cast<size_t>(K)};
+        for (uint k_rel = 0u; k_rel < k_len; k_rel += STEP) {
+            const uint k_off = k_rel + lane * CW;
+            if (k_off < k_len) {
+                const uint k_idx = k0 + k_off;
+                const uint g_idx = k_idx >> g_shift;
+                const size_t byte = (static_cast<size_t>(k_idx) * static_cast<size_t>(BITS)) >> 3;
+                const q4q::Raw raw = q4q::load_raw<BITS, CW>(rptr.w + byte);
+                const float sc = q4q::ldg_bf16(rptr.s + g_idx);
+                const float bi = q4q::ldg_bf16(rptr.b + g_idx);
+                float dot = 0.0f;
+                float xs = 0.0f;
+#pragma unroll
+                for (uint s8 = 0u; s8 < CW / 8u; ++s8) {
+                    float xv[8];
+                    xs += xm.load8(k_idx + s8 * 8u, xv);
+                    dot += q4q::dot8_raw<BITS>(raw, s8, xv);
+                }
+                acc += fmaf(dot, sc, xs * bi);
+            }
+        }
+        const float total = q4q::subgroup_sum<32>(acc);
+        if (lane == 0u) {
+            partial[0][warp] = total;
+        }
+        threadgroup_barrier_all();
+        if (warp == 0u) {
+            const float sum = simd_sum(lane < warps ? partial[0][lane] : 0.0f);
+            if (lane == 0u) {
+                y[static_cast<size_t>(m_idx) * static_cast<size_t>(p.N) + row] = bfloat(sum);
+            }
+        }
+        return;
+    }
 
     for (uint m0 = 0u; m0 < p.M; m0 += 16u) {
         const uint m_cnt = min(16u, p.M - m0);
@@ -1482,7 +1526,7 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
     QMV_AFFINE_SPLITK_KERNEL(qmm_splitk_m4_##BITS##b, BITS, 4)                                     \
     Q4_KERNEL_BOUNDS(512, 2) qmm_splitk_small_m_##BITS##b(QMV_AFFINE_ARGS) {                       \
         qmv_detail::qmm_splitk_small_m_impl<BITS>(x, w_q, scales, biases, y, p,                    \
-                                                  threadgroup_position_in_grid().x);               \
+                                                  threadgroup_position_in_grid());                 \
     }                                                                                              \
     Q4_KERNEL_BOUNDS(128, 6) qmm_tiled_##BITS##b(QMV_AFFINE_ARGS) {                                \
         qmv_detail::qmm_tiled_impl<BITS>(x, w_q, scales, biases, y, p,                             \

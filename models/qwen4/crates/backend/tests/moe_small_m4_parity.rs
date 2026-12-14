@@ -264,20 +264,24 @@ fn test_should_match_cpu_reference_across_narrow_m1_to_m4_and_tc_buckets()
     }
 
     let mut max_diff = 0.0_f32;
+    let mut max_abs_ref = 0.0_f32;
     let mut dot = 0.0_f64;
     let mut na = 0.0_f64;
     let mut nb = 0.0_f64;
     for (g_v, c_v) in gpu_out.iter().zip(cpu_out.iter()) {
         assert!(g_v.is_finite(), "non-finite GPU output");
         max_diff = max_diff.max((g_v - c_v).abs());
+        max_abs_ref = max_abs_ref.max(c_v.abs());
         dot += f64::from(*g_v) * f64::from(*c_v);
         na += f64::from(*g_v) * f64::from(*g_v);
         nb += f64::from(*c_v) * f64::from(*c_v);
     }
     let cosine = dot / (na.sqrt() * nb.sqrt());
+    let rel_diff = max_diff / max_abs_ref.max(1e-6);
     assert!(
-        cosine > 0.9999 && max_diff < 5e-2,
-        "M2 narrow-M Marlin MoE parity failed: cosine={cosine:.6} max_diff={max_diff:.5}"
+        cosine > 0.99999 && rel_diff < 5e-3,
+        "M2 narrow-M Marlin MoE parity failed: cosine={cosine:.6} max_diff={max_diff:.5} \
+         rel_diff={rel_diff:.6}"
     );
     Ok(())
 }

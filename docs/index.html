@@ -552,14 +552,14 @@
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-val"><span class="cuda">1.06–2.32×</span> vs vLLM</div>
+            <div class="kpi-val"><span class="cuda">1.01–2.23×</span> vs vLLM</div>
             <div class="kpi-label" data-i18n="kpi1_l">Same-Host A100-80GB HTTP/SSE</div>
-            <div class="kpi-sub" data-i18n="kpi1_s">Wins 7/8 batch configs (B=1..16 Distinct, B=8..32 Same) · 7.0× faster start · 0 MiB unload</div>
+            <div class="kpi-sub" data-i18n="kpi1_s">Wins 8/8 Greedy batches (B=1..32 Distinct &amp; Same) · 7.2× faster start · 0 MiB unload</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val"><span class="cuda">2,339</span> / <span class="accent">4,392</span> tok/s</div>
-            <div class="kpi-label" data-i18n="kpi2_l">A100-80GB RFC-129 (HTTP / Engine)</div>
-            <div class="kpi-sub" data-i18n="kpi2_s">Lossless 8b + INT8 GDN: 2,339 HTTP B=32 · 3,794 Distinct / 4,392 Peak Engine (B=128)</div>
+            <div class="kpi-val"><span class="cuda">2,595</span> / <span class="accent">4,392</span> tok/s</div>
+            <div class="kpi-label" data-i18n="kpi2_l">A100-80GB RFC-131 (HTTP / Engine)</div>
+            <div class="kpi-sub" data-i18n="kpi2_s">HTTP B=32: 1,986 Distinct · 2,309 (2,595 4b) Same · Engine: 3,794 Distinct / 4,392 Peak</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val"><span class="metal">132.2</span> → <span class="metal">370.6</span> tok/s</div>
@@ -654,7 +654,7 @@
                     <td><strong>Qwen4-35B-A3B</strong></td>
                     <td><span data-i18n="cap_qwen4">LLM / Reasoning / Code</span><br /><code class="mono">Qwen4-35B-A3B-oQ4e-mtp</code></td>
                     <td class="num"><strong>132.2 tok/s</strong> (B=1 MTP)<br /><span style="color:var(--muted)">258.9 / 254.4 (B=8 HTTP g/t0.7)</span></td>
-                    <td class="num"><strong>294.2 tok/s</strong> (B=1 HTTP · 2.32× vLLM)<br /><span style="color:var(--muted)">1,771 / 2,339 HTTP · 4,392 Eng</span></td>
+                    <td class="num"><strong>277.5 tok/s</strong> (B=1 HTTP · 2.19× vLLM)<br /><span style="color:var(--muted)">1,986 / 2,595 HTTP · 4,392 Eng</span></td>
                     <td class="num">32.9 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="qwen4" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
@@ -723,8 +723,8 @@
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa serve (A100-80GB, incl. Marlin repack)</span><span class="bar-val cuda">20.1 s · 32.9 → 0.00 GiB</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:14.2%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa serve (A100-80GB, incl. Marlin repack)</span><span class="bar-val cuda">19.7 s · 32.9 → 0.00 GiB</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:14.0%"></div></div>
                   </div>
                   <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">vllm serve 0.35.0 (same A100-80GB, warm disk cache + graph capture)</span><span class="bar-val purple">141.1 s · 70.2 GiB locked</span></div>
@@ -740,7 +740,7 @@
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="ov_life_f">
-                  <strong>Why it matters:</strong> On the exact same A100-SXM4-80GB, <code>tensa</code> starts <strong>7.0× faster</strong> than vLLM (20.1 s vs 141.1 s), uses <strong>37.3 GiB less VRAM</strong> (32.9 vs 70.2 GiB), and frees 100% of VRAM via <code>cuMemPoolTrimTo(0)</code> (<code>deviceAllocatedBytes: 0</code>) so all 7 models time-share one GPU without OOM.
+                  <strong>Why it matters:</strong> On the exact same A100-SXM4-80GB, <code>tensa</code> starts <strong>7.2× faster</strong> than vLLM (19.7 s vs 141.1 s), uses <strong>37.3 GiB less VRAM</strong> (32.9 vs 70.2 GiB), and frees 100% of VRAM via <code>cuMemPoolTrimTo(0)</code> (<code>deviceAllocatedBytes: 0</code>) so all 7 models time-share one GPU without OOM.
                 </div>
               </div>
 
@@ -861,7 +861,7 @@
                 </div>
                 <div class="spec-box">
                   <div class="spec-k" data-i18n="sp_opt">Opt-in High-Batch Flags</div>
-                  <div class="spec-v mono">TENSA_GDN_STATE_DTYPE=int8</div>
+                  <div class="spec-v mono">--dense-bits 4 · GDN=int8</div>
                 </div>
               </div>
             </div>
@@ -869,7 +869,7 @@
             <!-- Cohort 1: Unified Same-Host NVIDIA A100-SXM4-80GB OpenAI HTTP/SSE Shootout (tensa vs vLLM vs Ollama) -->
             <div class="chart-card">
               <div class="chart-head">
-                <h4 data-i18n="q4_c1_t">Cohort 1 — Unified NVIDIA A100-SXM4-80GB (RFC-129 M0–M3): OpenAI HTTP/SSE Shootout vs vLLM 0.35.0</h4>
+                <h4 data-i18n="q4_c1_t">Cohort 1 — Unified NVIDIA A100-SXM4-80GB (RFC-131): OpenAI HTTP/SSE Shootout vs vLLM 0.35.0</h4>
                 <div class="legend" style="margin-bottom:0">
                   <span class="legend-item"><span class="swatch cuda"></span><strong>tensa serve</strong> Greedy (lossless 8b dense + INT8 GDN + MTP)</span>
                   <span class="legend-item"><span class="swatch accent"></span><strong>tensa serve</strong> Stochastic <code>temp=0.7</code> (lossless Batched MTP)</span>
@@ -879,13 +879,13 @@
               <div class="scope-bar">
                 <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-80GB · 2,039 GB/s · Single-Host Head-to-Head</span>
                 <span class="scope-tag proto">Protocol: OpenAI /v1/chat/completions HTTP/SSE (256t · thinking=false)</span>
-                <span class="scope-tag mode">tensa 20.1 s load (32.9 → 0.00 GiB) · vLLM 141.1 s (70.2 GiB locked)</span>
+                <span class="scope-tag mode">tensa 19.7 s load (32.9 → 0.00 GiB) · vLLM 141.1 s (70.2 GiB locked)</span>
               </div>
               <p class="chart-sub" data-i18n="q4_c1_sub">
-                Every bar pair below ran on the exact same NVIDIA A100-SXM4-80GB using the exact same 32 distinct prompts and same-prompt burst over live OpenAI HTTP/SSE. <strong>tensa</strong> wins 7 of 8 batch points (B=1..16 Distinct &amp; B=8..32 SamePrompt) while keeping lossless 8-bit dense weights; at B=32 Distinct, vLLM 4-bit AWQ leads by 1.11×.
+                Every bar pair below ran on the exact same NVIDIA A100-SXM4-80GB using the exact same 32 distinct prompts and same-prompt burst over live OpenAI HTTP/SSE. With RFC-131 Packed Prefill, BM=16 Marlin/HC, multi-CTA small-M QMM, and B&le;32 Batched MTP K=2, <strong>tensa</strong> wins <strong>all 8 of 8 Greedy batch points</strong> (including B=32 Distinct at 1,986 vs 1,973 tok/s, 94.5% GPU busy) while keeping lossless 8-bit dense weights.
               </p>
               <div class="svg-wrap">
-                <svg viewBox="0 0 1160 325" role="img" aria-label="Unified A100-80GB RFC-129 vs vLLM 0.35.0 HTTP/SSE Shootout">
+                <svg viewBox="0 0 1160 325" role="img" aria-label="Unified A100-80GB RFC-131 vs vLLM 0.35.0 HTTP/SSE Shootout">
                   <!-- Left panel: Distinct Prompts (max 2100 -> 210px = 0.100 px/tok, baseline y=255) -->
                   <text x="20" y="20" font-size="12.5" font-weight="700" fill="var(--ink)" data-i18n-svg="svg_c1_left">A. DISTINCT PROMPTS (Aggregate HTTP/SSE tok/s)</text>
                   <line x1="20" y1="255" x2="665" y2="255" stroke="var(--border)" stroke-width="1.2" />
@@ -894,57 +894,57 @@
                   <line x1="20" y1="97" x2="665" y2="97" stroke="var(--grid-line)" />
                   <line x1="20" y1="45" x2="665" y2="45" stroke="var(--grid-line)" />
 
-                  <!-- B=1: tensa Greedy 294.2 (29px) | tensa t0.7 245.5 (25px) | vLLM 126.8 (13px) | Ollama 98.0 (10px) -->
-                  <rect x="36" y="226" width="22" height="29" rx="3" fill="var(--cuda)" />
-                  <text x="47" y="220" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--cuda)">294</text>
+                  <!-- B=1: tensa Greedy 277.5 (28px) | tensa t0.7 252.4 (25px) | vLLM 126.8 (13px) | Ollama 98.0 (10px) -->
+                  <rect x="36" y="227" width="22" height="28" rx="3" fill="var(--cuda)" />
+                  <text x="47" y="221" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--cuda)">278</text>
                   <rect x="61" y="230" width="22" height="25" rx="3" fill="var(--accent)" />
-                  <text x="72" y="224" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--accent)">246</text>
+                  <text x="72" y="224" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--accent)">252</text>
                   <rect x="86" y="242" width="22" height="13" rx="3" fill="var(--purple)" />
                   <text x="97" y="236" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--purple)">127</text>
                   <rect x="111" y="245" width="22" height="10" rx="3" fill="var(--muted)" />
                   <text x="122" y="239" text-anchor="middle" font-size="9" font-weight="600" fill="var(--muted)">98</text>
                   <text x="84" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 1</text>
-                  <text x="84" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">2.32× vLLM · 3.00× Ollama</text>
+                  <text x="84" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">2.19× vLLM · 2.83× Ollama</text>
 
-                  <!-- B=4: tensa Greedy 651.2 (65px) | tensa t0.7 575.3 (58px) | vLLM 430.1 (43px) -->
-                  <rect x="168" y="190" width="28" height="65" rx="4" fill="var(--cuda)" />
-                  <text x="182" y="184" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">651</text>
-                  <rect x="200" y="197" width="28" height="58" rx="4" fill="var(--accent)" />
-                  <text x="214" y="191" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">575</text>
+                  <!-- B=4: tensa Greedy 625.9 (63px) | tensa t0.7 554.4 (55px) | vLLM 430.1 (43px) -->
+                  <rect x="168" y="192" width="28" height="63" rx="4" fill="var(--cuda)" />
+                  <text x="182" y="186" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">626</text>
+                  <rect x="200" y="200" width="28" height="55" rx="4" fill="var(--accent)" />
+                  <text x="214" y="194" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">554</text>
                   <rect x="232" y="212" width="28" height="43" rx="4" fill="var(--purple)" />
                   <text x="246" y="206" text-anchor="middle" font-size="10" font-weight="600" fill="var(--purple)">430</text>
                   <text x="214" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 4</text>
-                  <text x="214" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.51× vLLM (1.36× t0.7)</text>
+                  <text x="214" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.46× vLLM (1.31× t0.7)</text>
 
-                  <!-- B=8: tensa Greedy 934.1 (93px) | tensa t0.7 891.3 (89px) | vLLM 706.8 (71px) -->
-                  <rect x="298" y="162" width="28" height="93" rx="4" fill="var(--cuda)" />
-                  <text x="312" y="156" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">934</text>
-                  <rect x="330" y="166" width="28" height="89" rx="4" fill="var(--accent)" />
-                  <text x="344" y="160" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">891</text>
+                  <!-- B=8: tensa Greedy 935.5 (94px) | tensa t0.7 912.8 (91px) | vLLM 706.8 (71px) -->
+                  <rect x="298" y="161" width="28" height="94" rx="4" fill="var(--cuda)" />
+                  <text x="312" y="155" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">936</text>
+                  <rect x="330" y="164" width="28" height="91" rx="4" fill="var(--accent)" />
+                  <text x="344" y="158" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">913</text>
                   <rect x="362" y="184" width="28" height="71" rx="4" fill="var(--purple)" />
                   <text x="376" y="178" text-anchor="middle" font-size="10" font-weight="600" fill="var(--purple)">707</text>
                   <text x="344" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 8</text>
-                  <text x="344" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.32× vLLM (1.27× t0.7)</text>
+                  <text x="344" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.32× vLLM (1.31× t0.7)</text>
 
-                  <!-- B=16: tensa Greedy 1274.7 (127px) | tensa t0.7 1220.6 (122px) | vLLM 1201.1 (120px) -->
-                  <rect x="428" y="128" width="28" height="127" rx="4" fill="var(--cuda)" />
-                  <text x="442" y="122" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--cuda)">1,275</text>
-                  <rect x="460" y="133" width="28" height="122" rx="4" fill="var(--accent)" />
-                  <text x="474" y="127" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--accent)">1,221</text>
+                  <!-- B=16: tensa Greedy 1344.7 (134px) | tensa t0.7 1293.5 (129px) | vLLM 1201.1 (120px) -->
+                  <rect x="428" y="121" width="28" height="134" rx="4" fill="var(--cuda)" />
+                  <text x="442" y="115" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--cuda)">1,345</text>
+                  <rect x="460" y="126" width="28" height="129" rx="4" fill="var(--accent)" />
+                  <text x="474" y="120" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--accent)">1,294</text>
                   <rect x="492" y="135" width="28" height="120" rx="4" fill="var(--purple)" />
                   <text x="506" y="129" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--purple)">1,201</text>
                   <text x="474" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 16</text>
-                  <text x="474" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.06× vLLM (1.03× t0.7)</text>
+                  <text x="474" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.12× vLLM (1.09× t0.7)</text>
 
-                  <!-- B=32: tensa Greedy 1770.7 (177px) | tensa t0.7 1667.0 (167px) | vLLM 1972.8 (197px) -->
-                  <rect x="558" y="78" width="28" height="177" rx="4" fill="var(--cuda)" />
-                  <text x="572" y="72" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--cuda)">1,771</text>
-                  <rect x="590" y="88" width="28" height="167" rx="4" fill="var(--accent)" />
-                  <text x="604" y="82" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--accent)">1,667</text>
+                  <!-- B=32: tensa Greedy 1985.5 (199px) | tensa t0.7 1844.7 (184px) | vLLM 1972.8 (197px) -->
+                  <rect x="558" y="56" width="28" height="199" rx="4" fill="var(--cuda)" />
+                  <text x="572" y="50" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--cuda)">1,986</text>
+                  <rect x="590" y="71" width="28" height="184" rx="4" fill="var(--accent)" />
+                  <text x="604" y="65" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--accent)">1,845</text>
                   <rect x="622" y="58" width="28" height="197" rx="4" fill="var(--purple)" />
                   <text x="636" y="52" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--purple)">1,973</text>
                   <text x="604" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 32</text>
-                  <text x="604" y="290" text-anchor="middle" font-size="9.8" fill="var(--muted)">vLLM 4b AWQ +11%</text>
+                  <text x="604" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.01× vLLM (0.95× t0.7)</text>
 
                   <!-- Divider -->
                   <line x1="682" y1="15" x2="682" y2="305" stroke="var(--border)" stroke-dasharray="4 4" />
@@ -957,47 +957,47 @@
                   <line x1="702" y1="97" x2="1142" y2="97" stroke="var(--grid-line)" />
                   <line x1="702" y1="45" x2="1142" y2="45" stroke="var(--grid-line)" />
 
-                  <!-- B=8 Same: tensa Greedy 1235.5 (100px) | tensa t0.7 1152.6 (93px) | vLLM 742.4 (60px) -->
-                  <rect x="723" y="155" width="32" height="100" rx="4" fill="var(--cuda)" />
-                  <text x="739" y="149" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">1,236</text>
-                  <rect x="760" y="162" width="32" height="93" rx="4" fill="var(--accent)" />
-                  <text x="776" y="156" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">1,153</text>
+                  <!-- B=8 Same: tensa Greedy 1071.2 (87px) | tensa t0.7 990.1 (80px) | vLLM 742.4 (60px) -->
+                  <rect x="723" y="168" width="32" height="87" rx="4" fill="var(--cuda)" />
+                  <text x="739" y="162" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">1,071</text>
+                  <rect x="760" y="175" width="32" height="80" rx="4" fill="var(--accent)" />
+                  <text x="776" y="169" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">990</text>
                   <rect x="797" y="195" width="32" height="60" rx="4" fill="var(--purple)" />
                   <text x="813" y="189" text-anchor="middle" font-size="10" font-weight="600" fill="var(--purple)">742</text>
                   <text x="776" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 8</text>
-                  <text x="776" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.66× vLLM (1.59× t0.7)</text>
+                  <text x="776" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.44× vLLM (1.72× 4b)</text>
 
-                  <!-- B=16 Same: tensa Greedy 1695.3 (137px) | tensa t0.7 1573.2 (127px) | vLLM 1302.8 (105px) -->
-                  <rect x="869" y="118" width="32" height="137" rx="4" fill="var(--cuda)" />
-                  <text x="885" y="112" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">1,695</text>
-                  <rect x="906" y="128" width="32" height="127" rx="4" fill="var(--accent)" />
-                  <text x="922" y="122" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">1,573</text>
+                  <!-- B=16 Same: tensa Greedy 1706.1 (138px) | tensa t0.7 1581.4 (128px) | vLLM 1302.8 (105px) -->
+                  <rect x="869" y="117" width="32" height="138" rx="4" fill="var(--cuda)" />
+                  <text x="885" y="111" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">1,706</text>
+                  <rect x="906" y="127" width="32" height="128" rx="4" fill="var(--accent)" />
+                  <text x="922" y="121" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">1,581</text>
                   <rect x="943" y="150" width="32" height="105" rx="4" fill="var(--purple)" />
                   <text x="959" y="144" text-anchor="middle" font-size="10" font-weight="600" fill="var(--purple)">1,303</text>
                   <text x="922" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 16</text>
-                  <text x="922" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.30× vLLM (1.25× t0.7)</text>
+                  <text x="922" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.31× vLLM (1.40× 4b)</text>
 
-                  <!-- B=32 Same: tensa Greedy 2338.5 (189px) | tensa t0.7 2142.1 (173px) | vLLM 2195.8 (177px) -->
-                  <rect x="1015" y="66" width="32" height="189" rx="4" fill="var(--cuda)" />
-                  <text x="1031" y="60" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">2,339</text>
-                  <rect x="1052" y="82" width="32" height="173" rx="4" fill="var(--accent)" />
-                  <text x="1068" y="76" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">2,142</text>
+                  <!-- B=32 Same: tensa Greedy 2309.1 (187px) | tensa t0.7 2299.2 (186px) | vLLM 2195.8 (177px) -->
+                  <rect x="1015" y="68" width="32" height="187" rx="4" fill="var(--cuda)" />
+                  <text x="1031" y="62" text-anchor="middle" font-size="10" font-weight="700" fill="var(--cuda)">2,309</text>
+                  <rect x="1052" y="69" width="32" height="186" rx="4" fill="var(--accent)" />
+                  <text x="1068" y="63" text-anchor="middle" font-size="10" font-weight="700" fill="var(--accent)">2,299</text>
                   <rect x="1089" y="78" width="32" height="177" rx="4" fill="var(--purple)" />
                   <text x="1105" y="72" text-anchor="middle" font-size="10" font-weight="600" fill="var(--purple)">2,196</text>
                   <text x="1068" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">B = 32</text>
-                  <text x="1068" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.06× vLLM (1.02× t0.7)</text>
+                  <text x="1068" y="290" text-anchor="middle" font-size="9.8" font-weight="600" fill="var(--cuda)">1.05× vLLM (1.18× 4b)</text>
                 </svg>
               </div>
               <div class="chart-foot" data-i18n="q4_c1_f">
-                <strong>Source:</strong> <code>benchmarks/results/2026-12-14-a100-80gb-unified-shootout.json</code> (same A100-SXM4-80GB, same 32 prompts, 256 tokens). With optional 4-bit dense Marlin (<code>dense_bits=4</code>), <code>tensa</code> climbs further to <strong>297.1</strong> (B=1), <strong>1,293.0</strong> (B=16 Distinct), and <strong>2,400.7 tok/s</strong> (B=32 SamePrompt, <strong>1.09×</strong> vLLM), while unloading cleanly to <code>0 MiB</code>.
+                <strong>Source:</strong> <code>benchmarks/results/2026-12-14-a100-80gb-unified-shootout.json</code> (same A100-SXM4-80GB, same 32 prompts, 256 tokens). With optional 4-bit dense Marlin (<code>--dense-bits 4</code>), <code>tensa</code> climbs further to <strong>282.7</strong> (B=1, 2.23×), <strong>1,383.8</strong> (B=16 Distinct, 1.15×), and <strong>2,594.8 / 2,452.7 tok/s</strong> (B=32 SamePrompt, <strong>1.18× / 1.17×</strong> vLLM), while unloading cleanly to <code>0 MiB</code>.
               </div>
             </div>
 
-            <!-- Cohort 2: A100-80GB RFC-129 Pure Engine Ceiling (B=1..128) + Complete Same-Host vLLM Table -->
+            <!-- Cohort 2: A100-80GB RFC-131 Pure Engine Ceiling (B=1..128) + Complete Same-Host vLLM Table -->
             <div class="chart-grid-2">
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="q4_c2a_t">Cohort 2A — A100-SXM4-80GB RFC-129: Pure Engine Ceiling (B=1..128)</h4>
+                  <h4 data-i18n="q4_c2a_t">Cohort 2A — A100-SXM4-80GB RFC-131: Pure Engine Ceiling (B=1..128)</h4>
                 </div>
                 <div class="scope-bar">
                   <span class="scope-tag hw-cuda">NVIDIA A100-SXM4-80GB · 2,039 GB/s</span>
@@ -1009,16 +1009,16 @@
                     <div class="bar-track"><div class="bar-fill cuda" style="width:17.2%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=16 Distinct — MTP K=1 Greedy / temp=0.7 (No MTP: 1,139.4)</span><span class="bar-val cuda">1,479.6 / 1,431.1 tok/s</span></div>
+                    <div class="bar-meta"><span class="bar-name">B=16 Distinct — MTP K=1 Greedy / temp=0.7 (4b: 1,492.6)</span><span class="bar-val cuda">1,479.6 / 1,431.1 tok/s</span></div>
                     <div class="bar-track"><div class="bar-fill cuda" style="width:33.7%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=32 Distinct — MTP K=1 Greedy / temp=0.7 (SamePrompt: 3,049.6)</span><span class="bar-val cuda">2,156.3 / 2,085.4 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:49.1%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">B=32 Distinct — MTP K=2 Greedy / K=1 t0.7 (SamePrompt: 3,049.6)</span><span class="bar-val cuda">2,228.2 / 2,085.4 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:50.7%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">B=64 Distinct — MTP K=1 Greedy / temp=0.7 (No MTP: 2,699.4)</span><span class="bar-val cuda">3,088.5 / 2,935.2 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:70.3%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">B=64 Distinct — MTP K=1 4b / Lossless 8b (t0.7: 2,935.2)</span><span class="bar-val cuda">3,154.3 / 3,088.5 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:71.8%"></div></div>
                   </div>
                   <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">B=128 Distinct — MTP K=1 Greedy / temp=0.7 (No MTP: 3,662.0)</span><span class="bar-val cuda">3,794.0 / 3,598.0 tok/s</span></div>
@@ -1034,7 +1034,7 @@
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="q4_c2a_f">
-                  <strong>Single-GPU A100-80GB ceiling (lossless 8b dense):</strong> Per-Row INT8 GDN (<code>15.23 MiB/session</code>, -74.6%) enables <strong>128 concurrent sessions</strong> on one card, reaching <strong>3,794.0 tok/s</strong> Distinct and <strong>4,392.2 tok/s</strong> SamePrompt (<strong>4,101.4 tok/s</strong> at <code>temp=0.7</code>). Source: <code>2026-12-14-a100-80gb-unified-shootout.json</code>.
+                  <strong>Single-GPU A100-80GB ceiling (94.5% GPU busy, 2,127 GB/s L2-hot MoE):</strong> Per-Row INT8 GDN (<code>15.23 MiB/session</code>, -74.6%) enables <strong>128 concurrent sessions</strong> on one card, reaching <strong>2,228.2</strong> (B=32 K=2), <strong>3,154.3</strong> (B=64 4b), <strong>3,794.0</strong> (B=128 Distinct), and <strong>4,392.2 tok/s</strong> SamePrompt. Source: <code>2026-12-14-a100-80gb-unified-shootout.json</code>.
                 </div>
               </div>
 
@@ -1059,57 +1059,57 @@
                     <tbody>
                       <tr>
                         <td><strong>B=1 Solo</strong></td>
-                        <td class="num"><strong>294.2</strong> / <strong>245.5</strong></td>
+                        <td class="num"><strong>277.5</strong> / <strong>252.4</strong></td>
                         <td class="num">126.8 / 124.9</td>
-                        <td class="num"><span class="yes">2.32× / 1.97×</span></td>
+                        <td class="num"><span class="yes">2.19× / 2.02×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=4 Distinct</strong></td>
-                        <td class="num"><strong>651.2</strong> / <strong>575.3</strong></td>
+                        <td class="num"><strong>625.9</strong> / <strong>554.4</strong></td>
                         <td class="num">430.1 / 423.4</td>
-                        <td class="num"><span class="yes">1.51× / 1.36×</span></td>
+                        <td class="num"><span class="yes">1.46× / 1.31×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=8 Distinct</strong></td>
-                        <td class="num"><strong>934.1</strong> / <strong>891.3</strong></td>
+                        <td class="num"><strong>935.5</strong> / <strong>912.8</strong></td>
                         <td class="num">706.8 / 699.2</td>
-                        <td class="num"><span class="yes">1.32× / 1.27×</span></td>
+                        <td class="num"><span class="yes">1.32× / 1.31×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=16 Distinct</strong></td>
-                        <td class="num"><strong>1,274.7</strong> / <strong>1,220.6</strong></td>
+                        <td class="num"><strong>1,344.7</strong> / <strong>1,293.5</strong></td>
                         <td class="num">1,201.1 / 1,182.1</td>
-                        <td class="num"><span class="yes">1.06× / 1.03×</span></td>
+                        <td class="num"><span class="yes">1.12× / 1.09×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=32 Distinct</strong></td>
-                        <td class="num">1,770.7 / 1,667.0</td>
-                        <td class="num"><strong>1,972.8</strong> / <strong>1,945.0</strong></td>
-                        <td class="num"><span class="warn">0.90× / 0.86×</span></td>
+                        <td class="num"><strong>1,985.5</strong> / 1,844.7</td>
+                        <td class="num">1,972.8 / <strong>1,945.0</strong></td>
+                        <td class="num"><span class="yes">1.01×</span> / <span class="warn">0.95×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=8 SamePrompt</strong></td>
-                        <td class="num"><strong>1,235.5</strong> / <strong>1,152.6</strong></td>
+                        <td class="num"><strong>1,071.2</strong> / <strong>990.1</strong></td>
                         <td class="num">742.4 / 725.7</td>
-                        <td class="num"><span class="yes">1.66× / 1.59×</span></td>
+                        <td class="num"><span class="yes">1.44× / 1.36×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=16 SamePrompt</strong></td>
-                        <td class="num"><strong>1,695.3</strong> / <strong>1,573.2</strong></td>
+                        <td class="num"><strong>1,706.1</strong> / <strong>1,581.4</strong></td>
                         <td class="num">1,302.8 / 1,258.6</td>
-                        <td class="num"><span class="yes">1.30× / 1.25×</span></td>
+                        <td class="num"><span class="yes">1.31× / 1.26×</span></td>
                       </tr>
                       <tr>
                         <td><strong>B=32 SamePrompt</strong></td>
-                        <td class="num"><strong>2,338.5</strong> / <strong>2,142.1</strong></td>
+                        <td class="num"><strong>2,309.1</strong> / <strong>2,299.2</strong></td>
                         <td class="num">2,195.8 / 2,096.2</td>
-                        <td class="num"><span class="yes">1.06× / 1.02×</span></td>
+                        <td class="num"><span class="yes">1.05× / 1.10×</span></td>
                       </tr>
                     </tbody>
                   </table>
                 </div>
                 <div class="chart-foot" data-i18n="q4_c2b_f">
-                  <strong>Transparent full-matrix verdict:</strong> <code>tensa</code> beats same-host <code>vLLM 0.35.0</code> on <strong>7 of 8</strong> batch sizes in both Greedy and <code>temp=0.7</code>, starts <strong>7.0× faster</strong> (20.1 s vs 141.1 s), uses <strong>37.3 GiB less VRAM</strong>, and unloads to <code>0 MiB</code>. At <code>B=32 Distinct</code>, vLLM's 4-bit AWQ + chunked prefill leads by 11%.
+                  <strong>Transparent full-matrix verdict:</strong> <code>tensa</code> beats same-host <code>vLLM 0.35.0</code> on <strong>all 8 of 8</strong> Greedy batch points (and 7 of 8 at <code>temp=0.7</code>), starts <strong>7.2× faster</strong> (19.7 s vs 141.1 s), uses <strong>37.3 GiB less VRAM</strong>, and unloads to <code>0 MiB</code>. With <code>--dense-bits 4</code>, SamePrompt reaches <strong>1,279.9 / 1,825.1 / 2,594.8 tok/s</strong> (<strong>1.72× / 1.40× / 1.18×</strong> vLLM).
                 </div>
               </div>
             </div>
@@ -2147,9 +2147,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         cta_hub: "按模型切换查看架构与评测",
         cta_start: "快速开始",
         kpi1_l: "同机 A100-80GB HTTP/SSE 横评",
-        kpi1_s: "8 档并发胜出 7 档（异构 B=1..16、同题 B=8..32）· 启动快 7.0× · 卸载归零 0 MiB",
-        kpi2_l: "A100-80GB RFC-129（HTTP / 引擎）",
-        kpi2_s: "无损 8b + INT8 GDN：HTTP B=32 达 2,339 tok/s；纯引擎 B=128 异构 3,794 / 峰值 4,392 tok/s",
+        kpi1_s: "Greedy 8/8 并发全胜（异构与同题 B=1..32）· 启动快 7.2× · 卸载归零 0 MiB",
+        kpi2_l: "A100-80GB RFC-131（HTTP / 引擎）",
+        kpi2_s: "HTTP B=32：异构 1,986 / 同题 2,309（4b 2,595）· 引擎：异构 3,794 / 峰值 4,392 tok/s",
         kpi3_l: "Apple M5 Pro 64 GB（Metal 4 NAX）",
         kpi3_s: "同权重单路较 mlx-vlm 快 3.86×；B=8 无损 8b 达 315 tok/s（HTTP 259 / temp=0.7 254）",
         kpi4_l: "全 7 大模型验证零泄漏卸载",
@@ -2177,7 +2177,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         cap_svg: "图像 → 语义分层 SVG 矢量化",
         metal_supported: "已支持原生 Metal 4 NAX",
         ov_life_t: "同机启动耗时与 GPU 显存生命周期对比",
-        ov_life_f: "<strong>工程价值：</strong>在同一台 A100-SXM4-80GB 上，<code>tensa</code> 热启动比 vLLM 快 <strong>7.0×</strong>（20.1 s vs 141.1 s），常驻显存少占 <strong>37.3 GiB</strong>（32.9 vs 70.2 GiB），并通过 <code>cuMemPoolTrimTo(0)</code> 100% 释放显存（<code>deviceAllocatedBytes: 0</code>），让 7 大模型无 OOM 共享同一张卡。",
+        ov_life_f: "<strong>工程价值：</strong>在同一台 A100-SXM4-80GB 上，<code>tensa</code> 热启动比 vLLM 快 <strong>7.2×</strong>（19.7 s vs 141.1 s），常驻显存少占 <strong>37.3 GiB</strong>（32.9 vs 70.2 GiB），并通过 <code>cuMemPoolTrimTo(0)</code> 100% 释放显存（<code>deviceAllocatedBytes: 0</code>），让 7 大模型无 OOM 共享同一张卡。",
         ov_ops_t: "共享算子库 <code>tensa-ops</code> CUDA 微基准（A100-80GB）",
         ov_ops_f: "实测于 <strong>A100-SXM4-80GB（2,039 GB/s HBM2e）</strong>，<code>bf16_gemv</code> 触达 <strong>90.2%</strong> HBM2e 带宽上限；全部 7 个模型家族共用这套底层算子库。",
         m_eng: "推理引擎",
@@ -2202,13 +2202,13 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         sp_out: "输出格式",
         q4_desc: "40 层混合架构：30 层 Gated DeltaNet（GDN）线性递推（支持 Per-Row INT8 状态压缩，显存省 74.6%）+ 10 层 QSA 注意力 + 4 流 Hyper-Connections（HC）+ 逐层嵌入（PLE）+ 256 选 8 稀疏 MoE（显式 Fork/Join 双分支 CUDA 图）+ 贪心与随机采样（<code>temp&gt;0</code>）均无损的单图 Batched MTP（<code>K∈{0,1,2}</code>）与 1-Step CPU-GPU 异步重叠。",
         q4_prec_v: "无损 8-bit 稠密 + 4-bit MoE",
-        q4_c1_t: "队列 1 — 统一 NVIDIA A100-SXM4-80GB（RFC-129 M0–M3）：OpenAI HTTP/SSE 正面对比 vLLM 0.35.0",
-        q4_c1_sub: "下方每一组柱状图均在同一台 NVIDIA A100-SXM4-80GB 上、使用完全相同的 32 条异构提示词与同题突发通过真实 OpenAI HTTP/SSE 测得。<strong>tensa</strong> 保持无损 8-bit 稠密权重，在 8 档并发中赢下 7 档（异构 B=1..16 与同题 B=8..32）；仅在异构 B=32 时 vLLM 4-bit AWQ 领先 1.11×。",
-        q4_c1_f: "<strong>数据源：</strong><code>benchmarks/results/2026-12-14-a100-80gb-unified-shootout.json</code>（同台 A100-SXM4-80GB、同 32 条提示词、256 tokens）。开启可选 4-bit 稠密 Marlin（<code>dense_bits=4</code>）后，<code>tensa</code> 可进一步提至 <strong>297.1</strong>（B=1）、<strong>1,293.0</strong>（B=16 异构）与 <strong>2,400.7 tok/s</strong>（B=32 同题，较 vLLM 快 <strong>1.09×</strong>），卸载严格归零 <code>0 MiB</code>。",
-        q4_c2a_t: "队列 2A — A100-SXM4-80GB RFC-129：纯引擎解码天花板（B=1..128）",
-        q4_c2a_f: "<strong>单卡 A100-80GB 纯引擎上限（无损 8-bit 稠密）：</strong>Per-Row INT8 GDN（<code>15.23 MiB/路</code>，-74.6%）让单卡轻松承载 <strong>128 路并发会话</strong>，异构吞吐达 <strong>3,794.0 tok/s</strong>，同题峰值达 <strong>4,392.2 tok/s</strong>（<code>temp=0.7</code> 随机采样达 <strong>4,101.4 tok/s</strong>）。数据源：<code>2026-12-14-a100-80gb-unified-shootout.json</code>。",
+        q4_c1_t: "队列 1 — 统一 NVIDIA A100-SXM4-80GB（RFC-131）：OpenAI HTTP/SSE 正面对比 vLLM 0.35.0",
+        q4_c1_sub: "下方每一组柱状图均在同一台 NVIDIA A100-SXM4-80GB 上、使用完全相同的 32 条异构提示词与同题突发通过真实 OpenAI HTTP/SSE 测得。经 RFC-131 打包预填充、BM=16 Marlin/HC、多 CTA 小 M QMM 与 B≤32 单图 Batched MTP K=2 优化，<strong>tensa</strong> 保持无损 8-bit 稠密权重，在 <strong>8 档 Greedy 并发中全部赢下 vLLM</strong>（异构 B=32 达 1,986 vs 1,973 tok/s，GPU 忙碌度 94.5%）。",
+        q4_c1_f: "<strong>数据源：</strong><code>benchmarks/results/2026-12-14-a100-80gb-unified-shootout.json</code>（同台 A100-SXM4-80GB、同 32 条提示词、256 tokens）。开启可选 4-bit 稠密 Marlin（<code>--dense-bits 4</code>）后，<code>tensa</code> 进一步提升至 <strong>282.7</strong>（B=1，2.23×）、<strong>1,383.8</strong>（B=16 异构，1.15×）与 <strong>2,594.8 / 2,452.7 tok/s</strong>（B=32 同题，较 vLLM 快 <strong>1.18× / 1.17×</strong>），卸载严格归零 <code>0 MiB</code>。",
+        q4_c2a_t: "队列 2A — A100-SXM4-80GB RFC-131：纯引擎解码天花板（B=1..128）",
+        q4_c2a_f: "<strong>单卡 A100-80GB 纯引擎上限（GPU 忙碌度 94.5%，MoE 有效带宽 2,127 GB/s）：</strong>Per-Row INT8 GDN（<code>15.23 MiB/路</code>，-74.6%）让单卡轻松承载 <strong>128 路并发会话</strong>，达到 <strong>2,228.2</strong>（B=32 K=2）、<strong>3,154.3</strong>（B=64 4b）、<strong>3,794.0</strong>（B=128 异构）与 <strong>4,392.2 tok/s</strong> 同题峰值。数据源：<code>2026-12-14-a100-80gb-unified-shootout.json</code>。",
         q4_c2b_t: "队列 2B — 同机 A100-80GB 全档位对照表：Greedy 与随机采样（temp=0.7）",
-        q4_c2b_f: "<strong>全档位透明结论：</strong>在 Greedy 与 <code>temp=0.7</code> 两种采样下，<code>tensa</code> 在 <strong>8 档并发中全面赢下 7 档</strong>，同时启动快 <strong>7.0×</strong>（20.1 s vs 141.1 s）、显存省 <strong>37.3 GiB</strong>、卸载归零 <code>0 MiB</code>；在异构 <code>B=32</code> 下 vLLM 凭借 4-bit AWQ 与分块预填充领先 11%。",
+        q4_c2b_f: "<strong>全档位透明结论：</strong><code>tensa</code> 在 <strong>8 档 Greedy 并发中全部击败同机 <code>vLLM 0.35.0</code></strong>（<code>temp=0.7</code> 胜出 7/8 档），同时启动快 <strong>7.2×</strong>（19.7 s vs 141.1 s）、显存省 <strong>37.3 GiB</strong>、卸载归零 <code>0 MiB</code>；开启 <code>--dense-bits 4</code> 后同题 B=8/16/32 进一步达 <strong>1,279.9 / 1,825.1 / 2,594.8 tok/s</strong>（<strong>1.72× / 1.40× / 1.18×</strong> vLLM）。",
         q4_c3_t: "队列 3 — 同机 Apple M5 Pro 64 GB（Metal 4 NAX，完全一致的 oQ4e-mtp 权重）",
         q4_c3_f: "<strong>数据源：</strong><code>2026-12-14-m5-pro-qwen4-rfc129.json</code> 与 <code>2026-12-13-m5-pro-metal.json</code>。左图单路较 Python <code>mlx-vlm 0.8.4</code> 快 <strong>3.86×</strong>（MTP）/ <strong>2.62×</strong>（无 MTP）；右图 Metal 4 NAX + INT8 GDN + 1-Step 重叠将无损 8b 稠密在 B=8 推升至 <strong>315.2 / 310.1 tok/s</strong>（引擎贪心 / <code>temp=0.7</code>；同题 <strong>370.6</strong>）与 <strong>258.9 / 254.4 tok/s</strong>（HTTP/SSE 贪心 / <code>temp=0.7</code>）。",
         asr_desc: "Conformer 声学编码器配合自回归多语种解码器。只需一次编码即可同时输出逐字稿（保留口癖/停顿）与净化稿以及结构化口癖 Diff JSON，并支持 10 ms 词级强制对齐。",
