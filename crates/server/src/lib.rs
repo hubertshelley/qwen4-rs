@@ -11,6 +11,8 @@
 
 #[cfg(feature = "asr")]
 pub mod asr;
+#[cfg(feature = "image")]
+pub mod image;
 #[cfg(feature = "indextts")]
 pub mod indextts;
 #[cfg(feature = "music")]
@@ -239,6 +241,11 @@ pub fn build_unified_router_with_extensions(
     #[cfg(feature = "video")]
     {
         v1 = v1.merge(video::build_video_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "image")]
+    {
+        v1 = v1.merge(image::build_image_v1_router(state.clone()));
     }
 
     #[cfg(feature = "svg")]

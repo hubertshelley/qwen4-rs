@@ -33,8 +33,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     audio::{
-        AsrCliOptions, MusicCliOptions, SvgCliOptions, TtsCliOptions, VideoCliOptions, run_asr,
-        run_music, run_svg, run_tts, run_video,
+        AsrCliOptions, ImageCliOptions, MusicCliOptions, SvgCliOptions, TtsCliOptions,
+        VideoCliOptions, run_asr, run_image, run_music, run_svg, run_tts, run_video,
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
@@ -407,6 +407,32 @@ enum Command {
         #[arg(long, short, default_value = "out.svg")]
         output: PathBuf,
     },
+    /// Text-to-Image generation (FLUX.1-schnell + runtime LoRA) via `/v1/images/generations`.
+    Image {
+        /// Image description prompt.
+        prompt: String,
+        /// Output image dimensions (`WxH`, multiples of 16, e.g. `1024x1024`, `1024x768`).
+        #[arg(long, default_value = "1024x1024")]
+        size: String,
+        /// Number of denoising steps (`1..=50`, default `4` for FLUX.1-schnell).
+        #[arg(long, default_value_t = 4)]
+        steps: usize,
+        /// Deterministic RNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Runtime `.safetensors` LoRA adapter (`PATH` or `PATH:SCALE`, repeatable up to 8).
+        #[arg(long = "lora")]
+        loras: Vec<String>,
+        /// Model ID override (defaults to the registered image model).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Output PNG file path.
+        #[arg(long, short, default_value = "image.png")]
+        output: PathBuf,
+    },
     /// Kids animated content production pipeline (`storyboard`, `render`, `mix`).
     Kids {
         /// Kids pipeline subcommand.
@@ -691,6 +717,29 @@ async fn main() -> Result<()> {
                 temperature,
                 top_p,
                 seed,
+                model,
+                keep_alive,
+                output,
+            })
+            .await
+        }
+        Command::Image {
+            prompt,
+            size,
+            steps,
+            seed,
+            loras,
+            model,
+            keep_alive,
+            output,
+        } => {
+            run_image(ImageCliOptions {
+                url: cli.url,
+                prompt,
+                size,
+                steps,
+                seed,
+                loras,
                 model,
                 keep_alive,
                 output,

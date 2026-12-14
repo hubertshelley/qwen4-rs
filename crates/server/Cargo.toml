@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "svg"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -60,6 +60,11 @@ video = [
     "dep:tempfile",
     "dep:tensa",
 ]
+image = [
+    "dep:base64",
+    "dep:flux-schnell-core",
+    "dep:tensa",
+]
 svg = [
     "dep:base64",
     "dep:tensa",
@@ -77,6 +82,7 @@ cuda = [
     "ace-music-pipeline?/cuda",
     "ltx-metal-runtime?/cuda",
     "ltx-pipeline?/cuda",
+    "flux-schnell-core?/cuda",
     "unlimited-svg?/cuda",
 ]
 
@@ -91,6 +97,7 @@ base64 = { workspace = true, optional = true }
 cohere-transcribe = { workspace = true, optional = true }
 cohere-transcribe-core = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
+flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 governor = { workspace = true, optional = true }
 image = { workspace = true, optional = true }

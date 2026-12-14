@@ -519,6 +519,68 @@ pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
     poll_job_and_download(&client, base, &job_id, "video", &opts.output).await
 }
 
+/// Options for `tensa image`.
+#[derive(Debug)]
+pub struct ImageCliOptions {
+    pub url: String,
+    pub prompt: String,
+    pub size: String,
+    pub steps: usize,
+    pub seed: u64,
+    pub loras: Vec<String>,
+    pub model: Option<String>,
+    pub keep_alive: Option<String>,
+    pub output: PathBuf,
+}
+
+/// Runs `tensa image` against `/v1/images/generations`.
+pub async fn run_image(opts: ImageCliOptions) -> Result<()> {
+    let client = reqwest::Client::new();
+    let base = trim_base(&opts.url);
+    let mut lora_specs = Vec::with_capacity(opts.loras.len());
+    for raw in &opts.loras {
+        let (path, scale) = match raw.rsplit_once(':') {
+            Some((p, s)) if s.parse::<f32>().is_ok() => (p, s.parse::<f32>().unwrap_or(1.0)),
+            _ => (raw.as_str(), 1.0_f32),
+        };
+        lora_specs.push(serde_json::json!({ "path": path, "scale": scale }));
+    }
+    let payload = serde_json::json!({
+        "model": opts.model,
+        "prompt": opts.prompt,
+        "size": opts.size,
+        "steps": opts.steps,
+        "seed": opts.seed,
+        "loras": lora_specs,
+        "responseFormat": "b64_json",
+    });
+    let url = format!("{base}/v1/images/generations");
+    let mut req = client.post(&url).json(&payload);
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("x-tensa-keep-alive", ka);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to {url}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.context("failed to parse image JSON")?;
+    if !status.is_success() {
+        bail!("image generation failed ({status}): {body}");
+    }
+    let b64 = body
+        .pointer("/data/0/b64_json")
+        .and_then(|v| v.as_str())
+        .context("missing data[0].b64_json in image response")?;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("invalid base64 PNG in image response")?;
+    tokio::fs::write(&opts.output, &png)
+        .await
+        .with_context(|| format!("failed writing {}", opts.output.display()))?;
+    Ok(())
+}
+
 /// Options for `tensa svg`.
 #[derive(Debug)]
 pub struct SvgCliOptions {

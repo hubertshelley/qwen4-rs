@@ -416,6 +416,61 @@ impl TensaClient {
         Ok(())
     }
 
+    /// Generates a 2D storybook keyframe PNG via `POST /v1/images/generations` (FLUX.1-schnell +
+    /// optional runtime LoRA adapters).
+    ///
+    /// # Errors
+    /// Returns [`KidsPipelineError::Api`] or [`KidsPipelineError::Io`] on failure.
+    pub async fn generate_image(
+        &self,
+        prompt: &str,
+        width: usize,
+        height: usize,
+        seed: u64,
+        loras: &[(PathBuf, f32)],
+        output_png: &Path,
+    ) -> Result<()> {
+        let lora_json: Vec<serde_json::Value> = loras
+            .iter()
+            .map(|(p, s)| serde_json::json!({ "path": p, "scale": s }))
+            .collect();
+        let payload = serde_json::json!({
+            "prompt": prompt,
+            "size": format!("{width}x{height}"),
+            "steps": 4,
+            "seed": seed,
+            "loras": lora_json,
+            "responseFormat": "b64_json",
+        });
+        let url = format!("{}/v1/images/generations", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| KidsPipelineError::Api(format!("image request failed: {e}")))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| KidsPipelineError::Api(format!("image response JSON error: {e}")))?;
+        if !status.is_success() {
+            return Err(KidsPipelineError::Api(format!(
+                "image returned {status}: {body}"
+            )));
+        }
+        let b64 = body
+            .pointer("/data/0/b64_json")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| KidsPipelineError::Api("missing data[0].b64_json".to_owned()))?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| KidsPipelineError::Api(format!("invalid base64 PNG: {e}")))?;
+        tokio::fs::write(output_png, &png).await?;
+        Ok(())
+    }
+
     async fn poll_job_and_download_bytes(&self, job_id: &str) -> Result<Vec<u8>> {
         let job_url = format!("{}/v1/jobs/{job_id}", self.base_url);
         loop {
