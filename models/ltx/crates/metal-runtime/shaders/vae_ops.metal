@@ -596,3 +596,271 @@ kernel void depth_to_space_3d_nhwc_bf16(
     ulong out_idx = (((ulong)ot * (ulong)h_out + (ulong)oh) * (ulong)w_out + (ulong)ow) * (ulong)c_out + (ulong)oc;
     y[out_idx] = x[in_idx];
 }
+
+// ============================================================================
+// High-Throughput GPU Audio VAE / BigVGAN v2 & Video VAE Utility Kernels
+// ============================================================================
+
+/// GPU 2x2 nearest-neighbor upsample `[C, H, W] -> [C, 2*H, 2*W]` FP32.
+/// Grid: `(2*W, 2*H, C)` threads.
+kernel void upsample_nearest_2x_f32(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant uint& channels [[buffer(2)]],
+    constant uint& h_in [[buffer(3)]],
+    constant uint& w_in [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint ow = gid.x;
+    uint oh = gid.y;
+    uint c = gid.z;
+    uint h_out = h_in * 2u;
+    uint w_out = w_in * 2u;
+    if (ow >= w_out || oh >= h_out || c >= channels) return;
+    ulong in_idx = ((ulong)c * (ulong)h_in + (ulong)(oh >> 1)) * (ulong)w_in + (ulong)(ow >> 1);
+    ulong out_idx = ((ulong)c * (ulong)h_out + (ulong)oh) * (ulong)w_out + (ulong)ow;
+    y[out_idx] = x[in_idx];
+}
+
+/// GPU reshape stereo mel `[S, T, M] -> [S * M, T]` FP32 (eliminates CPU readback between Audio VAE & BigVGAN).
+/// Grid: `(T, S * M, 1)` threads.
+kernel void reshape_stereo_mel_f32(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant uint& stereo_ch [[buffer(2)]],
+    constant uint& t_len [[buffer(3)]],
+    constant uint& mel_bins [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint t = gid.x;
+    uint ch = gid.y;
+    if (t >= t_len || ch >= stereo_ch * mel_bins) return;
+    uint s = ch / mel_bins;
+    uint m = ch % mel_bins;
+    y[(ulong)ch * (ulong)t_len + (ulong)t] = x[((ulong)s * (ulong)t_len + (ulong)t) * (ulong)mel_bins + (ulong)m];
+}
+
+/// GPU elementwise copy `dst[i] = src[i]` FP32.
+kernel void copy_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    dst[gid] = src[gid];
+}
+
+/// GPU fused accumulate/scale `dst[i] = dst[i] * dst_scale + src[i] * src_scale` FP32.
+/// Used for zero-readback GPU BigVGAN MRF residual block averaging.
+kernel void add_scaled_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    constant float& src_scale [[buffer(3)]],
+    constant float& dst_scale [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    float base = (dst_scale == 0.0f) ? 0.0f : (dst[gid] * dst_scale);
+    dst[gid] = fma(src[gid], src_scale, base);
+}
+
+/// GPU layout transpose `[C, T*H*W]` FP32 -> Channels-Last `[T*H*W, C]` BF16.
+/// Grid: `(C, spatial, 1)` threads.
+kernel void cthw_f32_to_thwc_bf16(
+    device const float* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant uint& channels [[buffer(2)]],
+    constant uint& spatial [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint s = gid.y;
+    if (c >= channels || s >= spatial) return;
+    dst[(ulong)s * (ulong)channels + (ulong)c] = bfloat(src[(ulong)c * (ulong)spatial + (ulong)s]);
+}
+
+/// Shared-memory tiled 1D dilated convolution (`OC_TILE=16, L_TILE=32, CI_TILE=16`, exact FP32):
+/// 16x input reuse across output channels and 32x weight reuse across time positions!
+/// Grid: `(ceil(len / 32), ceil(c_out / 16), 1)`, Threadgroup: `(128, 1, 1)`.
+kernel void conv1d_tiled_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& c_in [[buffer(4)]],
+    constant uint& c_out [[buffer(5)]],
+    constant uint& len [[buffer(6)]],
+    constant uint& k_size [[buffer(7)]],
+    constant uint& dilation [[buffer(8)]],
+    constant uint& has_bias [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint pos0 = tgid.x * 32u;
+    uint oc0 = tgid.y * 16u;
+    if (pos0 >= len || oc0 >= c_out) return;
+
+    uint tid = sgitg * 32u + lane;
+    uint pos = pos0 + lane;
+    int pad = int(((k_size - 1u) * dilation) / 2u);
+
+    threadgroup float sX[16u * 32u];
+    threadgroup float sW[16u * 16u];
+
+    float acc[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint oc = oc0 + sgitg * 4u + i;
+        acc[i] = (has_bias != 0u && oc < c_out) ? bias[oc] : 0.0f;
+    }
+
+    for (uint ic0 = 0u; ic0 < c_in; ic0 += 16u) {
+        for (uint kk = 0u; kk < k_size; ++kk) {
+            int shift = int(kk * dilation) - pad;
+            // Load sX[16][32]: 512 floats across 128 threads (4 floats/thread, coalesced along pos)
+            for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+                uint r = idx >> 5;
+                uint c = idx & 31u;
+                uint ic = ic0 + r;
+                int ip = int(pos0 + c) + shift;
+                sX[idx] = (ic < c_in && ip >= 0 && ip < int(len))
+                    ? x[(ulong)ic * (ulong)len + (ulong)ip]
+                    : 0.0f;
+            }
+            // Load sW[16][16]: 256 floats across 128 threads (2 floats/thread)
+            for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
+                uint o = idx >> 4;
+                uint r = idx & 15u;
+                uint oc = oc0 + o;
+                uint ic = ic0 + r;
+                sW[idx] = (oc < c_out && ic < c_in)
+                    ? w[((ulong)oc * (ulong)c_in + (ulong)ic) * (ulong)k_size + (ulong)kk]
+                    : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint o_base = sgitg * 4u;
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 16u; ++r) {
+                float xv = sX[r * 32u + lane];
+                acc[0] = fma(xv, sW[(o_base + 0u) * 16u + r], acc[0]);
+                acc[1] = fma(xv, sW[(o_base + 1u) * 16u + r], acc[1]);
+                acc[2] = fma(xv, sW[(o_base + 2u) * 16u + r], acc[2]);
+                acc[3] = fma(xv, sW[(o_base + 3u) * 16u + r], acc[3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (pos < len) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            uint oc = oc0 + sgitg * 4u + i;
+            if (oc < c_out) {
+                y[(ulong)oc * (ulong)len + (ulong)pos] = acc[i];
+            }
+        }
+    }
+}
+
+/// Shared-memory tiled 2D convolution (`OC_TILE=16, S_TILE=32, CI_TILE=16`, exact FP32).
+/// Grid: `(ceil(H * W / 32), ceil(c_out / 16), batch)`, Threadgroup: `(128, 1, 1)`.
+kernel void conv2d_tiled_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& batch [[buffer(4)]],
+    constant uint& c_in [[buffer(5)]],
+    constant uint& c_out [[buffer(6)]],
+    constant uint& h_dim [[buffer(7)]],
+    constant uint& w_dim [[buffer(8)]],
+    constant uint& kh [[buffer(9)]],
+    constant uint& kw [[buffer(10)]],
+    constant uint& causal_h [[buffer(11)]],
+    constant uint& has_bias [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint hw = h_dim * w_dim;
+    uint s0 = tgid.x * 32u;
+    uint oc0 = tgid.y * 16u;
+    uint b = tgid.z;
+    if (s0 >= hw || oc0 >= c_out || b >= batch) return;
+
+    uint tid = sgitg * 32u + lane;
+    int pad_h = (causal_h != 0u) ? int(kh - 1u) : int(kh / 2u);
+    int pad_w = int(kw / 2u);
+    ulong x_b_base = (ulong)b * (ulong)c_in * (ulong)hw;
+    ulong y_b_base = (ulong)b * (ulong)c_out * (ulong)hw;
+    uint k_area = kh * kw;
+
+    threadgroup float sX[16u * 32u];
+    threadgroup float sW[16u * 16u];
+
+    float acc[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint oc = oc0 + sgitg * 4u + i;
+        acc[i] = (has_bias != 0u && oc < c_out) ? bias[oc] : 0.0f;
+    }
+
+    for (uint ic0 = 0u; ic0 < c_in; ic0 += 16u) {
+        for (uint dh = 0u; dh < kh; ++dh) {
+            for (uint dw = 0u; dw < kw; ++dw) {
+                uint k_off = dh * kw + dw;
+                for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+                    uint r = idx >> 5;
+                    uint c = idx & 31u;
+                    uint ic = ic0 + r;
+                    uint sp = s0 + c;
+                    float val = 0.0f;
+                    if (ic < c_in && sp < hw) {
+                        int ih = int(sp / w_dim) + int(dh) - pad_h;
+                        int iw = int(sp % w_dim) + int(dw) - pad_w;
+                        if (ih >= 0 && ih < int(h_dim) && iw >= 0 && iw < int(w_dim)) {
+                            val = x[x_b_base + (ulong)ic * (ulong)hw + (ulong)ih * (ulong)w_dim + (ulong)iw];
+                        }
+                    }
+                    sX[idx] = val;
+                }
+                for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
+                    uint o = idx >> 4;
+                    uint r = idx & 15u;
+                    uint oc = oc0 + o;
+                    uint ic = ic0 + r;
+                    sW[idx] = (oc < c_out && ic < c_in)
+                        ? w[((ulong)oc * (ulong)c_in + (ulong)ic) * (ulong)k_area + (ulong)k_off]
+                        : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint o_base = sgitg * 4u;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < 16u; ++r) {
+                    float xv = sX[r * 32u + lane];
+                    acc[0] = fma(xv, sW[(o_base + 0u) * 16u + r], acc[0]);
+                    acc[1] = fma(xv, sW[(o_base + 1u) * 16u + r], acc[1]);
+                    acc[2] = fma(xv, sW[(o_base + 2u) * 16u + r], acc[2]);
+                    acc[3] = fma(xv, sW[(o_base + 3u) * 16u + r], acc[3]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    uint sp = s0 + lane;
+    if (sp < hw) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) {
+            uint oc = oc0 + sgitg * 4u + i;
+            if (oc < c_out) {
+                y[y_b_base + (ulong)oc * (ulong)hw + (ulong)sp] = acc[i];
+            }
+        }
+    }
+}

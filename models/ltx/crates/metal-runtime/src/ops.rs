@@ -22,11 +22,9 @@ pub struct MetalOps {
     int8_gemm_m3: Pso,
     int8_gemm_nax_32: Option<Pso>,
     int8_gemm_nax_64: Option<Pso>,
-    bf16_gemm_m3: Pso,
-    bf16_gemm_nax_32: Option<Pso>,
-    bf16_gemm_nax_64: Option<Pso>,
     rmsnorm_bf16: Pso,
     rmsnorm_adaln_bf16: Pso,
+    rmsnorm_adaln_fwht_bf16: Pso,
     layernorm_adaln_bf16: Pso,
     affine_mod_bf16: Pso,
     add_broadcast_row_bf16: Pso,
@@ -76,19 +74,9 @@ impl MetalOps {
             } else {
                 None
             },
-            bf16_gemm_m3: ctx.pipeline("bf16_gemm_m3")?,
-            bf16_gemm_nax_32: if use_nax {
-                Some(ctx.pipeline("bf16_gemm_nax_32")?)
-            } else {
-                None
-            },
-            bf16_gemm_nax_64: if use_nax {
-                Some(ctx.pipeline("bf16_gemm_nax_64")?)
-            } else {
-                None
-            },
             rmsnorm_bf16: ctx.pipeline("rmsnorm_bf16")?,
             rmsnorm_adaln_bf16: ctx.pipeline("rmsnorm_adaln_bf16")?,
+            rmsnorm_adaln_fwht_bf16: ctx.pipeline("rmsnorm_adaln_fwht_bf16")?,
             layernorm_adaln_bf16: ctx.pipeline("layernorm_adaln_bf16")?,
             affine_mod_bf16: ctx.pipeline("affine_mod_bf16")?,
             add_broadcast_row_bf16: ctx.pipeline("add_broadcast_row_bf16")?,
@@ -119,10 +107,10 @@ impl MetalOps {
         &self.ctx
     }
 
-    /// Inserts an explicit buffer memory barrier inside `batch`.
-    pub fn barrier(&self, batch: &CommandBatch) {
-        batch.memory_barrier();
-    }
+    /// No-op on serial `ScopedBatch` compute encoders (`MTLDispatchTypeSerial` on Metal and single
+    /// CUDA stream already enforce strict dispatch-to-dispatch ordering without forcing L2 cache
+    /// drains).
+    pub fn barrier(&self, _batch: &CommandBatch) {}
 
     /// Encodes normalized block-wise Fast Walsh-Hadamard Transform (`1 / sqrt(group_size)`)
     /// along the inner dimension `k` of `x[m, k]` -> `y[m, k]` (BF16). Safe in-place (`x == y`).
@@ -234,7 +222,6 @@ impl MetalOps {
         if let Some(group_size) = w.convrot_group_size() {
             let x_rot = arena.alloc_elems::<half::bf16>(m * k)?;
             self.fwht_block(batch, x, x_rot, m, k, group_size)?;
-            batch.memory_barrier();
             return self.linear_pre_rotated(batch, x_rot, w, y, m);
         }
         self.linear_pre_rotated(batch, x, w, y, m)
@@ -267,57 +254,17 @@ impl MetalOps {
 
         match w {
             LinearWeight::Bf16 { weight, bias, .. } => {
-                let (bias_buf, has_bias) = match bias {
-                    Some(b) => (b, 1u32),
-                    None => (&self.dummy_buf, 0u32),
-                };
-                if m == 1 {
-                    batch.set_pipeline(self.ctx.shared_bf16().bf16_gemv_pipeline());
-                    batch.set_slice(0, x_ready);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &k_u);
-                    batch.set_bytes(5, &n_u);
-                    batch.set_bytes(6, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
-                } else if m >= 64
-                    && n >= 64
-                    && let Some(pso) = &self.bf16_gemm_nax_64
-                {
-                    batch.set_pipeline(pso);
-                    batch.set_slice(0, x_ready);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &m_u);
-                    batch.set_bytes(5, &k_u);
-                    batch.set_bytes(6, &n_u);
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
-                } else if let Some(pso) = &self.bf16_gemm_nax_32 {
-                    batch.set_pipeline(pso);
-                    batch.set_slice(0, x_ready);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &m_u);
-                    batch.set_bytes(5, &k_u);
-                    batch.set_bytes(6, &n_u);
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-                } else {
-                    batch.set_pipeline(&self.bf16_gemm_m3);
-                    batch.set_slice(0, x_ready);
-                    batch.set_buffer(1, weight, 0);
-                    batch.set_buffer(2, bias_buf, 0);
-                    batch.set_slice(3, y);
-                    batch.set_bytes(4, &m_u);
-                    batch.set_bytes(5, &k_u);
-                    batch.set_bytes(6, &n_u);
-                    batch.set_bytes(7, &has_bias);
-                    batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
-                }
+                self.ctx.shared_bf16().linear_bf16(
+                    batch,
+                    x_ready,
+                    weight,
+                    bias.as_ref(),
+                    y,
+                    m,
+                    k,
+                    n,
+                    self.ctx.supports_nax(),
+                )?;
             }
             LinearWeight::Int8 {
                 weight,
@@ -459,6 +406,69 @@ impl MetalOps {
         batch.set_bytes(4, &dim_u);
         batch.set_bytes(5, &eps);
         batch.set_bytes(6, &per_row_u);
+        batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Fused `RMSNorm(x) * (1 + scale) + shift` + Block-wise Regular Hadamard Transform
+    /// (`H_4^{\otimes k}`), optionally also writing un-rotated `y_norm` for gated attention.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `group_size` is invalid or buffer bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_adaln_fwht(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        scale: BufferSlice<'_>,
+        shift: BufferSlice<'_>,
+        y_rot: BufferSlice<'_>,
+        y_norm: Option<BufferSlice<'_>>,
+        num_rows: usize,
+        dim: usize,
+        eps: f32,
+        group_size: usize,
+        per_row_mod: bool,
+    ) -> Result<(), MetalError> {
+        if !group_size.is_power_of_two() || !(2..=1024).contains(&group_size) {
+            return Err(MetalError::Shape(format!(
+                "rmsnorm_adaln_fwht: unsupported group_size {group_size}"
+            )));
+        }
+        if !dim.is_multiple_of(group_size) {
+            return Err(MetalError::Shape(format!(
+                "rmsnorm_adaln_fwht: dim={dim} not divisible by group_size={group_size}"
+            )));
+        }
+        check_bf16_bounds("rmsnorm_adaln_fwht.x", x, num_rows, dim)?;
+        check_bf16_bounds("rmsnorm_adaln_fwht.y_rot", y_rot, num_rows, dim)?;
+        let (yn_slice, write_norm_u) = match y_norm {
+            Some(yn) => {
+                check_bf16_bounds("rmsnorm_adaln_fwht.y_norm", yn, num_rows, dim)?;
+                (yn, 1u32)
+            }
+            None => (y_rot, 0u32),
+        };
+        let mod_rows = if per_row_mod { num_rows } else { 1 };
+        check_bf16_bounds("rmsnorm_adaln_fwht.scale", scale, mod_rows, dim)?;
+        check_bf16_bounds("rmsnorm_adaln_fwht.shift", shift, mod_rows, dim)?;
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let dim_u = to_u32("rmsnorm_adaln_fwht.dim", dim)?;
+        let g_u = to_u32("rmsnorm_adaln_fwht.group_size", group_size)?;
+        let per_row_u = u32::from(per_row_mod);
+        batch.set_pipeline(&self.rmsnorm_adaln_fwht_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, scale);
+        batch.set_slice(2, shift);
+        batch.set_slice(3, y_rot);
+        batch.set_slice(4, yn_slice);
+        batch.set_bytes(5, &dim_u);
+        batch.set_bytes(6, &eps);
+        batch.set_bytes(7, &g_u);
+        batch.set_bytes(8, &per_row_u);
+        batch.set_bytes(9, &write_norm_u);
         batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
         Ok(())
     }

@@ -16,7 +16,9 @@ pub struct VaeMetalOps {
     dummy_buf: MetalBuffer,
     conv3d_f32: Pso,
     conv2d_f32: Pso,
+    conv2d_tiled_f32: Pso,
     conv1d_f32: Pso,
+    conv1d_tiled_f32: Pso,
     transpose_conv1d_f32: Pso,
     pixel_norm_f32: Pso,
     group_norm_f32: Pso,
@@ -27,6 +29,11 @@ pub struct VaeMetalOps {
     im2col_3d_nhwc_bf16: Pso,
     pixel_norm_silu_nhwc_bf16: Pso,
     depth_to_space_3d_nhwc_bf16: Pso,
+    upsample_nearest_2x_f32: Pso,
+    reshape_stereo_mel_f32: Pso,
+    copy_f32: Pso,
+    add_scaled_f32: Pso,
+    cthw_f32_to_thwc_bf16: Pso,
 }
 
 impl std::fmt::Debug for VaeMetalOps {
@@ -47,7 +54,9 @@ impl VaeMetalOps {
         Ok(Self {
             conv3d_f32: ctx.pipeline("conv3d_f32")?,
             conv2d_f32: ctx.pipeline("conv2d_f32")?,
+            conv2d_tiled_f32: ctx.pipeline("conv2d_tiled_f32")?,
             conv1d_f32: ctx.pipeline("conv1d_f32")?,
+            conv1d_tiled_f32: ctx.pipeline("conv1d_tiled_f32")?,
             transpose_conv1d_f32: ctx.pipeline("transpose_conv1d_f32")?,
             pixel_norm_f32: ctx.pipeline("pixel_norm_f32")?,
             group_norm_f32: ctx.pipeline("group_norm_f32")?,
@@ -58,15 +67,19 @@ impl VaeMetalOps {
             im2col_3d_nhwc_bf16: ctx.pipeline("im2col_3d_nhwc_bf16")?,
             pixel_norm_silu_nhwc_bf16: ctx.pipeline("pixel_norm_silu_nhwc_bf16")?,
             depth_to_space_3d_nhwc_bf16: ctx.pipeline("depth_to_space_3d_nhwc_bf16")?,
+            upsample_nearest_2x_f32: ctx.pipeline("upsample_nearest_2x_f32")?,
+            reshape_stereo_mel_f32: ctx.pipeline("reshape_stereo_mel_f32")?,
+            copy_f32: ctx.pipeline("copy_f32")?,
+            add_scaled_f32: ctx.pipeline("add_scaled_f32")?,
+            cthw_f32_to_thwc_bf16: ctx.pipeline("cthw_f32_to_thwc_bf16")?,
             ctx,
             dummy_buf,
         })
     }
 
-    /// Inserts a device-memory barrier inside `batch`.
-    pub fn barrier(&self, batch: &CommandBatch) {
-        batch.memory_barrier();
-    }
+    /// No-op on serial `ScopedBatch` compute encoders (strict FIFO dispatch ordering without
+    /// redundant L2 cache drains).
+    pub fn barrier(&self, _batch: &CommandBatch) {}
 
     /// 3D FP32 convolution `[C_in, T, H, W] -> [C_out, T, H, W]` with zero temporal padding
     /// (`causal_time == false`, e.g. `LatentUpsampler`) or causal replicate temporal padding
@@ -194,6 +207,28 @@ impl VaeMetalOps {
         let kw_u = u32::try_from(kernel.1).map_err(|_| MetalError::Shape("kw".to_owned()))?;
         let ch_u = u32::from(causal_h);
 
+        if c_in >= 16 && c_out >= 16 {
+            batch.set_pipeline(&self.conv2d_tiled_f32);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, w, 0);
+            batch.set_buffer(2, b_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &b_u);
+            batch.set_bytes(5, &ci_u);
+            batch.set_bytes(6, &co_u);
+            batch.set_bytes(7, &h_u);
+            batch.set_bytes(8, &w_u);
+            batch.set_bytes(9, &kh_u);
+            batch.set_bytes(10, &kw_u);
+            batch.set_bytes(11, &ch_u);
+            batch.set_bytes(12, &has_bias);
+            batch.dispatch_threadgroups(
+                ((h * width).div_ceil(32), c_out.div_ceil(16), batch_size),
+                (128, 1, 1),
+            );
+            return Ok(());
+        }
+
         batch.set_pipeline(&self.conv2d_f32);
         batch.set_slice(0, x);
         batch.set_buffer(1, w, 0);
@@ -242,6 +277,22 @@ impl VaeMetalOps {
         let l_u = u32::try_from(len).map_err(|_| MetalError::Shape("l".to_owned()))?;
         let k_u = u32::try_from(k_size).map_err(|_| MetalError::Shape("k".to_owned()))?;
         let d_u = u32::try_from(dilation).map_err(|_| MetalError::Shape("d".to_owned()))?;
+
+        if c_in >= 16 && c_out >= 16 {
+            batch.set_pipeline(&self.conv1d_tiled_f32);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, w, 0);
+            batch.set_buffer(2, b_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &ci_u);
+            batch.set_bytes(5, &co_u);
+            batch.set_bytes(6, &l_u);
+            batch.set_bytes(7, &k_u);
+            batch.set_bytes(8, &d_u);
+            batch.set_bytes(9, &has_bias);
+            batch.dispatch_threadgroups((len.div_ceil(32), c_out.div_ceil(16), 1), (128, 1, 1));
+            return Ok(());
+        }
 
         batch.set_pipeline(&self.conv1d_f32);
         batch.set_slice(0, x);
@@ -601,6 +652,150 @@ impl VaeMetalOps {
         batch.dispatch_threads(
             (c_out, w_in * sw, t_out * h_in * sh),
             (c_out.min(32), (w_in * sw).min(8), 1),
+        );
+        Ok(())
+    }
+
+    /// GPU 2x2 nearest-neighbor upsample `[C, H, W] -> [C, 2*H, 2*W]` FP32.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    pub fn upsample_nearest_2x_f32(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        channels: usize,
+        h_in: usize,
+        w_in: usize,
+    ) -> Result<(), MetalError> {
+        if channels == 0 || h_in == 0 || w_in == 0 {
+            return Ok(());
+        }
+        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("c".to_owned()))?;
+        let h_u = u32::try_from(h_in).map_err(|_| MetalError::Shape("h_in".to_owned()))?;
+        let w_u = u32::try_from(w_in).map_err(|_| MetalError::Shape("w_in".to_owned()))?;
+        batch.set_pipeline(&self.upsample_nearest_2x_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &c_u);
+        batch.set_bytes(3, &h_u);
+        batch.set_bytes(4, &w_u);
+        batch.dispatch_threads(
+            (w_in * 2, h_in * 2, channels),
+            ((w_in * 2).min(16), (h_in * 2).min(16), 1),
+        );
+        Ok(())
+    }
+
+    /// GPU stereo log-mel reshape `[stereo_ch, t_len, mel_bins] -> [stereo_ch * mel_bins, t_len]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    pub fn reshape_stereo_mel_f32(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        stereo_ch: usize,
+        t_len: usize,
+        mel_bins: usize,
+    ) -> Result<(), MetalError> {
+        if stereo_ch == 0 || t_len == 0 || mel_bins == 0 {
+            return Ok(());
+        }
+        let s_u =
+            u32::try_from(stereo_ch).map_err(|_| MetalError::Shape("stereo_ch".to_owned()))?;
+        let t_u = u32::try_from(t_len).map_err(|_| MetalError::Shape("t_len".to_owned()))?;
+        let m_u = u32::try_from(mel_bins).map_err(|_| MetalError::Shape("mel_bins".to_owned()))?;
+        batch.set_pipeline(&self.reshape_stereo_mel_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &s_u);
+        batch.set_bytes(3, &t_u);
+        batch.set_bytes(4, &m_u);
+        batch.dispatch_threads(
+            (t_len, stereo_ch * mel_bins, 1),
+            (t_len.min(64), (stereo_ch * mel_bins).min(4), 1),
+        );
+        Ok(())
+    }
+
+    /// GPU elementwise FP32 buffer copy `dst[..n] = src[..n]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `n` overflows `u32`.
+    pub fn copy_f32(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        n: usize,
+    ) -> Result<(), MetalError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
+        batch.set_pipeline(&self.copy_f32);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// GPU fused `dst = dst * dst_scale + src * src_scale` in FP32.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `n` overflows `u32`.
+    pub fn add_scaled_f32(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        n: usize,
+        src_scale: f32,
+        dst_scale: f32,
+    ) -> Result<(), MetalError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let n_u = u32::try_from(n).map_err(|_| MetalError::Shape("n".to_owned()))?;
+        batch.set_pipeline(&self.add_scaled_f32);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &n_u);
+        batch.set_bytes(3, &src_scale);
+        batch.set_bytes(4, &dst_scale);
+        batch.dispatch_threads((n, 1, 1), (n.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// GPU layout transpose `[C, spatial]` FP32 -> `[spatial, C]` BF16.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    pub fn cthw_f32_to_thwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        src: BufferSlice<'_>,
+        dst: BufferSlice<'_>,
+        channels: usize,
+        spatial: usize,
+    ) -> Result<(), MetalError> {
+        if channels == 0 || spatial == 0 {
+            return Ok(());
+        }
+        let c_u = u32::try_from(channels).map_err(|_| MetalError::Shape("channels".to_owned()))?;
+        let s_u = u32::try_from(spatial).map_err(|_| MetalError::Shape("spatial".to_owned()))?;
+        batch.set_pipeline(&self.cthw_f32_to_thwc_bf16);
+        batch.set_slice(0, src);
+        batch.set_slice(1, dst);
+        batch.set_bytes(2, &c_u);
+        batch.set_bytes(3, &s_u);
+        batch.dispatch_threads(
+            (channels, spatial, 1),
+            (channels.min(32), spatial.min(8), 1),
         );
         Ok(())
     }

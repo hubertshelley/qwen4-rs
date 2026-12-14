@@ -386,7 +386,7 @@ impl GemmaTextEncoder {
 
         // 1. Embedding lookup + scatter state 0 (embedding output).
         {
-            let batch = self.ctx.begin_batch()?;
+            let batch = self.ctx.begin_unretained_batch()?;
             self.ops.embed_lookup(
                 &batch,
                 ids_buf.as_slice(),
@@ -415,7 +415,7 @@ impl GemmaTextEncoder {
         // 2. Run 48 transformer layers (1 command buffer per layer for GPU watchdog safety).
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             arena.reset();
-            let batch = self.ctx.begin_batch()?;
+            let batch = self.ctx.begin_unretained_batch()?;
 
             let (head_dim, kv_heads, sliding_window, cos_buf, sin_buf) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => (
@@ -713,7 +713,7 @@ impl GemmaTextEncoder {
 
         {
             arena.reset();
-            let batch = self.ctx.begin_batch()?;
+            let batch = self.ctx.begin_unretained_batch()?;
             self.ops.scale(
                 &batch,
                 stacked_norm.as_slice(),

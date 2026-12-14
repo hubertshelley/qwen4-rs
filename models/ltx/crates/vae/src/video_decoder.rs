@@ -381,11 +381,13 @@ impl ConvVideoDecoder {
         s_t
     }
 
-    /// Executes a 3x3x3 Conv3D on Channels-Last `[T, H, W, C_in]` BF16 via chunked
-    /// `im2col_3d_nhwc_bf16` + Metal 4 NAX BF16 GEMM (`bf16_gemm_nax_64` / `32` / `m3`).
+    /// Encodes a 3x3x3 Conv3D on Channels-Last `[T, H, W, C_in]` BF16 via chunked
+    /// `im2col_3d_nhwc_bf16` + BF16 GEMM (`tensa-ops` Metal 4 NAX / CUDA SM80 TC) into the
+    /// caller's serial [`ltx_metal_runtime::CommandBatch`] without intermediate GPU waits.
     #[allow(clippy::too_many_arguments)]
-    fn conv3d_nax(
+    fn encode_conv3d_nax(
         &self,
+        batch: &ltx_metal_runtime::CommandBatch,
         x: &MetalBuffer,
         conv: &Conv3dWeights,
         y: &MetalBuffer,
@@ -402,10 +404,9 @@ impl ConvVideoDecoder {
         let mut m_start = 0usize;
         while m_start < total_m {
             let m_count = (total_m - m_start).min(max_m);
-            let b = self.ctx.begin_batch()?;
             let col_slice = col_buf.subslice(0, m_count * k_dim * 2)?;
             self.vae_ops.im2col_3d_nhwc_bf16(
-                &b,
+                batch,
                 x.as_slice(),
                 col_slice,
                 t,
@@ -416,11 +417,9 @@ impl ConvVideoDecoder {
                 m_count,
                 temporal_mode,
             )?;
-            self.ops.barrier(&b);
             let out_slice = y.subslice(m_start * conv.c_out * 2, m_count * conv.c_out * 2)?;
             self.ops
-                .linear_pre_rotated(&b, col_slice, &conv.weight, out_slice, m_count)?;
-            b.commit_and_wait()?;
+                .linear_pre_rotated(batch, col_slice, &conv.weight, out_slice, m_count)?;
             m_start += m_count;
         }
         Ok(())
@@ -437,24 +436,39 @@ impl ConvVideoDecoder {
     ) -> Result<DecodedVideoFrames, VaeError> {
         let temporal_mode = if self.causal { 2u32 } else { 1u32 };
 
-        // Convert denormalized FP32 [C, T, H, W] -> Channels-Last [T, H, W, C] BF16.
-        let spatial0 = t * h * w;
-        let mut x0_nhwc = vec![bf16::ZERO; spatial0 * c_in];
-        for s in 0..spatial0 {
-            let dst = s * c_in;
-            for ci in 0..c_in {
-                x0_nhwc[dst + ci] = bf16::from_f32(denorm_cthw[ci * spatial0 + s]);
-            }
-        }
-        let x0 = self.ctx.buffer_from_slice(&x0_nhwc)?;
+        // Keep all intermediate buffers alive until the single unretained command batch finishes.
+        let mut keep_alive: Vec<MetalBuffer> = Vec::new();
 
         // Single reusable 64 MiB im2col scratch buffer for the entire decode pass.
         let col_buf = self.ctx.alloc_buffer(MAX_IM2COL_ELEMS * 2)?;
+        let spatial0 = t * h * w;
+        let x0_f32 = self.ctx.buffer_from_slice(denorm_cthw)?;
+        let x0 = self.ctx.alloc_buffer(spatial0 * c_in * 2)?;
 
         let mut c = self.conv_in.c_out;
         let mut cur = self.ctx.alloc_buffer(t * h * w * c * 2)?;
-        self.conv3d_nax(&x0, &self.conv_in, &cur, &col_buf, t, h, w, temporal_mode)?;
-        drop(x0);
+
+        let batch = self.ctx.begin_unretained_batch()?;
+        self.vae_ops.cthw_f32_to_thwc_bf16(
+            &batch,
+            x0_f32.as_slice(),
+            x0.as_slice(),
+            c_in,
+            spatial0,
+        )?;
+        self.encode_conv3d_nax(
+            &batch,
+            &x0,
+            &self.conv_in,
+            &cur,
+            &col_buf,
+            t,
+            h,
+            w,
+            temporal_mode,
+        )?;
+        keep_alive.push(x0_f32);
+        keep_alive.push(x0);
 
         for blk in &self.up_blocks {
             match blk {
@@ -464,45 +478,55 @@ impl ConvVideoDecoder {
                     let tmp1 = self.ctx.alloc_buffer(elems * 2)?;
                     let tmp2 = self.ctx.alloc_buffer(elems * 2)?;
                     for rb in res_vec {
-                        {
-                            let b = self.ctx.begin_batch()?;
-                            self.vae_ops.pixel_norm_silu_nhwc_bf16(
-                                &b,
-                                cur.as_slice(),
-                                tmp1.as_slice(),
-                                spatial,
-                                c,
-                                1e-6,
-                            )?;
-                            b.commit_and_wait()?;
-                        }
-                        self.conv3d_nax(&tmp1, &rb.conv1, &tmp2, &col_buf, t, h, w, temporal_mode)?;
-                        {
-                            let b = self.ctx.begin_batch()?;
-                            self.vae_ops.pixel_norm_silu_nhwc_bf16(
-                                &b,
-                                tmp2.as_slice(),
-                                tmp2.as_slice(),
-                                spatial,
-                                c,
-                                1e-6,
-                            )?;
-                            b.commit_and_wait()?;
-                        }
-                        self.conv3d_nax(&tmp2, &rb.conv2, &tmp1, &col_buf, t, h, w, temporal_mode)?;
-                        {
-                            let b = self.ctx.begin_batch()?;
-                            self.ops.add_scaled(
-                                &b,
-                                tmp1.as_slice(),
-                                cur.as_slice(),
-                                cur.as_slice(),
-                                elems,
-                                1.0,
-                            )?;
-                            b.commit_and_wait()?;
-                        }
+                        self.vae_ops.pixel_norm_silu_nhwc_bf16(
+                            &batch,
+                            cur.as_slice(),
+                            tmp1.as_slice(),
+                            spatial,
+                            c,
+                            1e-6,
+                        )?;
+                        self.encode_conv3d_nax(
+                            &batch,
+                            &tmp1,
+                            &rb.conv1,
+                            &tmp2,
+                            &col_buf,
+                            t,
+                            h,
+                            w,
+                            temporal_mode,
+                        )?;
+                        self.vae_ops.pixel_norm_silu_nhwc_bf16(
+                            &batch,
+                            tmp2.as_slice(),
+                            tmp2.as_slice(),
+                            spatial,
+                            c,
+                            1e-6,
+                        )?;
+                        self.encode_conv3d_nax(
+                            &batch,
+                            &tmp2,
+                            &rb.conv2,
+                            &tmp1,
+                            &col_buf,
+                            t,
+                            h,
+                            w,
+                            temporal_mode,
+                        )?;
+                        self.ops.add_scaled(
+                            &batch,
+                            tmp1.as_slice(),
+                            cur.as_slice(),
+                            cur.as_slice(),
+                            elems,
+                            1.0,
+                        )?;
                     }
+                    keep_alive.push(tmp1);
+                    keep_alive.push(tmp2);
                 }
                 UpBlock::DepthToSpace {
                     conv,
@@ -515,22 +539,30 @@ impl ConvVideoDecoder {
                     let h_out = h * sh;
                     let w_out = w * sw;
                     let next = self.ctx.alloc_buffer(t_out * h_out * w_out * *c_out * 2)?;
-                    self.conv3d_nax(&cur, conv, &conv_out_buf, &col_buf, t, h, w, temporal_mode)?;
-                    {
-                        let b = self.ctx.begin_batch()?;
-                        self.vae_ops.depth_to_space_3d_nhwc_bf16(
-                            &b,
-                            conv_out_buf.as_slice(),
-                            next.as_slice(),
-                            *c_out,
-                            t,
-                            h,
-                            w,
-                            *stride,
-                            true,
-                        )?;
-                        b.commit_and_wait()?;
-                    }
+                    self.encode_conv3d_nax(
+                        &batch,
+                        &cur,
+                        conv,
+                        &conv_out_buf,
+                        &col_buf,
+                        t,
+                        h,
+                        w,
+                        temporal_mode,
+                    )?;
+                    self.vae_ops.depth_to_space_3d_nhwc_bf16(
+                        &batch,
+                        conv_out_buf.as_slice(),
+                        next.as_slice(),
+                        *c_out,
+                        t,
+                        h,
+                        w,
+                        *stride,
+                        true,
+                    )?;
+                    keep_alive.push(conv_out_buf);
+                    keep_alive.push(cur);
                     cur = next;
                     c = *c_out;
                     t = t_out;
@@ -545,19 +577,16 @@ impl ConvVideoDecoder {
         let norm_buf = self.ctx.alloc_buffer(spatial * c * 2)?;
         let out_c = self.conv_out.c_out;
         let patched_buf = self.ctx.alloc_buffer(spatial * out_c * 2)?;
-        {
-            let b = self.ctx.begin_batch()?;
-            self.vae_ops.pixel_norm_silu_nhwc_bf16(
-                &b,
-                cur.as_slice(),
-                norm_buf.as_slice(),
-                spatial,
-                c,
-                1e-6,
-            )?;
-            b.commit_and_wait()?;
-        }
-        self.conv3d_nax(
+        self.vae_ops.pixel_norm_silu_nhwc_bf16(
+            &batch,
+            cur.as_slice(),
+            norm_buf.as_slice(),
+            spatial,
+            c,
+            1e-6,
+        )?;
+        self.encode_conv3d_nax(
+            &batch,
             &norm_buf,
             &self.conv_out,
             &patched_buf,
@@ -567,6 +596,11 @@ impl ConvVideoDecoder {
             w,
             temporal_mode,
         )?;
+        batch.commit_and_wait()?;
+        drop(keep_alive);
+        drop(norm_buf);
+        drop(cur);
+        drop(col_buf);
 
         let patched: Vec<bf16> = patched_buf.read_vec(0, spatial * out_c)?;
         let ps = self.patch_size;

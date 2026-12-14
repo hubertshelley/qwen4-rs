@@ -163,12 +163,141 @@ kernel void flash_sdpa_bf16_m3(
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-/// Metal 4 NAX Tiled FlashAttention-2 v2 (`BQ=32, BK=32`, specialized for `head_dim == 64` or `128`):
-/// - Doubles query tile size (`BQ=32` vs `16`) for 2x higher arithmetic intensity on K/V loads.
-/// - Keeps output accumulators `oT[4]` permanently resident in NAX `cooperative_tensor` registers
-///   across the entire K-loop, rescaling in-register via `get_multidimensional_index` — eliminating
-///   the 8 KB `sO` SRAM array and 8 threadgroup barriers per K-tile!
-/// - Total threadgroup SRAM <= 20 KB (enabling higher GPU core occupancy on Apple M5 Pro).
+/// Metal 4 NAX Direct-Device FlashAttention-2 v3 (`BQ=32, BK=32`, specialized for `HD in {64, 128}`):
+/// - Streams Q, K, V directly from Unified Memory via `DevBf16T` (`tensor_inline`), eliminating
+///   the 16 KB `sQ`/`sKV` staging buffers and 2 threadgroup barriers per K-tile!
+/// - Total threadgroup SRAM <= 6.4 KB (3x higher GPU core occupancy on Apple M5 Pro).
+/// - Register-resident `oT` accumulator rescaled and written out directly without `sS` staging.
+template <uint HD>
+static inline void flash_sdpa_nax_direct_impl(
+    device const bfloat* q,
+    device const bfloat* k,
+    device const bfloat* v,
+    device bfloat* out,
+    uint l_q,
+    uint l_k,
+    uint num_heads,
+    uint num_kv_heads,
+    float scale,
+    uint is_causal,
+    uint2 tgid,
+    uint sgitg,
+    uint lane,
+    threadgroup float* sS,
+    threadgroup bfloat* sP,
+    threadgroup float* sAlpha,
+    threadgroup float* sInvSum
+) {
+    constexpr uint BQ = 32u, BK = 32u;
+    uint head = tgid.x;
+    uint q_start = tgid.y * BQ;
+    if (head >= num_heads || q_start >= l_q) return;
+
+    uint kv_head = head / (num_heads / num_kv_heads);
+    uint q_lim = min(BQ, l_q - q_start);
+    uint q_stride = num_heads * HD;
+    uint kv_stride = num_kv_heads * HD;
+    uint k_end = (is_causal != 0u) ? min(l_k, q_start + q_lim) : l_k;
+
+    using DevBf16T = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16T  = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        int(BQ), int(BK), int(HD), false, true, true, matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        int(BQ), int(HD), int(BK), false, false, true, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroups<4>> mm_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> mm_pv;
+
+    auto sT = mm_qk.template get_destination_cooperative_tensor<DevBf16T, DevBf16T, float>();
+    auto oT = mm_pv.template get_destination_cooperative_tensor<TgBf16T, DevBf16T, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) oT[i] = 0.0f;
+    }
+
+    device bfloat* q_ptr = const_cast<device bfloat*>(q) + size_t(q_start) * size_t(q_stride) + size_t(head * HD);
+    auto tQ = DevBf16T(q_ptr, dextents<int, 2>(int(HD), int(q_lim)), array<int, 2>{1, int(q_stride)});
+    auto tP = TgBf16T(sP, dextents<int, 2>(int(BK), int(BQ)), array<int, 2>{1, int(BK)});
+
+    float rmax[8];
+    float rsum[8];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) { rmax[r] = -1e30f; rsum[r] = 0.0f; }
+    uint sg_q0 = sgitg * 8u;
+
+    for (uint k_start = 0u; k_start < k_end; k_start += BK) {
+        uint k_lim = min(BK, k_end - k_start);
+        device bfloat* k_ptr = const_cast<device bfloat*>(k) + size_t(k_start) * size_t(kv_stride) + size_t(kv_head * HD);
+        device bfloat* v_ptr = const_cast<device bfloat*>(v) + size_t(k_start) * size_t(kv_stride) + size_t(kv_head * HD);
+        auto tK = DevBf16T(k_ptr, dextents<int, 2>(int(HD), int(k_lim)), array<int, 2>{1, int(kv_stride)});
+        auto tV = DevBf16T(v_ptr, dextents<int, 2>(int(HD), int(k_lim)), array<int, 2>{1, int(kv_stride)});
+
+        mm_qk.run(tQ, tK, sT);
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < sT.get_capacity(); ++i) {
+            if (sT.is_valid_element(i)) {
+                auto coord = sT.get_multidimensional_index(i);
+                sS[uint(coord[1]) * BK + uint(coord[0])] = sT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 8u; ++r) {
+            uint row = sg_q0 + r;
+            uint gq = q_start + row;
+            uint gk = k_start + lane;
+            bool k_ok = (lane < k_lim) && (is_causal == 0u || gk <= gq);
+            float sc = k_ok ? (sS[row * BK + lane] * scale) : -1e30f;
+            float tile_max = simd_max(sc);
+            float new_max = max(rmax[r], tile_max);
+            float a = (k_start == 0u) ? 0.0f : exp(rmax[r] - new_max);
+            float pv = k_ok ? exp(sc - new_max) : 0.0f;
+            float p_sum = simd_sum(pv);
+            rsum[r] = fma(rsum[r], a, p_sum);
+            rmax[r] = new_max;
+            if (lane == 0u) sAlpha[row] = a;
+            sP[row * BK + lane] = bfloat(pv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k_start > 0u) {
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < oT.get_capacity(); ++i) {
+                if (oT.is_valid_element(i)) {
+                    auto coord = oT.get_multidimensional_index(i);
+                    oT[i] *= sAlpha[uint(coord[1])];
+                }
+            }
+        }
+        mm_pv.run(tP, tV, oT);
+    }
+
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 8u; ++r) {
+            sInvSum[sg_q0 + r] = (rsum[r] > 1e-20f) ? (1.0f / rsum[r]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device bfloat* o_base = out + size_t(q_start) * size_t(q_stride) + size_t(head * HD);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            auto coord = oT.get_multidimensional_index(i);
+            uint r = uint(coord[1]);
+            uint d = uint(coord[0]);
+            if (r < q_lim && d < HD) {
+                o_base[size_t(r) * size_t(q_stride) + size_t(d)] = bfloat(oT[i] * sInvSum[r]);
+            }
+        }
+    }
+}
+
 /// Grid: `(H_q, ceil(L_q / 32), 1)` threadgroups, Threadgroup: `(128, 1, 1)` (4 simdgroups).
 kernel void flash_sdpa_bf16_nax(
     device const bfloat* q [[buffer(0)]],
@@ -186,207 +315,14 @@ kernel void flash_sdpa_bf16_nax(
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BQ = 32;
-    constexpr uint BK = 32;
-    constexpr uint BD = 32;
-
-    uint head = tgid.x;
-    uint q_start = tgid.y * BQ;
-    if (head >= num_heads || q_start >= l_q) return;
-
-    uint kv_head = head / (num_heads / num_kv_heads);
-    uint q_stride = num_heads * head_dim;
-    uint kv_stride = num_kv_heads * head_dim;
-    uint tid = sgitg * 32 + lane;
-    uint num_d_chunks = head_dim / BD; // 2 for D=64, 4 for D=128
-
-    // Total SRAM <= 20.5 KB (sQ 8 KB + sKV 8 KB + sS 4 KB + sP 2 KB + stats 0.4 KB)!
-    // No sO array needed: O lives in cooperative_tensor registers across the K-loop!
-    threadgroup bfloat sQ[BQ * 128];
-    threadgroup bfloat sKV[BK * 128];
-    threadgroup float  sS[BQ * BK];
-    threadgroup bfloat sP[BQ * BK];
-    threadgroup float  sMax[BQ];
-    threadgroup float  sSum[BQ];
-    threadgroup float  sAlpha[BQ];
-
-    // Load Q tile in [d_chunk][BQ][BD] layout once.
-    for (uint idx = tid; idx < BQ * head_dim; idx += 128) {
-        uint chunk = idx / (BQ * BD);
-        uint rem = idx % (BQ * BD);
-        uint r = rem / BD;
-        uint d = chunk * BD + (rem % BD);
-        uint gq = q_start + r;
-        sQ[idx] = (gq < l_q)
-            ? q[(ulong)gq * (ulong)q_stride + (ulong)head * (ulong)head_dim + (ulong)d]
-            : bfloat(0.0f);
-    }
-    if (tid < BQ) {
-        sMax[tid] = -INFINITY;
-        sSum[tid] = 0.0f;
-        sAlpha[tid] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    constexpr auto qk_desc = matmul2d_descriptor(
-        int(BQ), int(BK), int(BD),
-        false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate
-    );
-    matmul2d<qk_desc, execution_simdgroups<4>> mm_qk;
-
-    constexpr auto pv_desc = matmul2d_descriptor(
-        int(BQ), int(BD), int(BK),
-        false, false, false,
-        matmul2d_descriptor::mode::multiply_accumulate
-    );
-    matmul2d<pv_desc, execution_simdgroups<4>> mm_pv;
-
-    auto tP = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sP, dextents<int, 2>(BK, BQ));
-    auto tV0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sKV, dextents<int, 2>(BD, BK));
-
-    // Persistent register-resident output accumulators across all K blocks!
-    auto oT0 = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
-    auto oT1 = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
-    auto oT2 = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
-    auto oT3 = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < oT0.get_capacity(); ++i) {
-        if (oT0.is_valid_element(i)) {
-            oT0[i] = 0.0f;
-            oT1[i] = 0.0f;
-            oT2[i] = 0.0f;
-            oT3[i] = 0.0f;
-        }
-    }
-
-    uint k_end = (is_causal != 0) ? min(l_k, q_start + BQ) : l_k;
-
-    for (uint k_start = 0; k_start < k_end; k_start += BK) {
-        // 1. Load K tile in [d_chunk][BK][BD] layout into sKV
-        for (uint idx = tid; idx < BK * head_dim; idx += 128) {
-            uint chunk = idx / (BK * BD);
-            uint rem = idx % (BK * BD);
-            uint r = rem / BD;
-            uint d = chunk * BD + (rem % BD);
-            uint gk = k_start + r;
-            sKV[idx] = (gk < l_k)
-                ? k[(ulong)gk * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim + (ulong)d]
-                : bfloat(0.0f);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 2. S[BQ, BK] = Q[BQ, D] @ K[BK, D]^T via NAX
-        auto sT = mm_qk.get_destination_cooperative_tensor<
-            tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>,
-            tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>,
-            float
-        >();
-        #pragma clang loop unroll(full)
-        for (ushort i = 0; i < sT.get_capacity(); ++i) {
-            if (sT.is_valid_element(i)) sT[i] = 0.0f;
-        }
-        for (uint chunk = 0; chunk < num_d_chunks; ++chunk) {
-            auto tQ = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-                sQ + chunk * (BQ * BD), dextents<int, 2>(BD, BQ)
-            );
-            auto tK = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
-                sKV + chunk * (BK * BD), dextents<int, 2>(BD, BK)
-            );
-            mm_qk.run(tQ, tK, sT);
-        }
-        auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sS, dextents<int, 2>(BK, BQ));
-        sT.store(tS);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 3. Online Softmax per row (4 simdgroups × 8 rows = 32 rows; lane 0..31 == BK=32!)
-        for (uint r = sgitg; r < BQ; r += 4) {
-            uint gq = q_start + r;
-            uint gk = k_start + lane;
-            bool valid = (gq < l_q) && (gk < l_k) && ((is_causal == 0) || (gk <= gq));
-            float score = valid ? (sS[r * BK + lane] * scale) : -INFINITY;
-
-            float row_max = simd_max(score);
-            float prev_max = sMax[r];
-            float new_max = max(prev_max, row_max);
-            float alpha = (prev_max == -INFINITY) ? 0.0f : exp(prev_max - new_max);
-            float p = valid ? exp(score - new_max) : 0.0f;
-            float row_sum = simd_sum(p);
-
-            sP[r * BK + lane] = bfloat(p);
-            if (lane == 0) {
-                sMax[r] = new_max;
-                sSum[r] = fma(sSum[r], alpha, row_sum);
-                sAlpha[r] = alpha;
-            }
-        }
-        // Load V tile right away into sKV (reusing the same barrier before mm_pv!)
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint idx = tid; idx < BK * head_dim; idx += 128) {
-            uint chunk = idx / (BK * BD);
-            uint rem = idx % (BK * BD);
-            uint r = rem / BD;
-            uint d = chunk * BD + (rem % BD);
-            uint gk = k_start + r;
-            sKV[idx] = (gk < l_k)
-                ? v[(ulong)gk * (ulong)kv_stride + (ulong)kv_head * (ulong)head_dim + (ulong)d]
-                : bfloat(0.0f);
-        }
-
-        // 4. Rescale persistent O accumulators directly in registers (ZERO SRAM traffic!)
-        if (k_start > 0) {
-            #pragma clang loop unroll(full)
-            for (ushort i = 0; i < oT0.get_capacity(); ++i) {
-                if (oT0.is_valid_element(i)) {
-                    auto coord = oT0.get_multidimensional_index(i);
-                    float a = sAlpha[coord[1]];
-                    oT0[i] *= a;
-                    oT1[i] *= a;
-                    if (num_d_chunks > 2) {
-                        oT2[i] *= a;
-                        oT3[i] *= a;
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 5. Accumulate O_chunk += P[BQ, BK] @ V_chunk[BK, BD] directly in registers!
-        auto tV_0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sKV + 0 * (BK * BD), dextents<int, 2>(BD, BK));
-        auto tV_1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sKV + 1 * (BK * BD), dextents<int, 2>(BD, BK));
-        mm_pv.run(tP, tV_0, oT0);
-        mm_pv.run(tP, tV_1, oT1);
-        if (num_d_chunks > 2) {
-            auto tV_2 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sKV + 2 * (BK * BD), dextents<int, 2>(BD, BK));
-            auto tV_3 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sKV + 3 * (BK * BD), dextents<int, 2>(BD, BK));
-            mm_pv.run(tP, tV_2, oT2);
-            mm_pv.run(tP, tV_3, oT3);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Final normalization and write-out using sS (BQ x BD = 32 x 32 floats) as staging per chunk!
-    auto tOtmp = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sS, dextents<int, 2>(BD, BQ));
-    for (uint chunk = 0; chunk < num_d_chunks; ++chunk) {
-        if (chunk == 0) oT0.store(tOtmp);
-        else if (chunk == 1) oT1.store(tOtmp);
-        else if (chunk == 2) oT2.store(tOtmp);
-        else oT3.store(tOtmp);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint d0 = chunk * BD;
-        for (uint idx = tid; idx < BQ * BD; idx += 128) {
-            uint r = idx / BD;
-            uint dd = idx % BD;
-            uint gq = q_start + r;
-            if (gq < l_q) {
-                float inv_sum = (sSum[r] > 0.0f) ? (1.0f / sSum[r]) : 0.0f;
-                out[(ulong)gq * (ulong)q_stride + (ulong)head * (ulong)head_dim + (ulong)(d0 + dd)] =
-                    bfloat(sS[idx] * inv_sum);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float  sS[32u * 32u];
+    threadgroup bfloat sP[32u * 32u];
+    threadgroup float  sAlpha[32u];
+    threadgroup float  sInvSum[32u];
+    if (head_dim == 64u) {
+        flash_sdpa_nax_direct_impl<64u>(q, k, v, out, l_q, l_k, num_heads, num_kv_heads, scale, is_causal, tgid, sgitg, lane, sS, sP, sAlpha, sInvSum);
+    } else {
+        flash_sdpa_nax_direct_impl<128u>(q, k, v, out, l_q, l_k, num_heads, num_kv_heads, scale, is_causal, tgid, sgitg, lane, sS, sP, sAlpha, sInvSum);
     }
 }
 #endif

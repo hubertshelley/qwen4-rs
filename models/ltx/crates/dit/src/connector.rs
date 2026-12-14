@@ -186,7 +186,7 @@ impl Embeddings1DConnector {
 
         for blk in &self.blocks {
             arena.reset();
-            let batch = ctx.begin_batch()?;
+            let batch = ctx.begin_unretained_batch()?;
 
             // 1. Pre-attn parameter-free RMSNorm
             let norm_h = arena.alloc_elems::<bf16>(seq_len * self.dim)?;
@@ -339,7 +339,7 @@ impl Embeddings1DConnector {
         }
 
         if self.norm_output {
-            let batch = ctx.begin_batch()?;
+            let batch = ctx.begin_unretained_batch()?;
             ops.rmsnorm(
                 &batch,
                 hidden.as_slice(),
