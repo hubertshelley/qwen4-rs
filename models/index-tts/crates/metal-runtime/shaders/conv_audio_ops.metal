@@ -149,6 +149,275 @@ kernel void conv1d_general_f32(
     }
 }
 
+/// Hardware-accelerated tiled FP32 general 1D convolution (`groups == 1`) using
+/// 32x32x32 threadgroup tiling and Apple Silicon `simdgroup_float8x8` Implicit-GEMM
+/// (`32x` weight reuse across `T_out`).
+/// Grid: `(ceil(C_out / 32), ceil(T_out / 32), B)`, Threadgroup: `(128, 1, 1)`.
+kernel void conv1d_tiled_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& batch [[buffer(4)]],
+    constant uint& t_in [[buffer(5)]],
+    constant uint& t_out [[buffer(6)]],
+    constant uint& c_in [[buffer(7)]],
+    constant uint& c_out [[buffer(8)]],
+    constant uint& kernel_size [[buffer(9)]],
+    constant uint& stride [[buffer(10)]],
+    constant uint& dilation [[buffer(11)]],
+    constant int& pad_left [[buffer(12)]],
+    constant uint& has_bias [[buffer(13)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint BK_PAD = 36;
+
+    uint t0 = tgid.y * BM;
+    uint co0 = tgid.x * BN;
+    uint b = tgid.z;
+    if (t0 >= t_out || co0 >= c_out || b >= batch) return;
+
+    uint tid = sgitg * 32u + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float sA[BM * BK_PAD];
+    threadgroup float sB[BN * BK_PAD];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    device const float* xb = x + ulong(b) * ulong(t_in) * ulong(c_in);
+    bool x_vec = ((c_in & 3u) == 0u) && ((((ulong)xb) & 15ul) == 0ul);
+    bool w_vec = ((c_in & 3u) == 0u) && ((((ulong)w) & 15ul) == 0ul);
+
+    for (uint k = 0; k < kernel_size; ++k) {
+        int k_off = int(k * dilation) - pad_left;
+        for (uint ci0 = 0; ci0 < c_in; ci0 += BK) {
+            bool full_ci = (ci0 + BK <= c_in);
+            for (uint idx = tid * 4u; idx < BM * BK; idx += 128u * 4u) {
+                uint r = idx / BK;
+                uint c = idx % BK;
+                uint to = t0 + r;
+                uint co = co0 + r;
+
+                threadgroup float* dst_a = sA + r * BK_PAD + c;
+                if (to < t_out) {
+                    int ti = int(to * stride) + k_off;
+                    if (ti >= 0 && uint(ti) < t_in) {
+                        device const float* xp = xb + ulong(ti) * ulong(c_in) + ulong(ci0 + c);
+                        if (full_ci && x_vec) {
+                            *reinterpret_cast<threadgroup float4*>(dst_a) =
+                                *reinterpret_cast<device const float4*>(xp);
+                        } else {
+                            #pragma clang loop unroll(full)
+                            for (uint i = 0; i < 4u; ++i) {
+                                uint gci = ci0 + c + i;
+                                dst_a[i] = (gci < c_in) ? xp[i] : 0.0f;
+                            }
+                        }
+                    } else {
+                        *reinterpret_cast<threadgroup float4*>(dst_a) = float4(0.0f);
+                    }
+                } else {
+                    *reinterpret_cast<threadgroup float4*>(dst_a) = float4(0.0f);
+                }
+
+                threadgroup float* dst_b = sB + r * BK_PAD + c;
+                if (co < c_out) {
+                    device const float* wp = w + (ulong(co) * ulong(kernel_size) + ulong(k)) * ulong(c_in) + ulong(ci0 + c);
+                    if (full_ci && w_vec) {
+                        *reinterpret_cast<threadgroup float4*>(dst_b) =
+                            *reinterpret_cast<device const float4*>(wp);
+                    } else {
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 4u; ++i) {
+                            uint gci = ci0 + c + i;
+                            dst_b[i] = (gci < c_in) ? wp[i] : 0.0f;
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<threadgroup float4*>(dst_b) = float4(0.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, sA + (sg_m * 16u + 0u) * BK_PAD + kk, BK_PAD);
+                simdgroup_load(a1, sA + (sg_m * 16u + 8u) * BK_PAD + kk, BK_PAD);
+                simdgroup_load(b0, sB + (sg_n * 16u + 0u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+                simdgroup_load(b1, sB + (sg_n * 16u + 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(acc00, sA + (sg_m * 16u + 0u) * BN + (sg_n * 16u + 0u), BN);
+    simdgroup_store(acc01, sA + (sg_m * 16u + 0u) * BN + (sg_n * 16u + 8u), BN);
+    simdgroup_store(acc10, sA + (sg_m * 16u + 8u) * BN + (sg_n * 16u + 0u), BN);
+    simdgroup_store(acc11, sA + (sg_m * 16u + 8u) * BN + (sg_n * 16u + 8u), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* yb = y + ulong(b) * ulong(t_out) * ulong(c_out);
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        uint r = idx / BN;
+        uint c = idx % BN;
+        uint to = t0 + r;
+        uint co = co0 + c;
+        if (to < t_out && co < c_out) {
+            float v = sA[idx];
+            if (has_bias != 0u) v += bias[co];
+            yb[ulong(to) * ulong(c_out) + ulong(co)] = v;
+        }
+    }
+}
+
+/// Hardware-accelerated phase-grouped FP32 `conv_transpose1d` using 32x32x32
+/// `simdgroup_float8x8` Implicit-GEMM (`32x` weight reuse across phase-aligned `t_out`).
+/// Grid: `(ceil(C_out / 32), ceil(num_q / 32), B * stride)`, Threadgroup: `(128, 1, 1)`.
+kernel void conv_transpose1d_tiled_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant uint& batch [[buffer(4)]],
+    constant uint& t_in [[buffer(5)]],
+    constant uint& t_out_len [[buffer(6)]],
+    constant uint& left_skip [[buffer(7)]],
+    constant uint& c_in [[buffer(8)]],
+    constant uint& c_out [[buffer(9)]],
+    constant uint& kernel_size [[buffer(10)]],
+    constant uint& stride [[buffer(11)]],
+    constant uint& has_bias [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint BK_PAD = 36;
+
+    uint b = tgid.z / stride;
+    uint phase = tgid.z % stride;
+    uint co0 = tgid.x * BN;
+    if (b >= batch || co0 >= c_out) return;
+
+    uint q_min = left_skip / stride;
+    uint q_base = q_min + tgid.y * BM;
+    uint tid = sgitg * 32u + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float sA[BM * BK_PAD];
+    threadgroup float sB[BN * BK_PAD];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    device const float* xb = x + ulong(b) * ulong(t_in) * ulong(c_in);
+    bool x_vec = ((c_in & 3u) == 0u) && ((((ulong)xb) & 15ul) == 0ul);
+    bool w_vec = ((c_in & 3u) == 0u) && ((((ulong)w) & 15ul) == 0ul);
+
+    for (uint k = phase; k < kernel_size; k += stride) {
+        uint j = k / stride;
+        for (uint ci0 = 0; ci0 < c_in; ci0 += BK) {
+            bool full_ci = (ci0 + BK <= c_in);
+            for (uint idx = tid * 4u; idx < BM * BK; idx += 128u * 4u) {
+                uint r = idx / BK;
+                uint c = idx % BK;
+                uint q = q_base + r;
+                uint t_raw = q * stride + phase;
+                uint co = co0 + r;
+
+                threadgroup float* dst_a = sA + r * BK_PAD + c;
+                if (t_raw >= left_skip && (t_raw - left_skip) < t_out_len && q >= j && (q - j) < t_in) {
+                    device const float* xp = xb + ulong(q - j) * ulong(c_in) + ulong(ci0 + c);
+                    if (full_ci && x_vec) {
+                        *reinterpret_cast<threadgroup float4*>(dst_a) =
+                            *reinterpret_cast<device const float4*>(xp);
+                    } else {
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 4u; ++i) {
+                            uint gci = ci0 + c + i;
+                            dst_a[i] = (gci < c_in) ? xp[i] : 0.0f;
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<threadgroup float4*>(dst_a) = float4(0.0f);
+                }
+
+                threadgroup float* dst_b = sB + r * BK_PAD + c;
+                if (co < c_out) {
+                    device const float* wp = w + (ulong(co) * ulong(kernel_size) + ulong(k)) * ulong(c_in) + ulong(ci0 + c);
+                    if (full_ci && w_vec) {
+                        *reinterpret_cast<threadgroup float4*>(dst_b) =
+                            *reinterpret_cast<device const float4*>(wp);
+                    } else {
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 4u; ++i) {
+                            uint gci = ci0 + c + i;
+                            dst_b[i] = (gci < c_in) ? wp[i] : 0.0f;
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<threadgroup float4*>(dst_b) = float4(0.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, sA + (sg_m * 16u + 0u) * BK_PAD + kk, BK_PAD);
+                simdgroup_load(a1, sA + (sg_m * 16u + 8u) * BK_PAD + kk, BK_PAD);
+                simdgroup_load(b0, sB + (sg_n * 16u + 0u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+                simdgroup_load(b1, sB + (sg_n * 16u + 8u) * BK_PAD + kk, BK_PAD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(acc00, sA + (sg_m * 16u + 0u) * BN + (sg_n * 16u + 0u), BN);
+    simdgroup_store(acc01, sA + (sg_m * 16u + 0u) * BN + (sg_n * 16u + 8u), BN);
+    simdgroup_store(acc10, sA + (sg_m * 16u + 8u) * BN + (sg_n * 16u + 0u), BN);
+    simdgroup_store(acc11, sA + (sg_m * 16u + 8u) * BN + (sg_n * 16u + 8u), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* yb = y + ulong(b) * ulong(t_out_len) * ulong(c_out);
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        uint r = idx / BN;
+        uint c = idx % BN;
+        uint t_raw = (q_base + r) * stride + phase;
+        uint co = co0 + c;
+        if (t_raw >= left_skip && (t_raw - left_skip) < t_out_len && co < c_out) {
+            uint out_idx = t_raw - left_skip;
+            float v = sA[idx];
+            if (has_bias != 0u) v += bias[co];
+            yb[ulong(out_idx) * ulong(c_out) + ulong(co)] = v;
+        }
+    }
+}
+
 /// 1D transposed convolution with integrated `[left_skip .. left_skip + t_out_len)` slicing:
 /// - `x`: `[B, T_in, C_in]`
 /// - `w`: `[C_out, K, C_in]` (unflipped kernel index where `t_raw = t_in * stride + k`)
@@ -291,6 +560,105 @@ kernel void kaiser_downsample_2x_f32(
         acc = fma(xb[ulong(ti) * ulong(channels) + ulong(c)], w_dn[k], acc);
     }
     y[(ulong(b) * ulong(t_out) + ulong(to)) * ulong(channels) + ulong(c)] = acc;
+}
+
+/// Fully fused BigVGAN `Activation1d(SnakeBeta)`:
+/// `EdgePad(3,3) + 6-tap 2x Kaiser-Sinc upsample + SnakeBeta + EdgePad(5,6) + 12-tap 2x downsample`
+/// computed entirely in threadgroup memory with zero `2*T*C` intermediate DRAM traffic.
+/// Grid: `(ceil(C / 32), ceil(T / 32), B)` threadgroups, Threadgroup: `(32, 8, 1)`.
+kernel void kaiser_act1d_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w_up_even [[buffer(1)]],
+    device const float* w_up_odd [[buffer(2)]],
+    device const float* w_dn [[buffer(3)]],
+    device const float* exp_alpha [[buffer(4)]],
+    device const float* inv_beta [[buffer(5)]],
+    device float* y [[buffer(6)]],
+    constant uint& batch [[buffer(7)]],
+    constant uint& t_len [[buffer(8)]],
+    constant uint& channels [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    constexpr uint BT = 32u;
+    constexpr uint BC = 32u;
+    constexpr uint NX = BT + 12u;      // 44 input frames covering [t0 - 6 .. t0 + 37]
+    constexpr uint NU = 2u * BT + 10u; // 74 upsampled frames covering [2*t0 - 5 .. 2*t0 + 68]
+
+    uint b = tgid.z;
+    uint c = tgid.x * BC + tid.x;
+    uint t0 = tgid.y * BT;
+    if (b >= batch || t0 >= t_len) return;
+
+    bool valid_c = (c < channels);
+    int max_x = int(t_len) - 1;
+    int max_u = int(2u * t_len) - 1;
+    int x_base = int(t0) - 6;
+    int u_base = int(2u * t0) - 5;
+
+    device const float* xb = x + ulong(b) * ulong(t_len) * ulong(channels);
+    device float* yb = y + ulong(b) * ulong(t_len) * ulong(channels);
+
+    threadgroup float sX[NX][BC];
+    threadgroup float sU[NU][BC];
+
+    // 1. Coalesced load of NX=44 input frames into sX
+    for (uint xi = tid.y; xi < NX; xi += 8u) {
+        if (valid_c) {
+            int ti = clamp(x_base + int(xi), 0, max_x);
+            sX[xi][tid.x] = xb[ulong(ti) * ulong(channels) + ulong(c)];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Upsample 2x + SnakeBeta into sU (zero DRAM traffic)
+    float ea = valid_c ? exp_alpha[c] : 0.0f;
+    float ib = valid_c ? inv_beta[c] : 0.0f;
+    float we[6];
+    float wo[6];
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < 6; ++k) {
+        we[k] = w_up_even[k];
+        wo[k] = w_up_odd[k];
+    }
+
+    for (uint ui = tid.y; ui < NU; ui += 8u) {
+        if (valid_c) {
+            int u_clamped = clamp(u_base + int(ui), 0, max_u);
+            int t_base = u_clamped >> 1;
+            bool is_odd = (u_clamped & 1) != 0;
+            int start = t_base + (is_odd ? -2 : -3);
+            float v = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 6; ++k) {
+                int ti = clamp(start + k, 0, max_x);
+                int xi = ti - x_base;
+                v = fma(sX[xi][tid.x], is_odd ? wo[k] : we[k], v);
+            }
+            float s = precise::sin(v * ea);
+            sU[ui][tid.x] = fma(ib, s * s, v);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Downsample 2x from sU directly to global y (coalesced write)
+    float wd[12];
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < 12; ++k) {
+        wd[k] = w_dn[k];
+    }
+    for (uint ti_local = tid.y; ti_local < BT; ti_local += 8u) {
+        uint to = t0 + ti_local;
+        if (valid_c && to < t_len) {
+            uint u0 = 2u * ti_local;
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 12u; ++k) {
+                acc = fma(sU[u0 + k][tid.x], wd[k], acc);
+            }
+            yb[ulong(to) * ulong(channels) + ulong(c)] = acc;
+        }
+    }
 }
 
 /// General NHWC 2D convolution in native FP32:

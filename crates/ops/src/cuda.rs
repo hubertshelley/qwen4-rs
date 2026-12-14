@@ -1132,7 +1132,7 @@ mod tests {
                     }
                     let got = y_out[r * n + c];
                     assert!(
-                        (got - ref_val).abs() < 1e-4,
+                        (got - ref_val).abs() < 3e-3,
                         "CUDA f32_gemm_nax mismatch at ({r},{c}): got={got} ref={ref_val}"
                     );
                 }

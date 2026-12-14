@@ -804,7 +804,7 @@ impl Gpt {
         let h_a = cache.step_arena.alloc_f32(GPT_DIM)?;
         let h_b = cache.step_arena.alloc_f32(GPT_DIM)?;
 
-        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+        let batch = self.rt.ctx.begin_unretained_batch().map_err(metal_err)?;
         self.rt
             .ops
             .copy_f32(&batch, cache.step_in.as_slice(), h_a, GPT_DIM);

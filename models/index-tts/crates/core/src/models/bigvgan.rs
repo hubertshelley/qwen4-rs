@@ -166,27 +166,18 @@ impl Activation1d {
         batch: &CommandBatch,
         filters: &SharedKaiserFilters,
         x: BufferSlice<'_>,
-        up_scratch: BufferSlice<'_>,
         dst: BufferSlice<'_>,
         b: usize,
         t: usize,
     ) {
-        rt.audio.kaiser_upsample_2x_snake_f32(
+        rt.audio.kaiser_act1d_f32(
             batch,
             x,
             filters.w_up_even.as_slice(),
             filters.w_up_odd.as_slice(),
+            filters.w_dn.as_slice(),
             self.exp_alpha.as_slice(),
             self.inv_beta.as_slice(),
-            up_scratch,
-            b,
-            t,
-            self.channels,
-        );
-        rt.audio.kaiser_downsample_2x_f32(
-            batch,
-            up_scratch,
-            filters.w_dn.as_slice(),
             dst,
             b,
             t,
@@ -280,7 +271,6 @@ impl AmpBlock1 {
         h_buf: BufferSlice<'_>,
         xt_a: BufferSlice<'_>,
         xt_b: BufferSlice<'_>,
-        up_scratch: BufferSlice<'_>,
         b: usize,
         t: usize,
         channels: usize,
@@ -288,7 +278,7 @@ impl AmpBlock1 {
         let count = b * t * channels;
         rt.ops.copy_f32(batch, x_in, h_buf, count);
         for (act1, conv1, act2, conv2) in &self.branches {
-            act1.encode(rt, batch, filters, h_buf, up_scratch, xt_a, b, t);
+            act1.encode(rt, batch, filters, h_buf, xt_a, b, t);
             rt.audio.conv1d_f32(
                 batch,
                 xt_a,
@@ -306,7 +296,7 @@ impl AmpBlock1 {
                 conv1.padding,
                 1,
             );
-            act2.encode(rt, batch, filters, xt_b, up_scratch, xt_a, b, t);
+            act2.encode(rt, batch, filters, xt_b, xt_a, b, t);
             rt.audio.conv1d_f32(
                 batch,
                 xt_a,
@@ -492,76 +482,90 @@ impl BigVgan {
         let t_mel = mel.dim(2);
 
         // Peak stage tensor size is at stage 5 (256 * T_mel * 24 = 6144 * T_mel floats).
-        // Allocate one reusable ping-pong scratch arena sized for the largest stage!
+        // Allocate one reusable ping-pong scratch arena (6 stage-sized slots: ping, pong,
+        // up_out, rb_h, xt_a, xt_b — zero 2*T*C up_scratch needed with fused kaiser_act1d_f32!)
+        // and execute the entire 6-stage vocoder in ONE single CommandBatch!
         let max_tc = b * t_mel * BIGVGAN_HOP_LENGTH * 24;
-        let arena_bytes = (max_tc * 7 * 4).saturating_add(64 * 1024);
+        let arena_bytes = (max_tc * 6 * 4).saturating_add(64 * 1024);
         let arena = ScratchArena::new(&self.rt.ctx, arena_bytes).map_err(metal_err)?;
 
-        // 1. Transpose mel [B, 80, T_mel] -> [B, T_mel, 80] and run conv_pre -> h_cur [B, T_mel,
-        //    1536]
-        let mut h_cur = self
+        let ping = arena.alloc_f32(max_tc)?;
+        let pong = arena.alloc_f32(max_tc)?;
+        let up_out_full = arena.alloc_f32(max_tc)?;
+        let rb_h_full = arena.alloc_f32(max_tc)?;
+        let xt_a_full = arena.alloc_f32(max_tc)?;
+        let xt_b_full = arena.alloc_f32(max_tc)?;
+
+        let final_t = t_mel * BIGVGAN_HOP_LENGTH;
+        let out_samples = b * final_t;
+        let out_buf = self
             .rt
             .ctx
-            .alloc_buffer(b * t_mel * BIGVGAN_UP_INIT_CH * 4)
+            .alloc_buffer(out_samples * 4)
             .map_err(metal_err)?;
-        {
-            arena.reset();
-            let mel_t = arena.alloc_f32(b * t_mel * BIGVGAN_NUM_MELS)?;
-            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
-            for bi in 0..b {
-                let src_off = bi * BIGVGAN_NUM_MELS * t_mel * 4;
-                let dst_off = bi * t_mel * BIGVGAN_NUM_MELS * 4;
-                let src_sub = mel
-                    .as_slice()
-                    .subslice(src_off, BIGVGAN_NUM_MELS * t_mel * 4)
-                    .map_err(metal_err)?;
-                let dst_sub = mel_t
-                    .subslice(dst_off, BIGVGAN_NUM_MELS * t_mel * 4)
-                    .map_err(metal_err)?;
-                self.rt
-                    .ops
-                    .transpose_2d_f32(&batch, src_sub, dst_sub, BIGVGAN_NUM_MELS, t_mel);
-            }
-            self.rt.audio.conv1d_f32(
-                &batch,
-                mel_t,
-                self.conv_pre.weight.as_slice(),
-                self.conv_pre.bias.as_deref().map(MetalBuffer::as_slice),
-                h_cur.as_slice(),
-                b,
-                t_mel,
-                t_mel,
-                self.conv_pre.c_in,
-                self.conv_pre.c_out,
-                self.conv_pre.kernel_size,
-                1,
-                self.conv_pre.dilation,
-                self.conv_pre.padding,
-                1,
-            );
-            batch.commit_and_wait().map_err(metal_err)?;
-        }
 
-        // 2. Six upsample + 3x AMPBlock1 stages (one CommandBatch per stage, reusing ScratchArena)
+        let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
+
+        // 1. Transpose mel [B, 80, T_mel] -> [B, T_mel, 80] and run conv_pre -> ping [B, T_mel,
+        //    1536]
+        let mel_t = xt_a_full
+            .subslice(0, b * t_mel * BIGVGAN_NUM_MELS * 4)
+            .map_err(metal_err)?;
+        for bi in 0..b {
+            let src_off = bi * BIGVGAN_NUM_MELS * t_mel * 4;
+            let dst_off = bi * t_mel * BIGVGAN_NUM_MELS * 4;
+            let src_sub = mel
+                .as_slice()
+                .subslice(src_off, BIGVGAN_NUM_MELS * t_mel * 4)
+                .map_err(metal_err)?;
+            let dst_sub = mel_t
+                .subslice(dst_off, BIGVGAN_NUM_MELS * t_mel * 4)
+                .map_err(metal_err)?;
+            self.rt
+                .ops
+                .transpose_2d_f32(&batch, src_sub, dst_sub, BIGVGAN_NUM_MELS, t_mel);
+        }
+        let mut h_cur = ping
+            .subslice(0, b * t_mel * BIGVGAN_UP_INIT_CH * 4)
+            .map_err(metal_err)?;
+        self.rt.audio.conv1d_f32(
+            &batch,
+            mel_t,
+            self.conv_pre.weight.as_slice(),
+            self.conv_pre.bias.as_deref().map(MetalBuffer::as_slice),
+            h_cur,
+            b,
+            t_mel,
+            t_mel,
+            self.conv_pre.c_in,
+            self.conv_pre.c_out,
+            self.conv_pre.kernel_size,
+            1,
+            self.conv_pre.dilation,
+            self.conv_pre.padding,
+            1,
+        );
+
+        // 2. Six upsample + 3x AMPBlock1 stages in the same single CommandBatch
         let mut cur_t = t_mel;
+        let mut cur_is_ping = true;
         let inv_num_kernels = 1.0_f32 / (BIGVGAN_RES_KERNELS.len() as f32);
         for stage in &self.stages {
             let next_t = cur_t * stage.up.stride;
             let c_out = stage.up.c_out;
             let count = b * next_t * c_out;
+            let bytes = count * 4;
 
-            let next_buf = self.rt.ctx.alloc_buffer(count * 4).map_err(metal_err)?;
-            arena.reset();
-            let up_out = arena.alloc_f32(count)?;
-            let rb_h = arena.alloc_f32(count)?;
-            let xt_a = arena.alloc_f32(count)?;
-            let xt_b = arena.alloc_f32(count)?;
-            let up_scratch = arena.alloc_f32(count * 2)?;
+            let next_full = if cur_is_ping { pong } else { ping };
+            let next_buf = next_full.subslice(0, bytes).map_err(metal_err)?;
+            let up_out = up_out_full.subslice(0, bytes).map_err(metal_err)?;
+            let rb_h = rb_h_full.subslice(0, bytes).map_err(metal_err)?;
+            let xt_a = xt_a_full.subslice(0, bytes).map_err(metal_err)?;
+            let xt_b = xt_b_full.subslice(0, bytes).map_err(metal_err)?;
 
-            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
             self.rt.audio.conv_transpose1d_f32(
                 &batch,
-                h_cur.as_slice(),
+                h_cur,
                 stage.up.weight.as_slice(),
                 Some(stage.up.bias.as_slice()),
                 up_out,
@@ -584,92 +588,66 @@ impl BigVgan {
                     rb_h,
                     xt_a,
                     xt_b,
-                    up_scratch,
                     b,
                     next_t,
                     c_out,
                 );
                 if rb_idx == 0 {
-                    self.rt
-                        .ops
-                        .copy_f32(&batch, rb_h, next_buf.as_slice(), count);
+                    self.rt.ops.copy_f32(&batch, rb_h, next_buf, count);
                 } else {
                     self.rt.ops.binary_f32(
                         &batch,
-                        next_buf.as_slice(),
+                        next_buf,
                         rb_h,
-                        next_buf.as_slice(),
+                        next_buf,
                         count,
                         BinaryOp::Add,
                         1.0,
                     );
                 }
             }
-            self.rt.ops.affine_scalar_f32(
-                &batch,
-                next_buf.as_slice(),
-                next_buf.as_slice(),
-                count,
-                inv_num_kernels,
-                0.0,
-            );
-            batch.commit_and_wait().map_err(metal_err)?;
+            self.rt
+                .ops
+                .affine_scalar_f32(&batch, next_buf, next_buf, count, inv_num_kernels, 0.0);
 
             h_cur = next_buf;
             cur_t = next_t;
+            cur_is_ping = !cur_is_ping;
         }
 
         // 3. Post activation -> conv_post(c -> 1) -> clip(-1, 1)
-        let out_samples = b * cur_t;
-        let out_buf = self
-            .rt
-            .ctx
-            .alloc_buffer(out_samples * 4)
+        let ch = self.act_post.channels;
+        let act_out = xt_a_full
+            .subslice(0, b * cur_t * ch * 4)
             .map_err(metal_err)?;
-        {
-            let ch = self.act_post.channels;
-            arena.reset();
-            let act_out = arena.alloc_f32(b * cur_t * ch)?;
-            let up_scratch = arena.alloc_f32(b * cur_t * ch * 2)?;
-
-            let batch = self.rt.ctx.begin_batch().map_err(metal_err)?;
-            self.act_post.encode(
-                &self.rt,
-                &batch,
-                &self.filters,
-                h_cur.as_slice(),
-                up_scratch,
-                act_out,
-                b,
-                cur_t,
-            );
-            self.rt.audio.conv1d_f32(
-                &batch,
-                act_out,
-                self.conv_post.weight.as_slice(),
-                self.conv_post.bias.as_deref().map(MetalBuffer::as_slice),
-                out_buf.as_slice(),
-                b,
-                cur_t,
-                cur_t,
-                self.conv_post.c_in,
-                1,
-                self.conv_post.kernel_size,
-                1,
-                self.conv_post.dilation,
-                self.conv_post.padding,
-                1,
-            );
-            self.rt.ops.clip_f32(
-                &batch,
-                out_buf.as_slice(),
-                out_buf.as_slice(),
-                out_samples,
-                -1.0,
-                1.0,
-            );
-            batch.commit_and_wait().map_err(metal_err)?;
-        }
+        self.act_post
+            .encode(&self.rt, &batch, &self.filters, h_cur, act_out, b, cur_t);
+        self.rt.audio.conv1d_f32(
+            &batch,
+            act_out,
+            self.conv_post.weight.as_slice(),
+            self.conv_post.bias.as_deref().map(MetalBuffer::as_slice),
+            out_buf.as_slice(),
+            b,
+            cur_t,
+            cur_t,
+            self.conv_post.c_in,
+            1,
+            self.conv_post.kernel_size,
+            1,
+            self.conv_post.dilation,
+            self.conv_post.padding,
+            1,
+        );
+        self.rt.ops.clip_f32(
+            &batch,
+            out_buf.as_slice(),
+            out_buf.as_slice(),
+            out_samples,
+            -1.0,
+            1.0,
+        );
+        batch.commit_and_wait().map_err(metal_err)?;
 
         // Note: [B, T_wav, 1] is memory-identical to [B, 1, T_wav] since C == 1.
         Ok(Tensor::from_f32_buffer(out_buf, vec![b, 1, cur_t]))

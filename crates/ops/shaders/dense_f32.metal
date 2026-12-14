@@ -180,8 +180,9 @@ kernel void f32_gemm(
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-/// Tiled Metal 4 NAX FP32 GEMM (`Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]`) using
-/// `mpp::tensor_ops::matmul2d` when `K % 32 == 0` with edge-safe fallback.
+/// Direct-device Metal 4 NAX FP32 GEMM (`Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]`),
+/// zero threadgroup memory and zero barriers in the K-loop (`BM=64, BN=64, BK=32`).
+/// Grid: (ceil(N / 64), ceil(M / 64), 1), Threadgroup: (128, 1, 1).
 kernel void f32_gemm_nax(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
@@ -191,117 +192,57 @@ kernel void f32_gemm_nax(
     constant uint& k_dim [[buffer(5)]],
     constant uint& n_dim [[buffer(6)]],
     constant uint& has_bias [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint sgitg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    constexpr uint BM = 32;
-    constexpr uint BN = 32;
+    constexpr uint BM = 64;
+    constexpr uint BN = 64;
     constexpr uint BK = 32;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
 
-    uint tid = sgitg * 32 + lane;
-    threadgroup float sA[BM * BK];
-    threadgroup float sB[BN * BK];
+    int m_rem = int(min(BM, m_dim - row0));
+    int n_rem = int(min(BN, n_dim - col0));
 
-    if ((k_dim % BK) == 0 && ((((ulong)x | (ulong)w) & 15ul) == 0ul)) {
-        constexpr auto desc = matmul2d_descriptor(
-            int(BM), int(BN), int(BK),
-            false, true, false,
-            matmul2d_descriptor::mode::multiply_accumulate
-        );
-        matmul2d<desc, execution_simdgroups<4>> mm;
-        auto tA = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sA, dextents<int, 2>(BK, BM));
-        auto tB = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sB, dextents<int, 2>(BK, BN));
-        auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-        #pragma clang loop unroll(full)
-        for (ushort i = 0; i < cT.get_capacity(); ++i) {
-            if (cT.is_valid_element(i)) {
-                cT[i] = 0.0f;
-            }
+    using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<DevF32Tensor, DevF32Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            cT[i] = 0.0f;
         }
-
-        bool full_m = (row0 + BM <= m_dim);
-        bool full_n = (col0 + BN <= n_dim);
-
-        for (uint k0 = 0; k0 < k_dim; k0 += BK) {
-            for (uint idx = tid * 4; idx < BM * BK; idx += 128 * 4) {
-                uint r = idx / BK;
-                uint c = idx % BK;
-                uint gr = row0 + r;
-                uint gc = col0 + r;
-                if (full_m || gr < m_dim) {
-                    *reinterpret_cast<threadgroup float4*>(sA + idx) =
-                        *reinterpret_cast<device const float4*>(x + ulong(gr) * ulong(k_dim) + ulong(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup float4*>(sA + idx) = float4(0.0f);
-                }
-                if (full_n || gc < n_dim) {
-                    *reinterpret_cast<threadgroup float4*>(sB + idx) =
-                        *reinterpret_cast<device const float4*>(w + ulong(gc) * ulong(k_dim) + ulong(k0 + c));
-                } else {
-                    *reinterpret_cast<threadgroup float4*>(sB + idx) = float4(0.0f);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            mm.run(tA, tB, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        threadgroup float sC[BM * BN];
-        auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(sC, dextents<int, 2>(BN, BM));
-        cT.store(tC);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint idx = tid; idx < BM * BN; idx += 128) {
-            uint r = idx / BN;
-            uint c = idx % BN;
-            uint gr = row0 + r;
-            uint gc = col0 + c;
-            if (gr < m_dim && gc < n_dim) {
-                float v = sC[idx];
-                if (has_bias != 0) v += bias[gc];
-                y[ulong(gr) * ulong(n_dim) + ulong(gc)] = v;
-            }
-        }
-        return;
     }
 
-    // Fallback for unaligned K
-    uint sg_row = sgitg * 8;
-    uint c = lane;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    device float* x_base = const_cast<device float*>(x) + size_t(row0) * size_t(k_dim);
+    device float* w_base = const_cast<device float*>(w) + size_t(col0) * size_t(k_dim);
+
     for (uint k0 = 0; k0 < k_dim; k0 += BK) {
-        for (uint idx = tid; idx < BM * BK; idx += 128) {
-            uint r = idx / BK;
-            uint k = idx % BK;
-            uint gr = row0 + r;
-            uint gk = k0 + k;
-            sA[idx] = (gr < m_dim && gk < k_dim) ? x[ulong(gr) * ulong(k_dim) + ulong(gk)] : 0.0f;
-            uint gc = col0 + r;
-            sB[idx] = (gc < n_dim && gk < k_dim) ? w[ulong(gc) * ulong(k_dim) + ulong(gk)] : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (col0 + c < n_dim) {
-            for (uint k = 0; k < BK; ++k) {
-                float bv = sB[c * BK + k];
-                #pragma clang loop unroll(full)
-                for (uint r = 0; r < 8; ++r) {
-                    acc[r] = fma(sA[(sg_row + r) * BK + k], bv, acc[r]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int k_rem = int(min(BK, k_dim - k0));
+        auto tA = DevF32Tensor(x_base + k0, dextents<int, 2>(k_rem, m_rem), array<int, 2>{1, int(k_dim)});
+        auto tB = DevF32Tensor(w_base + k0, dextents<int, 2>(k_rem, n_rem), array<int, 2>{1, int(k_dim)});
+        mm.run(tA, tB, cT);
     }
-    if (col0 + c < n_dim) {
-        float bval = (has_bias != 0) ? bias[col0 + c] : 0.0f;
-        for (uint r = 0; r < 8; ++r) {
-            uint gr = row0 + sg_row + r;
-            if (gr < m_dim) {
-                y[ulong(gr) * ulong(n_dim) + ulong(col0 + c)] = acc[r] + bval;
+
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coord = cT.get_multidimensional_index(i);
+            uint gm = row0 + uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (gm < m_dim && gn < n_dim) {
+                float v = cT[i];
+                if (has_bias != 0u) {
+                    v += bias[gn];
+                }
+                y[size_t(gm) * size_t(n_dim) + size_t(gn)] = v;
             }
         }
     }
@@ -359,29 +300,42 @@ kernel void qmv_affine_8b_f32(
     device const float* z2_row = zeros + (ulong)r2 * (ulong)num_groups;
     device const float* z3_row = zeros + (ulong)r3 * (ulong)num_groups;
 
-    bool x_aligned = ((((ulong)x) & 15ul) == 0ul);
-
-    for (uint g = 0; g < num_groups; ++g) {
-        float sc0 = s0_row[g], zr0 = z0_row[g];
-        float sc1 = s1_row[g], zr1 = z1_row[g];
-        float sc2 = s2_row[g], zr2 = z2_row[g];
-        float sc3 = s3_row[g], zr3 = z3_row[g];
-        uint k0 = g * group_size;
-        if (group_size >= 64 && x_aligned) {
-            for (uint kk = tiisg * 4; kk < group_size; kk += 128) {
-                uint idx = k0 + kk;
-                float4 xv = *reinterpret_cast<device const float4*>(x + idx);
-                float xsum = xv.x + xv.y + xv.z + xv.w;
-                float4 q0 = float4(*reinterpret_cast<device const uchar4*>(w0_row + idx));
-                float4 q1 = float4(*reinterpret_cast<device const uchar4*>(w1_row + idx));
-                float4 q2 = float4(*reinterpret_cast<device const uchar4*>(w2_row + idx));
-                float4 q3 = float4(*reinterpret_cast<device const uchar4*>(w3_row + idx));
-                acc0 = fma(dot(xv, q0), sc0, fma(xsum, zr0, acc0));
-                acc1 = fma(dot(xv, q1), sc1, fma(xsum, zr1, acc1));
-                acc2 = fma(dot(xv, q2), sc2, fma(xsum, zr2, acc2));
-                acc3 = fma(dot(xv, q3), sc3, fma(xsum, zr3, acc3));
-            }
-        } else {
+    // Parallel-across-groups fast path (100% active lanes, 8 elements/lane, 4 rows/simdgroup).
+    bool ptrs_aligned = ((((ulong)x) & 15ul) == 0ul) && ((((ulong)wq) & 3ul) == 0ul);
+    if (ptrs_aligned && (group_size == 64u || group_size == 32u || group_size == 128u)) {
+        uint lanes_per_grp = group_size >> 3;
+        uint grps_per_step = 32u / lanes_per_grp;
+        uint g_sub = tiisg / lanes_per_grp;
+        uint l_off = (tiisg & (lanes_per_grp - 1u)) << 3;
+        for (uint g = g_sub; g < num_groups; g += grps_per_step) {
+            float sc0 = s0_row[g], zr0 = z0_row[g];
+            float sc1 = s1_row[g], zr1 = z1_row[g];
+            float sc2 = s2_row[g], zr2 = z2_row[g];
+            float sc3 = s3_row[g], zr3 = z3_row[g];
+            uint idx = g * group_size + l_off;
+            float4 xa = *reinterpret_cast<device const float4*>(x + idx);
+            float4 xb = *reinterpret_cast<device const float4*>(x + idx + 4u);
+            float xsum = (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+            uchar4 q0a = *reinterpret_cast<device const uchar4*>(w0_row + idx);
+            uchar4 q0b = *reinterpret_cast<device const uchar4*>(w0_row + idx + 4u);
+            uchar4 q1a = *reinterpret_cast<device const uchar4*>(w1_row + idx);
+            uchar4 q1b = *reinterpret_cast<device const uchar4*>(w1_row + idx + 4u);
+            uchar4 q2a = *reinterpret_cast<device const uchar4*>(w2_row + idx);
+            uchar4 q2b = *reinterpret_cast<device const uchar4*>(w2_row + idx + 4u);
+            uchar4 q3a = *reinterpret_cast<device const uchar4*>(w3_row + idx);
+            uchar4 q3b = *reinterpret_cast<device const uchar4*>(w3_row + idx + 4u);
+            acc0 = fma(dot(xa, float4(q0a)) + dot(xb, float4(q0b)), sc0, fma(xsum, zr0, acc0));
+            acc1 = fma(dot(xa, float4(q1a)) + dot(xb, float4(q1b)), sc1, fma(xsum, zr1, acc1));
+            acc2 = fma(dot(xa, float4(q2a)) + dot(xb, float4(q2b)), sc2, fma(xsum, zr2, acc2));
+            acc3 = fma(dot(xa, float4(q3a)) + dot(xb, float4(q3b)), sc3, fma(xsum, zr3, acc3));
+        }
+    } else {
+        for (uint g = 0; g < num_groups; ++g) {
+            float sc0 = s0_row[g], zr0 = z0_row[g];
+            float sc1 = s1_row[g], zr1 = z1_row[g];
+            float sc2 = s2_row[g], zr2 = z2_row[g];
+            float sc3 = s3_row[g], zr3 = z3_row[g];
+            uint k0 = g * group_size;
             for (uint kk = tiisg; kk < group_size; kk += 32) {
                 uint idx = k0 + kk;
                 float xv = x[idx];

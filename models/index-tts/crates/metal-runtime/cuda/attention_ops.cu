@@ -607,3 +607,151 @@ TENSA_KERNEL rel_pos_attn_f32(
         if (d < head_dim) out_ptr[d] = acc[j] * inv_sum;
     }
 }
+
+// ============================================================================
+// BF16 Fused QKV Split + Traditional RoPE & Tiled FlashAttention-2
+// ============================================================================
+
+TENSA_KERNEL split_qkv_rope_traditional_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* qkv,
+    bf16_t* q_out,
+    bf16_t* k_out,
+    bf16_t* v_out,
+    const float* cos_table,
+    const float* sin_table,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint half_d = head_dim >> 1;
+    const uint pair = gid.x;
+    const uint h_all = gid.y;
+    const uint bl = gid.z;
+    if (pair >= half_d || h_all >= 3u * num_heads || bl >= threads_per_grid().z) return;
+
+    const ulong src_base = (static_cast<ulong>(bl) * static_cast<ulong>(3u * num_heads) + static_cast<ulong>(h_all)) * static_cast<ulong>(head_dim) + static_cast<ulong>(pair * 2u);
+    const bf16_t b0 = __ldg(qkv + src_base);
+    const bf16_t b1 = __ldg(qkv + src_base + 1u);
+
+    if (h_all < 2u * num_heads) {
+        const uint h = (h_all < num_heads) ? h_all : (h_all - num_heads);
+        const uint l = bl % seq_len;
+        const ulong t_idx = static_cast<ulong>(l) * static_cast<ulong>(half_d) + static_cast<ulong>(pair);
+        const float c = __ldg(cos_table + t_idx);
+        const float s = __ldg(sin_table + t_idx);
+        const float x0 = bf16_to_f32(b0);
+        const float x1 = bf16_to_f32(b1);
+        const bf16_t o0 = f32_to_bf16(fmaf(x0, c, -x1 * s));
+        const bf16_t o1 = f32_to_bf16(fmaf(x0, s,  x1 * c));
+        const ulong dst_base = (static_cast<ulong>(bl) * static_cast<ulong>(num_heads) + static_cast<ulong>(h)) * static_cast<ulong>(head_dim) + static_cast<ulong>(pair * 2u);
+        bf16_t* dst = (h_all < num_heads) ? q_out : k_out;
+        dst[dst_base]      = o0;
+        dst[dst_base + 1u] = o1;
+    } else {
+        const uint h = h_all - 2u * num_heads;
+        const ulong dst_base = (static_cast<ulong>(bl) * static_cast<ulong>(num_heads) + static_cast<ulong>(h)) * static_cast<ulong>(head_dim) + static_cast<ulong>(pair * 2u);
+        v_out[dst_base]      = b0;
+        v_out[dst_base + 1u] = b1;
+    }
+}
+
+// Tiled bidirectional FlashAttention-2 in BF16 for head_dim == 64 (BQ=32, BK=32, 4 warps = 128 threads,
+// each warp handles 8 queries). Grid: (H_q, ceil(L_q / 32), B), Block: (128, 1, 1).
+TENSA_KERNEL_BOUNDS(128, 2) sdpa_full_d64_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    bf16_t* out,
+    uint batch,
+    uint l_q,
+    uint l_k,
+    uint num_heads,
+    uint num_kv_heads,
+    float scale
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BK = 32u;
+    constexpr uint D = 64u;
+    constexpr uint D_PAD = 68u;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint head = tgid.x;
+    const uint q_base = tgid.y * BQ;
+    const uint b = tgid.z;
+    if (head >= num_heads || q_base >= l_q || b >= batch) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint kv_head = head / (num_heads / num_kv_heads);
+    const uint q_stride = num_heads * D;
+    const uint kv_stride = num_kv_heads * D;
+    const ulong b_q_base = static_cast<ulong>(b) * static_cast<ulong>(l_q) * static_cast<ulong>(q_stride);
+    const ulong b_kv_base = static_cast<ulong>(b) * static_cast<ulong>(l_k) * static_cast<ulong>(kv_stride);
+
+    float q0[8], q1[8], acc0[8], acc1[8], rmax[8], rsum[8];
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint qp = q_base + sgitg * 8u + r;
+        if (qp < l_q) {
+            const bf16_t* qp_ptr = q + b_q_base + static_cast<ulong>(qp) * static_cast<ulong>(q_stride) + static_cast<ulong>(head) * static_cast<ulong>(D);
+            q0[r] = bf16_to_f32(__ldg(qp_ptr + lane));
+            q1[r] = bf16_to_f32(__ldg(qp_ptr + lane + 32u));
+        } else {
+            q0[r] = 0.f; q1[r] = 0.f;
+        }
+        acc0[r] = 0.f; acc1[r] = 0.f;
+        rmax[r] = -1e30f; rsum[r] = 0.f;
+    }
+
+    __shared__ float sK[BK * D_PAD];
+    __shared__ float sV[BK * D_PAD];
+
+    for (uint k_base = 0u; k_base < l_k; k_base += BK) {
+        const uint k_lim = (k_base + BK <= l_k) ? BK : (l_k - k_base);
+        for (uint idx = tid; idx < BK * D; idx += 128u) {
+            const uint kk = idx >> 6;
+            const uint d = idx & 63u;
+            if (kk < k_lim) {
+                const ulong kv_off = b_kv_base + static_cast<ulong>(k_base + kk) * static_cast<ulong>(kv_stride) + static_cast<ulong>(kv_head) * static_cast<ulong>(D) + static_cast<ulong>(d);
+                sK[kk * D_PAD + d] = bf16_to_f32(__ldg(k + kv_off));
+                sV[kk * D_PAD + d] = bf16_to_f32(__ldg(v + kv_off));
+            }
+        }
+        __syncthreads();
+
+        for (uint kk = 0u; kk < k_lim; ++kk) {
+            const float k0 = sK[kk * D_PAD + lane];
+            const float k1 = sK[kk * D_PAD + lane + 32u];
+            const float v0 = sV[kk * D_PAD + lane];
+            const float v1 = sV[kk * D_PAD + lane + 32u];
+#pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                const float dot_val = fmaf(q0[r], k0, q1[r] * k1);
+                const float sc = simd_sum(dot_val) * scale;
+                const float nm = (k_base == 0u && kk == 0u) ? sc : fmaxf(rmax[r], sc);
+                const float a = (k_base == 0u && kk == 0u) ? 0.f : __expf(rmax[r] - nm);
+                const float w = __expf(sc - nm);
+                rsum[r] = fmaf(rsum[r], a, w);
+                rmax[r] = nm;
+                acc0[r] = fmaf(acc0[r], a, w * v0);
+                acc1[r] = fmaf(acc1[r], a, w * v1);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint qp = q_base + sgitg * 8u + r;
+        if (qp < l_q) {
+            const float inv_s = (rsum[r] > 0.f) ? (1.f / rsum[r]) : 0.f;
+            bf16_t* dst = out + b_q_base + static_cast<ulong>(qp) * static_cast<ulong>(q_stride) + static_cast<ulong>(head) * static_cast<ulong>(D);
+            dst[lane]       = f32_to_bf16(acc0[r] * inv_s);
+            dst[lane + 32u] = f32_to_bf16(acc1[r] * inv_s);
+        }
+    }
+}

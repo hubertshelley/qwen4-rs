@@ -17,13 +17,12 @@ pub struct AudioMetalOps {
     dw_conv1d_f32: ComputePipeline,
     im2col_1d_f32: ComputePipeline,
     conv1d_general_f32: ComputePipeline,
-    #[cfg(feature = "cuda")]
     conv1d_tiled_f32: ComputePipeline,
     conv_transpose1d_f32: ComputePipeline,
-    #[cfg(feature = "cuda")]
     conv_transpose1d_tiled_f32: ComputePipeline,
     kaiser_upsample_2x_snake_f32: ComputePipeline,
     kaiser_downsample_2x_f32: ComputePipeline,
+    kaiser_act1d_f32: ComputePipeline,
     conv2d_f32: ComputePipeline,
     campplus_context_pool_f32: ComputePipeline,
     stats_pool_ddof1_f32: ComputePipeline,
@@ -48,13 +47,12 @@ impl AudioMetalOps {
             dw_conv1d_f32: ctx.pipeline("dw_conv1d_f32")?,
             im2col_1d_f32: ctx.pipeline("im2col_1d_f32")?,
             conv1d_general_f32: ctx.pipeline("conv1d_general_f32")?,
-            #[cfg(feature = "cuda")]
             conv1d_tiled_f32: ctx.pipeline("conv1d_tiled_f32")?,
             conv_transpose1d_f32: ctx.pipeline("conv_transpose1d_f32")?,
-            #[cfg(feature = "cuda")]
             conv_transpose1d_tiled_f32: ctx.pipeline("conv_transpose1d_tiled_f32")?,
             kaiser_upsample_2x_snake_f32: ctx.pipeline("kaiser_upsample_2x_snake_f32")?,
             kaiser_downsample_2x_f32: ctx.pipeline("kaiser_downsample_2x_f32")?,
+            kaiser_act1d_f32: ctx.pipeline("kaiser_act1d_f32")?,
             conv2d_f32: ctx.pipeline("conv2d_f32")?,
             campplus_context_pool_f32: ctx.pipeline("campplus_context_pool_f32")?,
             stats_pool_ddof1_f32: ctx.pipeline("stats_pool_ddof1_f32")?,
@@ -165,7 +163,14 @@ impl AudioMetalOps {
         }
         let has_bias = u32::from(bias.is_some());
         #[cfg(feature = "cuda")]
-        if groups == 1 && t_out >= 16 {
+        let use_tiled = groups == 1 && t_out >= 16;
+        #[cfg(not(feature = "cuda"))]
+        let use_tiled = groups == 1 && t_out >= 16 && c_in >= 16 && c_out >= 16;
+        if use_tiled {
+            #[cfg(feature = "cuda")]
+            let tile = 64usize;
+            #[cfg(not(feature = "cuda"))]
+            let tile = 32usize;
             batch.set_pipeline(&self.conv1d_tiled_f32);
             batch.set_slice(0, x);
             batch.set_slice(1, w);
@@ -181,7 +186,10 @@ impl AudioMetalOps {
             batch.set_bytes(11, &(dilation as u32));
             batch.set_bytes(12, &pad_left);
             batch.set_bytes(13, &has_bias);
-            batch.dispatch_threadgroups((c_out.div_ceil(64), t_out.div_ceil(64), b), (128, 1, 1));
+            batch.dispatch_threadgroups(
+                (c_out.div_ceil(tile), t_out.div_ceil(tile), b),
+                (128, 1, 1),
+            );
             return;
         }
         batch.set_pipeline(&self.conv1d_general_f32);
@@ -227,8 +235,19 @@ impl AudioMetalOps {
         }
         let has_bias = u32::from(bias.is_some());
         #[cfg(feature = "cuda")]
-        if t_out >= 16 && stride > 0 {
-            let t_phase_max = t_out.div_ceil(stride);
+        let use_tiled = t_out >= 16 && stride > 0;
+        #[cfg(not(feature = "cuda"))]
+        let use_tiled = t_out >= stride && stride > 0 && c_in >= 16 && c_out >= 16;
+        if use_tiled {
+            #[cfg(feature = "cuda")]
+            let (tile, grid_y) = (64usize, t_out.div_ceil(stride).div_ceil(64));
+            #[cfg(not(feature = "cuda"))]
+            let (tile, grid_y) = {
+                let q_min = left_skip / stride;
+                let q_max = (left_skip + t_out - 1) / stride;
+                let num_q = q_max - q_min + 1;
+                (32usize, num_q.div_ceil(32))
+            };
             batch.set_pipeline(&self.conv_transpose1d_tiled_f32);
             batch.set_slice(0, x);
             batch.set_slice(1, w);
@@ -243,10 +262,7 @@ impl AudioMetalOps {
             batch.set_bytes(10, &(kernel_size as u32));
             batch.set_bytes(11, &(stride as u32));
             batch.set_bytes(12, &has_bias);
-            batch.dispatch_threadgroups(
-                (c_out.div_ceil(64), t_phase_max.div_ceil(64), b * stride),
-                (128, 1, 1),
-            );
+            batch.dispatch_threadgroups((c_out.div_ceil(tile), grid_y, b * stride), (128, 1, 1));
             return;
         }
         batch.set_pipeline(&self.conv_transpose1d_f32);
@@ -323,6 +339,40 @@ impl AudioMetalOps {
         batch.set_bytes(4, &(t_out as u32));
         batch.set_bytes(5, &(channels as u32));
         batch.dispatch_threads((channels, t_out, b), (channels.min(32), t_out.min(8), 1));
+    }
+
+    /// Fully fused `BigVGAN` `Activation1d(SnakeBeta)`: 2x Kaiser-Sinc upsample + `SnakeBeta` +
+    /// 2x Kaiser-Sinc downsample executed in threadgroup memory with zero `2*T*C` DRAM traffic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kaiser_act1d_f32(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        w_up_even: BufferSlice<'_>,
+        w_up_odd: BufferSlice<'_>,
+        w_dn: BufferSlice<'_>,
+        exp_alpha: BufferSlice<'_>,
+        inv_beta: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        b: usize,
+        t_len: usize,
+        channels: usize,
+    ) {
+        if b == 0 || t_len == 0 || channels == 0 {
+            return;
+        }
+        batch.set_pipeline(&self.kaiser_act1d_f32);
+        batch.set_slice(0, x);
+        batch.set_slice(1, w_up_even);
+        batch.set_slice(2, w_up_odd);
+        batch.set_slice(3, w_dn);
+        batch.set_slice(4, exp_alpha);
+        batch.set_slice(5, inv_beta);
+        batch.set_slice(6, y);
+        batch.set_bytes(7, &(b as u32));
+        batch.set_bytes(8, &(t_len as u32));
+        batch.set_bytes(9, &(channels as u32));
+        batch.dispatch_threadgroups((channels.div_ceil(32), t_len.div_ceil(32), b), (32, 8, 1));
     }
 
     /// General NHWC 2D convolution (`[B, H_in, W_in, C_in] -> [B, H_out, W_out, C_out]`).

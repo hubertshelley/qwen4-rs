@@ -529,3 +529,158 @@ TENSA_KERNEL copy_f32(
     if (gid >= count) return;
     dst[gid] = src[gid];
 }
+
+// ============================================================================
+// BF16 Fused CFM DiT & WaveNet Kernels (for SM80 BF16 Tensor Core path)
+// ============================================================================
+
+TENSA_KERNEL rmsnorm_adaln_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const float* norm_w,
+    const float* wb_f32,
+    bf16_t* dst,
+    uint d_dim,
+    float eps
+) {
+    __shared__ float partial[32];
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = blockDim.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const ulong base = static_cast<ulong>(row) * static_cast<ulong>(d_dim);
+    const bf16_t* xr = x + base;
+    bf16_t* dr = dst + base;
+
+    float sum_sq = 0.0f;
+    for (uint i = tid; i < d_dim; i += tg_size) {
+        float v = bf16_to_f32(__ldg(xr + i));
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    if (lane == 0u) partial[sg] = sum_sq;
+    __syncthreads();
+
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0u; s < num_sg; ++s) total += partial[s];
+        partial[0] = rsqrtf(total / static_cast<float>(d_dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = partial[0];
+
+    const float* w = wb_f32;
+    const float* b = wb_f32 + d_dim;
+    for (uint i = tid; i < d_dim; i += tg_size) {
+        float v = bf16_to_f32(__ldg(xr + i)) * inv_rms * __ldg(norm_w + i);
+        dr[i] = f32_to_bf16(fmaf(v, __ldg(w + i), __ldg(b + i)));
+    }
+}
+
+TENSA_KERNEL concat_last_dim_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* a,
+    const bf16_t* b,
+    bf16_t* dst,
+    uint rows,
+    uint dim_a,
+    uint dim_b
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint r = gid.y;
+    const uint total = dim_a + dim_b;
+    if (c >= total || r >= rows) return;
+    const bf16_t val = (c < dim_a)
+        ? a[static_cast<ulong>(r) * static_cast<ulong>(dim_a) + static_cast<ulong>(c)]
+        : b[static_cast<ulong>(r) * static_cast<ulong>(dim_b) + static_cast<ulong>(c - dim_a)];
+    dst[static_cast<ulong>(r) * static_cast<ulong>(total) + static_cast<ulong>(c)] = val;
+}
+
+TENSA_KERNEL wavenet_act_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* acts,
+    const float* g_i_f32,
+    bf16_t* dst,
+    uint rows,
+    uint half_dim
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= half_dim || r >= rows) return;
+    const ulong base = static_cast<ulong>(r) * static_cast<ulong>(half_dim * 2u);
+    const float a = bf16_to_f32(__ldg(acts + base + c)) + __ldg(g_i_f32 + c);
+    const float b = bf16_to_f32(__ldg(acts + base + half_dim + c)) + __ldg(g_i_f32 + half_dim + c);
+    const float ta = tanhf(a);
+    const float sb = (b >= -80.0f) ? (1.0f / (1.0f + expf(-b))) : 0.0f;
+    dst[static_cast<ulong>(r) * static_cast<ulong>(half_dim) + static_cast<ulong>(c)] = f32_to_bf16(ta * sb);
+}
+
+TENSA_KERNEL wavenet_rs_add_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* rs,
+    bf16_t* h,
+    bf16_t* out_dst,
+    uint rows,
+    uint dim,
+    uint is_first
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= dim || r >= rows) return;
+    const ulong idx = static_cast<ulong>(r) * static_cast<ulong>(dim) + static_cast<ulong>(c);
+    const ulong rs_base = static_cast<ulong>(r) * static_cast<ulong>(dim * 2u);
+    const float ra = bf16_to_f32(__ldg(rs + rs_base + c));
+    const bf16_t rb_raw = __ldg(rs + rs_base + dim + c);
+    h[idx] = f32_to_bf16(bf16_to_f32(h[idx]) + ra);
+    if (is_first != 0u) {
+        out_dst[idx] = rb_raw;
+    } else {
+        out_dst[idx] = f32_to_bf16(bf16_to_f32(out_dst[idx]) + bf16_to_f32(rb_raw));
+    }
+}
+
+TENSA_KERNEL im2col_1d_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    bf16_t* col,
+    uint batch,
+    uint t_in,
+    uint t_out,
+    uint c_in,
+    uint kernel_size,
+    uint stride,
+    uint dilation,
+    int pad_left
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint kc = gid.x;
+    const uint to = gid.y;
+    const uint b = gid.z;
+    const uint total_kc = kernel_size * c_in;
+    if (kc >= total_kc || to >= t_out || b >= batch) return;
+    const uint k = kc / c_in;
+    const uint ci = kc % c_in;
+    const int ti = static_cast<int>(to * stride + k * dilation) - pad_left;
+    bf16_t v = f32_to_bf16(0.0f);
+    if (ti >= 0 && static_cast<uint>(ti) < t_in) {
+        v = x[(static_cast<ulong>(b) * static_cast<ulong>(t_in) + static_cast<ulong>(ti)) * static_cast<ulong>(c_in) + static_cast<ulong>(ci)];
+    }
+    col[(static_cast<ulong>(b) * static_cast<ulong>(t_out) + static_cast<ulong>(to)) * static_cast<ulong>(total_kc) + static_cast<ulong>(kc)] = v;
+}
+
+TENSA_KERNEL copy_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    bf16_t* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = src[gid];
+}

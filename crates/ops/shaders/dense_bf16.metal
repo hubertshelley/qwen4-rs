@@ -328,6 +328,23 @@ static inline void bf16_gemm_nax_splitk_impl(
     }
 }
 
+/// Very-Large-M Metal 4 NAX BF16 GEMM (64x64x64 direct device tensors, zero barriers).
+/// Doubles weight reuse vs 32x64 for large-M DiT / Encoder / Prefill workloads (`M >= 64`).
+/// Grid: (ceil(N / 64), ceil(M / 64), 1), Threadgroup: (128, 1, 1).
+kernel void bf16_gemm_nax_bm64(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* bias [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant uint& m_dim [[buffer(4)]],
+    constant uint& k_dim [[buffer(5)]],
+    constant uint& n_dim [[buffer(6)]],
+    constant uint& has_bias [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    bf16_gemm_nax_direct_impl<64, 64, 64>(x, w, bias, y, m_dim, k_dim, n_dim, has_bias, tgid);
+}
+
 /// Large-M Metal 4 NAX BF16 GEMM (32x64x64 direct device tensors, zero barriers).
 /// Grid: (ceil(N / 64), ceil(M / 32), 1), Threadgroup: (128, 1, 1).
 kernel void bf16_gemm_nax(

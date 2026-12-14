@@ -506,3 +506,175 @@ kernel void copy_f32(
     if (gid >= count) return;
     dst[gid] = src[gid];
 }
+
+// ============================================================================
+// BF16 Fused CFM DiT & WaveNet Kernels (for Metal 4 NAX BF16 GEMM path)
+// ============================================================================
+
+typedef ushort itts_bf16_t;
+
+inline float itts_bf16_to_f32(itts_bf16_t v) {
+    return as_type<float>(uint(v) << 16);
+}
+
+inline itts_bf16_t itts_f32_to_bf16(float f) {
+    uint bits = as_type<uint>(f);
+    uint rounding = 0x7FFFu + ((bits >> 16) & 1u);
+    return itts_bf16_t((bits + rounding) >> 16);
+}
+
+/// Fused CFM AdaLN: `dst[r, c] = bf16(w[c] * norm_w[c] * rmsnorm(x[r], eps) + b[c])`,
+/// where `wb_f32[0..D]` is `w` and `wb_f32[D..2*D]` is `b`.
+/// Grid: `(rows, 1, 1)` threadgroups, Threadgroup: `(256, 1, 1)`.
+kernel void rmsnorm_adaln_bf16(
+    device const itts_bf16_t* x [[buffer(0)]],
+    device const float* norm_w [[buffer(1)]],
+    device const float* wb_f32 [[buffer(2)]],
+    device itts_bf16_t* dst [[buffer(3)]],
+    constant uint& d_dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    threadgroup float partial[8];
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+
+    ulong base = ulong(row) * ulong(d_dim);
+    device const itts_bf16_t* xr = x + base;
+    device itts_bf16_t* dr = dst + base;
+
+    float sum_sq = 0.0f;
+    for (uint i = tid; i < d_dim; i += tg_size) {
+        float v = itts_bf16_to_f32(xr[i]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    if (lane == 0u) partial[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint num_sg = (tg_size + 31u) >> 5;
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0u; s < num_sg; ++s) total += partial[s];
+        partial[0] = rsqrt(total / float(d_dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = partial[0];
+
+    device const float* w = wb_f32;
+    device const float* b = wb_f32 + d_dim;
+    for (uint i = tid; i < d_dim; i += tg_size) {
+        float v = itts_bf16_to_f32(xr[i]) * inv_rms * norm_w[i];
+        dr[i] = itts_f32_to_bf16(fma(v, w[i], b[i]));
+    }
+}
+
+/// Concatenates `a[rows, dim_a]` and `b[rows, dim_b]` into `dst[rows, dim_a + dim_b]` in BF16.
+kernel void concat_last_dim_bf16(
+    device const itts_bf16_t* a [[buffer(0)]],
+    device const itts_bf16_t* b [[buffer(1)]],
+    device itts_bf16_t* dst [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& dim_a [[buffer(4)]],
+    constant uint& dim_b [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    uint total = dim_a + dim_b;
+    if (c >= total || r >= rows) return;
+    itts_bf16_t val = (c < dim_a)
+        ? a[ulong(r) * ulong(dim_a) + ulong(c)]
+        : b[ulong(r) * ulong(dim_b) + ulong(c - dim_a)];
+    dst[ulong(r) * ulong(total) + ulong(c)] = val;
+}
+
+/// Fused WaveNet conditioning add + gated activation in BF16:
+/// `a = acts[r, c] + g_i_f32[c]`, `b = acts[r, half_dim + c] + g_i_f32[half_dim + c]`,
+/// `dst[r, c] = bf16(tanh(a) * sigmoid(b))`.
+kernel void wavenet_act_bf16(
+    device const itts_bf16_t* acts [[buffer(0)]],
+    device const float* g_i_f32 [[buffer(1)]],
+    device itts_bf16_t* dst [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& half_dim [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= half_dim || r >= rows) return;
+    ulong base = ulong(r) * ulong(half_dim * 2u);
+    float a = itts_bf16_to_f32(acts[base + ulong(c)]) + g_i_f32[c];
+    float b = itts_bf16_to_f32(acts[base + ulong(half_dim + c)]) + g_i_f32[half_dim + c];
+    float ta = (a >= 20.0f) ? 1.0f : ((a <= -20.0f) ? -1.0f : precise::tanh(a));
+    float sb = (b >= -80.0f) ? (1.0f / (1.0f + precise::exp(-b))) : 0.0f;
+    dst[ulong(r) * ulong(half_dim) + ulong(c)] = itts_f32_to_bf16(ta * sb);
+}
+
+/// Fused WaveNet residual + skip split-accumulate in BF16:
+/// `h[r, c] += rs[r, c]`, `out_dst[r, c] = is_first ? rs[r, dim + c] : (out_dst[r, c] + rs[r, dim + c])`.
+kernel void wavenet_rs_add_bf16(
+    device const itts_bf16_t* rs [[buffer(0)]],
+    device itts_bf16_t* h [[buffer(1)]],
+    device itts_bf16_t* out_dst [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    constant uint& is_first [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= dim || r >= rows) return;
+    ulong idx = ulong(r) * ulong(dim) + ulong(c);
+    ulong rs_base = ulong(r) * ulong(dim * 2u);
+    float ra = itts_bf16_to_f32(rs[rs_base + ulong(c)]);
+    itts_bf16_t rb_raw = rs[rs_base + ulong(dim + c)];
+    h[idx] = itts_f32_to_bf16(itts_bf16_to_f32(h[idx]) + ra);
+    if (is_first != 0u) {
+        out_dst[idx] = rb_raw;
+    } else {
+        out_dst[idx] = itts_f32_to_bf16(itts_bf16_to_f32(out_dst[idx]) + itts_bf16_to_f32(rb_raw));
+    }
+}
+
+/// BF16 1D im2col `[B, T_in, C_in] -> [B * T_out, K * C_in]` with inline zero-padding.
+kernel void im2col_1d_bf16(
+    device const itts_bf16_t* x [[buffer(0)]],
+    device itts_bf16_t* col [[buffer(1)]],
+    constant uint& batch [[buffer(2)]],
+    constant uint& t_in [[buffer(3)]],
+    constant uint& t_out [[buffer(4)]],
+    constant uint& c_in [[buffer(5)]],
+    constant uint& kernel_size [[buffer(6)]],
+    constant uint& stride [[buffer(7)]],
+    constant uint& dilation [[buffer(8)]],
+    constant int& pad_left [[buffer(9)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint kc = gid.x;
+    uint to = gid.y;
+    uint b = gid.z;
+    uint total_kc = kernel_size * c_in;
+    if (kc >= total_kc || to >= t_out || b >= batch) return;
+    uint k = kc / c_in;
+    uint ci = kc % c_in;
+    int ti = int(to * stride + k * dilation) - pad_left;
+    itts_bf16_t v = 0u;
+    if (ti >= 0 && uint(ti) < t_in) {
+        v = x[(ulong(b) * ulong(t_in) + ulong(ti)) * ulong(c_in) + ulong(ci)];
+    }
+    col[(ulong(b) * ulong(t_out) + ulong(to)) * ulong(total_kc) + ulong(kc)] = v;
+}
+
+/// Copies `count` bf16 elements from `src` to `dst`.
+kernel void copy_bf16(
+    device const itts_bf16_t* src [[buffer(0)]],
+    device itts_bf16_t* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    dst[gid] = src[gid];
+}
