@@ -3149,15 +3149,43 @@ impl<B: Backend> Qwen4Model<B> {
     }
 
     /// Returns `true` when Single-Graph `K = 2` Batched MTP (`Draft1(B) -> Draft2(B) ->
-    /// Verify(3B)` with 3-way O(1) pointer swap) can run on all `caches`.
+    /// Verify(3B)` with 3-way O(1) pointer swap) can run on all `caches` within the device VRAM
+    /// budget (`clade:RFC-131` M3).
     #[must_use]
     pub fn can_batched_mtp_k2(&self, caches: &[&mut ModelCache<B>]) -> bool {
         let tc = &self.config.text_config;
         if !self.supports_batched_mtp_k2()
             || !self.pipes.has_batched_slot_tables()
             || caches.len() < 2
+            || caches.len() > 32
         {
             return false;
+        }
+        // VRAM safety guard so 40 GB GPUs never OOM when allocating `2 * B` speculative GDN states
+        // plus `3 * B` verify scratch.
+        let working_set = self.ctx.recommended_max_working_set_bytes();
+        if working_set > 0 {
+            let gdn_layers = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, Mixer::Gdn(_)))
+                .count();
+            let gdn_rec_bytes = self
+                .gdn_state_dtype
+                .state_bytes(
+                    tc.linear_num_value_heads as usize,
+                    tc.linear_value_head_dim as usize,
+                    tc.linear_key_head_dim as usize,
+                )
+                .unwrap_or(0);
+            let est_k2_bytes = gdn_layers
+                .saturating_mul(caches.len())
+                .saturating_mul(2)
+                .saturating_mul(gdn_rec_bytes)
+                .saturating_add(320 * 1024 * 1024);
+            if u64::try_from(est_k2_bytes).unwrap_or(u64::MAX) > working_set / 4 {
+                return false;
+            }
         }
         caches.iter().all(|c| {
             let aligned_mtp = match c.mtp_layer.as_ref() {
@@ -3173,8 +3201,7 @@ impl<B: Backend> Qwen4Model<B> {
     }
 
     /// Lazily allocates `ws.mtp_k2` sized for `min_b.max(8).min(ws.max_batch)` concurrent K=2 MTP
-    /// slots (avoiding multi-GiB over-allocation when `ws.max_batch` is 32/64 while `K=2` only
-    /// runs for small batches `B <= 8`).
+    /// slots (`B <= 32`, `clade:RFC-131` M3).
     fn ensure_batched_mtp_k2_workspace(
         &self,
         ws: &mut BatchedDecodeWorkspace<B>,

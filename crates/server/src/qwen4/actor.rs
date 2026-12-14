@@ -1704,6 +1704,7 @@ fn run_gpu_thread(
                                     cur_sessions.iter().map(|s| s.session.remaining_tokens()),
                                 );
                                 scratch_max_accept.extend(std::iter::repeat_n(4, pad_count));
+                                let mtp_t0 = Instant::now();
                                 let mtp_res = {
                                     let mut cache_refs: Vec<&mut EngineCache> =
                                         Vec::with_capacity(real_b + pad_count);
@@ -1830,7 +1831,13 @@ fn run_gpu_thread(
                                                 );
                                             }
                                         }
-                                        adaptive_mtp.observe(step_acc, step_drafted);
+                                        adaptive_mtp.observe_with_cycle_ms(
+                                            step_acc,
+                                            step_drafted,
+                                            real_b,
+                                            chosen_k,
+                                            mtp_t0.elapsed().as_secs_f32() * 1e3,
+                                        );
                                     }
                                     Err(e) => {
                                         let _ = ws.drain_pending();
