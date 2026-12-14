@@ -11,6 +11,7 @@ mod audio;
 mod chat;
 mod client;
 mod hub;
+mod kids;
 mod plugins;
 mod web;
 
@@ -406,6 +407,12 @@ enum Command {
         #[arg(long, short, default_value = "out.svg")]
         output: PathBuf,
     },
+    /// Kids animated content production pipeline (`storyboard`, `render`, `mix`).
+    Kids {
+        /// Kids pipeline subcommand.
+        #[command(subcommand)]
+        command: kids::KidsCommand,
+    },
 }
 
 fn default_log_filter(is_serve: bool, verbose: bool) -> &'static str {
@@ -690,6 +697,7 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Kids { command } => kids::run_kids(cli.url, command).await,
     }
 }
 

@@ -98,6 +98,7 @@ tensa-ops = { version = "0.1.0", path = "crates/ops" }
 tensa-conformance = { version = "0.1.0", path = "crates/conformance" }
 tensa-core = { version = "0.1.0", path = "crates/core" }
 tensa-cuda = { version = "0.1.0", path = "crates/cuda" }
+tensa-kids = { version = "0.1.0", path = "crates/kids-pipeline" }
 tensa-metal = { version = "0.1.0", path = "crates/metal" }
 tensa-metal-build = { version = "0.1.0", path = "crates/metal-build" }
 tensa-runtime = { version = "0.1.0", path = "crates/runtime" }
