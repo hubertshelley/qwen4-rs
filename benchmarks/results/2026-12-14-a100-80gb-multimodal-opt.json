@@ -1,0 +1,127 @@
+{
+  "benchmark_date": "2026-12-14",
+  "commit": "2f9c26d",
+  "host": {
+    "device": "NVIDIA A100-SXM4-80GB",
+    "compute_capability": "SM 8.0",
+    "sm_count": 108,
+    "vram_mib": 81920,
+    "hbm2e_bandwidth_gb_s": 2039,
+    "driver": "580.82.07",
+    "cuda_runtime": "13.0 (NVRTC)"
+  },
+  "a100_40gb_cross_check": {
+    "device": "NVIDIA A100-SXM4-40GB",
+    "vram_mib": 40960,
+    "voxcpm2_8bit_best_rtf": 4.404,
+    "indextts_2_5_best_rtf": 3.661,
+    "indextts_2_5_best_wall_s": 1.18,
+    "indextts_2_5_audio_s": 4.32,
+    "bf16_gemm_2048x4096x4096_tflops": 147.10,
+    "f32_gemv_1x1024x4096_gb_s": 1712.6
+  },
+  "methodology": {
+    "rule": "Strict same-host A100-SXM4-80GB comparison against 2026-12-13-a100-80gb-full-7models.json through the single unified Rust/CUDA `tensa serve` binary (`cargo build --release -p tensa-cli --features cuda`), verifying zero-leak unload (`deviceAllocatedBytes == 0`) after every model.",
+    "index_tts_cuda_kernel_parity_7_of_7": "PASS"
+  },
+  "tensa_ops_cuda_bench_a100_80gb": {
+    "bf16_gemv_1x2048x2048": { "us": 8.15, "gb_s": 1030.3 },
+    "bf16_gemv_1x4096x4096": { "us": 19.48, "gb_s": 1723.3 },
+    "bf16_gemv_1x2048x12288": { "us": 35.25, "gb_s": 1428.5 },
+    "bf16_gemm_512x2048x2048": { "us": 59.59, "tflops": 72.08 },
+    "bf16_gemm_1024x2048x4096": { "us": 147.12, "tflops": 116.78 },
+    "bf16_gemm_2048x4096x4096": { "us": 445.14, "tflops": 154.38 },
+    "qmv_8b_1x4096x4096": { "us": 17.73, "gb_s": 1006.2 },
+    "qmm_8b_512x4096x4096": { "us": 343.50, "tflops": 50.01 },
+    "qmv_4b_1x4096x4096": { "us": 17.10, "gb_s": 552.8 },
+    "qmm_4b_512x4096x4096": { "us": 319.97, "tflops": 53.69 },
+    "f32_gemv_1x1024x4096": { "us": 9.53, "gb_s": 1763.1 },
+    "f32_gemm_512x1024x4096": { "us": 160.87, "tflops": 26.70 },
+    "rmsnorm_bf16_1024x4096": { "us": 12.29, "gb_s": 1366.0 }
+  },
+  "models": {
+    "voxcpm2_8bit": {
+      "repo": "mlx-community/VoxCPM2-8bit",
+      "prior_a100_80gb_best_rtf": 3.96,
+      "prior_a100_80gb_cold_s": 8.547,
+      "cold_s": 4.797,
+      "warm_runs": [
+        {"wall_s": 1.165, "audio_s": 5.12, "rtf": 4.40},
+        {"wall_s": 1.518, "audio_s": 6.56, "rtf": 4.32},
+        {"wall_s": 1.563, "audio_s": 6.72, "rtf": 4.30}
+      ],
+      "best_rtf": 4.40,
+      "speedup_vs_prior": 1.11,
+      "resident_vram_mib": 3660,
+      "unload_device_allocated_bytes": 0
+    },
+    "cohere_transcribe_2_0_nano": {
+      "repo": "CohereLabs/cohere-transcribe-2.0-nano",
+      "audio_s": 5.12,
+      "prior_a100_80gb_cli_e2e_ms": 390.0,
+      "prior_a100_80gb_cold_ms": 4863.6,
+      "cold_cli_ms": 3394.3,
+      "warm_cli_e2e_runs_ms": [312.3, 314.3, 309.3],
+      "best_cli_e2e_ms": 309.3,
+      "best_cli_e2e_rtf": 16.56,
+      "warm_http_dual_runs_ms": [291.8, 305.4, 299.3],
+      "best_http_dual_ms": 291.8,
+      "best_http_dual_rtf": 17.55,
+      "transcript_exact_match": true,
+      "resident_vram_mib": 1600,
+      "unload_device_allocated_bytes": 0
+    },
+    "indextts_2_5": {
+      "repo": "yunfengwang/IndexTTS-2.5-mlx",
+      "prior_a100_80gb_wall_s": 5.194,
+      "prior_a100_80gb_rtf": 1.06,
+      "prior_a100_80gb_cold_s": 10.580,
+      "cold_s": 3.831,
+      "warm_runs": [
+        {"wall_s": 1.407, "audio_s": 5.12, "rtf": 3.638},
+        {"wall_s": 1.403, "audio_s": 5.12, "rtf": 3.648}
+      ],
+      "best_rtf": 3.65,
+      "speedup_vs_prior_rtf": 3.44,
+      "resident_vram_mib": 3680,
+      "unload_device_allocated_bytes": 0
+    },
+    "unlimited_svg": {
+      "repo": "baidu/Unlimited-SVG",
+      "precision": "q8",
+      "prior_a100_80gb_wall_s": 3.222,
+      "cold_s": 12.896,
+      "warm_runs_s": [1.659, 1.660],
+      "best_wall_s": 1.659,
+      "speedup_vs_prior": 1.94,
+      "output_bytes": 364,
+      "resident_vram_mib": 5882,
+      "unload_device_allocated_bytes": 0
+    },
+    "ace_music_v1_flash": {
+      "repo": "ACE-Music/ACE-Music-V1-Flash",
+      "preset": "lofi-rain",
+      "bpm": 90,
+      "seed": 42,
+      "prior_a100_80gb_cold_15s_s": 83.967,
+      "prior_a100_80gb_warm_15s_s": 49.024,
+      "prior_a100_80gb_warm_15s_rtf": 0.31,
+      "prior_a100_80gb_warm_30s_s": 79.564,
+      "prior_a100_80gb_warm_30s_rtf": 0.38,
+      "cold_10s_s": 46.221,
+      "warm_runs": [
+        {"requested_s": 10, "audio_s": 10.0, "wall_s": 7.248, "rtf": 1.380, "rms": 0.11839, "wav_bytes": 2880044},
+        {"requested_s": 15, "audio_s": 15.0, "wall_s": 12.073, "rtf": 1.242, "rms": 0.09249, "wav_bytes": 4320044},
+        {"requested_s": 30, "audio_s": 30.0, "wall_s": 20.111, "rtf": 1.492, "rms": 0.10840, "wav_bytes": 8640044}
+      ],
+      "speedup_15s_vs_prior": 4.06,
+      "speedup_30s_vs_prior": 3.96,
+      "resident_vram_mib": 7432,
+      "unload_device_allocated_bytes": 0
+    },
+    "ltx_2_5": {
+      "repo": "Lightricks/LTX-2.5",
+      "note": "Gated HF repo returned HTTP 401 without HF_TOKEN on this ephemeral VM; CUDA NVRTC compilation and 13/13 kernel/DiT/Gemma/VAE tests passed on SM89. Refer to 2026-12-13-a100-80gb-full-7models.json for end-to-end A100-80GB baseline (draft 14.88 s, balanced 29.74 s)."
+    }
+  }
+}

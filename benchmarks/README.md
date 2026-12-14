@@ -4,6 +4,16 @@ Every number published in `README.md`, `README.zh-CN.md`, and GitHub Pages (`doc
 
 ## Archived Hardware Runs
 
+- **[`results/2026-12-14-a100-80gb-multimodal-opt.json`](results/2026-12-14-a100-80gb-multimodal-opt.json)** — NVIDIA A100-SXM4-80GB (`SM 8.0`, `2,039 GB/s` HBM2e, CUDA `13.0` / NVRTC, **Post-PR #43–#52 All-Model CUDA Optimization E2E Verification**; cross-checked on A100-SXM4-40GB):
+  - **`ACE-Music-V1-Flash`** (48 kHz Stereo WAV, `--preset lofi-rain --bpm 90 --seed 42`):
+    - `10 s` Warm: **`7.25 s` (`1.38× RT`, `rms=0.1184`)**
+    - `15 s` Warm: `49.02 s (0.31×)` -> **`12.07 s` (`1.24× RT`, `4.06×` speedup!)**
+    - `30 s` Warm: `79.56 s (0.38×)` -> **`20.11 s` (`1.49× RT`, `3.96×` speedup!)**; `7.26 GiB -> 0.00 GiB`.
+  - **`IndexTTS-2.5`** (Zero-Shot Voice Cloning): `5.19 s (1.06× RT)` -> **`1.40 s` for `5.12 s` audio (`3.65× RT`, `3.44×` speedup!)** (`1.18 s / 4.32 s = 3.66× RT` on A100-40GB); `7/7` CUDA kernel parity PASS; `0.00 GiB` unload.
+  - **`Unlimited-SVG`** (`Q8`, 128×128 icon, identical `364 B` output): `3.222 s` -> **`1.659 s` (`1.94×` speedup!)**; `5.74 GiB -> 0.00 GiB`.
+  - **`VoxCPM2-8bit`** (48 kHz TTS): `3.96× RT` -> **`4.40× RT`** (`1.165 s / 5.12 s`; `4.404× RT` on A100-40GB; cold `8.55 -> 4.80 s`); `0.00 GiB` unload.
+  - **`Cohere Transcribe 2.0 Nano`** (Dual-Track ASR): CLI e2e `390.0 ms` -> **`309.3 ms` (`16.56× RT`)**, Direct HTTP Dual **`291.8 ms` (`17.55× RT`)**, exact word-for-word transcript match; `0.00 GiB` unload.
+  - **`tensa-ops` `cuda_bench` (A100-80GB)**: `bf16_gemm (2048×4096×4096)` **`154.38 TFLOPS`**, `qmm_4b` **`53.69 TFLOPS`**, `qmm_8b` **`50.01 TFLOPS`**, `f32_gemv` **`1,763.1 GB/s`**, `bf16_gemv` **`1,723.3 GB/s`**.
 - **[`results/2026-12-14-l4-cuda-kernel-verify.json`](results/2026-12-14-l4-cuda-kernel-verify.json)** — NVIDIA L4 (`SM 8.9`, `58` SMs, `22.5 GiB` VRAM, CUDA `13.0` / `libnvrtc.so.13.0.88`, **Post-PR #43–#48 Full CUDA NVRTC Kernel & Build Verification**):
   - All 7 model families (`tensa-ops`, `voxcpm`, `index-tts`, `unlimited-svg`, `cohere-asr`, `ace-music` 16/16, `ltx` 9/9 + DiT/Gemma/VAE 4/4) compiled cleanly via NVRTC with zero syntax/PTX errors and passed GPU numerical parity (fixing 2 SM80 TF32 tolerance assertions in `index-tts` in PR #50).
   - `tensa-ops` `cuda_bench` on 72W L4: `bf16_gemm` **`83.75 TFLOPS`**, `qmm_4b` **`39.74 TFLOPS`**, `qmm_8b` **`34.65 TFLOPS`**, `qmv_8b` **`1,006.8 GB/s`** (L2-hot), `bf16_gemv` **`1,583.9 GB/s`** (L2-hot).

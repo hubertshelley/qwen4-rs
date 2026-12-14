@@ -63,12 +63,12 @@ All 7 models ran end-to-end through the single unified Rust binary and verified 
 | Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80) | Resident → Unload VRAM |
 | :--- | :--- | ---: | ---: | ---: |
 | **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / `B=16` Distinct | **`132.2`** (`B=1` MTP) · **`240.8`** (`B=8` HTTP) | **`257.5`** (`B=1`) · **`1,075.0`** (`B=16`) · **`1,428.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
-| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`125.3 ms`** eng (40GB, `39.8×`) · **`390 ms`** CLI e2e (80GB) | `1.17–1.57 GiB -> 0.00 GiB` |
-| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`1.34–1.62 s`** (**`3.94–3.96× RT`**) | `3.06–3.58 GiB -> 0.00 GiB` |
-| **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`5.19 s`** / `5.50 s` audio (**`1.06× RT`**) | `2.07–2.15 GiB -> 0.00 GiB` |
-| **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | **`6.21–6.47 s`** / `10 s` stereo (**`1.55–1.61× RT`**, `4.0×` speedup) | **`49.0 s`** (`15 s`) · **`79.6 s`** (`30 s`, `0.38× RT`, pre-opt) | `7.10–7.35 GiB -> 0.00 GiB` |
+| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`125.3 ms`** eng (40GB, `39.8×`) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI e2e (80GB) | `1.17–1.57 GiB -> 0.00 GiB` |
+| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`1.17–1.56 s`** (**`4.30–4.40× RT`** on 80GB & 40GB) | `3.06–3.58 GiB -> 0.00 GiB` |
+| **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`1.40 s`** / `5.12 s` audio (**`3.65× RT`**, `3.44×` speedup · `3.66×` on 40GB) | `2.15–3.59 GiB -> 0.00 GiB` |
+| **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | **`6.21–6.47 s`** / `10 s` stereo (**`1.55–1.61× RT`**, `4.0×` speedup) | **`7.25 s`** (`10 s`, `1.38×`) · **`12.07 s`** (`15 s`, `4.06×`) · **`20.11 s`** (`30 s`, **`1.49× RT`**) | `7.10–7.26 GiB -> 0.00 GiB` |
 | **`LTX-2.5`** (`22B INT8`) | Joint video + 48 kHz stereo AAC | Metal 4 NAX (23/23 GPU kernel & DiT/VAE tests verified) | **`14.9 s`** (`draft 25f`) · **`29.7 s`** (`balanced 49f`) | `37.1 GiB -> 0.00 GiB` |
-| **`Unlimited-SVG`** (`Q8` / `Q4`) | DeepEncoder + 64-expert MoE SVG | **`2.60 s`** Q8 (`276.4 tok/s`) · **`2.18 s`** Q4 (`368.4 tok/s`) | **`3.02–3.22 s`** Q8 (`303.8 tok/s` eng, pre-opt) | `5.03–5.78 GiB -> 0.00 GiB` |
+| **`Unlimited-SVG`** (`Q8` / `Q4`) | DeepEncoder + 64-expert MoE SVG | **`2.60 s`** Q8 (`276.4 tok/s`) · **`2.18 s`** Q4 (`368.4 tok/s`) | **`1.66 s`** Q8 CLI e2e (**`1.94×` faster** vs `3.22 s`) | `5.03–5.74 GiB -> 0.00 GiB` |
 
 ---
 
@@ -132,25 +132,25 @@ Source: [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-me
 
 ### 5. Same-Machine Multimodal Shootouts & Deep-Optimization Gains
 
-Sources: [`2026-12-14-m5-pro-metal-multimodal-opt.json`](benchmarks/results/2026-12-14-m5-pro-metal-multimodal-opt.json), [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json), and [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json).
+Sources: [`2026-12-14-a100-80gb-multimodal-opt.json`](benchmarks/results/2026-12-14-a100-80gb-multimodal-opt.json), [`2026-12-14-m5-pro-metal-multimodal-opt.json`](benchmarks/results/2026-12-14-m5-pro-metal-multimodal-opt.json), [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-metal.json), and [`2026-12-13-a100-cuda.json`](benchmarks/results/2026-12-13-a100-cuda.json).
 
 | Modality & Hardware Cohort | `tensa 0.1.0` (Optimized) | Same-Machine Baseline(s) / Prior | Notes |
 | :--- | :--- | :--- | :--- |
 | **ASR — Apple M5 Pro (`5.0 s` / `9.97 s` engine)** | **`48.4–50.5 ms` (`99–103× RT`)** BF16 Dual · **`43.2 ms` (`116×`)** Q4 Dual | Prior `tensa` BF16 Dual: `128.1 ms` (`39×`) · `whisper.cpp` Metal (`5.76 s`): `262.8 ms` (`21.9×`) | `2,116 tok/s` decoder (`3.65×`); `9.97 s` `filler_en.wav` in **`76.3 ms` (`130.7× RT`)** |
-| **ASR — NVIDIA A100-40GB (`5.76 s` WAV)** | **`125.3 ms` (`39.8× RT`)** engine | `faster-whisper 1.2.1`: `158.1 ms` (`beam=1`), `218.9 ms` (`beam=5`); `PyTorch`: `166.1 ms` | Single-encode dual-track verbatim + clean + filler diff |
-| **48 kHz TTS — Apple M5 Pro (`VoxCPM2-8bit`)** | **`4.36–4.42× RT`** (`1.06–1.64 s`), **`0.65 s`** cold+1st | `mlx-audio 0.6.10`: `2.36–3.08× RT` warm, `2.00 s` load alone | **`tensa` beats `mlx-audio` by 1.44×** (`2.15×` vs prior `2.06×`); `3.06 -> 0.00 GiB` |
-| **Voice Clone — Apple M5 Pro (`IndexTTS-2.5`)** | **`1.99 s` (`3.21× RT`)** for `6.40 s` audio | Prior `tensa`: `7.01 s` (`0.91× RT`) | **`3.52×` faster** — CFM DiT **`5.21×`** (`4,263 -> 818 ms`), BigVGANv2 **`7.05×`** (`1,578 -> 224 ms`) |
-| **48 kHz Music — Apple M5 Pro (`ACE-Music-V1-Flash`)** | **`6.21–6.47 s` (`1.55–1.61× RT`)** for `10 s` stereo | Prior `tensa`: `25.00 s` (`0.40× RT`, cold `31.04 -> 12.90 s`) | **`3.86–4.03×` faster** — SpecDecoder **`9.46×`**, LM Plan **`4.05×`**, LM Music **`3.54×`** (`137 tok/s`), `max_abs_diff = 0.0` |
-| **Image→SVG — Apple M5 Pro (`Unlimited-SVG`)** | **`2.60 s` (Q8)** / **`2.18 s` (Q4)** full trace | Prior `tensa` Q8: `8.14 s` (`225.1 tok/s`) | **`3.13× / 3.73×` faster** — Vision Tower **`6.46×`**, MoE Prefill **`7.49×`**, Decode `276.4 / 368.4 tok/s`, 32/32 `EXACT` |
+| **ASR — NVIDIA A100 (`5.12–5.76 s` WAV)** | **`125.3 ms` (`39.8× RT`)** eng (40GB) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI (80GB) | `faster-whisper 1.2.1`: `158.1 ms` (`beam=1`), `218.9 ms` (`beam=5`); prior A100 CLI: `390.0 ms` | Single-encode dual-track verbatim + clean + filler diff (`-21%` CLI e2e) |
+| **48 kHz TTS — Apple M5 Pro & A100 (`VoxCPM2-8bit`)** | M5 Pro: **`4.36–4.42× RT`** (`0.65 s` cold+1st) · A100: **`4.40× RT`** (80GB & 40GB) | M5 `mlx-audio 0.6.10`: `2.36–3.08× RT` (`2.00 s` load) · prior A100: `3.96× RT` | **`tensa` beats `mlx-audio` by 1.44×** (`2.15×` vs prior M5); `0.00 GiB` unload |
+| **Voice Clone — M5 Pro & A100 (`IndexTTS-2.5`)** | M5 Pro: **`1.99 s` (`3.21× RT`)** · A100-80GB: **`1.40 s` (`3.65× RT`)** · 40GB: **`1.18 s` (`3.66×`)** | Prior M5: `7.01 s` (`0.91×`) · Prior A100-80GB: `5.19 s` (`1.06×`) | **`3.52×` on M5 Pro & `3.44×` on A100** — CFM DiT `5.21×`, BigVGANv2 `7.05×` |
+| **48 kHz Music — M5 Pro & A100 (`ACE-Music-V1-Flash`)** | M5 Pro `10 s`: **`6.21 s` (`1.61× RT`)** · A100-80GB `15 s` / `30 s`: **`12.07 s` (`1.24×`)** / **`20.11 s` (`1.49× RT`)** | Prior M5 `10 s`: `25.00 s` (`0.40×`) · Prior A100 `15 s` / `30 s`: `49.02 s` / `79.56 s` (`0.31–0.38×`) | **`4.03×` on M5 Pro & `3.96–4.06×` on A100-80GB** — faster than realtime on both! |
+| **Image→SVG — M5 Pro & A100 (`Unlimited-SVG`)** | M5 Pro: **`2.60 s` (Q8)** / **`2.18 s` (Q4)** · A100-80GB Q8: **`1.66 s`** (CLI e2e) | Prior M5 Q8: `8.14 s` · Prior A100-80GB Q8: `3.22 s` (exact same `364 B` output) | **`3.13–3.73×` on M5 Pro & `1.94×` on A100-80GB** — Vision Tower `6.46×`, Prefill `7.49×` |
 
-**Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB, `1,555 GB/s` HBM2e):**
+**Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB / A100-SXM4-80GB):**
 
-| Kernel | Shape | Round 1 | Final Optimized | Speedup | Key Optimization |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **`bf16_gemm`** | `2048×4096×4096` | `30.47 TFLOPS` | **`146.20 TFLOPS`** | **4.80×** | `128×128×32`, 3-stage `cp.async`, `ldmatrix.x4` double-buffer, L2 swizzle |
-| **`qmm_4b` / `qmm_8b`** | `512×4096×4096` | `19.07` / `11.55` | **`60.55`** / **`50.97 TFLOPS`** | **3.18–4.41×** | Vectorized nibble/byte dequant + 3-stage `cp.async` + Tensor Core MMA |
-| **`qmv_8b`** | `1×4096×4096` | `357.9 GB/s` | **`971.1 GB/s`** | **2.71×** | Parallel-across-groups `uint4+uint2` loads (doubles A100 VoxCPM2 speed) |
-| **`rmsnorm_bf16` / `bf16_gemv`** | `1024×4096` / `1×4096×4096` | `803.1 GB/s` | **`1,691.8`** / **`1,575.4 GB/s`** | **2.11× / Sat.** | 128-bit `uint4` vectorized loads/stores (saturating `1,555 GB/s` HBM2e + L2) |
+| Kernel | Shape | A100-40GB R1 | A100-40GB Final | A100-80GB Final | Speedup | Key Optimization |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`bf16_gemm`** | `2048×4096×4096` | `30.47 TFLOPS` | **`147.10 TFLOPS`** | **`154.38 TFLOPS`** | **4.83–5.07×** | `128×128×32`, 3-stage `cp.async`, `ldmatrix.x4` double-buffer, L2 swizzle |
+| **`qmm_4b` / `qmm_8b`** | `512×4096×4096` | `19.07` / `11.55` | **`60.55`** / **`50.97 TFLOPS`** | **`53.69`** / **`50.01 TFLOPS`** | **3.18–4.41×** | Vectorized nibble/byte dequant + 3-stage `cp.async` + Tensor Core MMA |
+| **`qmv_8b`** | `1×4096×4096` | `357.9 GB/s` | **`978.9 GB/s`** | **`1,006.2 GB/s`** | **2.73–2.81×** | Parallel-across-groups `uint4+uint2` loads |
+| **`f32_gemv` / `bf16_gemv`** | `1×1024×4096` / `1×4096×4096` | `803.1 GB/s` | **`1,712.6`** / **`1,598.5 GB/s`** | **`1,763.1`** / **`1,723.3 GB/s`** | **Sat. HBM+L2** | 128-bit `uint4` vectorized loads/stores |
 
 ---
 
