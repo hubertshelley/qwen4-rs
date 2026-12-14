@@ -21,12 +21,13 @@ use ace_music_metal_runtime::{
     },
     gdn_attn::{
         CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
-        encode_gdn_recurrent_scan_f32, encode_partial_rope_bf16, encode_sdpa_gqa_gated_bf16,
-        encode_split_q_gate_bf16,
+        encode_gdn_chunkwise_wy_f32, encode_partial_rope_bf16, encode_sdpa_gqa_gated_bf16,
+        encode_split_q_gate_bf16, gdn_wy_scratch_bytes,
     },
     ops::{
-        encode_add_bf16, encode_bf16_to_f32, encode_embed_lookup_bf16, encode_linear,
-        encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_swiglu_bf16,
+        encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_bf16_to_f32,
+        encode_embed_lookup_bf16, encode_linear, encode_rmsnorm_gated_bf16,
+        encode_rmsnorm_offset_bf16, encode_swiglu_bf16, encode_swiglu_split_bf16,
     },
 };
 use ace_music_rs_core::{WINDOW_FRAMES, WeightPrecision};
@@ -204,10 +205,8 @@ pub struct DitGdnLayer {
     pub refiner: Option<AudioRefinerWeights>,
     /// Zero-centered `post_attention_layernorm` (`1 + w`).
     pub post_layernorm: MetalBuffer,
-    /// `mlp.gate_proj`, `mlp.up_proj`, `mlp.down_proj`.
-    pub mlp_gate: LinearWeight,
-    /// `mlp.up_proj`.
-    pub mlp_up: LinearWeight,
+    /// Stacked `mlp.gate_proj` + `mlp.up_proj` `[2 * intermediate, H]`.
+    pub mlp_gate_up: LinearWeight,
     /// `mlp.down_proj`.
     pub mlp_down: LinearWeight,
 }
@@ -233,10 +232,8 @@ pub struct DitFullAttnLayer {
     pub refiner: Option<AudioRefinerWeights>,
     /// Zero-centered `post_attention_layernorm` (`1 + w`).
     pub post_layernorm: MetalBuffer,
-    /// `mlp.gate_proj`.
-    pub mlp_gate: LinearWeight,
-    /// `mlp.up_proj`.
-    pub mlp_up: LinearWeight,
+    /// Stacked `mlp.gate_proj` + `mlp.up_proj` `[2 * intermediate, H]`.
+    pub mlp_gate_up: LinearWeight,
     /// `mlp.down_proj`.
     pub mlp_down: LinearWeight,
 }
@@ -352,8 +349,7 @@ impl DitModel {
                         residency.add_buffer(&r.value);
                     }
                     residency.add_buffer(&g.post_layernorm);
-                    g.mlp_gate.add_to_residency(&mut residency);
-                    g.mlp_up.add_to_residency(&mut residency);
+                    g.mlp_gate_up.add_to_residency(&mut residency);
                     g.mlp_down.add_to_residency(&mut residency);
                 }
                 DitLayer::FullAttn(a) => {
@@ -369,8 +365,7 @@ impl DitModel {
                         residency.add_buffer(&r.value);
                     }
                     residency.add_buffer(&a.post_layernorm);
-                    a.mlp_gate.add_to_residency(&mut residency);
-                    a.mlp_up.add_to_residency(&mut residency);
+                    a.mlp_gate_up.add_to_residency(&mut residency);
                     a.mlp_down.add_to_residency(&mut residency);
                 }
             }
@@ -505,18 +500,10 @@ impl DitModel {
                 reader.load_bf16_buffer(&ctx, &format!("{lp}.input_layernorm.weight"))?;
             let post_layernorm =
                 reader.load_bf16_buffer(&ctx, &format!("{lp}.post_attention_layernorm.weight"))?;
-            let mlp_gate = reader.load_linear_flex(
+            let mlp_gate_up = reader.load_stacked_linear_flex(
                 &ctx,
                 &format!("{lp}.mlp.gate_proj.weight"),
-                None,
-                false,
-                precision,
-            )?;
-            let mlp_up = reader.load_linear_flex(
-                &ctx,
                 &format!("{lp}.mlp.up_proj.weight"),
-                None,
-                false,
                 precision,
             )?;
             let mlp_down = reader.load_linear_flex(
@@ -593,8 +580,7 @@ impl DitModel {
                     o_proj,
                     refiner,
                     post_layernorm,
-                    mlp_gate,
-                    mlp_up,
+                    mlp_gate_up,
                     mlp_down,
                 }));
             } else {
@@ -653,8 +639,7 @@ impl DitModel {
                     out_proj,
                     refiner,
                     post_layernorm,
-                    mlp_gate,
-                    mlp_up,
+                    mlp_gate_up,
                     mlp_down,
                 }));
             }
@@ -685,12 +670,10 @@ impl DitModel {
     /// Evaluates one velocity prediction `v(x_t, t)` for `frames` audio frames conditioned on
     /// `prefix_cond` (`[prefix_len, H]` projected prompt+lyrics embeddings) and `music_tokens`.
     ///
-    /// Executes all 24 layers + Audio Refiner in a single Metal `CommandBatch` (watch-dog safe
-    /// per NFE step, `< 300 ms`).
+    /// Executes all 24 layers + Audio Refiner in a single GPU `CommandBatch`.
     ///
     /// # Errors
-    /// Returns [`DitError`] on shape mismatch or Metal GPU failure.
-    #[allow(clippy::too_many_lines)]
+    /// Returns [`DitError`] on shape mismatch or GPU failure.
     pub fn predict_velocity(
         &self,
         x_t_f32: &[f32],
@@ -699,15 +682,20 @@ impl DitModel {
         prefix_cond: &[bf16],
         prefix_len: usize,
     ) -> DitResult<Vec<f32>> {
+        let mut ws = self.prepare_window_workspace(music_tokens, prefix_cond, prefix_len)?;
+        self.predict_velocity_with_workspace(&mut ws, x_t_f32, t)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_window_workspace(
+        &self,
+        music_tokens: &[u32],
+        prefix_cond: &[bf16],
+        prefix_len: usize,
+    ) -> DitResult<DitWindowWorkspace> {
         let frames = music_tokens.len();
         let ch = self.cfg.latent_channels;
         let h = self.cfg.hidden_size;
-        if x_t_f32.len() != frames.saturating_mul(ch) {
-            return Err(DitError::Shape(format!(
-                "x_t len {} != {frames} * {ch}",
-                x_t_f32.len()
-            )));
-        }
         if prefix_cond.len() != prefix_len.saturating_mul(h) {
             return Err(DitError::Shape(format!(
                 "prefix_cond len {} != {prefix_len} * {h}",
@@ -722,9 +710,6 @@ impl DitModel {
         let q_tot = self.cfg.num_q_heads * self.cfg.head_dim;
         let kv_tot = self.cfg.num_kv_heads * self.cfg.head_dim;
 
-        // Prepare host inputs: x_t BF16, cyclically tiled multi-frame silence source, mask IDs,
-        // and every-5-frame time marks (`acemusic/backend/pytorch/dit.py:320`).
-        let x_bf16: Vec<bf16> = x_t_f32.iter().map(|&v| bf16::from_f32(v)).collect();
         let silence_frames = self.proj.silence_frame.len() / ch;
         if silence_frames == 0 || !self.proj.silence_frame.len().is_multiple_of(ch) {
             return Err(DitError::Shape(format!(
@@ -751,42 +736,115 @@ impl DitModel {
                 }
             })
             .collect();
-        let t_sin = sinusoid_timestep_f32(t, self.cfg.timestep_dim);
 
-        let x_buf = self.ctx.buffer_from_slice(&x_bf16)?;
         let src_buf = self.ctx.buffer_from_slice(&src_bf16)?;
         let mask_id_buf = self.ctx.buffer_from_slice(&mask_ids)?;
         let time_id_buf = self.ctx.buffer_from_slice(&time_ids)?;
         let tok_id_buf = self.ctx.buffer_from_slice(music_tokens)?;
-        let t_sin_buf = self.ctx.buffer_from_slice(&t_sin)?;
+        let tok_emb_buf = self
+            .ctx
+            .alloc_buffer(frames * self.proj.music_embed_dim * 2)?;
 
-        // Pack prefix + null_vocal into a host-initialized sequence buffer; t_embed & audio_h
-        // are written by Metal kernels before layer 0.
-        let mut seq_init = vec![bf16::ZERO; total_seq * h];
-        if let Some(dst) = seq_init.get_mut(..prefix_len * h) {
+        let src_h = self.ctx.alloc_buffer(frames * h * 2)?;
+        let mask_h = self.ctx.alloc_buffer(frames * h * 2)?;
+        let time_h = self.ctx.alloc_buffer(frames * h * 2)?;
+        let tok_h = self.ctx.alloc_buffer(frames * h * 2)?;
+
+        // Precompute static conditioning projections ONCE for all 16 NFE steps in this window!
+        let init_batch = self.ctx.begin_unretained_batch()?;
+        encode_linear(
+            &self.ctx,
+            &init_batch,
+            src_buf.as_slice(),
+            &self.proj.src_proj,
+            src_h.as_slice(),
+            frames,
+        )?;
+        encode_embed_lookup_bf16(
+            &self.ctx,
+            &init_batch,
+            self.proj.mask_embed.as_slice(),
+            mask_id_buf.as_slice(),
+            mask_h.as_slice(),
+            frames,
+            h,
+            2,
+        )?;
+        encode_embed_lookup_bf16(
+            &self.ctx,
+            &init_batch,
+            self.proj.time_embed.as_slice(),
+            time_id_buf.as_slice(),
+            time_h.as_slice(),
+            frames,
+            h,
+            self.proj.time_embed_rows,
+        )?;
+        encode_embed_lookup_bf16(
+            &self.ctx,
+            &init_batch,
+            self.proj.music_token_embed.as_slice(),
+            tok_id_buf.as_slice(),
+            tok_emb_buf.as_slice(),
+            frames,
+            self.proj.music_embed_dim,
+            self.proj.music_vocab_size,
+        )?;
+        encode_linear(
+            &self.ctx,
+            &init_batch,
+            tok_emb_buf.as_slice(),
+            &self.proj.music_token_proj,
+            tok_h.as_slice(),
+            frames,
+        )?;
+        init_batch.commit_and_wait()?;
+
+        let mut prefix_and_vocal = vec![bf16::ZERO; (prefix_len + 1) * h];
+        if let Some(dst) = prefix_and_vocal.get_mut(..prefix_len * h) {
             dst.copy_from_slice(prefix_cond);
         }
-        if let Some(dst) = seq_init.get_mut(prefix_len * h..(prefix_len + 1) * h) {
+        if let Some(dst) = prefix_and_vocal.get_mut(prefix_len * h..(prefix_len + 1) * h) {
             dst.copy_from_slice(&self.proj.null_vocal_token);
         }
-        let seq_buf = self.ctx.buffer_from_slice(&seq_init)?;
+
+        let x_buf = self.ctx.alloc_buffer(frames * ch * 2)?;
+        let t_sin_buf = self.ctx.alloc_buffer(self.cfg.timestep_dim * 2)?;
+        let seq_buf = self.ctx.alloc_buffer(total_seq * h * 2)?;
+        let gdn_state = self.ctx.buffer_from_slice(&vec![
+            0.0f32;
+            self.cfg.gdn_num_v_heads
+                * self.cfg.gdn_head_k_dim
+                * self.cfg.gdn_head_v_dim
+        ])?;
+        let conv_dummy = self
+            .ctx
+            .alloc_buffer((self.cfg.gdn_conv_kernel - 1) * conv_dim * 2)?;
+        let ones_h = self.ctx.buffer_from_slice(&vec![bf16::ONE; h])?;
 
         let align256 = |bytes: usize| -> usize { bytes.saturating_add(255) & !255 };
+        let wy_bytes = gdn_wy_scratch_bytes(
+            total_seq,
+            self.cfg.gdn_num_v_heads,
+            self.cfg.gdn_head_k_dim,
+            self.cfg.gdn_head_v_dim,
+        );
         let arena_bytes = [
-            align256(frames * h * 2) * 5,
+            align256(frames * h * 2) * 2,
             align256(frames * 4 * h * 2),
-            align256(frames * self.proj.music_embed_dim * 2),
             align256(h * 2),
             align256(total_seq * h * 2) * 2,
             align256(total_seq * conv_dim * 2) * 2,
             align256(total_seq * val_dim * 2) * 2,
             align256(total_seq * self.cfg.gdn_num_v_heads * 2) * 4,
             align256(total_seq * val_dim * 4) * 2,
+            align256(wy_bytes),
             align256(total_seq * 2 * q_tot * 2),
             align256(total_seq * q_tot * 2) * 3,
             align256(total_seq * kv_tot * 2) * 2,
             align256(frames * h * 2) * 3,
-            align256(total_seq * self.cfg.intermediate_size * 2) * 2,
+            align256(total_seq * 2 * self.cfg.intermediate_size * 2),
+            align256(total_seq * self.cfg.intermediate_size * 2),
             align256(frames * ch * 2),
             align256(frames * ch * 4),
             1024 * 1024,
@@ -796,64 +854,126 @@ impl DitModel {
         .max(32 * 1024 * 1024);
         let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
 
-        let target_h = arena.alloc_elems::<bf16>(frames * h)?;
-        let src_h = arena.alloc_elems::<bf16>(frames * h)?;
-        let mask_h = arena.alloc_elems::<bf16>(frames * h)?;
-        let time_h = arena.alloc_elems::<bf16>(frames * h)?;
-        let concat_4h = arena.alloc_elems::<bf16>(frames * 4 * h)?;
-        let tok_emb = arena.alloc_elems::<bf16>(frames * self.proj.music_embed_dim)?;
-        let tok_h = arena.alloc_elems::<bf16>(frames * h)?;
-        let t_h1 = arena.alloc_elems::<bf16>(h)?;
+        Ok(DitWindowWorkspace {
+            frames,
+            prefix_len,
+            audio_start,
+            total_seq,
+            prefix_and_vocal,
+            src_h,
+            mask_h,
+            time_h,
+            tok_h,
+            x_buf,
+            t_sin_buf,
+            seq_buf,
+            gdn_state,
+            conv_dummy,
+            ones_h,
+            arena,
+        })
+    }
 
-        let norm_buf = arena.alloc_elems::<bf16>(total_seq * h)?;
-        let mixer_out = arena.alloc_elems::<bf16>(total_seq * h)?;
-        let qkv_buf = arena.alloc_elems::<bf16>(total_seq * conv_dim)?;
-        let mixed_buf = arena.alloc_elems::<bf16>(total_seq * conv_dim)?;
-        let z_buf = arena.alloc_elems::<bf16>(total_seq * val_dim)?;
-        let b_buf = arena.alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
-        let a_buf = arena.alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
-        let b_rev = arena.alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
-        let a_rev = arena.alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
-        let gdn_y_f32 = arena.alloc_elems::<f32>(total_seq * val_dim)?;
-        let gdn_y_unrev = arena.alloc_elems::<f32>(total_seq * val_dim)?;
-        let gdn_normed = arena.alloc_elems::<bf16>(total_seq * val_dim)?;
-        let gdn_state_zero =
-            vec![
-                0.0f32;
-                self.cfg.gdn_num_v_heads * self.cfg.gdn_head_k_dim * self.cfg.gdn_head_v_dim
-            ];
-        let gdn_state = self.ctx.buffer_from_slice(&gdn_state_zero)?;
-        let conv_dummy = self
-            .ctx
-            .alloc_buffer((self.cfg.gdn_conv_kernel - 1) * conv_dim * 2)?;
+    #[allow(clippy::too_many_lines)]
+    fn predict_velocity_with_workspace(
+        &self,
+        ws: &mut DitWindowWorkspace,
+        x_t_f32: &[f32],
+        t: f32,
+    ) -> DitResult<Vec<f32>> {
+        let frames = ws.frames;
+        let prefix_len = ws.prefix_len;
+        let audio_start = ws.audio_start;
+        let total_seq = ws.total_seq;
+        let ch = self.cfg.latent_channels;
+        let h = self.cfg.hidden_size;
+        if x_t_f32.len() != frames.saturating_mul(ch) {
+            return Err(DitError::Shape(format!(
+                "x_t len {} != {frames} * {ch}",
+                x_t_f32.len()
+            )));
+        }
 
-        let q_gate_buf = arena.alloc_elems::<bf16>(total_seq * 2 * q_tot)?;
-        let q_buf = arena.alloc_elems::<bf16>(total_seq * q_tot)?;
-        let gate_buf = arena.alloc_elems::<bf16>(total_seq * q_tot)?;
-        let k_buf = arena.alloc_elems::<bf16>(total_seq * kv_tot)?;
-        let v_buf = arena.alloc_elems::<bf16>(total_seq * kv_tot)?;
-        let attn_out = arena.alloc_elems::<bf16>(total_seq * q_tot)?;
+        let conv_dim = self.cfg.gdn_conv_dim();
+        let val_dim = self.cfg.gdn_num_v_heads * self.cfg.gdn_head_v_dim;
+        let q_tot = self.cfg.num_q_heads * self.cfg.head_dim;
+        let kv_tot = self.cfg.num_kv_heads * self.cfg.head_dim;
 
-        let ref_q_buf = arena.alloc_elems::<bf16>(frames * h)?;
-        let ref_delta = arena.alloc_elems::<bf16>(frames * h)?;
+        let x_bf16: Vec<bf16> = x_t_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+        let t_sin = sinusoid_timestep_f32(t, self.cfg.timestep_dim);
+        ws.x_buf.write_slice(0, &x_bf16)?;
+        ws.t_sin_buf.write_slice(0, &t_sin)?;
+        ws.seq_buf.write_slice(0, &ws.prefix_and_vocal)?;
 
-        let mlp_gate = arena.alloc_elems::<bf16>(total_seq * self.cfg.intermediate_size)?;
-        let mlp_up = arena.alloc_elems::<bf16>(total_seq * self.cfg.intermediate_size)?;
+        ws.arena.reset();
+        let target_h = ws.arena.alloc_elems::<bf16>(frames * h)?;
+        let concat_4h = ws.arena.alloc_elems::<bf16>(frames * 4 * h)?;
+        let t_h1 = ws.arena.alloc_elems::<bf16>(h)?;
 
-        let audio_proj_out = arena.alloc_elems::<bf16>(frames * h)?;
-        let flow_out_bf16 = arena.alloc_elems::<bf16>(frames * ch)?;
-        let flow_out_f32 = arena.alloc_elems::<f32>(frames * ch)?;
+        let norm_buf = ws.arena.alloc_elems::<bf16>(total_seq * h)?;
+        let mixer_out = ws.arena.alloc_elems::<bf16>(total_seq * h)?;
+        let qkv_buf = ws.arena.alloc_elems::<bf16>(total_seq * conv_dim)?;
+        let mixed_buf = ws.arena.alloc_elems::<bf16>(total_seq * conv_dim)?;
+        let z_buf = ws.arena.alloc_elems::<bf16>(total_seq * val_dim)?;
+        let b_buf = ws
+            .arena
+            .alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
+        let a_buf = ws
+            .arena
+            .alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
+        let b_rev = ws
+            .arena
+            .alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
+        let a_rev = ws
+            .arena
+            .alloc_elems::<bf16>(total_seq * self.cfg.gdn_num_v_heads)?;
+        let gdn_y_f32 = ws.arena.alloc_elems::<f32>(total_seq * val_dim)?;
+        let gdn_y_unrev = ws.arena.alloc_elems::<f32>(total_seq * val_dim)?;
+        let gdn_normed = ws.arena.alloc_elems::<bf16>(total_seq * val_dim)?;
+        let wy_scratch = if total_seq >= 32 {
+            let need = gdn_wy_scratch_bytes(
+                total_seq,
+                self.cfg.gdn_num_v_heads,
+                self.cfg.gdn_head_k_dim,
+                self.cfg.gdn_head_v_dim,
+            );
+            ws.arena.alloc(need).ok()
+        } else {
+            None
+        };
 
-        let t_slot = seq_buf.subslice((prefix_len + 1) * h * 2, h * 2)?;
-        let audio_slot = seq_buf.subslice(audio_start * h * 2, frames * h * 2)?;
+        let q_gate_buf = ws.arena.alloc_elems::<bf16>(total_seq * 2 * q_tot)?;
+        let q_buf = ws.arena.alloc_elems::<bf16>(total_seq * q_tot)?;
+        let gate_buf = ws.arena.alloc_elems::<bf16>(total_seq * q_tot)?;
+        let k_buf = ws.arena.alloc_elems::<bf16>(total_seq * kv_tot)?;
+        let v_buf = ws.arena.alloc_elems::<bf16>(total_seq * kv_tot)?;
+        let attn_out = ws.arena.alloc_elems::<bf16>(total_seq * q_tot)?;
 
-        let batch = self.ctx.begin_batch()?;
+        let ref_q_buf = ws.arena.alloc_elems::<bf16>(frames * h)?;
+        let ref_delta = ws.arena.alloc_elems::<bf16>(frames * h)?;
 
-        // 1) Timestep MLP + Audio In-Context Packing
+        let mlp_gate_up = ws
+            .arena
+            .alloc_elems::<bf16>(total_seq * 2 * self.cfg.intermediate_size)?;
+        let mlp_act = ws
+            .arena
+            .alloc_elems::<bf16>(total_seq * self.cfg.intermediate_size)?;
+
+        let audio_proj_out = ws.arena.alloc_elems::<bf16>(frames * h)?;
+        let flow_out_bf16 = ws.arena.alloc_elems::<bf16>(frames * ch)?;
+        let flow_out_f32 = ws.arena.alloc_elems::<f32>(frames * ch)?;
+
+        let t_slot = ws.seq_buf.subslice((prefix_len + 1) * h * 2, h * 2)?;
+        let audio_slot = ws.seq_buf.subslice(audio_start * h * 2, frames * h * 2)?;
+
+        let batch = self.ctx.begin_unretained_batch()?;
+
+        // 1) Timestep MLP + Audio In-Context Packing (static src/mask/time/tok already
+        //    precomputed!)
         encode_linear(
             &self.ctx,
             &batch,
-            t_sin_buf.as_slice(),
+            ws.t_sin_buf.as_slice(),
             &self.proj.t_mlp_0,
             t_h1,
             1,
@@ -861,67 +981,23 @@ impl DitModel {
         encode_linear(
             &self.ctx,
             &batch,
-            x_buf.as_slice(),
+            ws.x_buf.as_slice(),
             &self.proj.target_proj,
             target_h,
             frames,
         )?;
-        encode_linear(
-            &self.ctx,
-            &batch,
-            src_buf.as_slice(),
-            &self.proj.src_proj,
-            src_h,
-            frames,
-        )?;
-        encode_embed_lookup_bf16(
-            &self.ctx,
-            &batch,
-            self.proj.mask_embed.as_slice(),
-            mask_id_buf.as_slice(),
-            mask_h,
-            frames,
-            h,
-            2,
-        )?;
-        encode_embed_lookup_bf16(
-            &self.ctx,
-            &batch,
-            self.proj.time_embed.as_slice(),
-            time_id_buf.as_slice(),
-            time_h,
-            frames,
-            h,
-            self.proj.time_embed_rows,
-        )?;
-        encode_embed_lookup_bf16(
-            &self.ctx,
-            &batch,
-            self.proj.music_token_embed.as_slice(),
-            tok_id_buf.as_slice(),
-            tok_emb,
-            frames,
-            self.proj.music_embed_dim,
-            self.proj.music_vocab_size,
-        )?;
-        batch.memory_barrier();
-
-        // SiLU(t_h1) via SwiGLU(t_h1, ones) or plain t_mlp_2; use a constant-1 buffer for SiLU
-        let ones_h = self.ctx.buffer_from_slice(&vec![bf16::ONE; h])?;
-        encode_swiglu_bf16(&self.ctx, &batch, t_h1, ones_h.as_slice(), t_h1, h)?;
+        encode_swiglu_bf16(&self.ctx, &batch, t_h1, ws.ones_h.as_slice(), t_h1, h)?;
         encode_dit_concat4_bf16(
-            &self.ctx, &batch, target_h, src_h, mask_h, time_h, concat_4h, frames, h,
-        )?;
-        encode_linear(
             &self.ctx,
             &batch,
-            tok_emb,
-            &self.proj.music_token_proj,
-            tok_h,
+            target_h,
+            ws.src_h.as_slice(),
+            ws.mask_h.as_slice(),
+            ws.time_h.as_slice(),
+            concat_4h,
             frames,
+            h,
         )?;
-        batch.memory_barrier();
-
         encode_linear(&self.ctx, &batch, t_h1, &self.proj.t_mlp_2, t_slot, 1)?;
         encode_linear(
             &self.ctx,
@@ -931,11 +1007,17 @@ impl DitModel {
             audio_slot,
             frames,
         )?;
-        batch.memory_barrier();
-        encode_add_bf16(&self.ctx, &batch, audio_slot, tok_h, audio_slot, frames * h)?;
-        batch.memory_barrier();
+        encode_add_bf16(
+            &self.ctx,
+            &batch,
+            audio_slot,
+            ws.tok_h.as_slice(),
+            audio_slot,
+            frames * h,
+        )?;
 
-        // 2) 24-layer bidirectional tower
+        // 2) 24-layer bidirectional tower (serial unretained batch, Chunkwise WY GDN, fused
+        //    add+norm & gate+up)
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             match layer {
                 DitLayer::Gdn(g) => {
@@ -943,14 +1025,13 @@ impl DitModel {
                     encode_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         g.input_layernorm.as_slice(),
                         norm_buf,
                         total_seq,
                         h,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(
                         &self.ctx,
@@ -963,14 +1044,13 @@ impl DitModel {
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_z, z_buf, total_seq)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_b, b_buf, total_seq)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_a, a_buf, total_seq)?;
-                    batch.memory_barrier();
 
                     encode_causal_conv1d_silu_bf16(
                         &self.ctx,
                         &batch,
                         qkv_buf,
                         g.conv1d_weight.as_slice(),
-                        conv_dummy.as_slice(),
+                        ws.conv_dummy.as_slice(),
                         mixed_buf,
                         CausalConv1dParams {
                             seq_len: total_seq,
@@ -1002,11 +1082,8 @@ impl DitModel {
                     } else {
                         (b_buf, a_buf)
                     };
-                    batch.memory_barrier();
 
-                    // GDN scan starts from zero state (commit_len = 0 leaves zero buffer
-                    // untouched!)
-                    encode_gdn_recurrent_scan_f32(
+                    encode_gdn_chunkwise_wy_f32(
                         &self.ctx,
                         &batch,
                         mixed_buf,
@@ -1014,8 +1091,9 @@ impl DitModel {
                         a_scan,
                         g.a_log_f32.as_slice(),
                         g.dt_bias_f32.as_slice(),
-                        gdn_state.as_slice(),
+                        ws.gdn_state.as_slice(),
                         gdn_y_f32,
+                        wy_scratch,
                         GdnScanParams {
                             seq_len: total_seq,
                             commit_len: 0,
@@ -1025,7 +1103,6 @@ impl DitModel {
                             head_v_dim: self.cfg.gdn_head_v_dim,
                         },
                     )?;
-                    batch.memory_barrier();
 
                     let y_for_norm = if is_odd_reverse {
                         encode_dit_reverse_rows_f32(
@@ -1036,7 +1113,6 @@ impl DitModel {
                             total_seq,
                             val_dim,
                         )?;
-                        batch.memory_barrier();
                         gdn_y_unrev
                     } else {
                         gdn_y_f32
@@ -1053,7 +1129,6 @@ impl DitModel {
                         self.cfg.gdn_head_v_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(
                         &self.ctx,
@@ -1063,10 +1138,7 @@ impl DitModel {
                         mixer_out,
                         total_seq,
                     )?;
-                    batch.memory_barrier();
 
-                    // Mandatory Layers 18..23 Audio Refiner (GDN: tap post-conv1d+SiLU query BEFORE
-                    // L2 norm!)
                     if let Some(refiner) = &g.refiner {
                         let q_dim = self.cfg.gdn_num_k_heads * self.cfg.gdn_head_k_dim;
                         encode_dit_extract_gdn_audio_q_bf16(
@@ -1081,7 +1153,6 @@ impl DitModel {
                             frames,
                             is_odd_reverse,
                         )?;
-                        batch.memory_barrier();
                         #[allow(clippy::cast_precision_loss)]
                         let ref_scale = 1.0f32 / (self.cfg.gdn_head_k_dim as f32).sqrt();
                         encode_sdpa_gqa_gated_bf16(
@@ -1103,7 +1174,6 @@ impl DitModel {
                                 q_offset: 0,
                             },
                         )?;
-                        batch.memory_barrier();
                         encode_dit_refiner_add_bf16(
                             &self.ctx,
                             &batch,
@@ -1114,88 +1184,70 @@ impl DitModel {
                             h,
                             refiner.scale,
                         )?;
-                        batch.memory_barrier();
                     }
 
-                    encode_add_bf16(
+                    encode_add_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         mixer_out,
-                        seq_buf.as_slice(),
-                        total_seq * h,
-                    )?;
-                    batch.memory_barrier();
-
-                    // MLP
-                    encode_rmsnorm_offset_bf16(
-                        &self.ctx,
-                        &batch,
-                        seq_buf.as_slice(),
                         g.post_layernorm.as_slice(),
+                        ws.seq_buf.as_slice(),
                         norm_buf,
                         total_seq,
                         h,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
                     encode_linear(
                         &self.ctx,
                         &batch,
                         norm_buf,
-                        &g.mlp_gate,
-                        mlp_gate,
+                        &g.mlp_gate_up,
+                        mlp_gate_up,
                         total_seq,
                     )?;
-                    encode_linear(&self.ctx, &batch, norm_buf, &g.mlp_up, mlp_up, total_seq)?;
-                    batch.memory_barrier();
-                    encode_swiglu_bf16(
+                    encode_swiglu_split_bf16(
                         &self.ctx,
                         &batch,
-                        mlp_gate,
-                        mlp_up,
-                        mlp_gate,
-                        total_seq * self.cfg.intermediate_size,
+                        mlp_gate_up,
+                        mlp_act,
+                        total_seq,
+                        self.cfg.intermediate_size,
                     )?;
-                    batch.memory_barrier();
                     encode_linear(
                         &self.ctx,
                         &batch,
-                        mlp_gate,
+                        mlp_act,
                         &g.mlp_down,
                         mixer_out,
                         total_seq,
                     )?;
-                    batch.memory_barrier();
                     encode_add_bf16(
                         &self.ctx,
                         &batch,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         mixer_out,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         total_seq * h,
                     )?;
-                    batch.memory_barrier();
                 }
                 DitLayer::FullAttn(a) => {
                     encode_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         a.input_layernorm.as_slice(),
                         norm_buf,
                         total_seq,
                         h,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(
                         &self.ctx, &batch, norm_buf, &a.q_proj, q_gate_buf, total_seq,
                     )?;
                     encode_linear(&self.ctx, &batch, norm_buf, &a.k_proj, k_buf, total_seq)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &a.v_proj, v_buf, total_seq)?;
-                    batch.memory_barrier();
 
                     encode_split_q_gate_bf16(
                         &self.ctx,
@@ -1207,7 +1259,6 @@ impl DitModel {
                         self.cfg.num_q_heads,
                         self.cfg.head_dim,
                     )?;
-                    batch.memory_barrier();
 
                     encode_rmsnorm_offset_bf16(
                         &self.ctx,
@@ -1229,7 +1280,6 @@ impl DitModel {
                         self.cfg.head_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_partial_rope_bf16(
                         &self.ctx,
@@ -1253,7 +1303,6 @@ impl DitModel {
                         0,
                         self.cfg.rope_theta,
                     )?;
-                    batch.memory_barrier();
 
                     #[allow(clippy::cast_precision_loss)]
                     let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
@@ -1276,13 +1325,9 @@ impl DitModel {
                             q_offset: 0,
                         },
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(&self.ctx, &batch, attn_out, &a.o_proj, mixer_out, total_seq)?;
-                    batch.memory_barrier();
 
-                    // Mandatory Layers 19, 23 Audio Refiner (Full Attn: post-RoPE normalized
-                    // query!)
                     if let Some(refiner) = &a.refiner {
                         encode_dit_extract_gdn_audio_q_bf16(
                             &self.ctx,
@@ -1296,7 +1341,6 @@ impl DitModel {
                             frames,
                             false,
                         )?;
-                        batch.memory_barrier();
                         encode_sdpa_gqa_gated_bf16(
                             &self.ctx,
                             &batch,
@@ -1316,7 +1360,6 @@ impl DitModel {
                                 q_offset: 0,
                             },
                         )?;
-                        batch.memory_barrier();
                         encode_dit_refiner_add_bf16(
                             &self.ctx,
                             &batch,
@@ -1327,68 +1370,52 @@ impl DitModel {
                             h,
                             refiner.scale,
                         )?;
-                        batch.memory_barrier();
                     }
 
-                    encode_add_bf16(
+                    encode_add_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         mixer_out,
-                        seq_buf.as_slice(),
-                        total_seq * h,
-                    )?;
-                    batch.memory_barrier();
-
-                    // MLP
-                    encode_rmsnorm_offset_bf16(
-                        &self.ctx,
-                        &batch,
-                        seq_buf.as_slice(),
                         a.post_layernorm.as_slice(),
+                        ws.seq_buf.as_slice(),
                         norm_buf,
                         total_seq,
                         h,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
                     encode_linear(
                         &self.ctx,
                         &batch,
                         norm_buf,
-                        &a.mlp_gate,
-                        mlp_gate,
+                        &a.mlp_gate_up,
+                        mlp_gate_up,
                         total_seq,
                     )?;
-                    encode_linear(&self.ctx, &batch, norm_buf, &a.mlp_up, mlp_up, total_seq)?;
-                    batch.memory_barrier();
-                    encode_swiglu_bf16(
+                    encode_swiglu_split_bf16(
                         &self.ctx,
                         &batch,
-                        mlp_gate,
-                        mlp_up,
-                        mlp_gate,
-                        total_seq * self.cfg.intermediate_size,
+                        mlp_gate_up,
+                        mlp_act,
+                        total_seq,
+                        self.cfg.intermediate_size,
                     )?;
-                    batch.memory_barrier();
                     encode_linear(
                         &self.ctx,
                         &batch,
-                        mlp_gate,
+                        mlp_act,
                         &a.mlp_down,
                         mixer_out,
                         total_seq,
                     )?;
-                    batch.memory_barrier();
                     encode_add_bf16(
                         &self.ctx,
                         &batch,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         mixer_out,
-                        seq_buf.as_slice(),
+                        ws.seq_buf.as_slice(),
                         total_seq * h,
                     )?;
-                    batch.memory_barrier();
                 }
             }
         }
@@ -1404,7 +1431,6 @@ impl DitModel {
             h,
             self.cfg.rms_norm_eps,
         )?;
-        batch.memory_barrier();
         encode_linear(
             &self.ctx,
             &batch,
@@ -1413,7 +1439,6 @@ impl DitModel {
             audio_proj_out,
             frames,
         )?;
-        batch.memory_barrier();
         encode_linear(
             &self.ctx,
             &batch,
@@ -1422,7 +1447,6 @@ impl DitModel {
             flow_out_bf16,
             frames,
         )?;
-        batch.memory_barrier();
         encode_bf16_to_f32(&self.ctx, &batch, flow_out_bf16, flow_out_f32, frames * ch)?;
         batch.commit_and_wait()?;
 
@@ -1507,16 +1531,38 @@ impl DitModel {
             "running DiT AB3 flow-matching window"
         );
 
+        let mut ws = self.prepare_window_workspace(music_tokens, prefix_cond, prefix_len)?;
         let _ = integrate_ab3::<fn(&[f32], f32) -> DitResult<Vec<f32>>>;
         integrate_ab3_with_progress(
             &init_noise,
             n_steps,
             shift,
             continuation,
-            |x_t, t| self.predict_velocity(x_t, t, music_tokens, prefix_cond, prefix_len),
+            |x_t, t| self.predict_velocity_with_workspace(&mut ws, x_t, t),
             on_step,
         )
     }
+}
+
+/// Pre-allocated per-window DiT workspace reused across all 16 AB3 ODE NFE steps so static
+/// conditioning (`src_h`, `mask_h`, `time_h`, `tok_h`) and scratch arenas are allocated once.
+struct DitWindowWorkspace {
+    frames: usize,
+    prefix_len: usize,
+    audio_start: usize,
+    total_seq: usize,
+    prefix_and_vocal: Vec<bf16>,
+    src_h: MetalBuffer,
+    mask_h: MetalBuffer,
+    time_h: MetalBuffer,
+    tok_h: MetalBuffer,
+    x_buf: MetalBuffer,
+    t_sin_buf: MetalBuffer,
+    seq_buf: MetalBuffer,
+    gdn_state: MetalBuffer,
+    conv_dummy: MetalBuffer,
+    ones_h: MetalBuffer,
+    arena: ScratchArena,
 }
 
 #[cfg(test)]
@@ -1602,8 +1648,7 @@ mod tests {
                     o_proj: linear(&ctx, cfg.hidden_size, q_tot),
                     refiner,
                     post_layernorm: bf16_buf(&ctx, cfg.hidden_size, 0.01),
-                    mlp_gate: linear(&ctx, cfg.intermediate_size, cfg.hidden_size),
-                    mlp_up: linear(&ctx, cfg.intermediate_size, cfg.hidden_size),
+                    mlp_gate_up: linear(&ctx, 2 * cfg.intermediate_size, cfg.hidden_size),
                     mlp_down: linear(&ctx, cfg.hidden_size, cfg.intermediate_size),
                 }));
             } else {
@@ -1626,8 +1671,7 @@ mod tests {
                     out_proj: linear(&ctx, cfg.hidden_size, val_dim),
                     refiner,
                     post_layernorm: bf16_buf(&ctx, cfg.hidden_size, 0.01),
-                    mlp_gate: linear(&ctx, cfg.intermediate_size, cfg.hidden_size),
-                    mlp_up: linear(&ctx, cfg.intermediate_size, cfg.hidden_size),
+                    mlp_gate_up: linear(&ctx, 2 * cfg.intermediate_size, cfg.hidden_size),
                     mlp_down: linear(&ctx, cfg.hidden_size, cfg.intermediate_size),
                 }));
             }

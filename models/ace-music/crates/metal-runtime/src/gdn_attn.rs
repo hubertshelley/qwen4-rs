@@ -233,7 +233,7 @@ pub fn encode_gdn_recurrent_scan_f32(
         "out_f32",
     )?;
 
-    let pso = ctx.pipeline("gdn_recurrent_scan_f32")?;
+    let pso = ctx.pipeline("gdn_recurrent_scan_fast_f32")?;
     let seq_u32 = checked_u32(params.seq_len, "seq_len")?;
     let commit_u32 = checked_u32(params.commit_len, "commit_len")?;
     let key_heads_u32 = checked_u32(params.num_k_heads, "num_k_heads")?;
@@ -255,7 +255,188 @@ pub fn encode_gdn_recurrent_scan_f32(
     batch.set_bytes(10, &val_heads_u32);
     batch.set_bytes(11, &key_dim_u32);
     batch.set_bytes(12, &val_dim_u32);
-    batch.dispatch_threadgroups((params.head_v_dim / 32, params.num_v_heads, 1), (32, 1, 1));
+    batch.dispatch_threadgroups((params.head_v_dim / 32, params.num_v_heads, 1), (128, 1, 1));
+    Ok(())
+}
+
+/// Returns the scratch buffer size in bytes required by [`encode_gdn_chunkwise_wy_f32`] for a
+/// chunk size of `C = 32`.
+#[must_use]
+pub const fn gdn_wy_scratch_bytes(
+    seq_len: usize,
+    num_v_heads: usize,
+    head_k_dim: usize,
+    head_v_dim: usize,
+) -> usize {
+    const CHUNK: usize = 32;
+    let num_chunks = seq_len.div_ceil(CHUNK);
+    let chunk_elems = CHUNK
+        .saturating_mul(
+            3usize
+                .saturating_mul(head_k_dim)
+                .saturating_add(head_v_dim)
+                .saturating_add(CHUNK),
+        )
+        .saturating_add(1);
+    num_v_heads
+        .saturating_mul(num_chunks)
+        .saturating_mul(chunk_elems)
+        .saturating_mul(4)
+}
+
+/// Dispatches Chunkwise Parallel WY Gated Delta Net (`C = 32`, strict FP32) when `seq_len >= 32`
+/// and `commit_len` is `0` or `seq_len`, otherwise delegating cleanly to
+/// [`encode_gdn_recurrent_scan_f32`].
+///
+/// # Errors
+/// Returns [`MetalError`] if dimensions are unsupported or buffers/scratch are undersized.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_chunkwise_wy_f32(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    mixed_bf16: BufferSlice<'_>,
+    b_raw_bf16: BufferSlice<'_>,
+    a_raw_bf16: BufferSlice<'_>,
+    a_log_f32: BufferSlice<'_>,
+    dt_bias_f32: BufferSlice<'_>,
+    state_f32: BufferSlice<'_>,
+    out_f32: BufferSlice<'_>,
+    wy_scratch_f32: Option<BufferSlice<'_>>,
+    params: GdnScanParams,
+) -> MetalResult<()> {
+    if params.seq_len == 0 {
+        return Ok(());
+    }
+    let need_scratch = gdn_wy_scratch_bytes(
+        params.seq_len,
+        params.num_v_heads,
+        params.head_k_dim,
+        params.head_v_dim,
+    );
+    let can_use_wy = params.seq_len >= 32
+        && (params.commit_len == 0 || params.commit_len == params.seq_len)
+        && params.head_k_dim.is_multiple_of(4)
+        && wy_scratch_f32
+            .is_some_and(|s| s.offset().is_multiple_of(16) && s.byte_len() >= need_scratch);
+
+    let Some(scratch) = wy_scratch_f32.filter(|_| can_use_wy) else {
+        return encode_gdn_recurrent_scan_f32(
+            ctx,
+            batch,
+            mixed_bf16,
+            b_raw_bf16,
+            a_raw_bf16,
+            a_log_f32,
+            dt_bias_f32,
+            state_f32,
+            out_f32,
+            params,
+        );
+    };
+
+    if params.head_k_dim == 0 || params.head_k_dim > 128 {
+        return Err(MetalError::Shape(format!(
+            "GDN head_k_dim={} must be in 1..=128",
+            params.head_k_dim
+        )));
+    }
+    if params.head_v_dim == 0 || !params.head_v_dim.is_multiple_of(32) {
+        return Err(MetalError::Shape(format!(
+            "GDN head_v_dim={} must be a positive multiple of 32",
+            params.head_v_dim
+        )));
+    }
+    if params.num_k_heads == 0 || !params.num_v_heads.is_multiple_of(params.num_k_heads) {
+        return Err(MetalError::Shape(format!(
+            "GDN num_v_heads={} must be a multiple of num_k_heads={}",
+            params.num_v_heads, params.num_k_heads
+        )));
+    }
+
+    let conv_dim = params
+        .num_k_heads
+        .saturating_mul(params.head_k_dim)
+        .saturating_mul(2)
+        .saturating_add(params.num_v_heads.saturating_mul(params.head_v_dim));
+    check_slice_bytes(
+        mixed_bf16,
+        params.seq_len.saturating_mul(conv_dim).saturating_mul(2),
+        "mixed_bf16",
+    )?;
+    let gate_bytes = params
+        .seq_len
+        .saturating_mul(params.num_v_heads)
+        .saturating_mul(2);
+    check_slice_bytes(b_raw_bf16, gate_bytes, "b_raw_bf16")?;
+    check_slice_bytes(a_raw_bf16, gate_bytes, "a_raw_bf16")?;
+    check_aligned(
+        a_log_f32,
+        params.num_v_heads.saturating_mul(4),
+        4,
+        "a_log_f32",
+    )?;
+    check_aligned(
+        dt_bias_f32,
+        params.num_v_heads.saturating_mul(4),
+        4,
+        "dt_bias_f32",
+    )?;
+    check_aligned(
+        state_f32,
+        params
+            .num_v_heads
+            .saturating_mul(params.head_k_dim)
+            .saturating_mul(params.head_v_dim)
+            .saturating_mul(4),
+        4,
+        "state_f32",
+    )?;
+    check_aligned(
+        out_f32,
+        params
+            .seq_len
+            .saturating_mul(params.num_v_heads)
+            .saturating_mul(params.head_v_dim)
+            .saturating_mul(4),
+        4,
+        "out_f32",
+    )?;
+    check_aligned(scratch, need_scratch, 16, "wy_scratch_f32")?;
+
+    let num_chunks = params.seq_len.div_ceil(32);
+    let seq_u32 = checked_u32(params.seq_len, "seq_len")?;
+    let commit_u32 = checked_u32(params.commit_len, "commit_len")?;
+    let key_heads_u32 = checked_u32(params.num_k_heads, "num_k_heads")?;
+    let val_heads_u32 = checked_u32(params.num_v_heads, "num_v_heads")?;
+    let key_dim_u32 = checked_u32(params.head_k_dim, "head_k_dim")?;
+    let val_dim_u32 = checked_u32(params.head_v_dim, "head_v_dim")?;
+
+    let pso_prep = ctx.pipeline("gdn_wy_prep_f32")?;
+    batch.set_pipeline(&pso_prep);
+    batch.set_slice(0, mixed_bf16);
+    batch.set_slice(1, b_raw_bf16);
+    batch.set_slice(2, a_raw_bf16);
+    batch.set_slice(3, a_log_f32);
+    batch.set_slice(4, dt_bias_f32);
+    batch.set_slice(5, scratch);
+    batch.set_bytes(6, &seq_u32);
+    batch.set_bytes(7, &key_heads_u32);
+    batch.set_bytes(8, &val_heads_u32);
+    batch.set_bytes(9, &key_dim_u32);
+    batch.set_bytes(10, &val_dim_u32);
+    batch.dispatch_threadgroups((num_chunks, params.num_v_heads, 1), (128, 1, 1));
+
+    let pso_scan = ctx.pipeline("gdn_wy_scan_f32")?;
+    batch.set_pipeline(&pso_scan);
+    batch.set_slice(0, scratch);
+    batch.set_slice(1, state_f32);
+    batch.set_slice(2, out_f32);
+    batch.set_bytes(3, &seq_u32);
+    batch.set_bytes(4, &commit_u32);
+    batch.set_bytes(5, &val_heads_u32);
+    batch.set_bytes(6, &key_dim_u32);
+    batch.set_bytes(7, &val_dim_u32);
+    batch.dispatch_threadgroups((params.head_v_dim / 32, params.num_v_heads, 1), (128, 1, 1));
     Ok(())
 }
 
@@ -433,7 +614,6 @@ pub fn encode_sdpa_gqa_gated_bf16(
         check_slice_bytes(g, q_bytes, "gate")?;
     }
 
-    let pso = ctx.pipeline("sdpa_gqa_gated_bf16")?;
     let query_len_u32 = checked_u32(params.l_q, "l_q")?;
     let key_len_u32 = checked_u32(params.l_k, "l_k")?;
     let hq_u32 = checked_u32(params.num_q_heads, "num_q_heads")?;
@@ -444,6 +624,92 @@ pub fn encode_sdpa_gqa_gated_bf16(
     let has_gate: u32 = u32::from(gate.is_some());
     let gate_slice = gate.unwrap_or(query);
 
+    // 1) Decode fast path: 4-warp Split-KV with vectorized bfloat4 loads for head_dim == 256
+    if params.l_q == 1
+        && params.l_k >= 16
+        && (params.head_dim != 256
+            || (query.offset().is_multiple_of(8)
+                && key.offset().is_multiple_of(8)
+                && value.offset().is_multiple_of(8)
+                && output.offset().is_multiple_of(8)
+                && gate_slice.offset().is_multiple_of(8)))
+    {
+        let pso = ctx.pipeline("sdpa_gqa_gated_decode_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, query);
+        batch.set_slice(1, key);
+        batch.set_slice(2, value);
+        batch.set_slice(3, gate_slice);
+        batch.set_slice(4, output);
+        batch.set_bytes(5, &query_len_u32);
+        batch.set_bytes(6, &key_len_u32);
+        batch.set_bytes(7, &hq_u32);
+        batch.set_bytes(8, &hkv_u32);
+        batch.set_bytes(9, &d_u32);
+        batch.set_bytes(10, &params.scale);
+        batch.set_bytes(11, &causal_u32);
+        batch.set_bytes(12, &qoff_u32);
+        batch.set_bytes(13, &has_gate);
+        batch.dispatch_threadgroups((params.num_q_heads, params.l_q, 1), (128, 1, 1));
+        return Ok(());
+    }
+
+    // 2) Prefill / DiT FlashAttention-2 (Metal 4 NAX or CUDA SM80 Tensor Cores)
+    #[cfg(feature = "cuda")]
+    if params.l_q >= 32 && params.head_dim.is_multiple_of(16) {
+        let pso = ctx.pipeline("sdpa_gqa_gated_fa2_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, query);
+        batch.set_slice(1, key);
+        batch.set_slice(2, value);
+        batch.set_slice(3, gate_slice);
+        batch.set_slice(4, output);
+        batch.set_bytes(5, &query_len_u32);
+        batch.set_bytes(6, &key_len_u32);
+        batch.set_bytes(7, &hq_u32);
+        batch.set_bytes(8, &hkv_u32);
+        batch.set_bytes(9, &d_u32);
+        batch.set_bytes(10, &params.scale);
+        batch.set_bytes(11, &causal_u32);
+        batch.set_bytes(12, &qoff_u32);
+        batch.set_bytes(13, &has_gate);
+        batch.dispatch_threadgroups(
+            (params.num_q_heads, params.l_q.div_ceil(64), 1),
+            (128, 1, 1),
+        );
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    if ctx.supports_nax() && params.l_q >= 32 && matches!(params.head_dim, 128 | 256) {
+        let kernel = if params.head_dim == 128 {
+            "sdpa_gqa_gated_nax_d128_bf16"
+        } else {
+            "sdpa_gqa_gated_nax_d256_bf16"
+        };
+        let pso = ctx.pipeline(kernel)?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, query);
+        batch.set_slice(1, key);
+        batch.set_slice(2, value);
+        batch.set_slice(3, gate_slice);
+        batch.set_slice(4, output);
+        batch.set_bytes(5, &query_len_u32);
+        batch.set_bytes(6, &key_len_u32);
+        batch.set_bytes(7, &hq_u32);
+        batch.set_bytes(8, &hkv_u32);
+        batch.set_bytes(9, &params.scale);
+        batch.set_bytes(10, &causal_u32);
+        batch.set_bytes(11, &qoff_u32);
+        batch.set_bytes(12, &has_gate);
+        batch.dispatch_threadgroups(
+            (params.num_q_heads, params.l_q.div_ceil(32), 1),
+            (128, 1, 1),
+        );
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("sdpa_gqa_gated_bf16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, query);
     batch.set_slice(1, key);
@@ -837,6 +1103,248 @@ mod tests {
                         .map(|(x, &y)| (f64::from(x.to_f32()) - y).abs())
                         .fold(0.0f64, f64::max);
                     assert!(max_err < 1e-2, "SDPA gated err={max_err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_match_recurrent_scan_for_gdn_chunkwise_wy() {
+        let ctx = MetalContext::new();
+        assert!(ctx.is_ok());
+        if let Ok(ctx) = ctx {
+            let seq_len = 75usize;
+            let num_k_heads = 2usize;
+            let num_v_heads = 4usize;
+            let head_k_dim = 128usize;
+            let head_v_dim = 128usize;
+            let conv_dim = num_k_heads * head_k_dim * 2 + num_v_heads * head_v_dim;
+
+            let mixed: Vec<bf16> = (0..seq_len * conv_dim)
+                .map(|i| bf16::from_f32(((i % 19) as f32 - 9.0) * 0.09))
+                .collect();
+            let b_raw: Vec<bf16> = (0..seq_len * num_v_heads)
+                .map(|i| bf16::from_f32(((i % 9) as f32 - 4.0) * 0.35))
+                .collect();
+            let a_raw: Vec<bf16> = (0..seq_len * num_v_heads)
+                .map(|i| bf16::from_f32(((i % 7) as f32 - 3.0) * 0.5))
+                .collect();
+            // Include one strongly decaying head (a_log = 2.0) to stress exp(G) stability
+            let a_log: Vec<f32> = vec![-1.5, -0.5, 0.2, 2.0];
+            let dt_bias: Vec<f32> = vec![0.3, 0.5, 0.7, 1.2];
+            let init_state: Vec<f32> = (0..num_v_heads * head_k_dim * head_v_dim)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+                .collect();
+
+            let scratch_bytes = gdn_wy_scratch_bytes(seq_len, num_v_heads, head_k_dim, head_v_dim);
+            if let (
+                Ok(mixed_buf),
+                Ok(b_buf),
+                Ok(a_buf),
+                Ok(alog_buf),
+                Ok(dt_buf),
+                Ok(mut st_rec),
+                Ok(mut st_wy),
+                Ok(out_rec),
+                Ok(out_wy),
+                Ok(scratch_buf),
+            ) = (
+                ctx.buffer_from_slice(&mixed),
+                ctx.buffer_from_slice(&b_raw),
+                ctx.buffer_from_slice(&a_raw),
+                ctx.buffer_from_slice(&a_log),
+                ctx.buffer_from_slice(&dt_bias),
+                ctx.buffer_from_slice(&init_state),
+                ctx.buffer_from_slice(&init_state),
+                ctx.alloc_buffer(seq_len * num_v_heads * head_v_dim * 4),
+                ctx.alloc_buffer(seq_len * num_v_heads * head_v_dim * 4),
+                ctx.alloc_buffer(scratch_bytes),
+            ) {
+                for commit_len in [0usize, seq_len] {
+                    assert!(st_rec.write_slice(0, &init_state).is_ok());
+                    assert!(st_wy.write_slice(0, &init_state).is_ok());
+                    let params = GdnScanParams {
+                        seq_len,
+                        commit_len,
+                        num_k_heads,
+                        num_v_heads,
+                        head_k_dim,
+                        head_v_dim,
+                    };
+                    if let Ok(batch) = ctx.begin_batch() {
+                        assert!(
+                            encode_gdn_recurrent_scan_f32(
+                                &ctx,
+                                &batch,
+                                mixed_buf.as_slice(),
+                                b_buf.as_slice(),
+                                a_buf.as_slice(),
+                                alog_buf.as_slice(),
+                                dt_buf.as_slice(),
+                                st_rec.as_slice(),
+                                out_rec.as_slice(),
+                                params,
+                            )
+                            .is_ok()
+                        );
+                        assert!(
+                            encode_gdn_chunkwise_wy_f32(
+                                &ctx,
+                                &batch,
+                                mixed_buf.as_slice(),
+                                b_buf.as_slice(),
+                                a_buf.as_slice(),
+                                alog_buf.as_slice(),
+                                dt_buf.as_slice(),
+                                st_wy.as_slice(),
+                                out_wy.as_slice(),
+                                Some(scratch_buf.as_slice()),
+                                params,
+                            )
+                            .is_ok()
+                        );
+                        assert!(batch.commit_and_wait().is_ok());
+                    }
+                    if let (Ok(o_r), Ok(o_w), Ok(s_r), Ok(s_w)) = (
+                        out_rec.read_vec::<f32>(0, seq_len * num_v_heads * head_v_dim),
+                        out_wy.read_vec::<f32>(0, seq_len * num_v_heads * head_v_dim),
+                        st_rec.read_vec::<f32>(0, init_state.len()),
+                        st_wy.read_vec::<f32>(0, init_state.len()),
+                    ) {
+                        assert!(
+                            o_w.iter().all(|v| v.is_finite()),
+                            "WY output must be finite"
+                        );
+                        assert!(s_w.iter().all(|v| v.is_finite()), "WY state must be finite");
+                        let max_out_err = o_r
+                            .iter()
+                            .zip(o_w.iter())
+                            .map(|(&a, &b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        let max_st_err = s_r
+                            .iter()
+                            .zip(s_w.iter())
+                            .map(|(&a, &b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_out_err < 1e-4,
+                            "WY commit={commit_len} max_out_err={max_out_err}"
+                        );
+                        assert!(
+                            max_st_err < 1e-4,
+                            "WY commit={commit_len} max_st_err={max_st_err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_f64_for_sdpa_decode_splitkv_and_nax_d256() {
+        let ctx = MetalContext::new();
+        assert!(ctx.is_ok());
+        if let Ok(ctx) = ctx {
+            // Test both decode (l_q=1, l_k=67, D=256) and NAX/FA2 prefill (l_q=45, l_k=45, D=256)
+            for (l_q, l_k, is_causal, q_offset) in [
+                (1usize, 67usize, true, 66usize),
+                (45usize, 45usize, true, 0usize),
+                (45usize, 45usize, false, 0usize),
+            ] {
+                let h_q = 4usize;
+                let h_kv = 2usize;
+                let hd = 256usize;
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                let q_vals: Vec<bf16> = (0..l_q * h_q * hd)
+                    .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.08))
+                    .collect();
+                let k_vals: Vec<bf16> = (0..l_k * h_kv * hd)
+                    .map(|i| bf16::from_f32(((i % 11) as f32 - 5.0) * 0.08))
+                    .collect();
+                let v_vals: Vec<bf16> = (0..l_k * h_kv * hd)
+                    .map(|i| bf16::from_f32(((i % 15) as f32 - 7.0) * 0.08))
+                    .collect();
+                let g_vals: Vec<bf16> = (0..l_q * h_q * hd)
+                    .map(|i| bf16::from_f32(((i % 7) as f32 - 3.0) * 0.35))
+                    .collect();
+
+                let mut expected = vec![0.0f64; l_q * h_q * hd];
+                for qp in 0..l_q {
+                    let k_lim = if is_causal {
+                        l_k.min(q_offset + qp + 1)
+                    } else {
+                        l_k
+                    };
+                    for h in 0..h_q {
+                        let kvh = h / (h_q / h_kv);
+                        let mut scores = Vec::with_capacity(k_lim);
+                        for kp in 0..k_lim {
+                            let mut dot = 0.0f64;
+                            for d in 0..hd {
+                                dot += f64::from(q_vals[(qp * h_q + h) * hd + d].to_f32())
+                                    * f64::from(k_vals[(kp * h_kv + kvh) * hd + d].to_f32());
+                            }
+                            scores.push(dot * f64::from(scale));
+                        }
+                        let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let exps: Vec<f64> = scores.iter().map(|s| (s - max_s).exp()).collect();
+                        let sum_e: f64 = exps.iter().sum();
+                        for d in 0..hd {
+                            let mut acc = 0.0f64;
+                            for (kp, &e) in exps.iter().enumerate() {
+                                acc += (e / sum_e)
+                                    * f64::from(v_vals[(kp * h_kv + kvh) * hd + d].to_f32());
+                            }
+                            let g = f64::from(g_vals[(qp * h_q + h) * hd + d].to_f32());
+                            let sig = 1.0 / (1.0 + (-g).exp());
+                            expected[(qp * h_q + h) * hd + d] = acc * sig;
+                        }
+                    }
+                }
+
+                if let (Ok(qb), Ok(kb), Ok(vb), Ok(gb), Ok(ob)) = (
+                    ctx.buffer_from_slice(&q_vals),
+                    ctx.buffer_from_slice(&k_vals),
+                    ctx.buffer_from_slice(&v_vals),
+                    ctx.buffer_from_slice(&g_vals),
+                    ctx.alloc_buffer(l_q * h_q * hd * 2),
+                ) {
+                    if let Ok(batch) = ctx.begin_batch() {
+                        assert!(
+                            encode_sdpa_gqa_gated_bf16(
+                                &ctx,
+                                &batch,
+                                qb.as_slice(),
+                                kb.as_slice(),
+                                vb.as_slice(),
+                                Some(gb.as_slice()),
+                                ob.as_slice(),
+                                SdpaParams {
+                                    l_q,
+                                    l_k,
+                                    num_q_heads: h_q,
+                                    num_kv_heads: h_kv,
+                                    head_dim: hd,
+                                    scale,
+                                    is_causal,
+                                    q_offset,
+                                },
+                            )
+                            .is_ok()
+                        );
+                        assert!(batch.commit_and_wait().is_ok());
+                    }
+                    if let Ok(got) = ob.read_vec::<bf16>(0, expected.len()) {
+                        let max_err = got
+                            .iter()
+                            .zip(expected.iter())
+                            .map(|(x, &y)| (f64::from(x.to_f32()) - y).abs())
+                            .fold(0.0f64, f64::max);
+                        assert!(
+                            max_err < 1.5e-2,
+                            "SDPA l_q={l_q} l_k={l_k} causal={is_causal} err={max_err}"
+                        );
+                    }
                 }
             }
         }

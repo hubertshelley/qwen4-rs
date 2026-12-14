@@ -10,13 +10,14 @@ use ace_music_metal_runtime::{
     LinearWeight, MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader, ScratchArena,
     gdn_attn::{
         CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
-        encode_gdn_recurrent_scan_f32, encode_kv_cache_write_bf16, encode_partial_rope_bf16,
-        encode_sdpa_gqa_gated_bf16, encode_split_q_gate_bf16,
+        encode_gdn_chunkwise_wy_f32, encode_kv_cache_write_bf16, encode_partial_rope_bf16,
+        encode_sdpa_gqa_gated_bf16, encode_split_q_gate_bf16, gdn_wy_scratch_bytes,
     },
     ops::{
-        encode_add_bf16, encode_bf16_to_f32, encode_embed_lookup_bf16, encode_linear,
-        encode_linear_bf16, encode_loop_ortho_inject_bf16, encode_rmsnorm_gated_bf16,
-        encode_rmsnorm_offset_bf16, encode_scale_rows_bf16_by_f32, encode_swiglu_bf16,
+        encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_bf16_to_f32,
+        encode_embed_lookup_bf16, encode_linear, encode_linear_bf16, encode_loop_ortho_inject_bf16,
+        encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_scale_rows_bf16_by_f32,
+        encode_swiglu_split_bf16,
     },
 };
 use ace_music_rs_core::{LoopDepth, Stage, WeightPrecision};
@@ -151,10 +152,8 @@ pub struct GdnLayerWeights {
     pub out_proj: LinearWeight,
     /// Zero-centered `post_attention_layernorm` (`1 + w`).
     pub post_layernorm: MetalBuffer,
-    /// `mlp.gate_proj` `[intermediate, H]`.
-    pub mlp_gate: LinearWeight,
-    /// `mlp.up_proj` `[intermediate, H]`.
-    pub mlp_up: LinearWeight,
+    /// Stacked `mlp.gate_proj` + `mlp.up_proj` `[2 * intermediate, H]`.
+    pub mlp_gate_up: LinearWeight,
     /// `mlp.down_proj` `[H, intermediate]`.
     pub mlp_down: LinearWeight,
 }
@@ -178,10 +177,8 @@ pub struct FullAttnLayerWeights {
     pub o_proj: LinearWeight,
     /// Zero-centered `post_attention_layernorm` (`1 + w`).
     pub post_layernorm: MetalBuffer,
-    /// `mlp.gate_proj` `[intermediate, H]`.
-    pub mlp_gate: LinearWeight,
-    /// `mlp.up_proj` `[intermediate, H]`.
-    pub mlp_up: LinearWeight,
+    /// Stacked `mlp.gate_proj` + `mlp.up_proj` `[2 * intermediate, H]`.
+    pub mlp_gate_up: LinearWeight,
     /// `mlp.down_proj` `[H, intermediate]`.
     pub mlp_down: LinearWeight,
 }
@@ -233,11 +230,14 @@ enum VisitState {
 pub struct LmState {
     visits: Vec<VisitState>,
     arena: ScratchArena,
+    tok_buf: MetalBuffer,
     pos: usize,
     max_seq_len: usize,
 }
 
 impl LmState {
+    const PREFILL_CHUNK: usize = 256;
+
     /// Allocates independent per-logical-visit KV caches, strict-FP32 GDN states, and a reusable
     /// scratch arena for zero-allocation decoding.
     ///
@@ -276,12 +276,21 @@ impl LmState {
             }
         }
 
-        // Scratch arena sized cleanly for prefill chunks and single-step decode.
-        let arena_bytes = 64 * 1024 * 1024;
+        // Scratch arena sized cleanly for prefill chunks (including Chunkwise WY GDN scratch)
+        // and single-step decode.
+        let wy_bytes = gdn_wy_scratch_bytes(
+            Self::PREFILL_CHUNK,
+            cfg.gdn_num_v_heads,
+            cfg.gdn_head_k_dim,
+            cfg.gdn_head_v_dim,
+        );
+        let arena_bytes = (64 * 1024 * 1024usize).max(wy_bytes.saturating_add(48 * 1024 * 1024));
         let arena = ScratchArena::new(ctx, arena_bytes)?;
+        let tok_buf = ctx.alloc_buffer(Self::PREFILL_CHUNK * 4)?;
         Ok(Self {
             visits,
             arena,
+            tok_buf,
             pos: 0,
             max_seq_len: cfg.max_seq_len,
         })
@@ -372,8 +381,7 @@ impl LoopedQwen35Model {
                     residency.add_buffer(&g.norm_weight);
                     g.out_proj.add_to_residency(&mut residency);
                     residency.add_buffer(&g.post_layernorm);
-                    g.mlp_gate.add_to_residency(&mut residency);
-                    g.mlp_up.add_to_residency(&mut residency);
+                    g.mlp_gate_up.add_to_residency(&mut residency);
                     g.mlp_down.add_to_residency(&mut residency);
                 }
                 PhysicalLayerWeights::FullAttn(a) => {
@@ -385,8 +393,7 @@ impl LoopedQwen35Model {
                     residency.add_buffer(&a.k_norm);
                     a.o_proj.add_to_residency(&mut residency);
                     residency.add_buffer(&a.post_layernorm);
-                    a.mlp_gate.add_to_residency(&mut residency);
-                    a.mlp_up.add_to_residency(&mut residency);
+                    a.mlp_gate_up.add_to_residency(&mut residency);
                     a.mlp_down.add_to_residency(&mut residency);
                 }
             }
@@ -438,18 +445,10 @@ impl LoopedQwen35Model {
                 lm_reader.load_bf16_buffer(&ctx, &format!("{lp}.input_layernorm.weight"))?;
             let post_layernorm = lm_reader
                 .load_bf16_buffer(&ctx, &format!("{lp}.post_attention_layernorm.weight"))?;
-            let mlp_gate = lm_reader.load_linear_flex(
+            let mlp_gate_up = lm_reader.load_stacked_linear_flex(
                 &ctx,
                 &format!("{lp}.mlp.gate_proj.weight"),
-                None,
-                false,
-                precision,
-            )?;
-            let mlp_up = lm_reader.load_linear_flex(
-                &ctx,
                 &format!("{lp}.mlp.up_proj.weight"),
-                None,
-                false,
                 precision,
             )?;
             let mlp_down = lm_reader.load_linear_flex(
@@ -502,8 +501,7 @@ impl LoopedQwen35Model {
                     k_norm,
                     o_proj,
                     post_layernorm,
-                    mlp_gate,
-                    mlp_up,
+                    mlp_gate_up,
                     mlp_down,
                 }));
             } else {
@@ -562,8 +560,7 @@ impl LoopedQwen35Model {
                     norm_weight,
                     out_proj,
                     post_layernorm,
-                    mlp_gate,
-                    mlp_up,
+                    mlp_gate_up,
                     mlp_down,
                 }));
             }
@@ -746,7 +743,8 @@ impl LoopedQwen35Model {
         let q_total = self.cfg.num_q_heads * self.cfg.head_dim;
         let kv_total = self.cfg.num_kv_heads * self.cfg.head_dim;
 
-        let tok_buf = self.ctx.buffer_from_slice(token_ids)?;
+        state.tok_buf.write_slice(0, token_ids)?;
+        let tok_slice = state.tok_buf.subslice(0, seq_len * 4)?;
         let hidden = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
         let norm_buf = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
         let mixer_out = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
@@ -764,6 +762,17 @@ impl LoopedQwen35Model {
             .alloc_elems::<bf16>(seq_len * self.cfg.gdn_num_v_heads)?;
         let gdn_y_f32 = state.arena.alloc_elems::<f32>(seq_len * gdn_val_dim)?;
         let gdn_normed = state.arena.alloc_elems::<bf16>(seq_len * gdn_val_dim)?;
+        let wy_scratch = if seq_len >= 32 {
+            let need = gdn_wy_scratch_bytes(
+                seq_len,
+                self.cfg.gdn_num_v_heads,
+                self.cfg.gdn_head_k_dim,
+                self.cfg.gdn_head_v_dim,
+            );
+            state.arena.alloc(need).ok()
+        } else {
+            None
+        };
 
         // Shared FullAttn scratch
         let q_gate_buf = state.arena.alloc_elems::<bf16>(seq_len * 2 * q_total)?;
@@ -773,23 +782,22 @@ impl LoopedQwen35Model {
         let v_buf = state.arena.alloc_elems::<bf16>(seq_len * kv_total)?;
         let attn_out = state.arena.alloc_elems::<bf16>(seq_len * q_total)?;
 
-        // Shared MLP scratch
-        let mlp_gate = state.arena.alloc_elems::<bf16>(seq_len * inter_dim)?;
-        let mlp_up = state.arena.alloc_elems::<bf16>(seq_len * inter_dim)?;
+        // Shared MLP scratch (fused gate+up -> swiglu_split)
+        let mlp_gate_up = state.arena.alloc_elems::<bf16>(seq_len * 2 * inter_dim)?;
+        let mlp_act = state.arena.alloc_elems::<bf16>(seq_len * inter_dim)?;
 
-        let batch = self.ctx.begin_batch()?;
+        let batch = self.ctx.begin_unretained_batch()?;
 
         encode_embed_lookup_bf16(
             &self.ctx,
             &batch,
             self.embed_tokens.as_slice(),
-            tok_buf.as_slice(),
+            tok_slice,
             hidden,
             seq_len,
             h_dim,
             self.cfg.vocab_size,
         )?;
-        batch.memory_barrier();
 
         let layer_map = self.cfg.logical_layer_map();
         let mut core_visit_idx = 0usize;
@@ -806,7 +814,6 @@ impl LoopedQwen35Model {
                         loop_write,
                         seq_len,
                     )?;
-                    batch.memory_barrier();
                     encode_scale_rows_bf16_by_f32(
                         &self.ctx,
                         &batch,
@@ -816,7 +823,6 @@ impl LoopedQwen35Model {
                         seq_len,
                         h_dim,
                     )?;
-                    batch.memory_barrier();
                     let init_slice = self
                         .loop_boundary
                         .initial_state
@@ -833,8 +839,6 @@ impl LoopedQwen35Model {
                         self.loop_boundary.ortho_eps,
                     )?;
                 } else {
-                    // Safe in-place: `loop_ortho_inject_bf16` finishes reading `state` before the
-                    // threadgroup barrier and writes `out[d]` per thread after the barrier.
                     encode_loop_ortho_inject_bf16(
                         &self.ctx,
                         &batch,
@@ -847,7 +851,6 @@ impl LoopedQwen35Model {
                         self.loop_boundary.ortho_eps,
                     )?;
                 }
-                batch.memory_barrier();
                 core_visit_idx += 1;
             }
 
@@ -881,7 +884,6 @@ impl LoopedQwen35Model {
                         h_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(
                         &self.ctx,
@@ -894,7 +896,6 @@ impl LoopedQwen35Model {
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_z, z_buf, seq_len)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_b, b_buf, seq_len)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_a, a_buf, seq_len)?;
-                    batch.memory_barrier();
 
                     encode_causal_conv1d_silu_bf16(
                         &self.ctx,
@@ -913,9 +914,8 @@ impl LoopedQwen35Model {
                         },
                     )?;
                     *has_conv_state = true;
-                    batch.memory_barrier();
 
-                    encode_gdn_recurrent_scan_f32(
+                    encode_gdn_chunkwise_wy_f32(
                         &self.ctx,
                         &batch,
                         mixed_buf,
@@ -925,6 +925,7 @@ impl LoopedQwen35Model {
                         g.dt_bias_f32.as_slice(),
                         recurrent_state_f32.as_slice(),
                         gdn_y_f32,
+                        wy_scratch,
                         GdnScanParams {
                             seq_len,
                             commit_len: seq_len,
@@ -934,7 +935,6 @@ impl LoopedQwen35Model {
                             head_v_dim: self.cfg.gdn_head_v_dim,
                         },
                     )?;
-                    batch.memory_barrier();
 
                     encode_rmsnorm_gated_bf16(
                         &self.ctx,
@@ -947,7 +947,6 @@ impl LoopedQwen35Model {
                         self.cfg.gdn_head_v_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(
                         &self.ctx,
@@ -957,43 +956,37 @@ impl LoopedQwen35Model {
                         mixer_out,
                         seq_len,
                     )?;
-                    batch.memory_barrier();
-                    encode_add_bf16(
+
+                    // Fused residual add + post-attention RMSNorm + fused gate_up MLP
+                    encode_add_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
                         hidden,
                         mixer_out,
-                        hidden,
-                        seq_len * h_dim,
-                    )?;
-                    batch.memory_barrier();
-
-                    // MLP
-                    encode_rmsnorm_offset_bf16(
-                        &self.ctx,
-                        &batch,
-                        hidden,
                         g.post_layernorm.as_slice(),
+                        hidden,
                         norm_buf,
                         seq_len,
                         h_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
-                    encode_linear(&self.ctx, &batch, norm_buf, &g.mlp_gate, mlp_gate, seq_len)?;
-                    encode_linear(&self.ctx, &batch, norm_buf, &g.mlp_up, mlp_up, seq_len)?;
-                    batch.memory_barrier();
-                    encode_swiglu_bf16(
+                    encode_linear(
                         &self.ctx,
                         &batch,
-                        mlp_gate,
-                        mlp_up,
-                        mlp_gate,
-                        seq_len * inter_dim,
+                        norm_buf,
+                        &g.mlp_gate_up,
+                        mlp_gate_up,
+                        seq_len,
                     )?;
-                    batch.memory_barrier();
-                    encode_linear(&self.ctx, &batch, mlp_gate, &g.mlp_down, mixer_out, seq_len)?;
-                    batch.memory_barrier();
+                    encode_swiglu_split_bf16(
+                        &self.ctx,
+                        &batch,
+                        mlp_gate_up,
+                        mlp_act,
+                        seq_len,
+                        inter_dim,
+                    )?;
+                    encode_linear(&self.ctx, &batch, mlp_act, &g.mlp_down, mixer_out, seq_len)?;
                     encode_add_bf16(
                         &self.ctx,
                         &batch,
@@ -1002,7 +995,6 @@ impl LoopedQwen35Model {
                         hidden,
                         seq_len * h_dim,
                     )?;
-                    batch.memory_barrier();
                 }
                 (PhysicalLayerWeights::FullAttn(a), VisitState::FullAttn { k_cache, v_cache }) => {
                     encode_rmsnorm_offset_bf16(
@@ -1015,12 +1007,10 @@ impl LoopedQwen35Model {
                         h_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(&self.ctx, &batch, norm_buf, &a.q_proj, q_gate_buf, seq_len)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &a.k_proj, k_buf, seq_len)?;
                     encode_linear(&self.ctx, &batch, norm_buf, &a.v_proj, v_buf, seq_len)?;
-                    batch.memory_barrier();
 
                     encode_split_q_gate_bf16(
                         &self.ctx,
@@ -1032,7 +1022,6 @@ impl LoopedQwen35Model {
                         self.cfg.num_q_heads,
                         self.cfg.head_dim,
                     )?;
-                    batch.memory_barrier();
 
                     encode_rmsnorm_offset_bf16(
                         &self.ctx,
@@ -1054,7 +1043,6 @@ impl LoopedQwen35Model {
                         self.cfg.head_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
 
                     encode_partial_rope_bf16(
                         &self.ctx,
@@ -1078,7 +1066,6 @@ impl LoopedQwen35Model {
                         pos_offset,
                         self.cfg.rope_theta,
                     )?;
-                    batch.memory_barrier();
 
                     encode_kv_cache_write_bf16(
                         &self.ctx,
@@ -1100,7 +1087,6 @@ impl LoopedQwen35Model {
                         pos_offset,
                         self.cfg.max_seq_len,
                     )?;
-                    batch.memory_barrier();
 
                     #[allow(clippy::cast_precision_loss)]
                     let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
@@ -1123,46 +1109,39 @@ impl LoopedQwen35Model {
                             q_offset: pos_offset,
                         },
                     )?;
-                    batch.memory_barrier();
 
                     encode_linear(&self.ctx, &batch, attn_out, &a.o_proj, mixer_out, seq_len)?;
-                    batch.memory_barrier();
-                    encode_add_bf16(
+
+                    // Fused residual add + post-attention RMSNorm + fused gate_up MLP
+                    encode_add_rmsnorm_offset_bf16(
                         &self.ctx,
                         &batch,
                         hidden,
                         mixer_out,
-                        hidden,
-                        seq_len * h_dim,
-                    )?;
-                    batch.memory_barrier();
-
-                    // MLP
-                    encode_rmsnorm_offset_bf16(
-                        &self.ctx,
-                        &batch,
-                        hidden,
                         a.post_layernorm.as_slice(),
+                        hidden,
                         norm_buf,
                         seq_len,
                         h_dim,
                         self.cfg.rms_norm_eps,
                     )?;
-                    batch.memory_barrier();
-                    encode_linear(&self.ctx, &batch, norm_buf, &a.mlp_gate, mlp_gate, seq_len)?;
-                    encode_linear(&self.ctx, &batch, norm_buf, &a.mlp_up, mlp_up, seq_len)?;
-                    batch.memory_barrier();
-                    encode_swiglu_bf16(
+                    encode_linear(
                         &self.ctx,
                         &batch,
-                        mlp_gate,
-                        mlp_up,
-                        mlp_gate,
-                        seq_len * inter_dim,
+                        norm_buf,
+                        &a.mlp_gate_up,
+                        mlp_gate_up,
+                        seq_len,
                     )?;
-                    batch.memory_barrier();
-                    encode_linear(&self.ctx, &batch, mlp_gate, &a.mlp_down, mixer_out, seq_len)?;
-                    batch.memory_barrier();
+                    encode_swiglu_split_bf16(
+                        &self.ctx,
+                        &batch,
+                        mlp_gate_up,
+                        mlp_act,
+                        seq_len,
+                        inter_dim,
+                    )?;
+                    encode_linear(&self.ctx, &batch, mlp_act, &a.mlp_down, mixer_out, seq_len)?;
                     encode_add_bf16(
                         &self.ctx,
                         &batch,
@@ -1171,7 +1150,6 @@ impl LoopedQwen35Model {
                         hidden,
                         seq_len * h_dim,
                     )?;
-                    batch.memory_barrier();
                 }
                 _ => {
                     return Err(LmError::Config(
@@ -1188,8 +1166,7 @@ impl LoopedQwen35Model {
         }
 
         // Final zero-centered RMSNorm (`1 + w`) on the last token row only, then project a single
-        // row through the LM head (keeps ScratchArena usage constant at <= 1.7 MiB regardless of
-        // prefill `seq_len`).
+        // row through the stage-sliced LM head.
         let last_hidden = hidden.subslice((seq_len - 1) * h_dim * 2, h_dim * 2)?;
         let last_norm = norm_buf.subslice(0, h_dim * 2)?;
         encode_rmsnorm_offset_bf16(
@@ -1202,94 +1179,163 @@ impl LoopedQwen35Model {
             h_dim,
             self.cfg.rms_norm_eps,
         )?;
-        batch.memory_barrier();
 
-        // In Stage::Music, slice the tied LM head to `[first_music_id..=last_music_id]` plus the 2
-        // stop tokens (`~88%` bandwidth reduction!).
-        if matches!(active_stage, Stage::Music) {
-            let music_count =
-                (vocab.last_music_id.saturating_sub(vocab.first_music_id) as usize) + 1;
-            let music_head = self.embed_tokens.subslice(
-                (vocab.first_music_id as usize) * h_dim * 2,
-                music_count * h_dim * 2,
-            )?;
-            let eos_row = self
-                .embed_tokens
-                .subslice((vocab.eos_token_id as usize) * h_dim * 2, h_dim * 2)?;
-            let im_end_row = self
-                .embed_tokens
-                .subslice((vocab.im_end_token_id as usize) * h_dim * 2, h_dim * 2)?;
+        match active_stage {
+            Stage::Music => {
+                // Project only `[first_music_id..=last_music_id]` plus the 2 stop tokens (~88%
+                // bandwidth cut).
+                let music_count =
+                    (vocab.last_music_id.saturating_sub(vocab.first_music_id) as usize) + 1;
+                let music_head = self.embed_tokens.subslice(
+                    (vocab.first_music_id as usize) * h_dim * 2,
+                    music_count * h_dim * 2,
+                )?;
+                let eos_row = self
+                    .embed_tokens
+                    .subslice((vocab.eos_token_id as usize) * h_dim * 2, h_dim * 2)?;
+                let im_end_row = self
+                    .embed_tokens
+                    .subslice((vocab.im_end_token_id as usize) * h_dim * 2, h_dim * 2)?;
 
-            let logits_bf16 = state.arena.alloc_elems::<bf16>(music_count)?;
-            let logits_f32 = state.arena.alloc_elems::<f32>(music_count)?;
-            let eos_out = state.arena.alloc_elems::<bf16>(1)?;
-            let im_end_out = state.arena.alloc_elems::<bf16>(1)?;
+                let logits_bf16 = state.arena.alloc_elems::<bf16>(music_count)?;
+                let logits_f32 = state.arena.alloc_elems::<f32>(music_count)?;
+                let eos_out = state.arena.alloc_elems::<bf16>(1)?;
+                let im_end_out = state.arena.alloc_elems::<bf16>(1)?;
 
-            encode_linear_bf16(
-                &self.ctx,
-                &batch,
-                last_norm,
-                music_head,
-                None,
-                logits_bf16,
-                1,
-                h_dim,
-                music_count,
-            )?;
-            encode_linear_bf16(
-                &self.ctx, &batch, last_norm, eos_row, None, eos_out, 1, h_dim, 1,
-            )?;
-            encode_linear_bf16(
-                &self.ctx, &batch, last_norm, im_end_row, None, im_end_out, 1, h_dim, 1,
-            )?;
-            batch.memory_barrier();
-            encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, music_count)?;
-            batch.commit_and_wait()?;
+                encode_linear_bf16(
+                    &self.ctx,
+                    &batch,
+                    last_norm,
+                    music_head,
+                    None,
+                    logits_bf16,
+                    1,
+                    h_dim,
+                    music_count,
+                )?;
+                encode_linear_bf16(
+                    &self.ctx, &batch, last_norm, eos_row, None, eos_out, 1, h_dim, 1,
+                )?;
+                encode_linear_bf16(
+                    &self.ctx, &batch, last_norm, im_end_row, None, im_end_out, 1, h_dim, 1,
+                )?;
+                encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, music_count)?;
+                batch.commit_and_wait()?;
 
-            state.pos = next_pos;
-            let music_vals = logits_f32.read_vec::<f32>(music_count)?;
-            let eos_vals = eos_out.read_vec::<bf16>(1)?;
-            let im_end_vals = im_end_out.read_vec::<bf16>(1)?;
+                state.pos = next_pos;
+                let music_vals = logits_f32.read_vec::<f32>(music_count)?;
+                let eos_vals = eos_out.read_vec::<bf16>(1)?;
+                let im_end_vals = im_end_out.read_vec::<bf16>(1)?;
 
-            let mut full = vec![f32::NEG_INFINITY; self.cfg.vocab_size];
-            if let Some(dst) = full.get_mut(
-                (vocab.first_music_id as usize)..(vocab.first_music_id as usize) + music_count,
-            ) {
-                dst.copy_from_slice(&music_vals);
+                let mut full = vec![f32::NEG_INFINITY; self.cfg.vocab_size];
+                if let Some(dst) = full.get_mut(
+                    (vocab.first_music_id as usize)..(vocab.first_music_id as usize) + music_count,
+                ) {
+                    dst.copy_from_slice(&music_vals);
+                }
+                if let (Some(slot), Some(val)) =
+                    (full.get_mut(vocab.eos_token_id as usize), eos_vals.first())
+                {
+                    *slot = val.to_f32();
+                }
+                if let (Some(slot), Some(val)) = (
+                    full.get_mut(vocab.im_end_token_id as usize),
+                    im_end_vals.first(),
+                ) {
+                    *slot = val.to_f32();
+                }
+                Ok(Some(full))
             }
-            if let (Some(slot), Some(val)) =
-                (full.get_mut(vocab.eos_token_id as usize), eos_vals.first())
-            {
-                *slot = val.to_f32();
-            }
-            if let (Some(slot), Some(val)) = (
-                full.get_mut(vocab.im_end_token_id as usize),
-                im_end_vals.first(),
-            ) {
-                *slot = val.to_f32();
-            }
-            Ok(Some(full))
-        } else {
-            let v_sz = self.cfg.vocab_size;
-            let logits_bf16 = state.arena.alloc_elems::<bf16>(v_sz)?;
-            let logits_f32 = state.arena.alloc_elems::<f32>(v_sz)?;
-            encode_linear_bf16(
-                &self.ctx,
-                &batch,
-                last_norm,
-                self.embed_tokens.as_slice(),
-                None,
-                logits_bf16,
-                1,
-                h_dim,
-                v_sz,
-            )?;
-            batch.memory_barrier();
-            encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, v_sz)?;
-            batch.commit_and_wait()?;
+            Stage::Plan => {
+                // Skip the 32,768 masked-out music rows `[first_music_id..=last_music_id]` (~134
+                // MB/tok).
+                let v_sz = self.cfg.vocab_size;
+                let prefix_rows = (vocab.first_music_id as usize).min(v_sz);
+                let tail_start = (vocab.last_music_id as usize).saturating_add(1).min(v_sz);
+                let tail_rows = v_sz.saturating_sub(tail_start);
 
-            state.pos = next_pos;
-            Ok(Some(logits_f32.read_vec::<f32>(v_sz)?))
+                let pref_bf16 = state.arena.alloc_elems::<bf16>(prefix_rows)?;
+                let pref_f32 = state.arena.alloc_elems::<f32>(prefix_rows)?;
+                if prefix_rows > 0 {
+                    let pref_head = self.embed_tokens.subslice(0, prefix_rows * h_dim * 2)?;
+                    encode_linear_bf16(
+                        &self.ctx,
+                        &batch,
+                        last_norm,
+                        pref_head,
+                        None,
+                        pref_bf16,
+                        1,
+                        h_dim,
+                        prefix_rows,
+                    )?;
+                    encode_bf16_to_f32(&self.ctx, &batch, pref_bf16, pref_f32, prefix_rows)?;
+                }
+                let tail_f32 = if tail_rows > 0 {
+                    let tb = state.arena.alloc_elems::<bf16>(tail_rows)?;
+                    let tf = state.arena.alloc_elems::<f32>(tail_rows)?;
+                    let tail_head = self
+                        .embed_tokens
+                        .subslice(tail_start * h_dim * 2, tail_rows * h_dim * 2)?;
+                    encode_linear_bf16(
+                        &self.ctx, &batch, last_norm, tail_head, None, tb, 1, h_dim, tail_rows,
+                    )?;
+                    encode_bf16_to_f32(&self.ctx, &batch, tb, tf, tail_rows)?;
+                    Some(tf)
+                } else {
+                    None
+                };
+                batch.commit_and_wait()?;
+
+                state.pos = next_pos;
+                let mut full = vec![f32::NEG_INFINITY; v_sz];
+                if prefix_rows > 0 {
+                    let p_vals = pref_f32.read_vec::<f32>(prefix_rows)?;
+                    if let Some(dst) = full.get_mut(..prefix_rows) {
+                        dst.copy_from_slice(&p_vals);
+                    }
+                }
+                if let Some(tf) = tail_f32 {
+                    let t_vals = tf.read_vec::<f32>(tail_rows)?;
+                    if let Some(dst) = full.get_mut(tail_start..tail_start + tail_rows) {
+                        dst.copy_from_slice(&t_vals);
+                    }
+                }
+                Ok(Some(full))
+            }
+            Stage::Abc => {
+                // Skip all rows >= text_limit (`apply_stage_vocab_mask` masks them to -inf).
+                let v_sz = self.cfg.vocab_size;
+                let text_rows = (vocab.text_limit as usize).min(v_sz);
+                let logits_bf16 = state.arena.alloc_elems::<bf16>(text_rows)?;
+                let logits_f32 = state.arena.alloc_elems::<f32>(text_rows)?;
+                if text_rows > 0 {
+                    let head = self.embed_tokens.subslice(0, text_rows * h_dim * 2)?;
+                    encode_linear_bf16(
+                        &self.ctx,
+                        &batch,
+                        last_norm,
+                        head,
+                        None,
+                        logits_bf16,
+                        1,
+                        h_dim,
+                        text_rows,
+                    )?;
+                    encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, text_rows)?;
+                }
+                batch.commit_and_wait()?;
+
+                state.pos = next_pos;
+                let mut full = vec![f32::NEG_INFINITY; v_sz];
+                if text_rows > 0 {
+                    let vals = logits_f32.read_vec::<f32>(text_rows)?;
+                    if let Some(dst) = full.get_mut(..text_rows) {
+                        dst.copy_from_slice(&vals);
+                    }
+                }
+                Ok(Some(full))
+            }
         }
     }
 }
@@ -1386,8 +1432,12 @@ mod tests {
                     k_norm: make_bf16_buf(&ctx, cfg.head_dim, 0.01),
                     o_proj: make_linear(&ctx, cfg.hidden_size, q_tot, true),
                     post_layernorm: make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
-                    mlp_gate: make_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, true),
-                    mlp_up: make_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, true),
+                    mlp_gate_up: make_linear(
+                        &ctx,
+                        2 * cfg.intermediate_size,
+                        cfg.hidden_size,
+                        true,
+                    ),
                     mlp_down: make_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, true),
                 }));
             } else {
@@ -1409,8 +1459,12 @@ mod tests {
                         .unwrap_or_else(|_| unreachable!()),
                     out_proj: make_linear(&ctx, cfg.hidden_size, val_dim, true),
                     post_layernorm: make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
-                    mlp_gate: make_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, true),
-                    mlp_up: make_linear(&ctx, cfg.intermediate_size, cfg.hidden_size, true),
+                    mlp_gate_up: make_linear(
+                        &ctx,
+                        2 * cfg.intermediate_size,
+                        cfg.hidden_size,
+                        true,
+                    ),
                     mlp_down: make_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, true),
                 }));
             }

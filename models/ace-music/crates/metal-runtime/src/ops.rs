@@ -84,17 +84,20 @@ pub fn encode_linear(
             weight: w_buf,
             bias,
             ..
-        } => encode_linear_bf16(
-            ctx,
-            batch,
-            input,
-            w_buf.as_slice(),
-            bias.as_ref().map(crate::MetalBuffer::as_slice),
-            output,
-            rows,
-            in_features,
-            out_features,
-        ),
+        } => {
+            ctx.shared_bf16().linear_bf16(
+                batch,
+                input,
+                w_buf,
+                bias.as_ref(),
+                output,
+                rows,
+                in_features,
+                out_features,
+                ctx.supports_nax(),
+            )?;
+            Ok(())
+        }
         LinearWeight::Int8G32 {
             weight: w_buf,
             scales,
@@ -168,13 +171,59 @@ fn encode_linear_int8(
     if let Some(b) = bias {
         check_slice_aligned(b.as_slice(), out_features.saturating_mul(2), 2, "bias")?;
     }
-    let pso = ctx.pipeline("qmm_int8_g32_bf16")?;
-    let m_u32 = checked_u32(rows, "rows")?;
     let k_u32 = checked_u32(in_features, "in_features")?;
     let n_u32 = checked_u32(out_features, "out_features")?;
     let has_bias: u32 = u32::from(bias.is_some());
     let bias_slice = bias.map_or(input, crate::MetalBuffer::as_slice);
 
+    if rows == 1 && input.offset().is_multiple_of(16) {
+        let pso = ctx.pipeline("qmv_int8_g32_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_buffer(1, w_buf, 0);
+        batch.set_buffer(2, scales, 0);
+        batch.set_slice(3, bias_slice);
+        batch.set_slice(4, output);
+        batch.set_bytes(5, &k_u32);
+        batch.set_bytes(6, &n_u32);
+        batch.set_bytes(7, &has_bias);
+        #[cfg(feature = "cuda")]
+        let rows_per_tg = 8usize;
+        #[cfg(not(feature = "cuda"))]
+        let rows_per_tg = 16usize;
+        batch.dispatch_threadgroups((out_features.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
+        return Ok(());
+    }
+
+    let m_u32 = checked_u32(rows, "rows")?;
+    if rows >= 4 && input.offset().is_multiple_of(8) {
+        #[cfg(feature = "cuda")]
+        let (kernel, bn) = ("qmm_int8_g32_tc_bf16", 64usize);
+        #[cfg(not(feature = "cuda"))]
+        let (kernel, bn) = if ctx.supports_nax() && rows >= 8 {
+            ("qmm_int8_g32_nax_bf16", 32usize)
+        } else {
+            ("qmm_int8_g32_m3_bf16", 32usize)
+        };
+        let pso = ctx.pipeline(kernel)?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_buffer(1, w_buf, 0);
+        batch.set_buffer(2, scales, 0);
+        batch.set_slice(3, bias_slice);
+        batch.set_slice(4, output);
+        batch.set_bytes(5, &m_u32);
+        batch.set_bytes(6, &k_u32);
+        batch.set_bytes(7, &n_u32);
+        batch.set_bytes(8, &has_bias);
+        batch.dispatch_threadgroups(
+            (out_features.div_ceil(bn), rows.div_ceil(32), 1),
+            (128, 1, 1),
+        );
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("qmm_int8_g32_bf16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);
     batch.set_buffer(1, w_buf, 0);
@@ -232,13 +281,61 @@ fn encode_linear_int4(
     if let Some(b) = bias {
         check_slice_aligned(b.as_slice(), out_features.saturating_mul(2), 2, "bias")?;
     }
-    let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
-    let m_u32 = checked_u32(rows, "rows")?;
     let k_u32 = checked_u32(in_features, "in_features")?;
     let n_u32 = checked_u32(out_features, "out_features")?;
     let has_bias: u32 = u32::from(bias.is_some());
     let bias_slice = bias.map_or(input, crate::MetalBuffer::as_slice);
 
+    if rows == 1 && input.offset().is_multiple_of(16) {
+        let pso = ctx.pipeline("qmv_int4_g32_bf16")?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_buffer(1, packed, 0);
+        batch.set_buffer(2, scales, 0);
+        batch.set_buffer(3, q_biases, 0);
+        batch.set_slice(4, bias_slice);
+        batch.set_slice(5, output);
+        batch.set_bytes(6, &k_u32);
+        batch.set_bytes(7, &n_u32);
+        batch.set_bytes(8, &has_bias);
+        #[cfg(feature = "cuda")]
+        let rows_per_tg = 8usize;
+        #[cfg(not(feature = "cuda"))]
+        let rows_per_tg = 16usize;
+        batch.dispatch_threadgroups((out_features.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
+        return Ok(());
+    }
+
+    let m_u32 = checked_u32(rows, "rows")?;
+    if rows >= 4 && input.offset().is_multiple_of(8) {
+        #[cfg(feature = "cuda")]
+        let (kernel, bn) = ("qmm_int4_g32_tc_bf16", 64usize);
+        #[cfg(not(feature = "cuda"))]
+        let (kernel, bn) = if ctx.supports_nax() && rows >= 8 {
+            ("qmm_int4_g32_nax_bf16", 32usize)
+        } else {
+            ("qmm_int4_g32_m3_bf16", 32usize)
+        };
+        let pso = ctx.pipeline(kernel)?;
+        batch.set_pipeline(&pso);
+        batch.set_slice(0, input);
+        batch.set_buffer(1, packed, 0);
+        batch.set_buffer(2, scales, 0);
+        batch.set_buffer(3, q_biases, 0);
+        batch.set_slice(4, bias_slice);
+        batch.set_slice(5, output);
+        batch.set_bytes(6, &m_u32);
+        batch.set_bytes(7, &k_u32);
+        batch.set_bytes(8, &n_u32);
+        batch.set_bytes(9, &has_bias);
+        batch.dispatch_threadgroups(
+            (out_features.div_ceil(bn), rows.div_ceil(32), 1),
+            (128, 1, 1),
+        );
+        return Ok(());
+    }
+
+    let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
     batch.set_pipeline(&pso);
     batch.set_slice(0, input);
     batch.set_buffer(1, packed, 0);
@@ -505,6 +602,75 @@ pub fn encode_rmsnorm_gated_bf16(
     batch.set_bytes(5, &d_u32);
     batch.set_bytes(6, &eps);
     batch.dispatch_threadgroups((num_rows, 1, 1), (128, 1, 1));
+    Ok(())
+}
+
+/// Dispatches fused residual add + Qwen3.5 zero-centered `RMSNorm`:
+/// `res_out = a + b` (safe when `res_out == a`) and `norm_out = (1 + weight) * res_out / rms`.
+///
+/// # Errors
+/// Returns [`MetalError`] if `dim == 0`, `eps` is invalid, or buffers are undersized/unaligned.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_add_rmsnorm_offset_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    a: BufferSlice<'_>,
+    b: BufferSlice<'_>,
+    weight: BufferSlice<'_>,
+    res_out: BufferSlice<'_>,
+    norm_out: BufferSlice<'_>,
+    num_rows: usize,
+    dim: usize,
+    eps: f32,
+) -> MetalResult<()> {
+    if num_rows == 0 {
+        return Ok(());
+    }
+    if dim == 0 {
+        return Err(MetalError::Shape(
+            "add_rmsnorm_offset dim must be non-zero".to_owned(),
+        ));
+    }
+    check_finite_nonneg(eps, "eps")?;
+    let mat_bytes = num_rows.saturating_mul(dim).saturating_mul(2);
+    let align = if dim.is_multiple_of(4) { 8 } else { 2 };
+    check_slice_aligned(a, mat_bytes, align, "a")?;
+    check_slice_aligned(b, mat_bytes, align, "b")?;
+    check_slice_aligned(weight, dim.saturating_mul(2), align, "weight")?;
+    check_slice_aligned(res_out, mat_bytes, align, "res_out")?;
+    check_slice_aligned(norm_out, mat_bytes, align, "norm_out")?;
+
+    let pso = ctx.pipeline("add_rmsnorm_offset_bf16")?;
+    let r_u32 = checked_u32(num_rows, "num_rows")?;
+    let d_u32 = checked_u32(dim, "dim")?;
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, a);
+    batch.set_slice(1, b);
+    batch.set_slice(2, weight);
+    batch.set_slice(3, res_out);
+    batch.set_slice(4, norm_out);
+    batch.set_bytes(5, &r_u32);
+    batch.set_bytes(6, &d_u32);
+    batch.set_bytes(7, &eps);
+    batch.dispatch_threadgroups((num_rows, 1, 1), (256, 1, 1));
+    Ok(())
+}
+
+/// Dispatches fused `SwiGLU` on a stacked `[rows, 2 * inter]` gate+up projection buffer.
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+pub fn encode_swiglu_split_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    gate_up: BufferSlice<'_>,
+    out: BufferSlice<'_>,
+    rows: usize,
+    inter: usize,
+) -> MetalResult<()> {
+    ctx.shared_bf16()
+        .swiglu_split_bf16(batch, gate_up, out, rows, inter)?;
     Ok(())
 }
 
@@ -779,75 +945,174 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_should_match_cpu_reference_for_int8_and_int4_g32_linear_with_bias(
+        #[case] force_m3: bool,
+    ) {
+        let ctx = make_ctx(force_m3);
+        assert!(ctx.is_ok());
+        if let Ok(ctx) = ctx {
+            // Exercise M=1 (parallel-group QMV), M=3 (fallback QMM), and M=37 (NAX / Metal 3 tiled
+            // QMM)
+            for (m, k, n) in [
+                (1usize, 128usize, 64usize),
+                (3usize, 128usize, 64usize),
+                (37usize, 128usize, 70usize),
+            ] {
+                let x_vals: Vec<bf16> = (0..m * k)
+                    .map(|i| bf16::from_f32(((i % 11) as f32 - 5.0) * 0.08))
+                    .collect();
+                let w_vals: Vec<bf16> = (0..n * k)
+                    .map(|i| bf16::from_f32((((i * 5) % 15) as f32 - 7.0) * 0.05))
+                    .collect();
+                let b_vals: Vec<bf16> = (0..n)
+                    .map(|i| bf16::from_f32((i as f32 - 32.0) * 0.02))
+                    .collect();
+
+                let mut expected = vec![0.0f64; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = f64::from(b_vals[c].to_f32());
+                        for kk in 0..k {
+                            acc += f64::from(x_vals[r * k + kk].to_f32())
+                                * f64::from(w_vals[c * k + kk].to_f32());
+                        }
+                        expected[r * n + c] = acc;
+                    }
+                }
+
+                let x_buf = ctx.buffer_from_slice(&x_vals);
+                let b1 = ctx.buffer_from_slice(&b_vals);
+                let b2 = ctx.buffer_from_slice(&b_vals);
+                if let (Ok(x_buf), Ok(b1), Ok(b2)) = (x_buf, b1, b2) {
+                    let w_q8 = quantize_bf16_to_int8_g32(&ctx, &w_vals, n, k, Some(b1));
+                    let w_q4 = quantize_bf16_to_int4_g32(&ctx, &w_vals, n, k, Some(b2));
+                    let y_q8 = ctx.alloc_buffer(m * n * 2);
+                    let y_q4 = ctx.alloc_buffer(m * n * 2);
+                    if let (Ok(w_q8), Ok(w_q4), Ok(y_q8), Ok(y_q4)) = (w_q8, w_q4, y_q8, y_q4) {
+                        if let Ok(batch) = ctx.begin_batch() {
+                            assert!(
+                                encode_linear(
+                                    &ctx,
+                                    &batch,
+                                    x_buf.as_slice(),
+                                    &w_q8,
+                                    y_q8.as_slice(),
+                                    m
+                                )
+                                .is_ok()
+                            );
+                            assert!(
+                                encode_linear(
+                                    &ctx,
+                                    &batch,
+                                    x_buf.as_slice(),
+                                    &w_q4,
+                                    y_q4.as_slice(),
+                                    m
+                                )
+                                .is_ok()
+                            );
+                            assert!(batch.commit_and_wait().is_ok());
+                        }
+                        if let (Ok(got8), Ok(got4)) = (
+                            y_q8.read_vec::<bf16>(0, m * n),
+                            y_q4.read_vec::<bf16>(0, m * n),
+                        ) {
+                            let e8 = max_abs_diff(&got8, &expected);
+                            let e4 = max_abs_diff(&got4, &expected);
+                            assert!(e8 < 0.03, "m={m} force_m3={force_m3} q8 err={e8}");
+                            assert!(e4 < 0.25, "m={m} force_m3={force_m3} q4 err={e4}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
-    fn test_should_match_cpu_reference_for_int8_and_int4_g32_linear_with_bias() {
+    fn test_should_match_separate_ops_for_fused_add_rmsnorm_offset() {
         let ctx = MetalContext::new();
         assert!(ctx.is_ok());
         if let Ok(ctx) = ctx {
-            let (m, k, n) = (3usize, 128usize, 64usize);
-            let x_vals: Vec<bf16> = (0..m * k)
-                .map(|i| bf16::from_f32(((i % 11) as f32 - 5.0) * 0.08))
+            let rows = 5usize;
+            let dim = 256usize;
+            let eps = 1e-6f32;
+            let a_vals: Vec<bf16> = (0..rows * dim)
+                .map(|i| bf16::from_f32(((i % 19) as f32 - 9.0) * 0.08))
                 .collect();
-            let w_vals: Vec<bf16> = (0..n * k)
-                .map(|i| bf16::from_f32((((i * 5) % 15) as f32 - 7.0) * 0.05))
+            let b_vals: Vec<bf16> = (0..rows * dim)
+                .map(|i| bf16::from_f32((((i * 3) % 13) as f32 - 6.0) * 0.06))
                 .collect();
-            let b_vals: Vec<bf16> = (0..n)
-                .map(|i| bf16::from_f32((i as f32 - 32.0) * 0.02))
+            let w_vals: Vec<bf16> = (0..dim)
+                .map(|i| bf16::from_f32((i as f32 / dim as f32) * 0.3 - 0.15))
                 .collect();
 
-            let mut expected = vec![0.0f64; m * n];
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = f64::from(b_vals[c].to_f32());
-                    for kk in 0..k {
-                        acc += f64::from(x_vals[r * k + kk].to_f32())
-                            * f64::from(w_vals[c * k + kk].to_f32());
-                    }
-                    expected[r * n + c] = acc;
+            if let (Ok(a_ref), Ok(a_fused), Ok(b_buf), Ok(w_buf), Ok(n_ref), Ok(n_fused)) = (
+                ctx.buffer_from_slice(&a_vals),
+                ctx.buffer_from_slice(&a_vals),
+                ctx.buffer_from_slice(&b_vals),
+                ctx.buffer_from_slice(&w_vals),
+                ctx.alloc_buffer(rows * dim * 2),
+                ctx.alloc_buffer(rows * dim * 2),
+            ) {
+                if let Ok(batch) = ctx.begin_batch() {
+                    assert!(
+                        encode_add_bf16(
+                            &ctx,
+                            &batch,
+                            a_ref.as_slice(),
+                            b_buf.as_slice(),
+                            a_ref.as_slice(),
+                            rows * dim,
+                        )
+                        .is_ok()
+                    );
+                    assert!(
+                        encode_rmsnorm_offset_bf16(
+                            &ctx,
+                            &batch,
+                            a_ref.as_slice(),
+                            w_buf.as_slice(),
+                            n_ref.as_slice(),
+                            rows,
+                            dim,
+                            eps,
+                        )
+                        .is_ok()
+                    );
+                    assert!(
+                        encode_add_rmsnorm_offset_bf16(
+                            &ctx,
+                            &batch,
+                            a_fused.as_slice(),
+                            b_buf.as_slice(),
+                            w_buf.as_slice(),
+                            a_fused.as_slice(),
+                            n_fused.as_slice(),
+                            rows,
+                            dim,
+                            eps,
+                        )
+                        .is_ok()
+                    );
+                    assert!(batch.commit_and_wait().is_ok());
                 }
-            }
-
-            let x_buf = ctx.buffer_from_slice(&x_vals);
-            let b1 = ctx.buffer_from_slice(&b_vals);
-            let b2 = ctx.buffer_from_slice(&b_vals);
-            if let (Ok(x_buf), Ok(b1), Ok(b2)) = (x_buf, b1, b2) {
-                let w_q8 = quantize_bf16_to_int8_g32(&ctx, &w_vals, n, k, Some(b1));
-                let w_q4 = quantize_bf16_to_int4_g32(&ctx, &w_vals, n, k, Some(b2));
-                let y_q8 = ctx.alloc_buffer(m * n * 2);
-                let y_q4 = ctx.alloc_buffer(m * n * 2);
-                if let (Ok(w_q8), Ok(w_q4), Ok(y_q8), Ok(y_q4)) = (w_q8, w_q4, y_q8, y_q4) {
-                    if let Ok(batch) = ctx.begin_batch() {
-                        assert!(
-                            encode_linear(
-                                &ctx,
-                                &batch,
-                                x_buf.as_slice(),
-                                &w_q8,
-                                y_q8.as_slice(),
-                                m
-                            )
-                            .is_ok()
-                        );
-                        assert!(
-                            encode_linear(
-                                &ctx,
-                                &batch,
-                                x_buf.as_slice(),
-                                &w_q4,
-                                y_q4.as_slice(),
-                                m
-                            )
-                            .is_ok()
-                        );
-                        assert!(batch.commit_and_wait().is_ok());
-                    }
-                    if let (Ok(got8), Ok(got4)) = (
-                        y_q8.read_vec::<bf16>(0, m * n),
-                        y_q4.read_vec::<bf16>(0, m * n),
-                    ) {
-                        assert!(max_abs_diff(&got8, &expected) < 0.03);
-                        assert!(max_abs_diff(&got4, &expected) < 0.25);
-                    }
+                if let (Ok(r1), Ok(r2), Ok(y1), Ok(y2)) = (
+                    a_ref.read_vec::<bf16>(0, rows * dim),
+                    a_fused.read_vec::<bf16>(0, rows * dim),
+                    n_ref.read_vec::<bf16>(0, rows * dim),
+                    n_fused.read_vec::<bf16>(0, rows * dim),
+                ) {
+                    assert_eq!(r1, r2, "in-place residual add must match bit-for-bit");
+                    let max_err = y1
+                        .iter()
+                        .zip(y2.iter())
+                        .map(|(x, y)| (x.to_f32() - y.to_f32()).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(max_err < 1e-2, "fused add+rmsnorm err={max_err}");
                 }
             }
         }

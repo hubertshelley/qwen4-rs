@@ -17,6 +17,7 @@ use ace_music_metal_runtime::{
         Conv2dParams, ConvTranspose2dParams, encode_add_f32, encode_bottleneck_to_nhwc_f16,
         encode_conv_transpose2d_phase_f16, encode_conv1d_k1_f32, encode_conv2d_direct_f16,
         encode_f16_to_f32, encode_snake_beta_1d_f32, encode_snake_beta_2d_f16,
+        encode_split_stereo_nhwc_f16,
     },
 };
 use half::f16;
@@ -627,13 +628,15 @@ impl SpecDecoder {
             )));
         }
 
-        // Size scratch strictly for bottleneck + pre_split and drop before stereo stream decodes.
-        let pre_out_elems = frames * init_freq * self.pre_split.spec.c_out;
-        let pre_out = self.ctx.alloc_buffer(pre_out_elems * 2)?;
+        // Size scratch strictly for bottleneck + pre_split + GPU L/R stereo split.
+        let half_elems = frames * init_freq * split_ch;
+        let left_in_buf = self.ctx.alloc_buffer(half_elems * 2)?;
+        let right_in_buf = self.ctx.alloc_buffer(half_elems * 2)?;
 
         {
+            let pre_out_elems = frames * init_freq * self.pre_split.spec.c_out;
             let arena_bytes = (frames
-                * (in_ch * 4 + exp_ch * 16 + init_freq * self.pre_split.spec.c_out * 8)
+                * (in_ch * 4 + exp_ch * 16 + init_freq * self.pre_split.spec.c_out * 10)
                 + 64 * 1024)
                 .max(4 * 1024 * 1024);
             let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
@@ -644,8 +647,9 @@ impl SpecDecoder {
             let bn_h2 = arena.alloc_elems::<f32>(frames * exp_ch)?;
             let bn_sc = arena.alloc_elems::<f32>(frames * exp_ch)?;
             let pre_in_f16 = arena.alloc_elems::<f16>(frames * exp_ch)?;
+            let pre_out = arena.alloc_elems::<f16>(pre_out_elems)?;
 
-            let batch = self.ctx.begin_batch()?;
+            let batch = self.ctx.begin_unretained_batch()?;
             encode_snake_beta_1d_f32(
                 &self.ctx,
                 &batch,
@@ -656,7 +660,6 @@ impl SpecDecoder {
                 frames,
                 in_ch,
             )?;
-            batch.memory_barrier();
             encode_conv1d_k1_f32(
                 &self.ctx,
                 &batch,
@@ -679,7 +682,6 @@ impl SpecDecoder {
                 in_ch,
                 exp_ch,
             )?;
-            batch.memory_barrier();
             encode_snake_beta_1d_f32(
                 &self.ctx,
                 &batch,
@@ -690,7 +692,6 @@ impl SpecDecoder {
                 frames,
                 exp_ch,
             )?;
-            batch.memory_barrier();
             encode_conv1d_k1_f32(
                 &self.ctx,
                 &batch,
@@ -702,22 +703,28 @@ impl SpecDecoder {
                 exp_ch,
                 exp_ch,
             )?;
-            batch.memory_barrier();
             encode_add_f32(&self.ctx, &batch, bn_h2, bn_sc, bn_h2, frames * exp_ch)?;
-            batch.memory_barrier();
             // Upstream layout transform: [T, 256, 8] (f32) -> NHWC [T, 8, 256] (f16).
             encode_bottleneck_to_nhwc_f16(
                 &self.ctx, &batch, bn_h2, pre_in_f16, frames, pre_in_ch, init_freq,
             )?;
-            batch.memory_barrier();
 
             self.encode_decoder_block(
                 &batch,
                 &arena,
                 &self.pre_split,
                 pre_in_f16,
-                pre_out.as_slice(),
+                pre_out,
                 frames,
+            )?;
+            encode_split_stereo_nhwc_f16(
+                &self.ctx,
+                &batch,
+                pre_out,
+                left_in_buf.as_slice(),
+                right_in_buf.as_slice(),
+                frames * init_freq,
+                split_ch,
             )?;
             batch.commit_and_wait()?;
         }
@@ -740,34 +747,45 @@ impl SpecDecoder {
 
         report_stage(1, "pre", on_progress)?;
 
-        // Split pre_split output [frames, init_freq, 2*split_ch] into L and R [frames, init_freq,
-        // split_ch].
-        let pre_host = pre_out.read_vec::<f16>(0, pre_out_elems)?;
-        let half_elems = frames * init_freq * split_ch;
-        let mut left_in = Vec::with_capacity(half_elems);
-        let mut right_in = Vec::with_capacity(half_elems);
-        for tf_slice in pre_host.chunks_exact(2 * split_ch) {
-            if let (Some(l), Some(r)) = (tf_slice.get(..split_ch), tf_slice.get(split_ch..)) {
-                left_in.extend_from_slice(l);
-                right_in.extend_from_slice(r);
+        // Pre-size one reusable ping-pong pair + scratch arena shared across both L and R channels.
+        let mut max_io_bytes = half_elems * 2;
+        let mut max_arena_bytes = 1024 * 1024usize;
+        {
+            let mut st = frames;
+            let mut sf = init_freq;
+            for blk in &self.stream {
+                let nt = st * blk.spec.stride_t;
+                let nf = sf * blk.spec.stride_f;
+                max_io_bytes = max_io_bytes.max(nt * nf * blk.spec.c_out * 2);
+                max_arena_bytes = max_arena_bytes
+                    .max(st * sf * (blk.spec.c_in + blk.spec.c_out * 2) * 2 + 64 * 1024);
+                st = nt;
+                sf = nf;
             }
         }
+        let ping = self.ctx.alloc_buffer(max_io_bytes)?;
+        let pong = self.ctx.alloc_buffer(max_io_bytes)?;
+        let stream_arena = ScratchArena::new(&self.ctx, max_arena_bytes)?;
 
         let per_ch_stages = self.stream.len() + 1;
         let left_pcm = self.decode_one_stereo_channel(
-            &left_in,
+            &left_in_buf,
+            &ping,
+            &pong,
+            &stream_arena,
             frames,
             init_freq,
-            split_ch,
             "L",
             1,
             &mut |stage, ch| report_stage(stage, ch, on_progress),
         )?;
         let right_pcm = self.decode_one_stereo_channel(
-            &right_in,
+            &right_in_buf,
+            &ping,
+            &pong,
+            &stream_arena,
             frames,
             init_freq,
-            split_ch,
             "R",
             1 + per_ch_stages,
             &mut |stage, ch| report_stage(stage, ch, on_progress),
@@ -781,10 +799,12 @@ impl SpecDecoder {
     #[allow(clippy::too_many_arguments)]
     fn decode_one_stereo_channel<F>(
         &self,
-        channel_in: &[f16],
+        channel_in: &MetalBuffer,
+        ping: &MetalBuffer,
+        pong: &MetalBuffer,
+        arena: &ScratchArena,
         init_t: usize,
         init_f: usize,
-        init_c: usize,
         channel_label: &'static str,
         stage_offset: usize,
         on_stage: &mut F,
@@ -794,37 +814,13 @@ impl SpecDecoder {
     {
         let mut cur_t = init_t;
         let mut cur_f = init_f;
-        let mut cur_buf = self.ctx.buffer_from_slice(channel_in)?;
-        let _ = init_c;
-
-        for (blk_idx, blk) in self.stream.iter().enumerate() {
-            let next_t = cur_t * blk.spec.stride_t;
-            let next_f = cur_f * blk.spec.stride_f;
-            let out_elems = next_t * next_f * blk.spec.c_out;
-            let next_buf = self.ctx.alloc_buffer(out_elems * 2)?;
-            let arena_need =
-                (cur_t * cur_f * (blk.spec.c_in + blk.spec.c_out * 2) * 2 + 4096).max(1024 * 1024);
-            let arena = ScratchArena::new(&self.ctx, arena_need)?;
-
-            let batch = self.ctx.begin_batch()?;
-            self.encode_decoder_block(
-                &batch,
-                &arena,
-                blk,
-                cur_buf.as_slice(),
-                next_buf.as_slice(),
-                cur_t,
-            )?;
-            batch.commit_and_wait()?;
-
-            cur_buf = next_buf;
-            cur_t = next_t;
-            cur_f = next_f;
-            on_stage(stage_offset + blk_idx + 1, channel_label)?;
+        let mut final_t = init_t;
+        let mut final_f = init_f;
+        for blk in &self.stream {
+            final_t *= blk.spec.stride_t;
+            final_f *= blk.spec.stride_f;
         }
-
-        // Final output_conv (C -> 2, k x k, pad = k/2) -> FP32 spectrum -> centered iSTFT
-        let spec_elems = cur_t * cur_f * 2;
+        let spec_elems = final_t * final_f * 2;
         let spec_f16 = self.ctx.alloc_buffer(spec_elems * 2)?;
         let spec_f32 = self.ctx.alloc_buffer(spec_elems * 4)?;
         let last_c = self
@@ -832,11 +828,43 @@ impl SpecDecoder {
             .last()
             .map_or(self.pre_split.spec.c_out / 2, |b| b.spec.c_out);
 
-        let batch = self.ctx.begin_batch()?;
+        // Encode all 7 decoder_stream blocks + output_conv + f16->f32 into ONE unretained batch!
+        let batch = self.ctx.begin_unretained_batch()?;
+        let mut use_ping_out = true;
+        let mut last_out_is_ping = false;
+
+        for (blk_idx, blk) in self.stream.iter().enumerate() {
+            arena.reset();
+            let in_slice = if blk_idx == 0 {
+                channel_in.as_slice()
+            } else if last_out_is_ping {
+                ping.as_slice()
+            } else {
+                pong.as_slice()
+            };
+            let out_slice = if use_ping_out {
+                ping.as_slice()
+            } else {
+                pong.as_slice()
+            };
+            self.encode_decoder_block(&batch, arena, blk, in_slice, out_slice, cur_t)?;
+            cur_t *= blk.spec.stride_t;
+            cur_f *= blk.spec.stride_f;
+            last_out_is_ping = use_ping_out;
+            use_ping_out = !use_ping_out;
+        }
+
+        let final_in = if self.stream.is_empty() {
+            channel_in.as_slice()
+        } else if last_out_is_ping {
+            ping.as_slice()
+        } else {
+            pong.as_slice()
+        };
         encode_conv2d_direct_f16(
             &self.ctx,
             &batch,
-            cur_buf.as_slice(),
+            final_in,
             self.output_conv_weight_f16.as_slice(),
             Some(self.output_conv_bias_f32.as_slice()),
             spec_f16.as_slice(),
@@ -851,7 +879,6 @@ impl SpecDecoder {
                 pad_f: self.output_kernel / 2,
             },
         )?;
-        batch.memory_barrier();
         encode_f16_to_f32(
             &self.ctx,
             &batch,
@@ -912,7 +939,6 @@ impl SpecDecoder {
                 pad_f: 0,
             },
         )?;
-        batch.memory_barrier();
 
         encode_conv2d_direct_f16(
             &self.ctx,
@@ -932,7 +958,6 @@ impl SpecDecoder {
                 pad_f: 1,
             },
         )?;
-        batch.memory_barrier();
 
         // Upstream reuses `blk.act` (same per-frequency parameters) a second time after `conv1`.
         encode_snake_beta_2d_f16(
@@ -946,7 +971,6 @@ impl SpecDecoder {
             s.in_freq,
             s.c_out,
         )?;
-        batch.memory_barrier();
 
         encode_conv_transpose2d_phase_f16(
             &self.ctx,

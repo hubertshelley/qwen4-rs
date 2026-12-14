@@ -379,6 +379,145 @@ impl SafetensorsReader {
         }
     }
 
+    /// Loads and vertically stacks two 2D BF16 linear weights `[n_a, K]` and `[n_b, K]` into a
+    /// single contiguous `[n_a + n_b, K]` [`LinearWeight`] (used to fuse `mlp_gate` + `mlp_up`
+    /// into one GEMV/GEMM followed by `swiglu_split_bf16`).
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on missing tensor, dtype mismatch, or incompatible `in_features`.
+    pub fn load_stacked_bf16_linear(
+        &self,
+        ctx: &MetalContext,
+        first_weight: &str,
+        second_weight: &str,
+        precision: WeightPrecision,
+    ) -> MetalResult<LinearWeight> {
+        let info_a = self
+            .tensors
+            .get(first_weight)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{first_weight}'")))?;
+        let info_b = self
+            .tensors
+            .get(second_weight)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{second_weight}'")))?;
+        if info_a.dtype != "BF16" || info_b.dtype != "BF16" {
+            return Err(MetalError::Safetensors(format!(
+                "expected BF16 for '{first_weight}'/'{second_weight}', got '{}'/'{}'",
+                info_a.dtype, info_b.dtype
+            )));
+        }
+        let (&[out_a, in_a], &[out_b, in_b]) = (info_a.shape.as_slice(), info_b.shape.as_slice())
+        else {
+            return Err(MetalError::Shape(format!(
+                "expected 2D matrices for '{first_weight}'/'{second_weight}', got {:?}/{:?}",
+                info_a.shape, info_b.shape
+            )));
+        };
+        if in_a != in_b {
+            return Err(MetalError::Shape(format!(
+                "cannot stack '{first_weight}' (K={in_a}) with '{second_weight}' (K={in_b})"
+            )));
+        }
+        let out_features = out_a.saturating_add(out_b);
+        let in_features = in_a;
+
+        match precision {
+            WeightPrecision::Bf16 => {
+                let total_bytes = info_a.byte_len.saturating_add(info_b.byte_len);
+                let mut weight = ctx.alloc_buffer(total_bytes)?;
+                if total_bytes > 0 {
+                    let dst = weight.as_mut_bytes()?;
+                    let (dst_a, rest) = dst.split_at_mut(info_a.byte_len);
+                    let dst_b = rest.get_mut(..info_b.byte_len).ok_or_else(|| {
+                        MetalError::Shape("stacked weight buffer shorter than payload".to_owned())
+                    })?;
+                    self.repo.read_into(first_weight, dst_a)?;
+                    self.repo.read_into(second_weight, dst_b)?;
+                }
+                Ok(LinearWeight::Bf16 {
+                    weight,
+                    bias: None,
+                    in_features,
+                    out_features,
+                })
+            }
+            WeightPrecision::Int8 | WeightPrecision::Int4 => {
+                let mut raw = self.read_raw_bytes(first_weight)?;
+                raw.extend_from_slice(&self.read_raw_bytes(second_weight)?);
+                let bf16_vals = bytes_to_bf16_vec(&raw)?;
+                if matches!(precision, WeightPrecision::Int8) {
+                    quantize_bf16_to_int8_g32(ctx, &bf16_vals, out_features, in_features, None)
+                } else {
+                    quantize_bf16_to_int4_g32(ctx, &bf16_vals, out_features, in_features, None)
+                }
+            }
+        }
+    }
+
+    /// Loads and vertically stacks two 2D (or `[R, C, 1]`) linear weights of any float dtype
+    /// (`BF16`, `F16`, `F32`) into a single `[n_a + n_b, K]` [`LinearWeight`].
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on missing tensor, shape mismatch, or I/O failure.
+    pub fn load_stacked_linear_flex(
+        &self,
+        ctx: &MetalContext,
+        first_weight: &str,
+        second_weight: &str,
+        precision: WeightPrecision,
+    ) -> MetalResult<LinearWeight> {
+        let info_a = self
+            .tensors
+            .get(first_weight)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{first_weight}'")))?;
+        let info_b = self
+            .tensors
+            .get(second_weight)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{second_weight}'")))?;
+        if info_a.dtype == "BF16"
+            && info_b.dtype == "BF16"
+            && info_a.shape.len() == 2
+            && info_b.shape.len() == 2
+        {
+            return self.load_stacked_bf16_linear(ctx, first_weight, second_weight, precision);
+        }
+        let (&(out_a, in_a), &(out_b, in_b)) =
+            match (info_a.shape.as_slice(), info_b.shape.as_slice()) {
+                (&[ra, ca] | &[ra, ca, 1], &[rb, cb] | &[rb, cb, 1]) => (&(ra, ca), &(rb, cb)),
+                _ => {
+                    return Err(MetalError::Shape(format!(
+                        "expected 2D or [R, C, 1] tensors for '{first_weight}'/'{second_weight}', \
+                         got {:?}/{:?}",
+                        info_a.shape, info_b.shape
+                    )));
+                }
+            };
+        if in_a != in_b {
+            return Err(MetalError::Shape(format!(
+                "cannot stack '{first_weight}' (K={in_a}) with '{second_weight}' (K={in_b})"
+            )));
+        }
+        let out_features = out_a.saturating_add(out_b);
+        let in_features = in_a;
+        let mut vals_f32 = self.load_f32_vec(first_weight)?;
+        vals_f32.extend(self.load_f32_vec(second_weight)?);
+        let bf16_vals: Vec<bf16> = vals_f32.into_iter().map(bf16::from_f32).collect();
+        match precision {
+            WeightPrecision::Bf16 => Ok(LinearWeight::Bf16 {
+                weight: ctx.buffer_from_slice(&bf16_vals)?,
+                bias: None,
+                in_features,
+                out_features,
+            }),
+            WeightPrecision::Int8 => {
+                quantize_bf16_to_int8_g32(ctx, &bf16_vals, out_features, in_features, None)
+            }
+            WeightPrecision::Int4 => {
+                quantize_bf16_to_int4_g32(ctx, &bf16_vals, out_features, in_features, None)
+            }
+        }
+    }
+
     /// Reads tensor `name` into a host `Vec<f32>`, converting from `F32`, `BF16`, or `F16`.
     ///
     /// # Errors
