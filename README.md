@@ -60,15 +60,15 @@ Browse per-model interactive charts and usage guides on the **[Multi-Tab Tensa G
 
 All 7 models ran end-to-end through the single unified Rust binary and verified zero-leak GPU memory reclamation (`-> 0.00 GiB`) via `tensa unload --all`:
 
-| Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80) | Resident → Unload VRAM |
+| Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-40GB (CUDA SM80+) | Resident → Unload VRAM |
 | :--- | :--- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent Distinct | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`261.5`** (`B=1`, 40GB) · **`1,197.1`** (`B=16`) · **`1,668.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
-| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`125.3 ms`** eng (40GB, `39.8×`) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI e2e (80GB) | `1.17–1.57 GiB -> 0.00 GiB` |
-| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`1.17–1.56 s`** (**`4.30–4.40× RT`** on 80GB & 40GB) | `3.06–3.58 GiB -> 0.00 GiB` |
-| **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`1.40 s`** / `5.12 s` audio (**`3.65× RT`**, `3.44×` speedup · `3.66×` on 40GB) | `2.15–3.59 GiB -> 0.00 GiB` |
-| **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | **`6.21–6.47 s`** / `10 s` stereo (**`1.55–1.61× RT`**, `4.0×` speedup) | **`7.25 s`** (`10 s`, `1.38×`) · **`12.07 s`** (`15 s`, `4.06×`) · **`20.11 s`** (`30 s`, **`1.49× RT`**) | `7.10–7.26 GiB -> 0.00 GiB` |
-| **`LTX-2.5`** (`22B INT8`) | Joint video + 48 kHz stereo AAC | Metal 4 NAX (23/23 GPU kernel & DiT/VAE tests verified) | **`14.9 s`** (`draft 25f`) · **`29.7 s`** (`balanced 49f`) | `37.1 GiB -> 0.00 GiB` |
-| **`Unlimited-SVG`** (`Q8` / `Q4`) | DeepEncoder + 64-expert MoE SVG | **`2.60 s`** Q8 (`276.4 tok/s`) · **`2.18 s`** Q4 (`368.4 tok/s`) | **`1.66 s`** Q8 CLI e2e (**`1.94×` faster** vs `3.22 s`) | `5.03–5.74 GiB -> 0.00 GiB` |
+| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent Distinct | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`261.5`** (`B=1`, `2.23×` vLLM) · **`1,197.1`** (`B=16`) · **`1,668.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
+| **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`125.3 ms`** eng (`39.8×`, 40GB) · **`291.8 ms`** HTTP / **`309.3 ms`** CLI (`80GB`) | `1.17–1.57 GiB -> 0.00 GiB` |
+| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`4.40× RT`** (`4.404×` on 40GB · `1.17–1.56 s` on 80GB) | `3.06–3.58 GiB -> 0.00 GiB` |
+| **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`3.66× RT`** (`1.18 s` / `4.32 s`, 40GB) · `3.65×` (`1.40 s`, `80GB`, `3.44×`) | `2.15–3.59 GiB -> 0.00 GiB` |
+| **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | **`6.21–6.47 s`** / `10 s` stereo (**`1.55–1.61× RT`**, `4.0×` speedup) | **`1.49× RT`** (`20.11 s` / `30 s`, `80GB`) · `7.25 s` (`10 s`) · `12.07 s` (`15 s`, `4.06×`) | `7.10–7.26 GiB -> 0.00 GiB` |
+| **`LTX-2.5`** (`22B INT8`) | Joint video + 48 kHz stereo AAC | Metal 4 NAX (23/23 GPU kernel & DiT/VAE tests verified) | **`14.9 s`** (`draft 25f`) · **`29.7 s`** (`balanced 49f`, `80GB`) | `37.1 GiB -> 0.00 GiB` |
+| **`Unlimited-SVG`** (`Q8` / `Q4`) | DeepEncoder + 64-expert MoE SVG | **`2.60 s`** Q8 (`276.4 tok/s`) · **`2.18 s`** Q4 (`368.4 tok/s`) | **`303.8 tok/s`** Q8 dec (`40GB`) · **`1.66 s`** Q8 CLI e2e (`80GB`, `1.94×`) | `5.03–5.74 GiB -> 0.00 GiB` |
 
 ---
 
