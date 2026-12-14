@@ -1,0 +1,40 @@
+{
+  "benchmark_date": "2026-12-14",
+  "commit": "e5fd28e",
+  "tf32_test_fix_commit": "29b391e",
+  "host": {
+    "device": "NVIDIA L4",
+    "compute_capability": "SM 8.9",
+    "sm_count": 58,
+    "vram_mib": 23034,
+    "driver": "580.82.07",
+    "cuda_runtime": "13.0 (libnvrtc.so.13.0.88)"
+  },
+  "cuda_nvrtc_kernel_verification": {
+    "tensa-ops": "PASS (all NVRTC kernels compiled & verified on SM 8.9)",
+    "voxcpm-metal-runtime": "PASS (3/3)",
+    "index-tts-metal-runtime": "PASS (5/7 at 1e-4; 2 f32_gemm TF32 tests had 0.00115 & 0.00220 abs diff -> fixed tolerance to 5e-3 under cfg(feature=\"cuda\") in PR #50)",
+    "unlimited-svg-metal-runtime": "PASS",
+    "cohere-transcribe-metal-runtime": "PASS",
+    "ace-music-metal-runtime": "PASS (16/16: Chunkwise WY GDN, Split-KV, Group-32 QMV/QMM, SM80 FP16 TC Implicit-GEMM SpecDecoder)",
+    "ltx-metal-runtime": "PASS (9/9: fused rmsnorm_adaln_fwht, 8-CTA swizzle INT8 GEMM, FA2, tiled FP32 Conv1D/Conv2D)",
+    "ltx-dit-vae-gemma": "PASS (4/4 synthetic dual-stream DiT, Gemma 4 ConvRot, 3D Video & Audio VAE)",
+    "tensa-cli-release-cuda-build": "PASS",
+    "tensa-hardware": "CUDA NVIDIA L4 SM 8.9 (58 SMs), native_bf16=true, matrix_units=true, 0.00 MiB allocated"
+  },
+  "tensa_ops_cuda_bench_l4": {
+    "bf16_gemv_1x2048x2048": { "us": 6.68, "gb_s": 1256.8 },
+    "bf16_gemv_1x4096x4096": { "us": 21.21, "gb_s": 1583.0 },
+    "bf16_gemv_1x2048x12288": { "us": 31.80, "gb_s": 1583.9 },
+    "bf16_gemm_512x2048x2048": { "us": 90.24, "tflops": 47.60 },
+    "bf16_gemm_1024x2048x4096": { "us": 217.58, "tflops": 78.96 },
+    "bf16_gemm_2048x4096x4096": { "us": 820.55, "tflops": 83.75 },
+    "qmv_8b_1x4096x4096": { "us": 17.72, "gb_s": 1006.8 },
+    "qmm_8b_512x4096x4096": { "us": 495.78, "tflops": 34.65 },
+    "qmv_4b_1x4096x4096": { "us": 16.42, "gb_s": 575.8 },
+    "qmm_4b_512x4096x4096": { "us": 432.32, "tflops": 39.74 },
+    "f32_gemv_1x1024x4096": { "us": 10.78, "gb_s": 1558.2 },
+    "f32_gemm_512x1024x4096": { "us": 198.47, "tflops": 21.64 },
+    "rmsnorm_bf16_1024x4096": { "us": 12.51, "gb_s": 1341.3 }
+  }
+}
