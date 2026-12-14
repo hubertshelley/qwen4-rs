@@ -693,3 +693,291 @@ kernel void gdn_step_norm_gated_verify2_batched_native(
             bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
     }
 }
+
+// ===========================================================================
+// 8. Per-Row INT8 GDN Recurrent State Storage (clade:RFC-129 M0)
+//    Single contiguous buffer: `[Hv * Dv * Dk]` int8 followed inline by
+//    `[Hv * Dv]` FP16 row scales (`15.23 MiB` vs `60 MiB` FP32 per session).
+// ===========================================================================
+
+inline float4 gdn_load_state4_int8(
+    const device uchar* base,
+    size_t row_off,
+    uint hv,
+    uint dv,
+    uint hv_total,
+    uint dk
+) {
+    size_t scale_byte_off = size_t(hv_total) * size_t(dk) * size_t(dk);
+    float sc = float(reinterpret_cast<const device half*>(base + scale_byte_off)[size_t(hv) * size_t(dk) + dv]);
+    char4 q4 = *reinterpret_cast<const device char4*>(reinterpret_cast<const device char*>(base) + row_off);
+    return float4(float(q4.x) * sc, float(q4.y) * sc, float(q4.z) * sc, float(q4.w) * sc);
+}
+
+inline void gdn_store_state4_int8(
+    device uchar* base,
+    size_t row_off,
+    uint hv,
+    uint dv,
+    uint hv_total,
+    uint dk,
+    uint lane,
+    float4 v
+) {
+    float local_max = max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)));
+    float amax = simd_max(local_max);
+    float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    float4 scaled = clamp(rint(v * inv_sc), float4(-127.0f), float4(127.0f));
+    *reinterpret_cast<device char4*>(reinterpret_cast<device char*>(base) + row_off) =
+        char4(char(int(scaled.x)), char(int(scaled.y)), char(int(scaled.z)), char(int(scaled.w)));
+    if (lane == 0u) {
+        size_t scale_byte_off = size_t(hv_total) * size_t(dk) * size_t(dk);
+        reinterpret_cast<device half*>(base + scale_byte_off)[size_t(hv) * size_t(dk) + dv] = half(sc);
+    }
+}
+
+kernel void gdn_gated_delta_step_int8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device uchar* state_in [[buffer(5)]],
+    device bfloat* y_out [[buffer(6)]],
+    device uchar* state_out [[buffer(7)]],
+    constant GdnParams& p [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint NR = 4;
+    uint dv0 = gid.y * NR;
+    uint hv = gid.z;
+    if (dv0 >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    uint ratio = p.HV / p.HK;
+    uint hk = hv / ratio;
+    uint dk = p.D;
+    uint k_stride = p.HK * dk;
+    uint v_stride = p.HV * dk;
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+
+    float4 st[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        st[r] = gdn_load_state4_int8(state_in, row_off, hv, dv0 + r, p.HV, dk);
+    }
+
+    for (uint t = 0; t < p.S; ++t) {
+        float gt = g[size_t(t) * size_t(p.HV) + hv];
+        float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+        float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+        float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+        size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
+            st[r] *= gt;
+            float kv_part = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+            float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            st[r] = fma(kv, float4(delta), st[r]);
+            float y_part = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
+            float y_val = simd_sum(y_part);
+            if (lane == 0u) {
+                y_out[v_base + r] = bfloat(y_val);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        gdn_store_state4_int8(state_out, row_off, hv, dv0 + r, p.HV, dk, lane, st[r]);
+    }
+}
+
+kernel void gdn_step_norm_gated_batched_int8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device GdnSlotDesc* slots [[buffer(5)]],
+    const device bfloat* proj_all [[buffer(6)]],
+    const device bfloat* norm_w [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    constant GdnParams& p [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_y[128u];
+    uint hv = tgid.y;
+    uint b = tgid.z;
+    if (hv >= p.HV || b >= p.S) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D;
+    device uchar* state = reinterpret_cast<device uchar*>(slots[b].rec_state);
+    float gt = g[size_t(b) * size_t(p.HV) + hv];
+    float bt = beta[size_t(b) * size_t(p.HV) + hv];
+    size_t qk_off = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+    float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    size_t v_head_base = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    uint dv_warp_base = warp * 16u;
+
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        uint dv0 = dv_warp_base + ch * 4u;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            st[r] = gdn_load_state4_int8(state, row_off, hv, dv0 + r, p.HV, dk);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            st[r] *= gt;
+            float kv_part = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+            float delta = (float(v[v_head_base + dv0 + r]) - simd_sum(kv_part)) * bt;
+            st[r] = fma(kv, float4(delta), st[r]);
+            float y_part = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
+            float y_val = simd_sum(y_part);
+            if (lane == 0u) {
+                s_y[dv0 + r] = float(bfloat(y_val));
+            }
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            gdn_store_state4_int8(state, row_off, hv, dv0 + r, p.HV, dk, lane, st[r]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        uint d_off = lane * 4u;
+        float4 xv = float4(s_y[d_off + 0u], s_y[d_off + 1u], s_y[d_off + 2u], s_y[d_off + 3u]);
+        float sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+        float inv_rms = rsqrt(simd_sum(sq) / float(dk) + p.eps);
+
+        size_t z_base = size_t(b) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        float4 gv = float4(*reinterpret_cast<const device bfloat4*>(proj_all + z_base + d_off));
+        float4 nw = float4(*reinterpret_cast<const device bfloat4*>(norm_w + d_off));
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        float4 act = (p.use_sigmoid != 0u) ? sig : (gv * sig);
+        float4 res = (xv * inv_rms * nw) * act;
+        *reinterpret_cast<device bfloat4*>(out + v_head_base + d_off) =
+            bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
+    }
+}
+
+kernel void gdn_step_norm_gated_verify2_batched_int8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device GdnVerify2SlotDesc* slots [[buffer(5)]],
+    const device bfloat* proj_all [[buffer(6)]],
+    const device bfloat* norm_w [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    constant GdnParams& p [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup float s_y0[128u];
+    threadgroup float s_y1[128u];
+
+    uint hv = tgid.y;
+    uint b = tgid.z;
+    uint B = p.S;
+    if (hv >= p.HV || b >= B) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D;
+    GdnVerify2SlotDesc desc = slots[b];
+    device uchar* state = reinterpret_cast<device uchar*>(desc.rec_state);
+    device uchar* spec_state = reinterpret_cast<device uchar*>(desc.spec_state);
+
+    uint b1 = B + b;
+    float gt0 = g[size_t(b) * size_t(p.HV) + hv];
+    float bt0 = beta[size_t(b) * size_t(p.HV) + hv];
+    float gt1 = g[size_t(b1) * size_t(p.HV) + hv];
+    float bt1 = beta[size_t(b1) * size_t(p.HV) + hv];
+
+    size_t qk_off0 = (size_t(b) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    size_t qk_off1 = (size_t(b1) * size_t(p.HK) + size_t(hk)) * size_t(dk) + lane * 4u;
+    float4 qv0 = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off0));
+    float4 kv0 = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off0));
+    float4 qv1 = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off1));
+    float4 kv1 = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off1));
+
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    size_t v_head_base0 = (size_t(b) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    size_t v_head_base1 = (size_t(b1) * size_t(p.HV) + size_t(hv)) * size_t(dk);
+    uint dv_warp_base = warp * 16u;
+
+    for (uint ch = 0u; ch < 4u; ++ch) {
+        uint dv0 = dv_warp_base + ch * 4u;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            st[r] = gdn_load_state4_int8(state, row_off, hv, dv0 + r, p.HV, dk);
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+            st[r] *= gt0;
+            float kv0_part = fma(st[r].x, kv0.x, fma(st[r].y, kv0.y, fma(st[r].z, kv0.z, st[r].w * kv0.w)));
+            float delta0 = (float(v[v_head_base0 + dv0 + r]) - simd_sum(kv0_part)) * bt0;
+            st[r] = fma(kv0, float4(delta0), st[r]);
+            float y0_part = fma(st[r].x, qv0.x, fma(st[r].y, qv0.y, fma(st[r].z, qv0.z, st[r].w * qv0.w)));
+            float y0_val = simd_sum(y0_part);
+            if (lane == 0u) {
+                s_y0[dv0 + r] = float(bfloat(y0_val));
+            }
+            gdn_store_state4_int8(state, row_off, hv, dv0 + r, p.HV, dk, lane, st[r]);
+
+            st[r] *= gt1;
+            float kv1_part = fma(st[r].x, kv1.x, fma(st[r].y, kv1.y, fma(st[r].z, kv1.z, st[r].w * kv1.w)));
+            float delta1 = (float(v[v_head_base1 + dv0 + r]) - simd_sum(kv1_part)) * bt1;
+            st[r] = fma(kv1, float4(delta1), st[r]);
+            float y1_part = fma(st[r].x, qv1.x, fma(st[r].y, qv1.y, fma(st[r].z, qv1.z, st[r].w * qv1.w)));
+            float y1_val = simd_sum(y1_part);
+            if (lane == 0u) {
+                s_y1[dv0 + r] = float(bfloat(y1_val));
+            }
+            gdn_store_state4_int8(spec_state, row_off, hv, dv0 + r, p.HV, dk, lane, st[r]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp < 2u) {
+        uint tok_idx = (warp == 0u) ? b : b1;
+        threadgroup float* sy = (warp == 0u) ? s_y0 : s_y1;
+        size_t v_base = (warp == 0u) ? v_head_base0 : v_head_base1;
+        uint d_off = lane * 4u;
+        float4 xv = float4(sy[d_off + 0u], sy[d_off + 1u], sy[d_off + 2u], sy[d_off + 3u]);
+        float sq = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+        float inv_rms = rsqrt(simd_sum(sq) / float(dk) + p.eps);
+
+        size_t z_base = size_t(tok_idx) * size_t(p.in_stride) + size_t(p.z_off) + size_t(hv) * size_t(dk);
+        float4 gv = float4(*reinterpret_cast<const device bfloat4*>(proj_all + z_base + d_off));
+        float4 nw = float4(*reinterpret_cast<const device bfloat4*>(norm_w + d_off));
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        float4 act = (p.use_sigmoid != 0u) ? sig : (gv * sig);
+        float4 res = (xv * inv_rms * nw) * act;
+        *reinterpret_cast<device bfloat4*>(out + v_base + d_off) =
+            bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
+    }
+}

@@ -141,6 +141,7 @@ fn main() -> Result<()> {
         .unwrap_or(1)
         .clamp(1, 2);
     let gdn_fp16 = args.iter().any(|a| a == "--gdn-fp16");
+    let gdn_int8 = args.iter().any(|a| a == "--gdn-int8");
     let test_packed_prefill = args.iter().any(|a| a == "--packed-prefill");
     let print_sample = args.iter().any(|a| a == "--print-sample");
 
@@ -159,7 +160,9 @@ fn main() -> Result<()> {
     let t_load = Instant::now();
     let load_opts = ModelLoadOptions {
         dense_bits,
-        gdn_state_dtype: if gdn_fp16 {
+        gdn_state_dtype: if gdn_int8 {
+            GdnStateDtype::Int8PerRow
+        } else if gdn_fp16 {
             GdnStateDtype::Fp16
         } else {
             GdnStateDtype::Fp32

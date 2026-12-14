@@ -16,8 +16,11 @@ use crate::{
 
 /// Storage precision for Gated DeltaNet recurrent states `[Hv, Dv, Dk]`.
 ///
-/// Recurrence math always runs in FP32 registers; `Fp16` halves GDN HBM bandwidth and per-session
-/// recurrent state VRAM (`60 MiB -> 30 MiB` per session) on CUDA SM80+ backends.
+/// Recurrence math always runs in FP32 registers:
+/// - `Fp32`: lossless FP32 storage (`4 bytes/elem`, `60 MiB/session`).
+/// - `Fp16`: half-bandwidth FP16 storage (`2 bytes/elem`, `30 MiB/session`, CUDA SM80+).
+/// - `Int8PerRow`: quarter-bandwidth per-`[Hv, Dv]`-row INT8 storage with inline trailing FP16
+///   scales (`1.0156 bytes/elem`, `15.23 MiB/session`, Metal 4 & CUDA SM80+, `clade:RFC-129` M0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GdnStateDtype {
     /// Lossless FP32 storage (`4 bytes/elem`, default).
@@ -25,15 +28,44 @@ pub enum GdnStateDtype {
     Fp32,
     /// Opt-in FP16 storage with FP32 register accumulation (`2 bytes/elem`, CUDA SM80+).
     Fp16,
+    /// Opt-in Per-Row INT8 storage with inline trailing FP16 row scales (`clade:RFC-129` M0).
+    Int8PerRow,
 }
 
 impl GdnStateDtype {
-    /// Byte size per recurrent state element (`4` for FP32, `2` for FP16).
+    /// Parses `TENSA_GDN_STATE_DTYPE` strings (`"fp32"`, `"fp16"`, `"int8"`, `"int8_per_row"`).
     #[must_use]
-    pub const fn elem_bytes(self) -> usize {
+    pub fn from_env_str(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("fp32") {
+            Some(Self::Fp32)
+        } else if s.eq_ignore_ascii_case("fp16") {
+            Some(Self::Fp16)
+        } else if s.eq_ignore_ascii_case("int8") || s.eq_ignore_ascii_case("int8_per_row") {
+            Some(Self::Int8PerRow)
+        } else {
+            None
+        }
+    }
+
+    /// Total byte size of ONE GDN layer recurrent state buffer `[hv, dv, dk]`.
+    #[must_use]
+    pub const fn state_bytes(self, hv: usize, dv: usize, dk: usize) -> Option<usize> {
+        let Some(rows) = hv.checked_mul(dv) else {
+            return None;
+        };
         match self {
-            Self::Fp32 => 4,
-            Self::Fp16 => 2,
+            Self::Fp32 => match rows.checked_mul(dk) {
+                Some(elems) => elems.checked_mul(4),
+                None => None,
+            },
+            Self::Fp16 => match rows.checked_mul(dk) {
+                Some(elems) => elems.checked_mul(2),
+                None => None,
+            },
+            Self::Int8PerRow => match dk.checked_add(2) {
+                Some(row_bytes) => rows.checked_mul(row_bytes),
+                None => None,
+            },
         }
     }
 
@@ -41,6 +73,28 @@ impl GdnStateDtype {
     #[must_use]
     pub const fn is_fp16(self) -> bool {
         matches!(self, Self::Fp16)
+    }
+
+    /// Returns `true` when recurrent states are stored in Per-Row INT8.
+    #[must_use]
+    pub const fn is_int8(self) -> bool {
+        matches!(self, Self::Int8PerRow)
+    }
+
+    /// Returns `true` for any compressed recurrent state (`Fp16` or `Int8PerRow`).
+    #[must_use]
+    pub const fn is_compact(self) -> bool {
+        !matches!(self, Self::Fp32)
+    }
+
+    /// Compact kernel dispatch code (`0 = Fp32`, `1 = Fp16`, `2 = Int8PerRow`).
+    #[must_use]
+    pub const fn storage_mode(self) -> u8 {
+        match self {
+            Self::Fp32 => 0,
+            Self::Fp16 => 1,
+            Self::Int8PerRow => 2,
+        }
     }
 }
 
@@ -510,7 +564,7 @@ impl<B: Backend> VerifyTrace<B> {
             .checked_add(hv_vd)
             .and_then(|v| v.checked_add(two_hv))
             .ok_or_else(overflow)?;
-        let rec_elems = hv_vd.checked_mul(kd).ok_or_else(overflow)?;
+        let _ = hv_vd.checked_mul(kd).ok_or_else(overflow)?;
         let hc_d = (cfg.hc_count as usize)
             .checked_mul(cfg.hidden_size as usize)
             .ok_or_else(overflow)?;
@@ -519,7 +573,15 @@ impl<B: Backend> VerifyTrace<B> {
         let qk_bytes = checked_bytes(&[m, hk, kd, 2])?;
         let v_bytes = checked_bytes(&[m, hv_vd, 2])?;
         let g_beta_bytes = checked_bytes(&[m, hv, 4])?;
-        let rec_bytes = checked_bytes(&[rec_elems, gdn_state_dtype.elem_bytes()])?;
+        let rec_bytes = gdn_state_dtype
+            .state_bytes(
+                cfg.linear_num_value_heads as usize,
+                cfg.linear_value_head_dim as usize,
+                cfg.linear_key_head_dim as usize,
+            )
+            .ok_or_else(|| {
+                EngineError::InvalidInput("verify trace GDN recurrent state overflow".to_owned())
+            })?;
         let ple_conv_bytes = checked_bytes(&[m, hc_d, 2])?;
 
         let mut gdn = Vec::with_capacity(cfg.num_hidden_layers);
@@ -690,10 +752,12 @@ impl<B: Backend> ModelCache<B> {
             .checked_mul(conv_dim)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(overflow)?;
-        let rec_bytes = (cfg.linear_num_value_heads as usize)
-            .checked_mul(cfg.linear_value_head_dim as usize)
-            .and_then(|v| v.checked_mul(cfg.linear_key_head_dim as usize))
-            .and_then(|v| v.checked_mul(gdn_state_dtype.elem_bytes()))
+        let rec_bytes = gdn_state_dtype
+            .state_bytes(
+                cfg.linear_num_value_heads as usize,
+                cfg.linear_value_head_dim as usize,
+                cfg.linear_key_head_dim as usize,
+            )
             .ok_or_else(overflow)?;
         let hc_d = (cfg.hc_count as usize)
             .checked_mul(cfg.hidden_size as usize)
@@ -1078,5 +1142,47 @@ impl<B: Backend> ModelCache<B> {
             }
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GdnStateDtype;
+
+    #[test]
+    fn test_should_compute_gdn_state_bytes_and_parse_env_dtype() {
+        assert_eq!(
+            GdnStateDtype::Fp32.state_bytes(32, 128, 128),
+            Some(2_097_152)
+        );
+        assert_eq!(
+            GdnStateDtype::Fp16.state_bytes(32, 128, 128),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            GdnStateDtype::Int8PerRow.state_bytes(32, 128, 128),
+            Some(532_480)
+        );
+        assert_eq!(
+            GdnStateDtype::from_env_str("fp32"),
+            Some(GdnStateDtype::Fp32)
+        );
+        assert_eq!(
+            GdnStateDtype::from_env_str("fp16"),
+            Some(GdnStateDtype::Fp16)
+        );
+        assert_eq!(
+            GdnStateDtype::from_env_str("int8"),
+            Some(GdnStateDtype::Int8PerRow)
+        );
+        assert_eq!(
+            GdnStateDtype::from_env_str("int8_per_row"),
+            Some(GdnStateDtype::Int8PerRow)
+        );
+        assert_eq!(GdnStateDtype::from_env_str("unknown"), None);
+        assert_eq!(GdnStateDtype::Int8PerRow.storage_mode(), 2);
+        assert!(GdnStateDtype::Int8PerRow.is_compact());
+        assert!(GdnStateDtype::Fp16.is_compact());
+        assert!(!GdnStateDtype::Fp32.is_compact());
     }
 }

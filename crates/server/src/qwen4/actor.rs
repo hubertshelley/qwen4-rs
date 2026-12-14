@@ -993,7 +993,7 @@ fn run_gpu_thread(
     let state_token_budget = prefix_token_budget.max(262_144);
     let base_active_sessions = if caps.is_wide_gpu {
         const GIB: u64 = 1024 * 1024 * 1024;
-        let wide_floor = if (model.gdn_state_dtype().is_fp16()
+        let wide_floor = if (model.gdn_state_dtype().is_compact()
             || cfg.dense_bits != qwen4_rs_core::DenseBits::Native
             || working_set_bytes >= 60 * GIB)
             && working_set_bytes >= 36 * GIB

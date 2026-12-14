@@ -1017,17 +1017,18 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     )
                 });
 
-        let requested_gdn_dtype = if opts.gdn_state_dtype.is_fp16()
-            || std::env::var("TENSA_GDN_STATE_DTYPE").is_ok_and(|v| v.eq_ignore_ascii_case("fp16"))
-        {
-            GdnStateDtype::Fp16
+        let requested_gdn_dtype = if opts.gdn_state_dtype.is_compact() {
+            opts.gdn_state_dtype
+        } else if let Ok(v) = std::env::var("TENSA_GDN_STATE_DTYPE") {
+            GdnStateDtype::from_env_str(&v).unwrap_or(GdnStateDtype::Fp32)
         } else {
             GdnStateDtype::Fp32
         };
-        let gdn_state_dtype = if requested_gdn_dtype.is_fp16() && pipes.has_gdn_fp16_state() {
-            GdnStateDtype::Fp16
-        } else {
-            GdnStateDtype::Fp32
+        let gdn_state_dtype = match requested_gdn_dtype {
+            GdnStateDtype::Int8PerRow if pipes.has_gdn_int8_state() => GdnStateDtype::Int8PerRow,
+            GdnStateDtype::Int8PerRow if pipes.has_gdn_fp16_state() => GdnStateDtype::Fp16,
+            GdnStateDtype::Fp16 if pipes.has_gdn_fp16_state() => GdnStateDtype::Fp16,
+            _ => GdnStateDtype::Fp32,
         };
 
         tracing::info!(
@@ -1668,10 +1669,16 @@ impl<B: Backend> Qwen4Model<B> {
             (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
         let gdn_conv_bytes =
             ((tc.linear_conv_kernel_dim.saturating_sub(1)) as usize) * (conv_dim as usize) * 2;
-        let gdn_rec_bytes = (tc.linear_num_value_heads as usize)
-            * (tc.linear_key_head_dim as usize)
-            * (tc.linear_value_head_dim as usize)
-            * self.gdn_state_dtype.elem_bytes();
+        let gdn_rec_bytes = self
+            .gdn_state_dtype
+            .state_bytes(
+                tc.linear_num_value_heads as usize,
+                tc.linear_value_head_dim as usize,
+                tc.linear_key_head_dim as usize,
+            )
+            .ok_or_else(|| {
+                EngineError::InvalidInput("GDN recurrent state size overflow".to_owned())
+            })?;
         let ple_conv_slots =
             ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
         let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
@@ -2405,7 +2412,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn.norm_w.view(),
                             attn_gated_v,
                             gdn_p,
-                            self.gdn_state_dtype.is_fp16(),
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                         batch.barrier()?;
                         gdn.out_proj.encode_matmul(
@@ -2864,10 +2871,16 @@ impl<B: Backend> Qwen4Model<B> {
             (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
         let gdn_conv_bytes =
             ((tc.linear_conv_kernel_dim.saturating_sub(1)) as usize) * (conv_dim as usize) * 2;
-        let gdn_rec_bytes = (tc.linear_num_value_heads as usize)
-            * (tc.linear_key_head_dim as usize)
-            * (tc.linear_value_head_dim as usize)
-            * self.gdn_state_dtype.elem_bytes();
+        let gdn_rec_bytes = self
+            .gdn_state_dtype
+            .state_bytes(
+                tc.linear_num_value_heads as usize,
+                tc.linear_value_head_dim as usize,
+                tc.linear_key_head_dim as usize,
+            )
+            .ok_or_else(|| {
+                EngineError::InvalidInput("GDN recurrent state size overflow".to_owned())
+            })?;
         let ple_conv_slots =
             ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
         let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
@@ -3664,7 +3677,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn.norm_w.view(),
                             attn_gated_v,
                             gdn_p,
-                            self.gdn_state_dtype.is_fp16(),
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                         batch.barrier()?;
                         gdn.out_proj.encode_matmul(
@@ -4568,35 +4581,19 @@ impl<B: Backend> Qwen4Model<B> {
                             use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                             eps: tc.rms_norm_eps,
                         };
-                        if self.gdn_state_dtype.is_fp16() {
-                            self.pipes.gdn_step_only_fp16(
-                                &mut batch,
-                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                beta_v
-                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                recurrent_state.view(),
-                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                recurrent_state.view(),
-                                gp,
-                            )?;
-                        } else {
-                            self.pipes.gdn_step_only(
-                                &mut batch,
-                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                beta_v
-                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                recurrent_state.view(),
-                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                recurrent_state.view(),
-                                gp,
-                            )?;
-                        }
+                        self.pipes.gdn_step_only_typed(
+                            &mut batch,
+                            q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                            k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                            v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                            g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                            beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                            recurrent_state.view(),
+                            gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                            recurrent_state.view(),
+                            gp,
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
                     }
                     batch.barrier()?;
                     // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
@@ -5613,7 +5610,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 gdn.norm_w.view(),
                                 attn_gated_v,
                                 gdn_p_batched,
-                                self.gdn_state_dtype.is_fp16(),
+                                self.gdn_state_dtype.storage_mode(),
                             )?;
                             fused_norm = true;
                         } else {
@@ -5633,7 +5630,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                             batch.barrier()?;
                             if gdn_p_batched.d == 128 {
-                                self.pipes.gdn_step_norm_gated_batched(
+                                self.pipes.gdn_step_norm_gated_batched_typed(
                                     batch,
                                     q_v,
                                     k_v,
@@ -5645,6 +5642,7 @@ impl<B: Backend> Qwen4Model<B> {
                                     gdn.norm_w.view(),
                                     attn_gated_v,
                                     gdn_p_batched,
+                                    self.gdn_state_dtype.storage_mode(),
                                 )?;
                                 fused_norm = true;
                             } else {
@@ -5714,33 +5712,19 @@ impl<B: Backend> Qwen4Model<B> {
                                 ));
                             };
                             *conv_active = 1 - *conv_active;
-                            if self.gdn_state_dtype.is_fp16() {
-                                self.pipes.gdn_step_only_fp16(
-                                    batch,
-                                    q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                                    k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                                    v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                                    g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                                    beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                                    recurrent_state.view(),
-                                    gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                                    recurrent_state.view(),
-                                    gdn_p_single,
-                                )?;
-                            } else {
-                                self.pipes.gdn_step_only(
-                                    batch,
-                                    q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                                    k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
-                                    v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                                    g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                                    beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
-                                    recurrent_state.view(),
-                                    gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
-                                    recurrent_state.view(),
-                                    gdn_p_single,
-                                )?;
-                            }
+                            self.pipes.gdn_step_only_typed(
+                                batch,
+                                q_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                k_v.subslice(b * gdn_qk_row_bytes, gdn_qk_row_bytes)?,
+                                v_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                g_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                beta_v.subslice(b * gdn_hv_f32_bytes, gdn_hv_f32_bytes)?,
+                                recurrent_state.view(),
+                                gdn_y_v.subslice(b * gdn_v_row_bytes, gdn_v_row_bytes)?,
+                                recurrent_state.view(),
+                                gdn_p_single,
+                                self.gdn_state_dtype.storage_mode(),
+                            )?;
                         }
                         batch.barrier()?;
                     }
@@ -6594,7 +6578,7 @@ impl<B: Backend> Qwen4Model<B> {
                         use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                         eps: tc.rms_norm_eps,
                     };
-                    if self.gdn_state_dtype.is_fp16() {
+                    if self.gdn_state_dtype.is_compact() {
                         self.pipes.gdn_pre_gbeta(
                             batch,
                             ip_dst,
@@ -6611,7 +6595,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_p,
                         )?;
                         batch.barrier()?;
-                        self.pipes.gdn_step_only_fp16(
+                        self.pipes.gdn_step_only_typed(
                             batch,
                             q_dst,
                             k_dst,
@@ -6622,6 +6606,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_y_v,
                             rec_out,
                             gdn_p,
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                         batch.barrier()?;
                         self.pipes.gdn_norm_gated(
@@ -8218,33 +8203,19 @@ impl<B: Backend> Qwen4Model<B> {
                     use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                     eps: tc.rms_norm_eps,
                 };
-                if self.gdn_state_dtype.is_fp16() {
-                    self.pipes.gdn_step_only_fp16(
-                        batch,
-                        gtr.q.view(),
-                        gtr.k.view(),
-                        gtr.v.view(),
-                        gtr.g.view(),
-                        gtr.beta.view(),
-                        recurrent_state.view(),
-                        y_scratch,
-                        recurrent_state.view(),
-                        rb_gdn_p,
-                    )?;
-                } else {
-                    self.pipes.gdn_step_only(
-                        batch,
-                        gtr.q.view(),
-                        gtr.k.view(),
-                        gtr.v.view(),
-                        gtr.g.view(),
-                        gtr.beta.view(),
-                        recurrent_state.view(),
-                        y_scratch,
-                        recurrent_state.view(),
-                        rb_gdn_p,
-                    )?;
-                }
+                self.pipes.gdn_step_only_typed(
+                    batch,
+                    gtr.q.view(),
+                    gtr.k.view(),
+                    gtr.v.view(),
+                    gtr.g.view(),
+                    gtr.beta.view(),
+                    recurrent_state.view(),
+                    y_scratch,
+                    recurrent_state.view(),
+                    rb_gdn_p,
+                    self.gdn_state_dtype.storage_mode(),
+                )?;
 
                 let cur_c = *conv_active;
                 let prev_c = 1 - cur_c;
@@ -8449,7 +8420,7 @@ impl<B: Backend> Qwen4Model<B> {
                         use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                         eps: tc.rms_norm_eps,
                     };
-                    if self.gdn_state_dtype.is_fp16() {
+                    if self.gdn_state_dtype.is_compact() {
                         self.pipes.gdn_pre_gbeta(
                             b,
                             in_proj_v,
@@ -8466,7 +8437,7 @@ impl<B: Backend> Qwen4Model<B> {
                             prof_gdn_p,
                         )?;
                         b.barrier()?;
-                        self.pipes.gdn_step_only_fp16(
+                        self.pipes.gdn_step_only_typed(
                             b,
                             q_v,
                             k_v,
@@ -8477,6 +8448,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_y_v,
                             recurrent_state.view(),
                             prof_gdn_p,
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                         b.barrier()?;
                         self.pipes.gdn_norm_gated(
@@ -8811,7 +8783,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 gdn.norm_w.view(),
                                 attn_gated_v,
                                 gdn_p,
-                                self.gdn_state_dtype.is_fp16(),
+                                self.gdn_state_dtype.storage_mode(),
                             )?;
                             b.barrier()?;
                         } else {
@@ -8831,7 +8803,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                             b.barrier()?;
                             if gdn_p.d == 128 {
-                                self.pipes.gdn_step_norm_gated_batched(
+                                self.pipes.gdn_step_norm_gated_batched_typed(
                                     b,
                                     q_v,
                                     k_v,
@@ -8843,6 +8815,7 @@ impl<B: Backend> Qwen4Model<B> {
                                     gdn.norm_w.view(),
                                     attn_gated_v,
                                     gdn_p,
+                                    self.gdn_state_dtype.storage_mode(),
                                 )?;
                                 b.barrier()?;
                             } else {
