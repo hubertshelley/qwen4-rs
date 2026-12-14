@@ -1534,13 +1534,17 @@ fn run_gpu_thread(
 
                 match ws_res {
                     Ok(ws) => {
-                        // Tight multi-step batched decode loop (Item 4 Batched MTP + Item 5
-                        // zero-bubble quantum): keeps the GPU saturated across consecutive steps
-                        // while streaming every token immediately over SSE and yielding whenever a
-                        // new request arrives or any slot finishes.
+                        // Tight multi-step batched decode loop (RFC-129 M2/M3: Batched MTP with
+                        // async Prime overlap + standard 1-step-ahead GPU-resident async overlap +
+                        // zero per-step scratch allocations).
+                        ws.set_async_prime(true);
                         let mut cur_sessions = ready_sessions;
                         let mut cur_preps = preps;
                         let mut cur_inputs = input_tokens;
+                        let mut scratch_max_accept: Vec<usize> =
+                            Vec::with_capacity(cur_sessions.len());
+                        let mut scratch_sampled_toks: Vec<u32> =
+                            Vec::with_capacity(cur_sessions.len());
                         let mut quantum_step = 0_usize;
 
                         loop {
@@ -1580,10 +1584,10 @@ fn run_gpu_thread(
                             let mut any_finished = false;
 
                             if chosen_k >= 1 {
-                                let max_accept: Vec<usize> = cur_sessions
-                                    .iter()
-                                    .map(|s| s.session.remaining_tokens())
-                                    .collect();
+                                scratch_max_accept.clear();
+                                scratch_max_accept.extend(
+                                    cur_sessions.iter().map(|s| s.session.remaining_tokens()),
+                                );
                                 let mtp_res = {
                                     let mut cache_refs: Vec<&mut EngineCache> =
                                         cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
@@ -1592,7 +1596,7 @@ fn run_gpu_thread(
                                         model.step_batched_mtp_k2_decode_sampled(
                                             &cur_inputs,
                                             &eos_ids,
-                                            &max_accept,
+                                            &scratch_max_accept,
                                             Some(&slot_views),
                                             &mut cache_refs,
                                             ws,
@@ -1601,7 +1605,7 @@ fn run_gpu_thread(
                                         model.step_batched_mtp_decode_sampled(
                                             &cur_inputs,
                                             &eos_ids,
-                                            &max_accept,
+                                            &scratch_max_accept,
                                             Some(&slot_views),
                                             &mut cache_refs,
                                             ws,
@@ -1612,6 +1616,7 @@ fn run_gpu_thread(
                                     Ok(outcomes) => {
                                         let mut step_acc = 0_usize;
                                         let mut step_drafted = 0_usize;
+                                        let mut pending_finished = Vec::new();
                                         for (mut active, outcome) in
                                             cur_sessions.into_iter().zip(outcomes)
                                         {
@@ -1631,23 +1636,32 @@ fn run_gpu_thread(
                                                 }
                                                 other => {
                                                     any_finished = true;
-                                                    handle_session_outcome(
-                                                        &model,
-                                                        &message_end_tokens,
-                                                        &metrics,
-                                                        &mut peak_gpu_bytes,
-                                                        &mut state_pool,
-                                                        &mut prefix_cache,
-                                                        &mut active_sessions,
-                                                        active,
-                                                        other,
-                                                    );
+                                                    pending_finished.push((active, other));
                                                 }
+                                            }
+                                        }
+                                        if !pending_finished.is_empty() {
+                                            // Ensure async Prime finishes before cloning/retiring
+                                            // caches for `save_state` or `prefix_cache`.
+                                            let _ = ws.drain_pending();
+                                            for (active, outcome) in pending_finished {
+                                                handle_session_outcome(
+                                                    &model,
+                                                    &message_end_tokens,
+                                                    &metrics,
+                                                    &mut peak_gpu_bytes,
+                                                    &mut state_pool,
+                                                    &mut prefix_cache,
+                                                    &mut active_sessions,
+                                                    active,
+                                                    outcome,
+                                                );
                                             }
                                         }
                                         adaptive_mtp.observe(step_acc, step_drafted);
                                     }
                                     Err(e) => {
+                                        let _ = ws.drain_pending();
                                         let msg = e.to_string();
                                         for active in cur_sessions {
                                             metrics.record_failure();
@@ -1659,57 +1673,269 @@ fn run_gpu_thread(
                                     }
                                 }
                             } else {
-                                // Non-MTP batched step: clear any stale MTP state so prefix-cache
-                                // entries remain 100% aligned.
+                                // Non-MTP batched step with 1-Step-Ahead GPU-Resident Async
+                                // Overlap (`clade:RFC-129` M3): drain any prior async Prime,
+                                // clear stale MTP state, and pipeline Step `t+1` directly from
+                                // GPU `out_tok_ring[ring_t]` while waiting on Step `t` & streaming
+                                // SSE tokens!
+                                let _ = ws.drain_pending();
                                 for s in &mut cur_sessions {
                                     s.cache.mtp_layer = None;
                                     s.cache.last_h = None;
                                 }
-                                let sampled_res = {
+                                let can_overlap_slots = cur_sessions.len() >= 2
+                                    && cur_preps.iter().all(|p| match p {
+                                        BatchedSlotPrep::Ready {
+                                            penalty_bufs,
+                                            grammar_mask,
+                                            ..
+                                        } => penalty_bufs.is_none() && grammar_mask.is_none(),
+                                        BatchedSlotPrep::Finished(_) => false,
+                                    })
+                                    && cur_sessions.iter().all(|s| !s.req.save_state);
+
+                                let first_pending = {
                                     let mut cache_refs: Vec<&mut EngineCache> =
                                         cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
                                     let slot_views = slot_sampling_views(&cur_preps);
-                                    model.step_batched_decode(
-                                        &cur_inputs,
+                                    model.submit_batched_decode_async(
+                                        qwen4_rs_engine::BatchedTokenInput::Host(&cur_inputs),
                                         &mut cache_refs,
                                         &slot_views,
                                         ws,
                                     )
                                 };
-                                match sampled_res {
-                                    Ok(sampled_tokens) => {
-                                        for (mut active, tok) in
-                                            cur_sessions.into_iter().zip(sampled_tokens)
-                                        {
-                                            let tx = active.req.tx.clone();
-                                            let cancel = Arc::clone(&active.req.cancel);
-                                            let g_opt = active
-                                                .grammar
-                                                .as_mut()
-                                                .map(|g| g as &mut dyn GrammarDriver);
-                                            let commit_res = active.session.commit_batched_token(
-                                                tok,
-                                                &cancel,
-                                                g_opt,
-                                                |t| tx.send(TokenEvent::Token(t)).is_ok(),
-                                            );
-                                            match commit_res {
-                                                Ok(StreamStepOutcome::Continue) => {
-                                                    next_sessions.push(active);
+
+                                match first_pending {
+                                    Ok(mut pending_cur) => {
+                                        let mut pipe_sessions = cur_sessions;
+                                        loop {
+                                            let can_launch_ahead = can_overlap_slots
+                                                && quantum_step + 1 < BATCH_DECODE_QUANTUM
+                                                && active_sessions.is_empty()
+                                                && pending_gens.is_empty()
+                                                && rx.is_empty()
+                                                && !shutdown.load(Ordering::Acquire)
+                                                && pipe_sessions.iter().all(|s| {
+                                                    s.session.remaining_tokens() >= 2
+                                                        && s.cache
+                                                            .processed_tokens
+                                                            .saturating_add(4)
+                                                            <= s.cache.max_ctx
+                                                        && s.cache.max_ctx <= ws.max_ctx
+                                                        && !s.req.cancel.load(Ordering::Relaxed)
+                                                });
+
+                                            let next_pending_opt = if can_launch_ahead {
+                                                let next_slots: Vec<
+                                                    qwen4_rs_engine::BatchedSlotSampling<
+                                                        'static,
+                                                        EngineBackend,
+                                                    >,
+                                                > = pipe_sessions
+                                                    .iter_mut()
+                                                    .map(|s| s.session.next_overlap_slot_sampling())
+                                                    .collect();
+                                                let mut cache_refs: Vec<&mut EngineCache> =
+                                                    pipe_sessions
+                                                        .iter_mut()
+                                                        .map(|s| &mut s.cache)
+                                                        .collect();
+                                                match model.submit_batched_decode_async(
+                                                    qwen4_rs_engine::BatchedTokenInput::DeviceRing(
+                                                        pending_cur.ring_idx(),
+                                                    ),
+                                                    &mut cache_refs,
+                                                    &next_slots,
+                                                    ws,
+                                                ) {
+                                                    Ok(p_next) => Some(p_next),
+                                                    Err(err) => {
+                                                        tracing::debug!(
+                                                            %err,
+                                                            "skipping 1-step overlap submission"
+                                                        );
+                                                        None
+                                                    }
                                                 }
-                                                other => {
-                                                    any_finished = true;
-                                                    handle_session_outcome(
-                                                        &model,
-                                                        &message_end_tokens,
-                                                        &metrics,
-                                                        &mut peak_gpu_bytes,
-                                                        &mut state_pool,
-                                                        &mut prefix_cache,
-                                                        &mut active_sessions,
-                                                        active,
-                                                        other,
+                                            } else {
+                                                None
+                                            };
+
+                                            if let Err(e) = pending_cur
+                                                .wait_and_read(ws, &mut scratch_sampled_toks)
+                                            {
+                                                if let Some(p_next) = next_pending_opt {
+                                                    let _ = p_next.wait_and_read(
+                                                        ws,
+                                                        &mut scratch_sampled_toks,
                                                     );
+                                                }
+                                                let msg = e.to_string();
+                                                for active in pipe_sessions {
+                                                    metrics.record_failure();
+                                                    let _ = active.req.tx.send(TokenEvent::Error(
+                                                        ActorError::internal(msg.clone()),
+                                                    ));
+                                                }
+                                                any_finished = true;
+                                                break;
+                                            }
+
+                                            // Commit Step `t` tokens and stream SSE immediately!
+                                            let mut survived: Vec<(usize, ActiveSession)> =
+                                                Vec::with_capacity(pipe_sessions.len());
+                                            let mut retired_now = Vec::new();
+                                            for (slot_idx, (mut active, &tok)) in pipe_sessions
+                                                .into_iter()
+                                                .zip(scratch_sampled_toks.iter())
+                                                .enumerate()
+                                            {
+                                                let tx = active.req.tx.clone();
+                                                let cancel = Arc::clone(&active.req.cancel);
+                                                let g_opt = active
+                                                    .grammar
+                                                    .as_mut()
+                                                    .map(|g| g as &mut dyn GrammarDriver);
+                                                let commit_res =
+                                                    active.session.commit_batched_token(
+                                                        tok,
+                                                        &cancel,
+                                                        g_opt,
+                                                        |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                                    );
+                                                match commit_res {
+                                                    Ok(StreamStepOutcome::Continue) => {
+                                                        survived.push((slot_idx, active));
+                                                    }
+                                                    other => {
+                                                        any_finished = true;
+                                                        retired_now.push((active, other));
+                                                    }
+                                                }
+                                            }
+
+                                            match next_pending_opt {
+                                                Some(p_next) if !any_finished => {
+                                                    // Fast path: all slots continue -> keep
+                                                    // pipelining with zero GPU idle bubble!
+                                                    quantum_step += 1;
+                                                    pipe_sessions = survived
+                                                        .into_iter()
+                                                        .map(|(_, s)| s)
+                                                        .collect();
+                                                    pending_cur = p_next;
+                                                }
+                                                Some(p_next) => {
+                                                    // Lazy Retirement: wait for the 1 extra
+                                                    // in-flight step, discard unused tokens for
+                                                    // retired slots, and commit tokens for
+                                                    // surviving slots!
+                                                    let next_ok = p_next.wait_and_read(
+                                                        ws,
+                                                        &mut scratch_sampled_toks,
+                                                    );
+                                                    for (active, outcome) in retired_now {
+                                                        handle_session_outcome(
+                                                            &model,
+                                                            &message_end_tokens,
+                                                            &metrics,
+                                                            &mut peak_gpu_bytes,
+                                                            &mut state_pool,
+                                                            &mut prefix_cache,
+                                                            &mut active_sessions,
+                                                            active,
+                                                            outcome,
+                                                        );
+                                                    }
+                                                    match next_ok {
+                                                        Ok(()) => {
+                                                            quantum_step += 1;
+                                                            for (slot_idx, mut active) in survived {
+                                                                let tok =
+                                                                    scratch_sampled_toks[slot_idx];
+                                                                let tx = active.req.tx.clone();
+                                                                let cancel =
+                                                                    Arc::clone(&active.req.cancel);
+                                                                let g_opt = active
+                                                                    .grammar
+                                                                    .as_mut()
+                                                                    .map(|g| {
+                                                                        g as &mut dyn GrammarDriver
+                                                                    });
+                                                                let commit_res = active
+                                                                    .session
+                                                                    .commit_batched_token(
+                                                                        tok,
+                                                                        &cancel,
+                                                                        g_opt,
+                                                                        |t| {
+                                                                            tx.send(
+                                                                                TokenEvent::Token(
+                                                                                    t,
+                                                                                ),
+                                                                            )
+                                                                            .is_ok()
+                                                                        },
+                                                                    );
+                                                                match commit_res {
+                                                                    Ok(
+                                                                        StreamStepOutcome::Continue,
+                                                                    ) => {
+                                                                        next_sessions.push(active);
+                                                                    }
+                                                                    other => {
+                                                                        handle_session_outcome(
+                                                                            &model,
+                                                                            &message_end_tokens,
+                                                                            &metrics,
+                                                                            &mut peak_gpu_bytes,
+                                                                            &mut state_pool,
+                                                                            &mut prefix_cache,
+                                                                            &mut active_sessions,
+                                                                            active,
+                                                                            other,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            let msg = e.to_string();
+                                                            for (_, active) in survived {
+                                                                metrics.record_failure();
+                                                                let _ = active.req.tx.send(
+                                                                    TokenEvent::Error(
+                                                                        ActorError::internal(
+                                                                            msg.clone(),
+                                                                        ),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                                None => {
+                                                    // Synchronous drain (final token, save_state,
+                                                    // grammar/penalty, or incoming request).
+                                                    for (active, outcome) in retired_now {
+                                                        handle_session_outcome(
+                                                            &model,
+                                                            &message_end_tokens,
+                                                            &metrics,
+                                                            &mut peak_gpu_bytes,
+                                                            &mut state_pool,
+                                                            &mut prefix_cache,
+                                                            &mut active_sessions,
+                                                            active,
+                                                            outcome,
+                                                        );
+                                                    }
+                                                    next_sessions.extend(
+                                                        survived.into_iter().map(|(_, s)| s),
+                                                    );
+                                                    break;
                                                 }
                                             }
                                         }
@@ -1736,6 +1962,7 @@ fn run_gpu_thread(
                                 && rx.is_empty()
                                 && !shutdown.load(Ordering::Acquire);
                             if !can_continue_tight {
+                                let _ = ws.drain_pending();
                                 active_sessions.extend(next_sessions);
                                 break;
                             }
@@ -1743,7 +1970,7 @@ fn run_gpu_thread(
                             // Re-prepare slots directly in place for the next tight quantum step!
                             cur_sessions = Vec::with_capacity(next_sessions.len());
                             cur_preps = Vec::with_capacity(next_sessions.len());
-                            cur_inputs = Vec::with_capacity(next_sessions.len());
+                            cur_inputs.clear();
                             for mut active in next_sessions {
                                 let cancel = Arc::clone(&active.req.cancel);
                                 let g_opt =
@@ -1760,6 +1987,7 @@ fn run_gpu_thread(
                                         cur_sessions.push(active);
                                     }
                                     Ok(BatchedSlotPrep::Finished(stats)) => {
+                                        let _ = ws.drain_pending();
                                         finalize_generation(
                                             &model,
                                             &message_end_tokens,
@@ -1782,6 +2010,7 @@ fn run_gpu_thread(
                                 }
                             }
                             if cur_sessions.len() < 2 {
+                                let _ = ws.drain_pending();
                                 active_sessions.extend(cur_sessions);
                                 break;
                             }

@@ -390,6 +390,10 @@ struct BatchedMtpWorkspace<B: Backend> {
     spec_ple_tail: Vec<Vec<B::Buffer>>,
     dummy_mtp_qsa: LayerCache<B>,
     slot_table: B::Buffer,
+    /// Dedicated host-visible slot table for Prime + `last_h` scatter so async Prime
+    /// (`commit_async`) never aliases with Cycle `t+1` Draft+Verify `slot_table` writes
+    /// (`clade:RFC-129` M3).
+    prime_slot_table: B::Buffer,
     last_h_gather_off: usize,
     last_h_scatter_off: usize,
     mtp_prime_qsa_off: usize,
@@ -402,6 +406,48 @@ struct BatchedMtpWorkspace<B: Backend> {
     ple_ver1_offs: Vec<usize>,
 }
 
+/// Token input source for [`Qwen4Model::submit_batched_decode_async`] (`clade:RFC-129` M3).
+#[derive(Debug, Clone, Copy)]
+pub enum BatchedTokenInput<'a> {
+    /// Upload fresh host token IDs `[B]` into `ws.ids_buf` (used on step 0 of a quantum).
+    Host(&'a [i32]),
+    /// Read token IDs directly on GPU from `ws.out_tok_ring[ring_idx]` emitted by the previous
+    /// in-flight step — zero CPU↔GPU roundtrip!
+    DeviceRing(usize),
+}
+
+/// Handle to an asynchronously submitted batched decode step (`clade:RFC-129` M3).
+#[derive(Debug)]
+pub struct PendingBatchedDecode<B: Backend> {
+    pending: <B::Batch as CommandList>::Pending,
+    ring_idx: usize,
+    batch_size: usize,
+}
+
+impl<B: Backend> PendingBatchedDecode<B> {
+    /// Returns the ping-pong ring index (`0` or `1`) where this step writes its sampled token IDs.
+    #[must_use]
+    pub const fn ring_idx(&self) -> usize {
+        self.ring_idx
+    }
+
+    /// Waits for the GPU step to complete and reads its `B` sampled token IDs into `out` without
+    /// heap reallocation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution or readback errors.
+    pub fn wait_and_read(self, ws: &BatchedDecodeWorkspace<B>, out: &mut Vec<u32>) -> Result<()> {
+        self.pending.wait()?;
+        out.clear();
+        let buf = ws.out_tok_ring_buf(self.ring_idx);
+        for i in 0..self.batch_size {
+            out.push(buf.read_scalar::<u32>(i)?);
+        }
+        Ok(())
+    }
+}
+
 /// Reusable GPU scratch and host-visible I/O buffers for iteration-level continuous-batching
 /// decode steps (`B` concurrent sequences stepped together in one GPU command list).
 pub struct BatchedDecodeWorkspace<B: Backend> {
@@ -409,13 +455,20 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     pub scratch: Scratch<B>,
     /// Host-visible input token IDs `[max_batch]` (`i32`).
     pub ids_buf: B::Buffer,
-    /// Host-visible sampled output token IDs `[max_batch]` (`u32`).
+    /// Host-visible sampled output token IDs `[max_batch]` (`u32`, ping-pong slot 0).
     pub out_tok_buf: B::Buffer,
-    /// Host-visible sampled output probabilities `[max_batch]` (`f32`).
+    /// Ping-pong slot 1 for 1-step-ahead async overlap (`clade:RFC-129` M3).
+    out_tok_alt: B::Buffer,
+    /// Host-visible sampled output probabilities `[max_batch]` (`f32`, ping-pong slot 0).
     pub out_prob_buf: B::Buffer,
+    /// Ping-pong slot 1 output probabilities (`clade:RFC-129` M3).
+    out_prob_alt: B::Buffer,
     /// Optional host-visible indirect slot pointer table for batched GDN/QSA/PLE kernels
-    /// (`<= 64 KiB` on CUDA -> zero-migration mapped host buffer, zero graph parameter updates).
+    /// (`<= 64 KiB` on CUDA -> zero-migration mapped host buffer, zero graph parameter updates;
+    /// ping-pong slot 0).
     slot_table: Option<B::Buffer>,
+    /// Ping-pong slot 1 indirect slot pointer table (`clade:RFC-129` M3).
+    slot_table_alt: Option<B::Buffer>,
     /// Per-layer byte offset inside `slot_table` for GDN (`GdnSlotDesc`) or QSA (`QsaSlotDesc`).
     layer_slot_offs: Vec<usize>,
     /// Per-layer byte offset inside `slot_table` for PLE (`PleSlotDesc`, `usize::MAX` if none).
@@ -424,10 +477,59 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     mtp: Option<BatchedMtpWorkspace<B>>,
     /// Optional lazily allocated K=2 Batched MTP workspace (`max_s = 3 * max_batch`).
     mtp_k2: Option<BatchedMtpK2Workspace<B>>,
+    /// In-flight asynchronous MTP Prime batch overlapping with CPU SSE emission & next-step prep
+    /// (`clade:RFC-129` M3).
+    pending_prime: Option<<B::Batch as CommandList>::Pending>,
+    /// Enables async MTP Prime submission when the caller guarantees [`Self::drain_pending`]
+    /// before retiring/cloning caches.
+    async_prime: bool,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
     pub max_ctx: u32,
+}
+
+impl<B: Backend> BatchedDecodeWorkspace<B> {
+    /// Enables or disables asynchronous MTP Prime submission (`clade:RFC-129` M3).
+    pub const fn set_async_prime(&mut self, enabled: bool) {
+        self.async_prime = enabled;
+    }
+
+    /// Waits for any in-flight asynchronous MTP Prime work to finish on GPU.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution errors from the pending Prime batch.
+    pub fn drain_pending(&mut self) -> Result<()> {
+        if let Some(pending) = self.pending_prime.take() {
+            pending.wait()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn out_tok_ring_buf(&self, ring_idx: usize) -> &B::Buffer {
+        if ring_idx & 1 == 0 {
+            &self.out_tok_buf
+        } else {
+            &self.out_tok_alt
+        }
+    }
+
+    pub(crate) fn out_prob_ring_buf(&self, ring_idx: usize) -> &B::Buffer {
+        if ring_idx & 1 == 0 {
+            &self.out_prob_buf
+        } else {
+            &self.out_prob_alt
+        }
+    }
+}
+
+impl<B: Backend> Drop for BatchedDecodeWorkspace<B> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending_prime.take() {
+            let _ = pending.wait();
+        }
+    }
 }
 
 /// Lazily allocated GPU workspace for Single-Graph `K = 2` Batched MTP (`Draft1(B) -> Draft2(B) ->
@@ -454,6 +556,9 @@ struct BatchedMtpK2Workspace<B: Backend> {
     spec2_ple_tail: Vec<Vec<B::Buffer>>,
     dummy_mtp_qsa: LayerCache<B>,
     slot_table: B::Buffer,
+    /// Dedicated host-visible slot table for K=2 Prime1/Prime2 + `last_h` scatter (`clade:RFC-129`
+    /// M3).
+    prime_slot_table: B::Buffer,
     last_h_gather_off: usize,
     last_h_scatter_off: usize,
     mtp_draft1_qsa_off: usize,
@@ -1477,42 +1582,51 @@ impl<B: Backend> Qwen4Model<B> {
         let io_bytes = (cap as usize).saturating_mul(4).max(16);
         let ids_buf = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
         let out_tok_buf = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
+        let out_tok_alt = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
         let out_prob_buf = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
-        let (slot_table, layer_slot_offs, ple_slot_offs) = if self.pipes.has_batched_slot_tables() {
-            let align64 = |n: usize| (n + 63) & !63;
-            let cap_usize = cap as usize;
-            let mut cursor = 0_usize;
-            let mut layer_offs = Vec::with_capacity(self.layers.len());
-            let mut ple_offs = Vec::with_capacity(self.layers.len());
-            for layer in &self.layers {
-                if layer.ple.is_some() {
-                    ple_offs.push(cursor);
-                    cursor += align64(cap_usize.saturating_mul(PLE_SLOT_DESC_BYTES));
-                } else {
-                    ple_offs.push(usize::MAX);
+        let out_prob_alt = self.ctx.alloc_buffer(io_bytes, Placement::Host)?;
+        let (slot_table, slot_table_alt, layer_slot_offs, ple_slot_offs) =
+            if self.pipes.has_batched_slot_tables() {
+                let align64 = |n: usize| (n + 63) & !63;
+                let cap_usize = cap as usize;
+                let mut cursor = 0_usize;
+                let mut layer_offs = Vec::with_capacity(self.layers.len());
+                let mut ple_offs = Vec::with_capacity(self.layers.len());
+                for layer in &self.layers {
+                    if layer.ple.is_some() {
+                        ple_offs.push(cursor);
+                        cursor += align64(cap_usize.saturating_mul(PLE_SLOT_DESC_BYTES));
+                    } else {
+                        ple_offs.push(usize::MAX);
+                    }
+                    layer_offs.push(cursor);
+                    let desc_bytes = match layer.mixer {
+                        Mixer::Gdn(_) => GDN_SLOT_DESC_BYTES,
+                        Mixer::Qsa(_) => QSA_SLOT_DESC_BYTES,
+                    };
+                    cursor += align64(cap_usize.saturating_mul(desc_bytes));
                 }
-                layer_offs.push(cursor);
-                let desc_bytes = match layer.mixer {
-                    Mixer::Gdn(_) => GDN_SLOT_DESC_BYTES,
-                    Mixer::Qsa(_) => QSA_SLOT_DESC_BYTES,
-                };
-                cursor += align64(cap_usize.saturating_mul(desc_bytes));
-            }
-            let buf = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
-            (Some(buf), layer_offs, ple_offs)
-        } else {
-            (None, Vec::new(), Vec::new())
-        };
+                let buf0 = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+                let buf1 = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+                (Some(buf0), Some(buf1), layer_offs, ple_offs)
+            } else {
+                (None, None, Vec::new(), Vec::new())
+            };
         Ok(BatchedDecodeWorkspace {
             scratch,
             ids_buf,
             out_tok_buf,
+            out_tok_alt,
             out_prob_buf,
+            out_prob_alt,
             slot_table,
+            slot_table_alt,
             layer_slot_offs,
             ple_slot_offs,
             mtp: None,
             mtp_k2: None,
+            pending_prime: None,
+            async_prime: false,
             max_batch: cap,
             max_ctx,
         })
@@ -1533,13 +1647,129 @@ impl<B: Backend> Qwen4Model<B> {
         if batch_size <= ws.max_batch && max_ctx <= ws.max_ctx {
             return Ok(());
         }
+        ws.drain_pending()?;
+        let async_prime = ws.async_prime;
         let next_batch = batch_size.max(ws.max_batch).next_power_of_two().min(64);
         let next_ctx = max_ctx
             .max(ws.max_ctx)
             .next_power_of_two()
             .clamp(4096, 131_072);
         *ws = self.new_batched_decode_workspace(next_batch, next_ctx)?;
+        ws.set_async_prime(async_prime);
         Ok(())
+    }
+
+    /// Asynchronously submits ONE batched decode step (`clade:RFC-129` M3 1-step overlap).
+    ///
+    /// When `input` is [`BatchedTokenInput::DeviceRing(prev_ring)`], the GPU directly reads the
+    /// previous step's sampled tokens from `ws.out_tok_ring[prev_ring]` on the same FIFO stream
+    /// (zero CPU↔GPU roundtrip!) and writes this step's outputs into `prev_ring ^ 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] on length/capacity mismatch or propagates GPU errors.
+    pub fn submit_batched_decode_async(
+        &self,
+        input: BatchedTokenInput<'_>,
+        caches: &mut [&mut ModelCache<B>],
+        slots: &[BatchedSlotSampling<'_, B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<PendingBatchedDecode<B>> {
+        let b = caches.len();
+        if b == 0 || slots.len() != b {
+            return Err(EngineError::InvalidInput(format!(
+                "batched decode length mismatch: caches={b}, slots={}",
+                slots.len()
+            )));
+        }
+        let b_u32 = u32::try_from(b)
+            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
+        let tc = &self.config.text_config;
+
+        let ring_idx = match input {
+            BatchedTokenInput::Host(token_ids) => {
+                if token_ids.len() != b {
+                    return Err(EngineError::InvalidInput(format!(
+                        "batched decode token_ids mismatch: caches={b}, token_ids={}",
+                        token_ids.len()
+                    )));
+                }
+                ws.drain_pending()?;
+                let mut max_ctx_needed = ws.max_ctx;
+                for cache in caches.iter_mut() {
+                    let need = cache.processed_tokens.saturating_add(2);
+                    cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
+                    max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
+                }
+                self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
+                ws.ids_buf.write_slice(token_ids)?;
+                0
+            }
+            BatchedTokenInput::DeviceRing(prev_ring) => {
+                // Must NEVER reallocate live GPU cache/workspace buffers while `prev_ring` is
+                // still executing on GPU.
+                if b_u32 > ws.max_batch {
+                    return Err(EngineError::InvalidInput(format!(
+                        "overlapped batch size {b} exceeds workspace capacity {}",
+                        ws.max_batch
+                    )));
+                }
+                for cache in caches.iter() {
+                    if cache.processed_tokens.saturating_add(2) > cache.max_ctx
+                        || cache.max_ctx > ws.max_ctx
+                    {
+                        return Err(EngineError::InvalidInput(
+                            "insufficient KV/workspace headroom for overlapped step".to_owned(),
+                        ));
+                    }
+                }
+                prev_ring ^ 1
+            }
+        };
+
+        let use_slot_table = b >= 2 && self.fill_batched_slot_table_ring(ws, ring_idx, caches)?;
+        let mut batch = self.ctx.begin_concurrent_batch(false)?;
+        if use_slot_table {
+            Self::register_indirect_caches(&mut batch, caches, None)?;
+        }
+        let slot_table_arg = if use_slot_table {
+            let tbl = if ring_idx & 1 == 0 {
+                ws.slot_table.as_ref()
+            } else {
+                ws.slot_table_alt.as_ref()
+            };
+            tbl.map(|buf| {
+                (
+                    buf.view(),
+                    ws.layer_slot_offs.as_slice(),
+                    ws.ple_slot_offs.as_slice(),
+                )
+            })
+        } else {
+            None
+        };
+        let ids_view = match input {
+            BatchedTokenInput::Host(_) => ws.ids_buf.view(),
+            BatchedTokenInput::DeviceRing(prev_ring) => ws.out_tok_ring_buf(prev_ring).view(),
+        };
+        let out_tok_view = ws.out_tok_ring_buf(ring_idx).view();
+        let out_prob_view = ws.out_prob_ring_buf(ring_idx).view();
+        self.encode_batched_decode_step_inner(
+            &mut batch,
+            ids_view,
+            caches,
+            &ws.scratch,
+            out_tok_view,
+            Some(out_prob_view),
+            slots,
+            slot_table_arg,
+        )?;
+        let pending = batch.commit_async();
+        Ok(PendingBatchedDecode {
+            pending,
+            ring_idx,
+            batch_size: b,
+        })
     }
 
     /// Runs ONE synchronous iteration-level continuous-batching decode step across `B` independent
@@ -1560,59 +1790,14 @@ impl<B: Backend> Qwen4Model<B> {
         slots: &[BatchedSlotSampling<'_, B>],
         ws: &mut BatchedDecodeWorkspace<B>,
     ) -> Result<Vec<u32>> {
-        let b = caches.len();
-        if b == 0 || token_ids.len() != b || slots.len() != b {
-            return Err(EngineError::InvalidInput(format!(
-                "batched decode length mismatch: caches={b}, token_ids={}, slots={}",
-                token_ids.len(),
-                slots.len()
-            )));
-        }
-        let b_u32 = u32::try_from(b)
-            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
-        let tc = &self.config.text_config;
-        let mut max_ctx_needed = ws.max_ctx;
-        for cache in caches.iter_mut() {
-            let need = cache.processed_tokens.saturating_add(2);
-            cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
-            max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
-        }
-        self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
-
-        ws.ids_buf.write_slice(token_ids)?;
-        // Only engage the indirect slot-pointer table for true multi-sequence batches (`b >= 2`);
-        // solo `b == 1` has a tiny static graph with zero host pointer-table writes or PCIe reads.
-        let use_slot_table = b >= 2 && self.fill_batched_slot_table(ws, caches)?;
-        let mut batch = self.ctx.begin_concurrent_batch(false)?;
-        if use_slot_table {
-            Self::register_indirect_caches(&mut batch, caches, None)?;
-        }
-        let slot_table_arg = if use_slot_table {
-            ws.slot_table.as_ref().map(|buf| {
-                (
-                    buf.view(),
-                    ws.layer_slot_offs.as_slice(),
-                    ws.ple_slot_offs.as_slice(),
-                )
-            })
-        } else {
-            None
-        };
-        self.encode_batched_decode_step_inner(
-            &mut batch,
-            ws.ids_buf.view(),
+        let pending = self.submit_batched_decode_async(
+            BatchedTokenInput::Host(token_ids),
             caches,
-            &ws.scratch,
-            ws.out_tok_buf.view(),
-            Some(ws.out_prob_buf.view()),
             slots,
-            slot_table_arg,
+            ws,
         )?;
-        batch.commit_and_wait()?;
-        let mut sampled = Vec::with_capacity(b);
-        for i in 0..b {
-            sampled.push(ws.out_tok_buf.read_scalar::<u32>(i)?);
-        }
+        let mut sampled = Vec::with_capacity(caches.len());
+        pending.wait_and_read(ws, &mut sampled)?;
         Ok(sampled)
     }
 
@@ -1709,10 +1894,6 @@ impl<B: Backend> Qwen4Model<B> {
         let mut cursor = 0_usize;
         let last_h_gather_off = cursor;
         cursor += align64(cap_usize * 16);
-        let last_h_scatter_off = cursor;
-        cursor += align64(cap_usize * 16);
-        let mtp_prime_qsa_off = cursor;
-        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mtp_draft_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
 
@@ -1791,6 +1972,10 @@ impl<B: Backend> Qwen4Model<B> {
 
         let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+        let prime_slot_table = self.ctx.alloc_buffer(
+            (align64(cap_usize * 16) + align64(cap_usize * QSA_SLOT_DESC_BYTES)).max(64),
+            Placement::Host,
+        )?;
         ws.mtp = Some(BatchedMtpWorkspace {
             verify_scratch,
             draft_h_in,
@@ -1807,9 +1992,10 @@ impl<B: Backend> Qwen4Model<B> {
             spec_ple_tail,
             dummy_mtp_qsa,
             slot_table,
+            prime_slot_table,
             last_h_gather_off,
-            last_h_scatter_off,
-            mtp_prime_qsa_off,
+            last_h_scatter_off: 0,
+            mtp_prime_qsa_off: align64(cap_usize * 16),
             mtp_draft_qsa_off,
             gdn_pre0_offs,
             gdn_pre1_offs,
@@ -1903,11 +2089,16 @@ impl<B: Backend> Qwen4Model<B> {
         let mut max_ctx_needed = ws.max_ctx;
         for cache in caches.iter_mut() {
             let need = cache.processed_tokens.saturating_add(4);
+            if need > cache.max_ctx {
+                ws.drain_pending()?;
+            }
             cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
             max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
         }
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
         self.ensure_batched_mtp_workspace(ws)?;
+        let async_prime = ws.async_prime;
+        let mut prev_prime = ws.pending_prime.take();
 
         let Some(mtp_ws) = ws.mtp.as_mut() else {
             return Err(EngineError::InvalidInput(
@@ -2688,7 +2879,12 @@ impl<B: Backend> Qwen4Model<B> {
         }
 
         // Every slot's `mtp_layer` just consumed `(last_h, cur_tok)` during Draft inside the fused
-        // graph.
+        // graph. The previous cycle's async Prime completed before this Draft+Verify ran on the
+        // same FIFO stream, so draining its handle here is instantaneous (~0 us) and guarantees
+        // `prime_slot_table` / `prime_ids_buf` are safe to overwrite.
+        if let Some(p) = prev_prime.take() {
+            p.wait()?;
+        }
         for cache in caches.iter_mut() {
             if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                 *offset += 1;
@@ -2828,7 +3024,7 @@ impl<B: Backend> Qwen4Model<B> {
                     "missing dummy_mtp_qsa GPU addresses".to_owned(),
                 ));
             };
-            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
             for slot_i in 0..b {
                 let off = mtp_ws.mtp_prime_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
                 if is_accepted[slot_i] {
@@ -2876,7 +3072,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         {
-            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
                 let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
                 else {
@@ -2890,10 +3086,12 @@ impl<B: Backend> Qwen4Model<B> {
                 write_u32(bytes, sc_off + 12, 0);
             }
         }
-        {
+        let new_pending = {
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_mtp_qsa(&mut batch, caches, mtp_ws)?;
-            let scatter_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            let scatter_slots_v = mtp_ws
+                .prime_slot_table
+                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
             self.pipes.mtp_scatter_bf16_rows_batched(
                 &mut batch,
                 mtp_ws.verify_h_out.view(),
@@ -2906,7 +3104,7 @@ impl<B: Backend> Qwen4Model<B> {
                 // contiguously! Zero extra copies needed for `prime_h_in` — pass
                 // `verify_h_out[0..B]` directly!
                 let prime_slots_v = mtp_ws
-                    .slot_table
+                    .prime_slot_table
                     .slice(mtp_ws.mtp_prime_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
                 mtp.encode_batched_step(
                     &mut batch,
@@ -2922,8 +3120,14 @@ impl<B: Backend> Qwen4Model<B> {
                     None,
                 )?;
             }
-            batch.commit_and_wait()?;
-        }
+            if async_prime {
+                Some(batch.commit_async())
+            } else {
+                batch.commit_and_wait()?;
+                None
+            }
+        };
+        ws.pending_prime = new_pending;
         for &(slot_i, _) in &accepted_indices {
             if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
                 *offset += 1;
@@ -3038,15 +3242,9 @@ impl<B: Backend> Qwen4Model<B> {
         let mut cursor = 0_usize;
         let last_h_gather_off = cursor;
         cursor += align64(cap_usize * 16);
-        let last_h_scatter_off = cursor;
-        cursor += align64(cap_usize * 16);
         let mtp_draft1_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mtp_draft2_qsa_off = cursor;
-        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
-        let mtp_prime1_qsa_off = cursor;
-        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
-        let mtp_prime2_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
 
         let mut spec1_gdn_rec = Vec::with_capacity(self.layers.len());
@@ -3164,6 +3362,10 @@ impl<B: Backend> Qwen4Model<B> {
 
         let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+        let prime_slot_table = self.ctx.alloc_buffer(
+            (align64(cap_usize * 16) + 2 * align64(cap_usize * QSA_SLOT_DESC_BYTES)).max(64),
+            Placement::Host,
+        )?;
         ws.mtp_k2 = Some(BatchedMtpK2Workspace {
             cap,
             verify_scratch,
@@ -3186,12 +3388,13 @@ impl<B: Backend> Qwen4Model<B> {
             spec2_ple_tail,
             dummy_mtp_qsa,
             slot_table,
+            prime_slot_table,
             last_h_gather_off,
-            last_h_scatter_off,
+            last_h_scatter_off: 0,
             mtp_draft1_qsa_off,
             mtp_draft2_qsa_off,
-            mtp_prime1_qsa_off,
-            mtp_prime2_qsa_off,
+            mtp_prime1_qsa_off: align64(cap_usize * 16),
+            mtp_prime2_qsa_off: align64(cap_usize * 16) + align64(cap_usize * QSA_SLOT_DESC_BYTES),
             gdn_pre0_offs,
             gdn_pre1_offs,
             gdn_pre2_offs,
@@ -3278,11 +3481,16 @@ impl<B: Backend> Qwen4Model<B> {
         let mut max_ctx_needed = ws.max_ctx;
         for cache in caches.iter_mut() {
             let need = cache.processed_tokens.saturating_add(6);
+            if need > cache.max_ctx {
+                ws.drain_pending()?;
+            }
             cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
             max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
         }
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
         self.ensure_batched_mtp_k2_workspace(ws, b_u32)?;
+        let async_prime = ws.async_prime;
+        let mut prev_prime = ws.pending_prime.take();
 
         let Some(mtp_ws) = ws.mtp_k2.as_mut() else {
             return Err(EngineError::InvalidInput(
@@ -4124,6 +4332,9 @@ impl<B: Backend> Qwen4Model<B> {
         // Draft1 accurately wrote `(last_h, cur_tok)` into every slot's `mtp_layer` at `prev_off`.
         // (Draft2 speculatively wrote at `prev_off + 1` using approximate `h_d1`, which Prime1 will
         // overwrite with true `h_0` if accepted >= 1, or ignore if accepted == 0!)
+        if let Some(p) = prev_prime.take() {
+            p.wait()?;
+        }
         for cache in caches.iter_mut() {
             if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
                 *offset += 1;
@@ -4320,7 +4531,7 @@ impl<B: Backend> Qwen4Model<B> {
                     "missing dummy_mtp_qsa GPU addresses".to_owned(),
                 ));
             };
-            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
             for slot_i in 0..b {
                 let off1 = mtp_ws.mtp_prime1_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
                 let off2 = mtp_ws.mtp_prime2_qsa_off + slot_i * QSA_SLOT_DESC_BYTES;
@@ -4391,7 +4602,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         {
-            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
                 let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
                 else {
@@ -4405,10 +4616,12 @@ impl<B: Backend> Qwen4Model<B> {
                 write_u32(bytes, sc_off + 12, 0);
             }
         }
-        {
+        let new_pending = {
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_mtp_qsa_k2(&mut batch, caches, mtp_ws)?;
-            let scatter_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            let scatter_slots_v = mtp_ws
+                .prime_slot_table
+                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
             self.pipes.mtp_scatter_bf16_rows_batched(
                 &mut batch,
                 mtp_ws.verify_h_out.view(),
@@ -4418,7 +4631,7 @@ impl<B: Backend> Qwen4Model<B> {
             )?;
             if has_p1 {
                 let p1_slots = mtp_ws
-                    .slot_table
+                    .prime_slot_table
                     .slice(mtp_ws.mtp_prime1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
                 mtp.encode_batched_step(
                     &mut batch,
@@ -4436,7 +4649,7 @@ impl<B: Backend> Qwen4Model<B> {
                 if has_p2 {
                     batch.barrier()?;
                     let p2_slots = mtp_ws
-                        .slot_table
+                        .prime_slot_table
                         .slice(mtp_ws.mtp_prime2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
                     mtp.encode_batched_step(
                         &mut batch,
@@ -4453,8 +4666,14 @@ impl<B: Backend> Qwen4Model<B> {
                     )?;
                 }
             }
-            batch.commit_and_wait()?;
-        }
+            if async_prime {
+                Some(batch.commit_async())
+            } else {
+                batch.commit_and_wait()?;
+                None
+            }
+        };
+        ws.pending_prime = new_pending;
         for &(slot_i, _) in &prime1_slots {
             if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
                 *offset += 1;
@@ -5398,12 +5617,18 @@ impl<B: Backend> Qwen4Model<B> {
     /// Populates `ws.slot_table` with every active slot's device pointers and QSA positions for
     /// all 40 layers in one direct host-memory write (`< 5 us`), returning `true` if indirect
     /// pointer-table batched kernels can be used for this step.
-    fn fill_batched_slot_table(
+    fn fill_batched_slot_table_ring(
         &self,
         ws: &mut BatchedDecodeWorkspace<B>,
+        ring_idx: usize,
         caches: &[&mut ModelCache<B>],
     ) -> Result<bool> {
-        let Some(ref mut table_buf) = ws.slot_table else {
+        let table_opt = if ring_idx & 1 == 0 {
+            &mut ws.slot_table
+        } else {
+            &mut ws.slot_table_alt
+        };
+        let Some(ref mut table_buf) = *table_opt else {
             return Ok(false);
         };
         if ws.layer_slot_offs.len() != self.layers.len()
@@ -8934,7 +9159,7 @@ impl<B: Backend> Qwen4Model<B> {
         let tc = &self.config.text_config;
         let max_ctx_needed = caches.iter().map(|c| c.max_ctx).max().unwrap_or(ws.max_ctx);
         self.ensure_batched_workspace(ws, s, max_ctx_needed)?;
-        let _ = self.fill_batched_slot_table(ws, caches)?;
+        let _ = self.fill_batched_slot_table_ring(ws, 0, caches)?;
 
         let a = &ws.scratch.arena;
         let h_v = a.view(ws.scratch.h_stream)?;

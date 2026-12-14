@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement};
 use qwen4_rs_core::DenseBits;
 use qwen4_rs_engine::{
-    BatchedSlotSampling, DefaultBackend, GdnStateDtype, ModelCache, ModelLoadOptions, Qwen4Model,
-    SamplingConfig,
+    BatchedSlotSampling, BatchedTokenInput, DefaultBackend, GdnStateDtype, ModelCache,
+    ModelLoadOptions, Qwen4Model, SamplingConfig,
 };
 use tokenizers::Tokenizer;
 
@@ -150,6 +150,7 @@ fn main() -> Result<()> {
                 .flatten()
         })
         .unwrap_or(0.0);
+    let use_overlap = args.iter().any(|a| a == "--overlap");
     let test_packed_prefill = args.iter().any(|a| a == "--packed-prefill");
     let print_sample = args.iter().any(|a| a == "--print-sample");
 
@@ -302,7 +303,6 @@ fn main() -> Result<()> {
                 })
                 .collect()
         };
-        let slots = make_slots(0);
 
         // Warmup 2 steps
         let mut warmup_caches: Vec<ModelCache<DefaultBackend>> = Vec::with_capacity(b);
@@ -358,6 +358,7 @@ fn main() -> Result<()> {
         }
         drop(warmup_caches);
 
+        ws.set_async_prime(use_overlap);
         let t0 = Instant::now();
         let mut total_emitted = 0_usize;
         let mut total_drafted = 0_usize;
@@ -405,11 +406,57 @@ fn main() -> Result<()> {
                     }
                 }
             }
-        } else {
-            for _ in 0..steps {
+            ws.drain_pending()?;
+        } else if use_overlap && steps >= 2 {
+            let mut next_buf = Vec::with_capacity(b);
+            let mut pending_cur = Some({
                 let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                     caches.iter_mut().collect();
-                let next = model.step_batched_decode(&cur_toks, &mut refs_mut, &slots, &mut ws)?;
+                let s0 = make_slots(0);
+                model.submit_batched_decode_async(
+                    BatchedTokenInput::Host(&cur_toks),
+                    &mut refs_mut,
+                    &s0,
+                    &mut ws,
+                )?
+            });
+            for step_i in 0..steps {
+                let Some(cur_p) = pending_cur.take() else {
+                    break;
+                };
+                let pending_next = if step_i + 1 < steps {
+                    let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
+                        caches.iter_mut().collect();
+                    let s_next = make_slots(step_i + 1);
+                    Some(model.submit_batched_decode_async(
+                        BatchedTokenInput::DeviceRing(cur_p.ring_idx()),
+                        &mut refs_mut,
+                        &s_next,
+                        &mut ws,
+                    )?)
+                } else {
+                    None
+                };
+                cur_p.wait_and_read(&ws, &mut next_buf)?;
+                cycles += 1;
+                for ((dst, hist), &t) in cur_toks
+                    .iter_mut()
+                    .zip(history.iter_mut())
+                    .zip(next_buf.iter())
+                {
+                    hist.push(t);
+                    total_emitted += 1;
+                    *dst = i32::try_from(t).unwrap_or(0);
+                }
+                pending_cur = pending_next;
+            }
+        } else {
+            for step_i in 0..steps {
+                let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
+                    caches.iter_mut().collect();
+                let step_slots = make_slots(step_i);
+                let next =
+                    model.step_batched_decode(&cur_toks, &mut refs_mut, &step_slots, &mut ws)?;
                 cycles += 1;
                 for ((dst, hist), &t) in
                     cur_toks.iter_mut().zip(history.iter_mut()).zip(next.iter())

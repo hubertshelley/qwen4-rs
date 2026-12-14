@@ -1743,6 +1743,19 @@ impl<B: Backend> StreamSession<B> {
         self.max_new_tokens.saturating_sub(self.generated_ids.len())
     }
 
+    /// Advances the per-step RNG seed and returns a penalty/grammar-free [`BatchedSlotSampling`]
+    /// descriptor for launching an overlapped 1-step-ahead GPU decode (`clade:RFC-129` M3).
+    #[must_use]
+    pub fn next_overlap_slot_sampling(&mut self) -> BatchedSlotSampling<'static, B> {
+        let step_seed = self.next_seed();
+        BatchedSlotSampling {
+            sampling: self.sampling,
+            step_seed,
+            penalty_bufs: None,
+            grammar_mask: None,
+        }
+    }
+
     /// Commits one `K = 1` Batched MTP speculative decode outcome (`1` or `2` tokens) produced by
     /// [`Qwen4Model::step_batched_mtp_decode`], updating MTP telemetry and exact prefix-cache
     /// alignment.
