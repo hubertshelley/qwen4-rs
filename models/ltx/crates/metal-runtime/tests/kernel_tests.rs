@@ -5,7 +5,9 @@
 use std::{collections::BTreeMap, fs, sync::Arc};
 
 use half::bf16;
-use ltx_metal_runtime::{LinearWeight, MetalContext, MetalOps, SafetensorsReader, ScratchArena};
+use ltx_metal_runtime::{
+    LinearWeight, MetalContext, MetalOps, SafetensorsReader, ScratchArena, VaeMetalOps,
+};
 
 fn lcg_f32(seed: &mut u64) -> f32 {
     *seed = seed
@@ -492,4 +494,446 @@ fn safetensors_comfy_quant_roundtrip() {
     assert_eq!(lin.in_features(), 256);
     assert_eq!(lin.out_features(), 64);
     assert_eq!(lin.convrot_group_size(), Some(256));
+}
+
+#[test]
+fn test_should_match_fused_rmsnorm_adaln_fwht_with_separate_ops() {
+    let ctx = Arc::new(MetalContext::new().unwrap());
+    let ops = MetalOps::new(Arc::clone(&ctx)).unwrap();
+
+    let mut seed = 0x51a7_9901u64;
+    let rows = 13;
+    let dim = 512;
+    let eps = 1e-6_f32;
+
+    for &(group_size, per_row_mod, write_norm) in &[
+        (256, false, true),
+        (256, true, false),
+        (64, false, true),
+        (128, true, true),
+    ] {
+        let mod_rows = if per_row_mod { rows } else { 1 };
+        let x: Vec<bf16> = (0..rows * dim)
+            .map(|_| bf16::from_f32(lcg_f32(&mut seed)))
+            .collect();
+        let scale: Vec<bf16> = (0..mod_rows * dim)
+            .map(|_| bf16::from_f32(lcg_f32(&mut seed) * 0.2))
+            .collect();
+        let shift: Vec<bf16> = (0..mod_rows * dim)
+            .map(|_| bf16::from_f32(lcg_f32(&mut seed) * 0.2))
+            .collect();
+
+        let x_buf = ctx.buffer_from_slice(&x).unwrap();
+        let sc_buf = ctx.buffer_from_slice(&scale).unwrap();
+        let sh_buf = ctx.buffer_from_slice(&shift).unwrap();
+
+        let sep_norm = ctx.alloc_buffer(rows * dim * 2).unwrap();
+        let sep_rot = ctx.alloc_buffer(rows * dim * 2).unwrap();
+        let fused_norm = ctx.alloc_buffer(rows * dim * 2).unwrap();
+        let fused_rot = ctx.alloc_buffer(rows * dim * 2).unwrap();
+
+        let batch = ctx.begin_unretained_batch().unwrap();
+        ops.rmsnorm_adaln(
+            &batch,
+            x_buf.as_slice(),
+            sc_buf.as_slice(),
+            sh_buf.as_slice(),
+            sep_norm.as_slice(),
+            rows,
+            dim,
+            eps,
+            per_row_mod,
+        )
+        .unwrap();
+        ops.fwht_block(
+            &batch,
+            sep_norm.as_slice(),
+            sep_rot.as_slice(),
+            rows,
+            dim,
+            group_size,
+        )
+        .unwrap();
+        ops.rmsnorm_adaln_fwht(
+            &batch,
+            x_buf.as_slice(),
+            sc_buf.as_slice(),
+            sh_buf.as_slice(),
+            fused_rot.as_slice(),
+            if write_norm {
+                Some(fused_norm.as_slice())
+            } else {
+                None
+            },
+            rows,
+            dim,
+            eps,
+            group_size,
+            per_row_mod,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+
+        let ref_rot: Vec<f32> = sep_rot
+            .read_vec::<bf16>(0, rows * dim)
+            .unwrap()
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect();
+        let got_rot: Vec<f32> = fused_rot
+            .read_vec::<bf16>(0, rows * dim)
+            .unwrap()
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect();
+        let cos = cosine_sim(&got_rot, &ref_rot);
+        let max_err = max_abs_err(&got_rot, &ref_rot);
+        assert!(
+            cos > 0.9998 && max_err < 0.05,
+            "rmsnorm_adaln_fwht g={group_size} per_row={per_row_mod}: cos={cos}, max_err={max_err}"
+        );
+
+        if write_norm {
+            let ref_norm: Vec<f32> = sep_norm
+                .read_vec::<bf16>(0, rows * dim)
+                .unwrap()
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect();
+            let got_norm: Vec<f32> = fused_norm
+                .read_vec::<bf16>(0, rows * dim)
+                .unwrap()
+                .into_iter()
+                .map(bf16::to_f32)
+                .collect();
+            let norm_err = max_abs_err(&got_norm, &ref_norm);
+            assert!(
+                norm_err < 0.02,
+                "rmsnorm_adaln_fwht y_norm g={group_size} per_row={per_row_mod}: \
+                 norm_err={norm_err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_should_match_direct_nax_flash_sdpa_d64_and_d128() {
+    let ctx = Arc::new(MetalContext::new().unwrap());
+    let ops = MetalOps::new(Arc::clone(&ctx)).unwrap();
+
+    let mut seed = 0xfeed_beef_u64;
+    for &(seq_q, seq_kv, q_heads, kv_heads, head_dim, causal) in &[
+        (47usize, 73usize, 4usize, 2usize, 64usize, false),
+        (41, 41, 4, 2, 64, true),
+        (45, 77, 4, 2, 128, false),
+        (37, 37, 4, 2, 128, true),
+    ] {
+        let q: Vec<bf16> = (0..seq_q * q_heads * head_dim)
+            .map(|_| bf16::from_f32(lcg_f32(&mut seed) * 0.5))
+            .collect();
+        let k: Vec<bf16> = (0..seq_kv * kv_heads * head_dim)
+            .map(|_| bf16::from_f32(lcg_f32(&mut seed) * 0.5))
+            .collect();
+        let v: Vec<bf16> = (0..seq_kv * kv_heads * head_dim)
+            .map(|_| bf16::from_f32(lcg_f32(&mut seed) * 0.5))
+            .collect();
+
+        let q_buf = ctx.buffer_from_slice(&q).unwrap();
+        let k_buf = ctx.buffer_from_slice(&k).unwrap();
+        let v_buf = ctx.buffer_from_slice(&v).unwrap();
+        let out_buf = ctx.alloc_buffer(seq_q * q_heads * head_dim * 2).unwrap();
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+        let batch = ctx.begin_unretained_batch().unwrap();
+        ops.flash_sdpa(
+            &batch,
+            q_buf.as_slice(),
+            k_buf.as_slice(),
+            v_buf.as_slice(),
+            out_buf.as_slice(),
+            seq_q,
+            seq_kv,
+            q_heads,
+            kv_heads,
+            head_dim,
+            scale,
+            causal,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+
+        let got: Vec<f32> = out_buf
+            .read_vec::<bf16>(0, seq_q * q_heads * head_dim)
+            .unwrap()
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect();
+
+        // Exact FP32 CPU reference
+        let mut cpu = vec![0.0_f32; seq_q * q_heads * head_dim];
+        let gqa = q_heads / kv_heads;
+        for h in 0..q_heads {
+            let kvh = h / gqa;
+            for qi in 0..seq_q {
+                let mut scores = Vec::with_capacity(seq_kv);
+                let mut m = f32::NEG_INFINITY;
+                for ki in 0..seq_kv {
+                    if causal && ki > qi {
+                        scores.push(f32::NEG_INFINITY);
+                        continue;
+                    }
+                    let mut dot = 0.0_f32;
+                    for d in 0..head_dim {
+                        let qv = q[(qi * q_heads + h) * head_dim + d].to_f32();
+                        let kv = k[(ki * kv_heads + kvh) * head_dim + d].to_f32();
+                        dot += qv * kv;
+                    }
+                    let s = dot * scale;
+                    if s > m {
+                        m = s;
+                    }
+                    scores.push(s);
+                }
+                let mut l = 0.0_f32;
+                for s in &mut scores {
+                    if s.is_finite() {
+                        *s = (*s - m).exp();
+                        l += *s;
+                    } else {
+                        *s = 0.0;
+                    }
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0_f32;
+                    for (ki, &p) in scores.iter().enumerate() {
+                        acc += p * v[(ki * kv_heads + kvh) * head_dim + d].to_f32();
+                    }
+                    cpu[(qi * q_heads + h) * head_dim + d] = acc / l;
+                }
+            }
+        }
+
+        let cos = cosine_sim(&got, &cpu);
+        let err = max_abs_err(&got, &cpu);
+        assert!(
+            cos > 0.9998 && err < 0.03,
+            "flash_sdpa seq=({seq_q},{seq_kv}) D={head_dim} causal={causal}: cos={cos}, err={err}"
+        );
+    }
+}
+
+#[test]
+fn test_should_match_vae_tiled_convs_and_gpu_ops() {
+    let ctx = Arc::new(MetalContext::new().unwrap());
+    let vae = VaeMetalOps::new(Arc::clone(&ctx)).unwrap();
+    let mut seed = 0x9988_7766u64;
+
+    // 1. Tiled Conv1D (c_in=24, c_out=36 -> triggers conv1d_tiled_f32)
+    let (ci, co, len, ks, dil) = (24usize, 36usize, 53usize, 5usize, 2usize);
+    let x1: Vec<f32> = (0..ci * len).map(|_| lcg_f32(&mut seed)).collect();
+    let w1: Vec<f32> = (0..co * ci * ks)
+        .map(|_| lcg_f32(&mut seed) * 0.25)
+        .collect();
+    let b1: Vec<f32> = (0..co).map(|_| lcg_f32(&mut seed) * 0.1).collect();
+    let x1_buf = ctx.buffer_from_slice(&x1).unwrap();
+    let w1_buf = ctx.buffer_from_slice(&w1).unwrap();
+    let b1_buf = ctx.buffer_from_slice(&b1).unwrap();
+    let y1_buf = ctx.alloc_buffer(co * len * 4).unwrap();
+
+    // 2. Tiled Conv2D (c_in=20, c_out=28, causal_h=true -> triggers conv2d_tiled_f32)
+    let (b_sz, ci2, co2, h2, w2, kh, kw) =
+        (2usize, 20usize, 28usize, 9usize, 11usize, 3usize, 3usize);
+    let x2: Vec<f32> = (0..b_sz * ci2 * h2 * w2)
+        .map(|_| lcg_f32(&mut seed))
+        .collect();
+    let w2_data: Vec<f32> = (0..co2 * ci2 * kh * kw)
+        .map(|_| lcg_f32(&mut seed) * 0.2)
+        .collect();
+    let b2_data: Vec<f32> = (0..co2).map(|_| lcg_f32(&mut seed) * 0.1).collect();
+    let x2_buf = ctx.buffer_from_slice(&x2).unwrap();
+    let w2_buf = ctx.buffer_from_slice(&w2_data).unwrap();
+    let b2_buf = ctx.buffer_from_slice(&b2_data).unwrap();
+    let y2_buf = ctx.alloc_buffer(b_sz * co2 * h2 * w2 * 4).unwrap();
+
+    // 3. GPU helpers: upsample_nearest_2x, reshape_stereo_mel, copy, add_scaled,
+    //    cthw_f32_to_thwc_bf16
+    let (uc, uh, uw) = (4usize, 5usize, 7usize);
+    let ux: Vec<f32> = (0..uc * uh * uw).map(|_| lcg_f32(&mut seed)).collect();
+    let ux_buf = ctx.buffer_from_slice(&ux).unwrap();
+    let uy_buf = ctx.alloc_buffer(uc * (uh * 2) * (uw * 2) * 4).unwrap();
+
+    let (st, tl, mb) = (2usize, 13usize, 16usize);
+    let mx: Vec<f32> = (0..st * tl * mb).map(|_| lcg_f32(&mut seed)).collect();
+    let mx_buf = ctx.buffer_from_slice(&mx).unwrap();
+    let my_buf = ctx.alloc_buffer(st * mb * tl * 4).unwrap();
+
+    let src_s: Vec<f32> = (0..64).map(|_| lcg_f32(&mut seed)).collect();
+    let dst_s: Vec<f32> = (0..64).map(|_| lcg_f32(&mut seed)).collect();
+    let src_s_buf = ctx.buffer_from_slice(&src_s).unwrap();
+    let cp_buf = ctx.alloc_buffer(64 * 4).unwrap();
+    let acc_buf = ctx.buffer_from_slice(&dst_s).unwrap();
+
+    let (tc, tsp) = (16usize, 29usize);
+    let tx: Vec<f32> = (0..tc * tsp).map(|_| lcg_f32(&mut seed)).collect();
+    let tx_buf = ctx.buffer_from_slice(&tx).unwrap();
+    let ty_buf = ctx.alloc_buffer(tc * tsp * 2).unwrap();
+
+    let batch = ctx.begin_unretained_batch().unwrap();
+    vae.conv1d(
+        &batch,
+        x1_buf.as_slice(),
+        &w1_buf,
+        Some(&b1_buf),
+        y1_buf.as_slice(),
+        ci,
+        co,
+        len,
+        ks,
+        dil,
+    )
+    .unwrap();
+    vae.conv2d(
+        &batch,
+        x2_buf.as_slice(),
+        &w2_buf,
+        Some(&b2_buf),
+        y2_buf.as_slice(),
+        b_sz,
+        ci2,
+        co2,
+        h2,
+        w2,
+        (kh, kw),
+        true,
+    )
+    .unwrap();
+    vae.upsample_nearest_2x_f32(&batch, ux_buf.as_slice(), uy_buf.as_slice(), uc, uh, uw)
+        .unwrap();
+    vae.reshape_stereo_mel_f32(&batch, mx_buf.as_slice(), my_buf.as_slice(), st, tl, mb)
+        .unwrap();
+    vae.copy_f32(&batch, src_s_buf.as_slice(), cp_buf.as_slice(), 64)
+        .unwrap();
+    vae.add_scaled_f32(
+        &batch,
+        src_s_buf.as_slice(),
+        acc_buf.as_slice(),
+        64,
+        0.25,
+        0.5,
+    )
+    .unwrap();
+    vae.cthw_f32_to_thwc_bf16(&batch, tx_buf.as_slice(), ty_buf.as_slice(), tc, tsp)
+        .unwrap();
+    batch.commit_and_wait().unwrap();
+
+    // Verify Conv1D
+    let got1 = y1_buf.read_vec::<f32>(0, co * len).unwrap();
+    let pad1 = ((ks - 1) * dil) as isize / 2;
+    let mut ref1 = vec![0.0_f32; co * len];
+    for c_o in 0..co {
+        for t in 0..len {
+            let mut acc = b1[c_o];
+            for c_i in 0..ci {
+                for k in 0..ks {
+                    let ti = t as isize + (k * dil) as isize - pad1;
+                    if ti >= 0 && ti < len as isize {
+                        acc += x1[c_i * len + ti as usize] * w1[(c_o * ci + c_i) * ks + k];
+                    }
+                }
+            }
+            ref1[c_o * len + t] = acc;
+        }
+    }
+    assert!(
+        max_abs_err(&got1, &ref1) < 1e-4,
+        "conv1d_tiled err={}",
+        max_abs_err(&got1, &ref1)
+    );
+
+    // Verify Conv2D (causal_h = true -> pad_h_top = kh - 1, pad_w_left = kw / 2)
+    let got2 = y2_buf.read_vec::<f32>(0, b_sz * co2 * h2 * w2).unwrap();
+    let mut ref2 = vec![0.0_f32; b_sz * co2 * h2 * w2];
+    let pad_ht = (kh - 1) as isize;
+    let pad_wl = (kw / 2) as isize;
+    for b in 0..b_sz {
+        for c_o in 0..co2 {
+            for oh in 0..h2 {
+                for ow in 0..w2 {
+                    let mut acc = b2_data[c_o];
+                    for c_i in 0..ci2 {
+                        for k_h in 0..kh {
+                            let ih = oh as isize + k_h as isize - pad_ht;
+                            if ih < 0 || ih >= h2 as isize {
+                                continue;
+                            }
+                            for k_w in 0..kw {
+                                let iw = ow as isize + k_w as isize - pad_wl;
+                                if iw < 0 || iw >= w2 as isize {
+                                    continue;
+                                }
+                                let x_idx = ((b * ci2 + c_i) * h2 + ih as usize) * w2 + iw as usize;
+                                let w_idx = ((c_o * ci2 + c_i) * kh + k_h) * kw + k_w;
+                                acc += x2[x_idx] * w2_data[w_idx];
+                            }
+                        }
+                    }
+                    ref2[((b * co2 + c_o) * h2 + oh) * w2 + ow] = acc;
+                }
+            }
+        }
+    }
+    assert!(
+        max_abs_err(&got2, &ref2) < 1e-4,
+        "conv2d_tiled err={}",
+        max_abs_err(&got2, &ref2)
+    );
+
+    // Verify upsample_nearest_2x
+    let got_u = uy_buf.read_vec::<f32>(0, uc * uh * 2 * uw * 2).unwrap();
+    for c in 0..uc {
+        for oh in 0..uh * 2 {
+            for ow in 0..uw * 2 {
+                let expected = ux[(c * uh + oh / 2) * uw + ow / 2];
+                let actual = got_u[(c * (uh * 2) + oh) * (uw * 2) + ow];
+                assert!((actual - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    // Verify reshape_stereo_mel
+    let got_m = my_buf.read_vec::<f32>(0, st * mb * tl).unwrap();
+    for s in 0..st {
+        for m in 0..mb {
+            for t in 0..tl {
+                let expected = mx[(s * tl + t) * mb + m];
+                let actual = got_m[(s * mb + m) * tl + t];
+                assert!((actual - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    // Verify copy_f32 & add_scaled_f32
+    let got_cp = cp_buf.read_vec::<f32>(0, 64).unwrap();
+    assert!(max_abs_err(&got_cp, &src_s) < 1e-6);
+    let got_acc = acc_buf.read_vec::<f32>(0, 64).unwrap();
+    let ref_acc: Vec<f32> = src_s
+        .iter()
+        .zip(&dst_s)
+        .map(|(&s, &d)| d * 0.5 + s * 0.25)
+        .collect();
+    assert!(max_abs_err(&got_acc, &ref_acc) < 1e-6);
+
+    // Verify cthw_f32_to_thwc_bf16
+    let got_t: Vec<f32> = ty_buf
+        .read_vec::<bf16>(0, tc * tsp)
+        .unwrap()
+        .into_iter()
+        .map(bf16::to_f32)
+        .collect();
+    for sp in 0..tsp {
+        for c in 0..tc {
+            let expected = bf16::from_f32(tx[c * tsp + sp]).to_f32();
+            assert!((got_t[sp * tc + c] - expected).abs() < 1e-6);
+        }
+    }
 }

@@ -351,8 +351,21 @@ __device__ __forceinline__ void gemm_64x64_impl(
     constexpr uint BK = 32u;
     constexpr uint BK_PAD = 40u;
 
-    const uint row0 = tgid.y * BM;
-    const uint col0 = tgid.x * BN;
+    // 8-CTA M-group L2 cache swizzle (keeps both A and B tiles L2-resident across SMs on A100!)
+    constexpr uint GROUP_M = 8u;
+    const uint tiles_m = (m_dim + BM - 1u) / BM;
+    const uint tiles_n = (n_dim + BN - 1u) / BN;
+    const uint linear_id = tgid.y * tiles_n + tgid.x;
+    const uint group_size_cta = GROUP_M * tiles_n;
+    const uint group_id = linear_id / group_size_cta;
+    const uint first_m = group_id * GROUP_M;
+    const uint gm = (tiles_m - first_m < GROUP_M) ? (tiles_m - first_m) : GROUP_M;
+    const uint in_group = linear_id - group_id * group_size_cta;
+    const uint tile_m = first_m + (in_group % gm);
+    const uint tile_n = in_group / gm;
+
+    const uint row0 = tile_m * BM;
+    const uint col0 = tile_n * BN;
     if (row0 >= m_dim || col0 >= n_dim) return;
 
     const uint tid = thread_index_in_threadgroup();

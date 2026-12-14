@@ -575,3 +575,242 @@ TENSA_KERNEL depth_to_space_3d_nhwc_bf16(
         * static_cast<ulong>(c_out) + static_cast<ulong>(oc));
     y[out_idx] = x[in_idx];
 }
+
+// ============================================================================
+// High-Throughput GPU Audio VAE / BigVGAN v2 & Video VAE Utility Kernels
+// ============================================================================
+
+TENSA_KERNEL upsample_nearest_2x_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    float* y,
+    uint channels,
+    uint h_in,
+    uint w_in
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint ow = gid.x, oh = gid.y, c = gid.z;
+    const uint h_out = h_in * 2u, w_out = w_in * 2u;
+    if (ow >= w_out || oh >= h_out || c >= channels) return;
+    const ulong in_idx = (static_cast<ulong>(c) * h_in + (oh >> 1)) * w_in + (ow >> 1);
+    const ulong out_idx = (static_cast<ulong>(c) * h_out + oh) * w_out + ow;
+    y[out_idx] = __ldg(x + in_idx);
+}
+
+TENSA_KERNEL reshape_stereo_mel_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    float* y,
+    uint stereo_ch,
+    uint t_len,
+    uint mel_bins
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint t = gid.x, ch = gid.y;
+    if (t >= t_len || ch >= stereo_ch * mel_bins) return;
+    const uint s = ch / mel_bins, m = ch % mel_bins;
+    y[static_cast<ulong>(ch) * t_len + t] = __ldg(x + (static_cast<ulong>(s) * t_len + t) * mel_bins + m);
+}
+
+TENSA_KERNEL copy_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    uint n
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= n) return;
+    dst[gid] = __ldg(src + gid);
+}
+
+TENSA_KERNEL add_scaled_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    uint n,
+    float src_scale,
+    float dst_scale
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= n) return;
+    const float base = (dst_scale == 0.0f) ? 0.0f : (dst[gid] * dst_scale);
+    dst[gid] = fmaf(__ldg(src + gid), src_scale, base);
+}
+
+TENSA_KERNEL cthw_f32_to_thwc_bf16(
+    TENSA_GRID_PARAM,
+    const float* src,
+    bf16_t* dst,
+    uint channels,
+    uint spatial
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x, s = gid.y;
+    if (c >= channels || s >= spatial) return;
+    dst[static_cast<ulong>(s) * channels + c] = f32_to_bf16(__ldg(src + static_cast<ulong>(c) * spatial + s));
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) conv1d_tiled_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* y,
+    uint c_in,
+    uint c_out,
+    uint len,
+    uint k_size,
+    uint dilation,
+    uint has_bias
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint pos0 = tgid.x * 32u, oc0 = tgid.y * 16u;
+    if (pos0 >= len || oc0 >= c_out) return;
+
+    const uint tid = sgitg * 32u + lane;
+    const uint pos = pos0 + lane;
+    const int pad = int(((k_size - 1u) * dilation) / 2u);
+
+    __shared__ float sX[16u * 32u];
+    __shared__ float sW[16u * 16u];
+
+    float acc[4];
+#pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint oc = oc0 + sgitg * 4u + i;
+        acc[i] = (has_bias != 0u && oc < c_out) ? __ldg(bias + oc) : 0.0f;
+    }
+
+    for (uint ic0 = 0u; ic0 < c_in; ic0 += 16u) {
+        for (uint kk = 0u; kk < k_size; ++kk) {
+            const int shift = int(kk * dilation) - pad;
+            for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+                const uint r = idx >> 5, c = idx & 31u;
+                const uint ic = ic0 + r;
+                const int ip = int(pos0 + c) + shift;
+                sX[idx] = (ic < c_in && ip >= 0 && ip < int(len))
+                    ? __ldg(x + static_cast<ulong>(ic) * len + ip)
+                    : 0.0f;
+            }
+            for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
+                const uint o = idx >> 4, r = idx & 15u;
+                const uint oc = oc0 + o, ic = ic0 + r;
+                sW[idx] = (oc < c_out && ic < c_in)
+                    ? __ldg(w + (static_cast<ulong>(oc) * c_in + ic) * k_size + kk)
+                    : 0.0f;
+            }
+            __syncthreads();
+
+            const uint o_base = sgitg * 4u;
+#pragma unroll
+            for (uint r = 0u; r < 16u; ++r) {
+                const float xv = sX[r * 32u + lane];
+                acc[0] = fmaf(xv, sW[(o_base + 0u) * 16u + r], acc[0]);
+                acc[1] = fmaf(xv, sW[(o_base + 1u) * 16u + r], acc[1]);
+                acc[2] = fmaf(xv, sW[(o_base + 2u) * 16u + r], acc[2]);
+                acc[3] = fmaf(xv, sW[(o_base + 3u) * 16u + r], acc[3]);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (pos < len) {
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint oc = oc0 + sgitg * 4u + i;
+            if (oc < c_out) y[static_cast<ulong>(oc) * len + pos] = acc[i];
+        }
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) conv2d_tiled_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* y,
+    uint batch,
+    uint c_in,
+    uint c_out,
+    uint h_dim,
+    uint w_dim,
+    uint kh,
+    uint kw,
+    uint causal_h,
+    uint has_bias
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint hw = h_dim * w_dim;
+    const uint s0 = tgid.x * 32u, oc0 = tgid.y * 16u, b = tgid.z;
+    if (s0 >= hw || oc0 >= c_out || b >= batch) return;
+
+    const uint tid = sgitg * 32u + lane;
+    const int pad_h = (causal_h != 0u) ? int(kh - 1u) : int(kh / 2u);
+    const int pad_w = int(kw / 2u);
+    const ulong x_b_base = static_cast<ulong>(b) * c_in * hw;
+    const ulong y_b_base = static_cast<ulong>(b) * c_out * hw;
+    const uint k_area = kh * kw;
+
+    __shared__ float sX[16u * 32u];
+    __shared__ float sW[16u * 16u];
+
+    float acc[4];
+#pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint oc = oc0 + sgitg * 4u + i;
+        acc[i] = (has_bias != 0u && oc < c_out) ? __ldg(bias + oc) : 0.0f;
+    }
+
+    for (uint ic0 = 0u; ic0 < c_in; ic0 += 16u) {
+        for (uint dh = 0u; dh < kh; ++dh) {
+            for (uint dw = 0u; dw < kw; ++dw) {
+                const uint k_off = dh * kw + dw;
+                for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+                    const uint r = idx >> 5, c = idx & 31u;
+                    const uint ic = ic0 + r, sp = s0 + c;
+                    float val = 0.0f;
+                    if (ic < c_in && sp < hw) {
+                        const int ih = int(sp / w_dim) + int(dh) - pad_h;
+                        const int iw = int(sp % w_dim) + int(dw) - pad_w;
+                        if (ih >= 0 && ih < int(h_dim) && iw >= 0 && iw < int(w_dim)) {
+                            val = __ldg(x + x_b_base + static_cast<ulong>(ic) * hw + static_cast<ulong>(ih) * w_dim + iw);
+                        }
+                    }
+                    sX[idx] = val;
+                }
+                for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
+                    const uint o = idx >> 4, r = idx & 15u;
+                    const uint oc = oc0 + o, ic = ic0 + r;
+                    sW[idx] = (oc < c_out && ic < c_in)
+                        ? __ldg(w + (static_cast<ulong>(oc) * c_in + ic) * k_area + k_off)
+                        : 0.0f;
+                }
+                __syncthreads();
+
+                const uint o_base = sgitg * 4u;
+#pragma unroll
+                for (uint r = 0u; r < 16u; ++r) {
+                    const float xv = sX[r * 32u + lane];
+                    acc[0] = fmaf(xv, sW[(o_base + 0u) * 16u + r], acc[0]);
+                    acc[1] = fmaf(xv, sW[(o_base + 1u) * 16u + r], acc[1]);
+                    acc[2] = fmaf(xv, sW[(o_base + 2u) * 16u + r], acc[2]);
+                    acc[3] = fmaf(xv, sW[(o_base + 3u) * 16u + r], acc[3]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    const uint sp = s0 + lane;
+    if (sp < hw) {
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint oc = oc0 + sgitg * 4u + i;
+            if (oc < c_out) y[y_b_base + static_cast<ulong>(oc) * hw + sp] = acc[i];
+        }
+    }
+}

@@ -96,10 +96,13 @@ impl AudioResBlock2d {
         })
     }
 
-    fn forward(
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
         &self,
         ctx: &MetalContext,
         ops: &VaeMetalOps,
+        batch: &ltx_metal_runtime::CommandBatch,
+        keep_alive: &mut Vec<MetalBuffer>,
         x: &MetalBuffer,
         h: usize,
         w: usize,
@@ -111,13 +114,10 @@ impl AudioResBlock2d {
         let h2 = ctx.alloc_buffer(c_out * hw * 4)?;
         let out = ctx.alloc_buffer(c_out * hw * 4)?;
 
-        let b = ctx.begin_batch()?;
-        ops.pixel_norm(&b, x.as_slice(), h1.as_slice(), c_in, hw, 1e-6)?;
-        ops.barrier(&b);
-        ops.silu_f32(&b, h1.as_slice(), h1.as_slice(), c_in * hw)?;
-        ops.barrier(&b);
+        ops.pixel_norm(batch, x.as_slice(), h1.as_slice(), c_in, hw, 1e-6)?;
+        ops.silu_f32(batch, h1.as_slice(), h1.as_slice(), c_in * hw)?;
         ops.conv2d(
-            &b,
+            batch,
             h1.as_slice(),
             &self.conv1.weight,
             Some(&self.conv1.bias),
@@ -130,13 +130,10 @@ impl AudioResBlock2d {
             (self.conv1.kh, self.conv1.kw),
             true,
         )?;
-        ops.barrier(&b);
-        ops.pixel_norm(&b, h2.as_slice(), h2.as_slice(), c_out, hw, 1e-6)?;
-        ops.barrier(&b);
-        ops.silu_f32(&b, h2.as_slice(), h2.as_slice(), c_out * hw)?;
-        ops.barrier(&b);
+        ops.pixel_norm(batch, h2.as_slice(), h2.as_slice(), c_out, hw, 1e-6)?;
+        ops.silu_f32(batch, h2.as_slice(), h2.as_slice(), c_out * hw)?;
         ops.conv2d(
-            &b,
+            batch,
             h2.as_slice(),
             &self.conv2.weight,
             Some(&self.conv2.bias),
@@ -149,11 +146,10 @@ impl AudioResBlock2d {
             (self.conv2.kh, self.conv2.kw),
             true,
         )?;
-        ops.barrier(&b);
 
         if let Some(sc) = &self.shortcut {
             ops.conv2d(
-                &b,
+                batch,
                 x.as_slice(),
                 &sc.weight,
                 Some(&sc.bias),
@@ -166,18 +162,24 @@ impl AudioResBlock2d {
                 (sc.kh, sc.kw),
                 false,
             )?;
-            ops.barrier(&b);
             ops.add_f32(
-                &b,
+                batch,
                 out.as_slice(),
                 h2.as_slice(),
                 out.as_slice(),
                 c_out * hw,
             )?;
         } else {
-            ops.add_f32(&b, out.as_slice(), x.as_slice(), out.as_slice(), c_out * hw)?;
+            ops.add_f32(
+                batch,
+                out.as_slice(),
+                x.as_slice(),
+                out.as_slice(),
+                c_out * hw,
+            )?;
         }
-        b.commit_and_wait()?;
+        keep_alive.push(h1);
+        keep_alive.push(h2);
         Ok(out)
     }
 }
@@ -511,59 +513,65 @@ impl AudioVaeVocoder {
             }
         }
 
+        // Encode the ENTIRE 2D Causal Audio VAE + stereo mel reshape + BigVGAN v2 Stereo Vocoder
+        // into ONE single unretained GPU command batch with zero intermediate CPU readbacks!
+        let mut keep_alive: Vec<MetalBuffer> = Vec::new();
+        let batch = self.ctx.begin_unretained_batch()?;
+
         // 2. 2D Causal Audio VAE Decoder -> stereo log-mel `[2, T_mel, 64]`.
         let mut h = frames;
         let mut w = shape.mel_bins;
         let z_buf = self.ctx.buffer_from_slice(&z_chw)?;
         let mut cur = self.ctx.alloc_buffer(self.vae_conv_in.c_out * h * w * 4)?;
-        {
-            let b = self.ctx.begin_batch()?;
-            self.ops.conv2d(
-                &b,
-                z_buf.as_slice(),
-                &self.vae_conv_in.weight,
-                Some(&self.vae_conv_in.bias),
-                cur.as_slice(),
-                1,
-                self.vae_conv_in.c_in,
-                self.vae_conv_in.c_out,
-                h,
-                w,
-                (self.vae_conv_in.kh, self.vae_conv_in.kw),
-                true,
-            )?;
-            b.commit_and_wait()?;
-        }
+        self.ops.conv2d(
+            &batch,
+            z_buf.as_slice(),
+            &self.vae_conv_in.weight,
+            Some(&self.vae_conv_in.bias),
+            cur.as_slice(),
+            1,
+            self.vae_conv_in.c_in,
+            self.vae_conv_in.c_out,
+            h,
+            w,
+            (self.vae_conv_in.kh, self.vae_conv_in.kw),
+            true,
+        )?;
+        keep_alive.push(z_buf);
 
-        cur = self.vae_mid_1.forward(&self.ctx, &self.ops, &cur, h, w)?;
-        cur = self.vae_mid_2.forward(&self.ctx, &self.ops, &cur, h, w)?;
+        let next =
+            self.vae_mid_1
+                .encode(&self.ctx, &self.ops, &batch, &mut keep_alive, &cur, h, w)?;
+        keep_alive.push(cur);
+        cur = next;
+
+        let next =
+            self.vae_mid_2
+                .encode(&self.ctx, &self.ops, &batch, &mut keep_alive, &cur, h, w)?;
+        keep_alive.push(cur);
+        cur = next;
 
         for stage in &self.vae_up_stages {
             for blk in &stage.blocks {
-                cur = blk.forward(&self.ctx, &self.ops, &cur, h, w)?;
+                let next = blk.encode(&self.ctx, &self.ops, &batch, &mut keep_alive, &cur, h, w)?;
+                keep_alive.push(cur);
+                cur = next;
             }
             if let Some(up_conv) = &stage.upsample_conv {
                 let c = up_conv.c_in;
-                let host: Vec<f32> = cur.read_vec(0, c * h * w)?;
                 let (h2, w2) = (h * 2, w * 2);
-                let mut up = vec![0.0_f32; c * h2 * w2];
-                for ci in 0..c {
-                    for yi in 0..h {
-                        for xi in 0..w {
-                            let val = host[(ci * h + yi) * w + xi];
-                            for dy in 0..2 {
-                                for dx in 0..2 {
-                                    up[(ci * h2 + yi * 2 + dy) * w2 + xi * 2 + dx] = val;
-                                }
-                            }
-                        }
-                    }
-                }
-                let up_buf = self.ctx.buffer_from_slice(&up)?;
+                let up_buf = self.ctx.alloc_buffer(c * h2 * w2 * 4)?;
+                self.ops.upsample_nearest_2x_f32(
+                    &batch,
+                    cur.as_slice(),
+                    up_buf.as_slice(),
+                    c,
+                    h,
+                    w,
+                )?;
                 let next = self.ctx.alloc_buffer(up_conv.c_out * h2 * w2 * 4)?;
-                let b = self.ctx.begin_batch()?;
                 self.ops.conv2d(
-                    &b,
+                    &batch,
                     up_buf.as_slice(),
                     &up_conv.weight,
                     Some(&up_conv.bias),
@@ -576,7 +584,8 @@ impl AudioVaeVocoder {
                     (up_conv.kh, up_conv.kw),
                     true,
                 )?;
-                b.commit_and_wait()?;
+                keep_alive.push(cur);
+                keep_alive.push(up_buf);
                 cur = next;
                 h = h2;
                 w = w2;
@@ -586,65 +595,68 @@ impl AudioVaeVocoder {
         let c_last = self.vae_conv_out.c_in;
         let norm_buf = self.ctx.alloc_buffer(c_last * h * w * 4)?;
         let mel_buf = self.ctx.alloc_buffer(self.vae_conv_out.c_out * h * w * 4)?;
-        {
-            let b = self.ctx.begin_batch()?;
-            self.ops
-                .pixel_norm(&b, cur.as_slice(), norm_buf.as_slice(), c_last, h * w, 1e-6)?;
-            self.ops.barrier(&b);
-            self.ops
-                .silu_f32(&b, norm_buf.as_slice(), norm_buf.as_slice(), c_last * h * w)?;
-            self.ops.barrier(&b);
-            self.ops.conv2d(
-                &b,
-                norm_buf.as_slice(),
-                &self.vae_conv_out.weight,
-                Some(&self.vae_conv_out.bias),
-                mel_buf.as_slice(),
-                1,
-                c_last,
-                self.vae_conv_out.c_out,
-                h,
-                w,
-                (self.vae_conv_out.kh, self.vae_conv_out.kw),
-                true,
-            )?;
-            b.commit_and_wait()?;
-        }
+        self.ops.pixel_norm(
+            &batch,
+            cur.as_slice(),
+            norm_buf.as_slice(),
+            c_last,
+            h * w,
+            1e-6,
+        )?;
+        self.ops.silu_f32(
+            &batch,
+            norm_buf.as_slice(),
+            norm_buf.as_slice(),
+            c_last * h * w,
+        )?;
+        self.ops.conv2d(
+            &batch,
+            norm_buf.as_slice(),
+            &self.vae_conv_out.weight,
+            Some(&self.vae_conv_out.bias),
+            mel_buf.as_slice(),
+            1,
+            c_last,
+            self.vae_conv_out.c_out,
+            h,
+            w,
+            (self.vae_conv_out.kh, self.vae_conv_out.kw),
+            true,
+        )?;
+        keep_alive.push(cur);
+        keep_alive.push(norm_buf);
 
-        // 3. Reshape stereo mel `[2, T_mel, mel_bins]` -> `[2 * mel_bins, T_mel]` for BigVGAN v2.
-        let mel_stereo: Vec<f32> = mel_buf.read_vec(0, self.vae_conv_out.c_out * h * w)?;
+        // 3. GPU reshape stereo mel `[2, T_mel, mel_bins]` -> `[2 * mel_bins, T_mel]` for BigVGAN
+        //    v2.
         let mel_ch = self.vae_conv_out.c_out * w;
-        let mut mel_cl = vec![0.0_f32; mel_ch * h];
-        for s in 0..self.vae_conv_out.c_out {
-            for t in 0..h {
-                for m in 0..w {
-                    let ch = s * w + m;
-                    mel_cl[ch * h + t] = mel_stereo[(s * h + t) * w + m];
-                }
-            }
-        }
+        let mel_in_buf = self.ctx.alloc_buffer(mel_ch * h * 4)?;
+        self.ops.reshape_stereo_mel_f32(
+            &batch,
+            mel_buf.as_slice(),
+            mel_in_buf.as_slice(),
+            self.vae_conv_out.c_out,
+            h,
+            w,
+        )?;
+        keep_alive.push(mel_buf);
 
         // 4. BigVGAN v2 Stereo Vocoder (16 kHz stereo waveform `[2, N_16k]`).
         let mut len = h;
         let mut ch = self.voc_conv_pre.c_out;
-        let mel_in_buf = self.ctx.buffer_from_slice(&mel_cl)?;
         let mut vcur = self.ctx.alloc_buffer(ch * len * 4)?;
-        {
-            let b = self.ctx.begin_batch()?;
-            self.ops.conv1d(
-                &b,
-                mel_in_buf.as_slice(),
-                &self.voc_conv_pre.weight,
-                self.voc_conv_pre.bias.as_ref(),
-                vcur.as_slice(),
-                self.voc_conv_pre.c_in,
-                ch,
-                len,
-                self.voc_conv_pre.k_size,
-                1,
-            )?;
-            b.commit_and_wait()?;
-        }
+        self.ops.conv1d(
+            &batch,
+            mel_in_buf.as_slice(),
+            &self.voc_conv_pre.weight,
+            self.voc_conv_pre.bias.as_ref(),
+            vcur.as_slice(),
+            self.voc_conv_pre.c_in,
+            ch,
+            len,
+            self.voc_conv_pre.k_size,
+            1,
+        )?;
+        keep_alive.push(mel_in_buf);
 
         let num_kernels = if self.voc_ups.is_empty() {
             0
@@ -657,51 +669,58 @@ impl AudioVaeVocoder {
             let next_ch = up.c_out;
             let pad = (up.k_size.saturating_sub(*stride)) / 2;
             let next_buf = self.ctx.alloc_buffer(next_ch * next_len * 4)?;
-            {
-                let b = self.ctx.begin_batch()?;
-                self.ops.transpose_conv1d(
-                    &b,
-                    vcur.as_slice(),
-                    &up.weight,
-                    up.bias.as_ref(),
-                    next_buf.as_slice(),
-                    ch,
-                    next_ch,
-                    len,
-                    next_len,
-                    up.k_size,
-                    *stride,
-                    pad,
-                )?;
-                b.commit_and_wait()?;
-            }
+            self.ops.transpose_conv1d(
+                &batch,
+                vcur.as_slice(),
+                &up.weight,
+                up.bias.as_ref(),
+                next_buf.as_slice(),
+                ch,
+                next_ch,
+                len,
+                next_len,
+                up.k_size,
+                *stride,
+                pad,
+            )?;
+            keep_alive.push(vcur);
             vcur = next_buf;
             ch = next_ch;
             len = next_len;
 
             if num_kernels > 0 {
-                let mut acc_host = vec![0.0_f32; ch * len];
-                for k_idx in 0..num_kernels {
-                    let rb = &self.voc_resblocks[stage_i * num_kernels + k_idx];
-                    let rb_out = run_vocoder_resblock(&self.ctx, &self.ops, rb, &vcur, ch, len)?;
-                    let rb_vals: Vec<f32> = rb_out.read_vec(0, ch * len)?;
-                    for (a, v) in acc_host.iter_mut().zip(rb_vals.iter()) {
-                        *a += *v;
-                    }
-                }
+                let elems = ch * len;
+                let acc_buf = self.ctx.alloc_buffer(elems * 4)?;
+                let rb_cur = self.ctx.alloc_buffer(elems * 4)?;
+                let rb_tmp = self.ctx.alloc_buffer(elems * 4)?;
+                let rb_tmp2 = self.ctx.alloc_buffer(elems * 4)?;
                 #[allow(clippy::cast_precision_loss)]
                 let inv_k = 1.0_f32 / (num_kernels as f32);
-                for a in &mut acc_host {
-                    *a *= inv_k;
+                for k_idx in 0..num_kernels {
+                    let rb = &self.voc_resblocks[stage_i * num_kernels + k_idx];
+                    encode_vocoder_resblock(
+                        &self.ops, &batch, rb, &vcur, &rb_cur, &rb_tmp, &rb_tmp2, ch, len,
+                    )?;
+                    self.ops.add_scaled_f32(
+                        &batch,
+                        rb_cur.as_slice(),
+                        acc_buf.as_slice(),
+                        elems,
+                        inv_k,
+                        if k_idx == 0 { 0.0 } else { 1.0 },
+                    )?;
                 }
-                vcur = self.ctx.buffer_from_slice(&acc_host)?;
+                keep_alive.push(vcur);
+                keep_alive.push(rb_cur);
+                keep_alive.push(rb_tmp);
+                keep_alive.push(rb_tmp2);
+                vcur = acc_buf;
             }
         }
 
         if let Some(act) = &self.voc_act_post {
-            let b = self.ctx.begin_batch()?;
             self.ops.snake_beta(
-                &b,
+                &batch,
                 vcur.as_slice(),
                 &act.alpha,
                 &act.beta,
@@ -709,26 +728,24 @@ impl AudioVaeVocoder {
                 ch,
                 len,
             )?;
-            b.commit_and_wait()?;
         }
 
         let wav_buf = self.ctx.alloc_buffer(self.voc_conv_post.c_out * len * 4)?;
-        {
-            let b = self.ctx.begin_batch()?;
-            self.ops.conv1d(
-                &b,
-                vcur.as_slice(),
-                &self.voc_conv_post.weight,
-                self.voc_conv_post.bias.as_ref(),
-                wav_buf.as_slice(),
-                ch,
-                self.voc_conv_post.c_out,
-                len,
-                self.voc_conv_post.k_size,
-                1,
-            )?;
-            b.commit_and_wait()?;
-        }
+        self.ops.conv1d(
+            &batch,
+            vcur.as_slice(),
+            &self.voc_conv_post.weight,
+            self.voc_conv_post.bias.as_ref(),
+            wav_buf.as_slice(),
+            ch,
+            self.voc_conv_post.c_out,
+            len,
+            self.voc_conv_post.k_size,
+            1,
+        )?;
+        batch.commit_and_wait()?;
+        drop(keep_alive);
+        drop(vcur);
 
         let wav_16k: Vec<f32> = wav_buf.read_vec(0, 2 * len)?;
         let left_16k = &wav_16k[..len];
@@ -764,32 +781,28 @@ fn load_snake(
     Ok(SnakeParams { alpha, beta })
 }
 
-fn run_vocoder_resblock(
-    ctx: &MetalContext,
+#[allow(clippy::too_many_arguments)]
+fn encode_vocoder_resblock(
     ops: &VaeMetalOps,
+    batch: &ltx_metal_runtime::CommandBatch,
     rb: &VocoderResBlock,
     x_in: &MetalBuffer,
+    cur: &MetalBuffer,
+    tmp: &MetalBuffer,
+    tmp2: &MetalBuffer,
     ch: usize,
     len: usize,
-) -> Result<MetalBuffer, VaeError> {
+) -> Result<(), VaeError> {
     let elems = ch * len;
-    let cur = ctx.alloc_buffer(elems * 4)?;
-    let tmp = ctx.alloc_buffer(elems * 4)?;
-    let tmp2 = ctx.alloc_buffer(elems * 4)?;
-
-    // Copy x_in -> cur via add with 0? Just upload/copy via host or small add.
-    let init: Vec<f32> = x_in.read_vec(0, elems)?;
-    let mut cur = cur;
-    cur.write_slice(0, &init)?;
+    ops.copy_f32(batch, x_in.as_slice(), cur.as_slice(), elems)?;
 
     for i in 0..rb.convs1.len() {
         let (c1, dil) = &rb.convs1[i];
         let c2 = &rb.convs2[i];
         let a1 = &rb.acts1[i];
         let a2 = &rb.acts2[i];
-        let b = ctx.begin_batch()?;
         ops.snake_beta(
-            &b,
+            batch,
             cur.as_slice(),
             &a1.alpha,
             &a1.beta,
@@ -797,9 +810,8 @@ fn run_vocoder_resblock(
             ch,
             len,
         )?;
-        ops.barrier(&b);
         ops.conv1d(
-            &b,
+            batch,
             tmp.as_slice(),
             &c1.weight,
             c1.bias.as_ref(),
@@ -810,9 +822,8 @@ fn run_vocoder_resblock(
             c1.k_size,
             *dil,
         )?;
-        ops.barrier(&b);
         ops.snake_beta(
-            &b,
+            batch,
             tmp2.as_slice(),
             &a2.alpha,
             &a2.beta,
@@ -820,9 +831,8 @@ fn run_vocoder_resblock(
             ch,
             len,
         )?;
-        ops.barrier(&b);
         ops.conv1d(
-            &b,
+            batch,
             tmp.as_slice(),
             &c2.weight,
             c2.bias.as_ref(),
@@ -833,11 +843,15 @@ fn run_vocoder_resblock(
             c2.k_size,
             1,
         )?;
-        ops.barrier(&b);
-        ops.add_f32(&b, cur.as_slice(), tmp2.as_slice(), cur.as_slice(), elems)?;
-        b.commit_and_wait()?;
+        ops.add_f32(
+            batch,
+            cur.as_slice(),
+            tmp2.as_slice(),
+            cur.as_slice(),
+            elems,
+        )?;
     }
-    Ok(cur)
+    Ok(())
 }
 
 fn parse_vocoder_rates(

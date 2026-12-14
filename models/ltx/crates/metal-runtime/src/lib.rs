@@ -37,3 +37,38 @@ pub const LTX_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSource
         ("vae_ops.cu", include_str!("../cuda/vae_ops.cu")),
     ],
 };
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_assemble_ltx_cuda_translation_unit() {
+        let tu = LTX_CUDA_BUNDLE.translation_unit();
+        assert!(!tu.is_empty());
+        for kernel in [
+            "fwht_block_bf16",
+            "gelu_fwht_block_bf16",
+            "int8_gemv",
+            "int8_gemm_m3",
+            "int8_gemm_nax_32",
+            "int8_gemm_nax_64",
+            "rmsnorm_adaln_bf16",
+            "rmsnorm_adaln_fwht_bf16",
+            "flash_sdpa_bf16_m3",
+            "flash_sdpa_bf16_nax",
+            "conv1d_tiled_f32",
+            "conv2d_tiled_f32",
+            "upsample_nearest_2x_f32",
+            "reshape_stereo_mel_f32",
+            "copy_f32",
+            "add_scaled_f32",
+            "cthw_f32_to_thwc_bf16",
+        ] {
+            assert!(
+                tu.contains(kernel),
+                "missing kernel '{kernel}' in LTX_CUDA_BUNDLE"
+            );
+        }
+    }
+}

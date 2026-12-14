@@ -369,3 +369,111 @@ kernel void ancestral_euler_step_f32(
     }
     out[gid] = val;
 }
+
+/// Fused RMSNorm + AdaLN modulation + Block-wise Regular Hadamard Transform (`H_4^{\otimes k}`):
+///   `norm[r, d] = rmsnorm(x[r, d]) * (1 + scale[d]) + shift[d]`
+///   `y_rot[r, :] = BlockFWHT(norm[r, :], group_size)`
+/// Optionally also writes `y_norm` when `write_norm != 0` (for gated attention `to_gate_logits`).
+/// Eliminates the full `[M, dim]` DRAM round-trip before every INT8-ConvRot Attention & FFN!
+/// Grid: `(num_rows, 1, 1)` threadgroups, Threadgroup: `(256, 1, 1)`.
+kernel void rmsnorm_adaln_fwht_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* scale [[buffer(1)]],
+    device const bfloat* shift [[buffer(2)]],
+    device bfloat* y_rot [[buffer(3)]],
+    device bfloat* y_norm [[buffer(4)]],
+    constant uint& dim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    constant uint& group_size [[buffer(7)]],
+    constant uint& per_row_mod [[buffer(8)]],
+    constant uint& write_norm [[buffer(9)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    device const bfloat* x_row = x + (ulong)row * (ulong)dim;
+    device bfloat* yr_row = y_rot + (ulong)row * (ulong)dim;
+    device bfloat* yn_row = y_norm + (ulong)row * (ulong)dim;
+    ulong mod_base = (per_row_mod != 0u) ? (ulong)row * (ulong)dim : 0ul;
+    device const bfloat* sc = scale + mod_base;
+    device const bfloat* sh = shift + mod_base;
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < dim; d += 256u) {
+        float v = float(x_row[d]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float sg_sums[8];
+    threadgroup float buf[1024];
+    if (lane == 0u) sg_sums[sgitg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0u) {
+        float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        float total = simd_sum(v);
+        if (lane == 0u) sg_sums[0] = rsqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sums[0];
+
+    bool is_pow4 = (group_size >= 4u) && ((group_size & (group_size - 1u)) == 0u) && ((group_size & 0x55555555u) != 0u);
+    float inv_sqrt = rsqrt(float(group_size));
+    uint num_blocks = dim / group_size;
+
+    for (uint blk = 0u; blk < num_blocks; ++blk) {
+        uint base = blk * group_size;
+        for (uint i = tid; i < group_size; i += 256u) {
+            uint d = base + i;
+            float out_v = fma(float(x_row[d]) * inv_rms, 1.0f + float(sc[d]), float(sh[d]));
+            bfloat bf_v = bfloat(out_v);
+            if (write_norm != 0u) yn_row[d] = bf_v;
+            buf[i] = float(bf_v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (is_pow4) {
+            uint quad_g = group_size >> 2;
+            for (uint stride = 1u; stride < group_size; stride <<= 2) {
+                uint mask = stride - 1u;
+                for (uint p = tid; p < quad_g; p += 256u) {
+                    uint b_idx = p / stride;
+                    uint off = p & mask;
+                    uint i0 = (b_idx * (stride << 2)) + off;
+                    uint i1 = i0 + stride;
+                    uint i2 = i1 + stride;
+                    uint i3 = i2 + stride;
+                    float a = buf[i0], b = buf[i1], c = buf[i2], d = buf[i3];
+                    float s = (a + b) + (c + d);
+                    buf[i0] = s - 2.0f * d;
+                    buf[i1] = s - 2.0f * c;
+                    buf[i2] = s - 2.0f * b;
+                    buf[i3] = s - 2.0f * a;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            uint half_g = group_size >> 1;
+            for (uint stride = 1u; stride < group_size; stride <<= 1) {
+                uint mask = stride - 1u;
+                for (uint p = tid; p < half_g; p += 256u) {
+                    uint b_idx = p / stride;
+                    uint off = p & mask;
+                    uint i0 = (b_idx * (stride << 1)) + off;
+                    uint i1 = i0 + stride;
+                    float a = buf[i0], b = buf[i1];
+                    buf[i0] = a + b;
+                    buf[i1] = a - b;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        for (uint i = tid; i < group_size; i += 256u) {
+            yr_row[base + i] = bfloat(buf[i] * inv_sqrt);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

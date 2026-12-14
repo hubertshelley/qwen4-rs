@@ -383,3 +383,109 @@ TENSA_KERNEL ancestral_euler_step_f32(
     }
     out[gid] = val;
 }
+
+/// Fused RMSNorm + AdaLN modulation + Block-wise Regular Hadamard Transform (`H_4^{\otimes k}`).
+/// Grid: `(num_rows, 1, 1)` blocks, Block: `(256, 1, 1)`.
+TENSA_KERNEL_BOUNDS(256, 2) rmsnorm_adaln_fwht_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* scale,
+    const bf16_t* shift,
+    bf16_t* y_rot,
+    bf16_t* y_norm,
+    uint dim,
+    float eps,
+    uint group_size,
+    uint per_row_mod,
+    uint write_norm
+) {
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+
+    const bf16_t* x_row = x + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    bf16_t* yr_row = y_rot + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    bf16_t* yn_row = y_norm + static_cast<ulong>(row) * static_cast<ulong>(dim);
+    const ulong mod_base = (per_row_mod != 0u) ? static_cast<ulong>(row) * static_cast<ulong>(dim) : 0ull;
+    const bf16_t* sc = scale + mod_base;
+    const bf16_t* sh = shift + mod_base;
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < dim; d += 256u) {
+        const float v = bf16_to_f32(__ldg(x_row + d));
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    __shared__ float sg_sums[8];
+    __shared__ float buf[1024];
+    if (lane == 0u) sg_sums[sgitg] = sum_sq;
+    __syncthreads();
+
+    if (sgitg == 0u) {
+        const float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) sg_sums[0] = rsqrtf(total / float(dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = sg_sums[0];
+
+    const bool is_pow4 = (group_size >= 4u) && ((group_size & (group_size - 1u)) == 0u) && ((group_size & 0x55555555u) != 0u);
+    const float inv_sqrt = rsqrtf(float(group_size));
+    const uint num_blocks = dim / group_size;
+
+    for (uint blk = 0u; blk < num_blocks; ++blk) {
+        const uint base = blk * group_size;
+        for (uint i = tid; i < group_size; i += 256u) {
+            const uint d = base + i;
+            const float out_v = fmaf(bf16_to_f32(__ldg(x_row + d)) * inv_rms, 1.0f + bf16_to_f32(__ldg(sc + d)), bf16_to_f32(__ldg(sh + d)));
+            const bf16_t bf_v = f32_to_bf16(out_v);
+            if (write_norm != 0u) yn_row[d] = bf_v;
+            buf[i] = bf16_to_f32(bf_v);
+        }
+        __syncthreads();
+
+        if (is_pow4) {
+            const uint quad_g = group_size >> 2;
+            for (uint stride = 1u; stride < group_size; stride <<= 2) {
+                const uint mask = stride - 1u;
+                for (uint p = tid; p < quad_g; p += 256u) {
+                    const uint b_idx = p / stride;
+                    const uint off = p & mask;
+                    const uint i0 = (b_idx * (stride << 2)) + off;
+                    const uint i1 = i0 + stride;
+                    const uint i2 = i1 + stride;
+                    const uint i3 = i2 + stride;
+                    const float a = buf[i0], b = buf[i1], c = buf[i2], d = buf[i3];
+                    const float s = (a + b) + (c + d);
+                    buf[i0] = s - 2.0f * d;
+                    buf[i1] = s - 2.0f * c;
+                    buf[i2] = s - 2.0f * b;
+                    buf[i3] = s - 2.0f * a;
+                }
+                __syncthreads();
+            }
+        } else {
+            const uint half_g = group_size >> 1;
+            for (uint stride = 1u; stride < group_size; stride <<= 1) {
+                const uint mask = stride - 1u;
+                for (uint p = tid; p < half_g; p += 256u) {
+                    const uint b_idx = p / stride;
+                    const uint off = p & mask;
+                    const uint i0 = (b_idx * (stride << 1)) + off;
+                    const uint i1 = i0 + stride;
+                    const float a = buf[i0], b = buf[i1];
+                    buf[i0] = a + b;
+                    buf[i1] = a - b;
+                }
+                __syncthreads();
+            }
+        }
+
+        for (uint i = tid; i < group_size; i += 256u) {
+            yr_row[base + i] = f32_to_bf16(buf[i] * inv_sqrt);
+        }
+        __syncthreads();
+    }
+}
