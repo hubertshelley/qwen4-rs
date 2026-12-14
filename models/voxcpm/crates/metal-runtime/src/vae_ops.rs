@@ -18,8 +18,12 @@ pub struct AudioVaeOps {
     slice_time_f32: Pso,
     dw_conv1d_f32: Pso,
     conv1d_k1_f32: Pso,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    conv1d_k1_sg_f32: Pso,
     conv1d_general_f32: Pso,
     conv_transpose1d_f32: Pso,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    conv_transpose1d_tiled_f32: Pso,
     snake1d_f32: Pso,
     sr_cond_scale_bias_f32: Pso,
     sr_cond_add_f32: Pso,
@@ -49,8 +53,12 @@ impl AudioVaeOps {
             slice_time_f32: ctx.pipeline("slice_time_f32")?,
             dw_conv1d_f32: ctx.pipeline("dw_conv1d_f32")?,
             conv1d_k1_f32: ctx.pipeline("conv1d_k1_f32")?,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            conv1d_k1_sg_f32: ctx.pipeline("conv1d_k1_sg_f32")?,
             conv1d_general_f32: ctx.pipeline("conv1d_general_f32")?,
             conv_transpose1d_f32: ctx.pipeline("conv_transpose1d_f32")?,
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            conv_transpose1d_tiled_f32: ctx.pipeline("conv_transpose1d_tiled_f32")?,
             snake1d_f32: ctx.pipeline("snake1d_f32")?,
             sr_cond_scale_bias_f32: ctx.pipeline("sr_cond_scale_bias_f32")?,
             sr_cond_add_f32: ctx.pipeline("sr_cond_add_f32")?,
@@ -243,16 +251,52 @@ impl AudioVaeOps {
             batch.dispatch_threads((c_out, t_out, 1), (32, 8, 1));
         } else if kernel_size == 1 && stride == 1 && dilation == 1 && groups == 1 {
             // Fast pointwise tiled FP32 GEMM path
-            batch.set_pipeline(&self.conv1d_k1_f32);
-            batch.set_slice(0, x);
-            batch.set_buffer(1, w, 0);
-            batch.set_buffer(2, bias_buf, 0);
-            batch.set_slice(3, y);
-            batch.set_bytes(4, &to_u);
-            batch.set_bytes(5, &ci_u);
-            batch.set_bytes(6, &co_u);
-            batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((c_out.div_ceil(16), t_out.div_ceil(16), 1), (16, 16, 1));
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            if c_in >= 16 && c_out >= 16 && t_out >= 16 {
+                batch.set_pipeline(&self.conv1d_k1_sg_f32);
+                batch.set_slice(0, x);
+                batch.set_buffer(1, w, 0);
+                batch.set_buffer(2, bias_buf, 0);
+                batch.set_slice(3, y);
+                batch.set_bytes(4, &to_u);
+                batch.set_bytes(5, &ci_u);
+                batch.set_bytes(6, &co_u);
+                batch.set_bytes(7, &has_bias);
+                batch.dispatch_threadgroups(
+                    (c_out.div_ceil(32), t_out.div_ceil(32), 1),
+                    (128, 1, 1),
+                );
+            } else {
+                batch.set_pipeline(&self.conv1d_k1_f32);
+                batch.set_slice(0, x);
+                batch.set_buffer(1, w, 0);
+                batch.set_buffer(2, bias_buf, 0);
+                batch.set_slice(3, y);
+                batch.set_bytes(4, &to_u);
+                batch.set_bytes(5, &ci_u);
+                batch.set_bytes(6, &co_u);
+                batch.set_bytes(7, &has_bias);
+                batch.dispatch_threadgroups(
+                    (c_out.div_ceil(16), t_out.div_ceil(16), 1),
+                    (16, 16, 1),
+                );
+            }
+            #[cfg(feature = "cuda")]
+            {
+                batch.set_pipeline(&self.conv1d_k1_f32);
+                batch.set_slice(0, x);
+                batch.set_buffer(1, w, 0);
+                batch.set_buffer(2, bias_buf, 0);
+                batch.set_slice(3, y);
+                batch.set_bytes(4, &to_u);
+                batch.set_bytes(5, &ci_u);
+                batch.set_bytes(6, &co_u);
+                batch.set_bytes(7, &has_bias);
+                batch.dispatch_threadgroups(
+                    (c_out.div_ceil(16), t_out.div_ceil(16), 1),
+                    (16, 16, 1),
+                );
+            }
         } else {
             // General strided/dilated/grouped conv1d
             batch.set_pipeline(&self.conv1d_general_f32);
@@ -351,6 +395,31 @@ impl AudioVaeOps {
         let co_u = to_u32("conv_t.c_out", c_out)?;
         let k_u = to_u32("conv_t.k", kernel_size)?;
         let s_u = to_u32("conv_t.s", stride)?;
+
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        if c_in >= 16 && c_out >= 16 && t_out_len >= stride {
+            let q_min = left_skip / stride;
+            let q_max = (left_skip + t_out_len - 1) / stride;
+            let num_q = q_max - q_min + 1;
+            batch.set_pipeline(&self.conv_transpose1d_tiled_f32);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, w, 0);
+            batch.set_buffer(2, bias_buf, 0);
+            batch.set_slice(3, y);
+            batch.set_bytes(4, &ti_u);
+            batch.set_bytes(5, &to_u);
+            batch.set_bytes(6, &ls_u);
+            batch.set_bytes(7, &ci_u);
+            batch.set_bytes(8, &co_u);
+            batch.set_bytes(9, &k_u);
+            batch.set_bytes(10, &s_u);
+            batch.set_bytes(11, &has_bias);
+            batch.dispatch_threadgroups(
+                (c_out.div_ceil(32), num_q.div_ceil(32), stride),
+                (128, 1, 1),
+            );
+            return Ok(());
+        }
 
         batch.set_pipeline(&self.conv_transpose1d_f32);
         batch.set_slice(0, x);
@@ -661,4 +730,148 @@ fn check_f32_2d(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn det_f32(len: usize, scale: f32, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let v = ((s >> 33) as f32) / (u32::MAX as f32) - 0.5;
+                v * scale
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_should_match_cpu_reference_for_pointwise_conv1d_sg_f32() {
+        let ctx = Arc::new(MetalContext::new().expect("metal ctx"));
+        let ops = AudioVaeOps::new(ctx.clone()).expect("vae ops");
+
+        for (t_in, c_in, c_out, with_bias) in [(64, 64, 64, true), (45, 37, 51, false)] {
+            let x = det_f32(t_in * c_in, 1.0, 11);
+            let w = det_f32(c_out * c_in, 0.5, 22);
+            let bias = det_f32(c_out, 0.3, 33);
+
+            let x_buf = ctx.buffer_from_slice(&x).expect("x");
+            let w_buf = ctx.buffer_from_slice(&w).expect("w");
+            let b_buf = ctx.buffer_from_slice(&bias).expect("b");
+            let y_buf = ctx.alloc_buffer(t_in * c_out * 4).expect("y");
+
+            let batch = ctx.begin_batch().expect("batch");
+            let t_out = ops
+                .conv1d_f32(
+                    &batch,
+                    x_buf.as_slice(),
+                    &w_buf,
+                    with_bias.then_some(&b_buf),
+                    y_buf.as_slice(),
+                    t_in,
+                    c_in,
+                    c_out,
+                    1,
+                    1,
+                    1,
+                    1,
+                )
+                .expect("conv1d k=1");
+            assert_eq!(t_out, t_in);
+            batch.commit_and_wait().expect("commit");
+
+            let got = y_buf.read_vec::<f32>(0, t_in * c_out).expect("read y");
+            let mut max_err = 0.0_f32;
+            for t in 0..t_in {
+                for co in 0..c_out {
+                    let mut acc = if with_bias { bias[co] } else { 0.0 };
+                    for ci in 0..c_in {
+                        acc += x[t * c_in + ci] * w[co * c_in + ci];
+                    }
+                    let err = (got[t * c_out + co] - acc).abs();
+                    max_err = max_err.max(err);
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "pointwise conv1d max_err={max_err} for ({t_in},{c_in},{c_out},bias={with_bias})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_reference_for_conv_transpose1d_tiled_f32() {
+        let ctx = Arc::new(MetalContext::new().expect("metal ctx"));
+        let ops = AudioVaeOps::new(ctx.clone()).expect("vae ops");
+
+        // Cover AudioVAE strides (2, 5, 6, 8) plus non-aligned channels and non-zero left_skip.
+        let cases = [
+            (
+                19_usize, 32_usize, 24_usize, 4_usize, 2_usize, 0_usize, 36_usize, true,
+            ),
+            (23, 48, 37, 10, 5, 3, 108, true),
+            (17, 40, 32, 12, 6, 6, 96, false),
+            (21, 64, 48, 16, 8, 4, 164, true),
+        ];
+
+        for (idx, &(t_in, c_in, c_out, k, s, left_skip, t_out_len, with_bias)) in
+            cases.iter().enumerate()
+        {
+            let x = det_f32(t_in * c_in, 0.8, 100 + idx as u64);
+            let w = det_f32(c_out * k * c_in, 0.4, 200 + idx as u64);
+            let bias = det_f32(c_out, 0.25, 300 + idx as u64);
+
+            let x_buf = ctx.buffer_from_slice(&x).expect("x");
+            let w_buf = ctx.buffer_from_slice(&w).expect("w");
+            let b_buf = ctx.buffer_from_slice(&bias).expect("b");
+            let y_buf = ctx.alloc_buffer(t_out_len * c_out * 4).expect("y");
+
+            let batch = ctx.begin_batch().expect("batch");
+            ops.conv_transpose1d_f32(
+                &batch,
+                x_buf.as_slice(),
+                &w_buf,
+                with_bias.then_some(&b_buf),
+                y_buf.as_slice(),
+                t_in,
+                t_out_len,
+                left_skip,
+                c_in,
+                c_out,
+                k,
+                s,
+            )
+            .expect("conv_transpose1d");
+            batch.commit_and_wait().expect("commit");
+
+            let got = y_buf.read_vec::<f32>(0, t_out_len * c_out).expect("read y");
+            let mut max_err = 0.0_f32;
+            for t in 0..t_out_len {
+                let raw_t = t + left_skip;
+                for co in 0..c_out {
+                    let mut acc = if with_bias { bias[co] } else { 0.0 };
+                    for ki in 0..k {
+                        if raw_t >= ki && (raw_t - ki).is_multiple_of(s) {
+                            let ti = (raw_t - ki) / s;
+                            if ti < t_in {
+                                for ci in 0..c_in {
+                                    acc += x[ti * c_in + ci] * w[(co * k + ki) * c_in + ci];
+                                }
+                            }
+                        }
+                    }
+                    let err = (got[t * c_out + co] - acc).abs();
+                    max_err = max_err.max(err);
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "conv_transpose1d case {idx} (s={s}, k={k}, skip={left_skip}) max_err={max_err}"
+            );
+        }
+    }
 }

@@ -64,7 +64,7 @@ All 7 models ran end-to-end through the single unified Rust binary and verified 
 | :--- | :--- | ---: | ---: | ---: |
 | **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / `B=16` Distinct | **`132.2`** (`B=1` MTP) · **`240.8`** (`B=8` HTTP) | **`257.5`** (`B=1`) · **`1,075.0`** (`B=16`) · **`1,428.2`** (`B=32`) | `33.0 GiB -> 0.00 GiB` |
 | **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`197.6 ms`** (`29.1× RT`, 5.76 s) · `31.7×` (6.24 s) | **`390 ms`** CLI e2e (`13.5× RT`) · **`125.3 ms`** eng (40GB, `39.8×`) | `1.57 GiB -> 0.00 GiB` |
-| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (5.3–6.4 s) | **`3.04–3.28 s`** (`2.06× RT`, `1.19 s` cold+1st) | **`1.34–1.62 s`** (**`3.94–3.96× RT`**) | `3.58 GiB -> 0.00 GiB` |
+| **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `0.65 s` cold+1st) | **`1.34–1.62 s`** (**`3.94–3.96× RT`**) | `3.06–3.58 GiB -> 0.00 GiB` |
 | **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`4.37 s`** / `3.67 s` audio (`0.84× RT`) | **`5.19 s`** / `5.50 s` audio (**`1.06× RT`**) | `2.07 GiB -> 0.00 GiB` |
 | **`ACE-Music-V1-Flash`** | 48 kHz stereo song generation | Metal 4 NAX supported | **`49.0 s`** (`15 s`) · **`79.6 s`** (`30 s`, `0.38× RT`) | `7.35 GiB -> 0.00 GiB` |
 | **`LTX-2.5`** (`22B INT8`) | Joint video + 48 kHz stereo AAC | Metal 4 NAX supported | **`14.9 s`** (`draft 25f`) · **`29.7 s`** (`balanced 49f`) | `37.1 GiB -> 0.00 GiB` |
@@ -136,7 +136,7 @@ Source: [`2026-12-13-m5-pro-metal.json`](benchmarks/results/2026-12-13-m5-pro-me
 | :--- | :--- | :--- | :--- |
 | **ASR — NVIDIA A100-40GB (`5.76 s` WAV)** | **`125.3 ms` (`39.8× RT`)** engine | `faster-whisper 1.2.1`: `158.1 ms` (`beam=1`), `218.9 ms` (`beam=5`); `PyTorch`: `166.1 ms` | Single-encode dual-track verbatim + clean + filler diff |
 | **ASR — Apple M5 Pro (`5.76 s` WAV)** | **`197.6 ms` (`29.1× RT`)** HTTP+CLI | `whisper.cpp` Metal: `262.8 ms` compute (`21.9×`), `547.0 ms` CLI e2e (`10.5×`) | `31.7× RT` on 6.24 s clip; `1.17 -> 0.00 GiB` |
-| **48 kHz TTS — Apple M5 Pro (`VoxCPM2-8bit`)** | **`2.06× RT`** (`3.04–3.28 s`), **`1.19 s`** cold+1st | `mlx-audio 0.6.10`: **`2.36–3.08× RT`** warm, `2.00 s` load alone | Python MLX faster warm on M5; `tensa` wins cold start, `0.00 GiB` unload, and **`3.96× RT` on A100** |
+| **48 kHz TTS — Apple M5 Pro (`VoxCPM2-8bit`)** | **`4.36–4.42× RT`** (`1.06–1.64 s`), **`0.65 s`** cold+1st | `mlx-audio 0.6.10`: `2.36–3.08× RT` warm, `2.00 s` load alone | **`tensa` beats `mlx-audio` by 1.44×** (2.15× vs prior baseline); `3.06 -> 0.00 GiB` unload |
 
 **Shared `tensa-ops` CUDA Kernel Micro-Benchmarks (`cuda_bench`, A100-SXM4-40GB, `1,555 GB/s` HBM2e):**
 

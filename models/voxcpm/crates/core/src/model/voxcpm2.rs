@@ -1381,7 +1381,7 @@ impl VoxCpm2Model {
         let mut generated_patches = 0usize;
         let mut stopped = false;
 
-        // --- Autoregressive Patch Loop (ONE CommandBatch per patch!) ---
+        // --- Autoregressive Patch Loop (ONE unretained CommandBatch per patch!) ---
         for step in 0..max_tokens {
             lm_cache.ensure_capacity(&self.ctx, lm_cache.offset() + 1)?;
             res_cache.ensure_capacity(&self.ctx, res_cache.offset() + 1)?;
@@ -1410,7 +1410,7 @@ impl VoxCpm2Model {
             let curr_res_in = self.arena.alloc_slice(lm_hidden * 2)?;
 
             let mut keepalive = Vec::new();
-            let batch = self.ctx.begin_batch()?;
+            let batch = self.ctx.begin_unretained_batch()?;
 
             // 1. Project TSLM + RALM hidden states to DiT conditioning `[2, H_dit]`.
             self.lm_to_dit_proj.forward(

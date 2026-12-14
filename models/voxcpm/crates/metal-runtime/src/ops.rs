@@ -34,6 +34,8 @@ pub struct MetalOps {
     slice_seq_tail_bf16: Pso,
     apply_rope_bf16: Pso,
     kv_cache_write_bf16: Pso,
+    split_qkv_rope_bf16: Pso,
+    dummy_f32_buf: MetalBuffer,
     sdpa_causal_gqa_bf16: Pso,
     sdpa_full_bf16: Pso,
 }
@@ -69,6 +71,8 @@ impl MetalOps {
             slice_seq_tail_bf16: ctx.pipeline("slice_seq_tail_bf16")?,
             apply_rope_bf16: ctx.pipeline("apply_rope_bf16")?,
             kv_cache_write_bf16: ctx.pipeline("kv_cache_write_bf16")?,
+            split_qkv_rope_bf16: ctx.pipeline("split_qkv_rope_bf16")?,
+            dummy_f32_buf: ctx.alloc_buffer(64)?,
             sdpa_causal_gqa_bf16: ctx.pipeline("sdpa_causal_gqa_bf16")?,
             sdpa_full_bf16: ctx.pipeline("sdpa_full_bf16")?,
             ctx,
@@ -270,6 +274,47 @@ impl MetalOps {
     ) -> Result<(), MetalError> {
         self.shared
             .rmsnorm_bf16(batch, x, weight, y, rows, d_dim, eps)?;
+        Ok(())
+    }
+
+    /// Encodes fused scaled residual add + RMSNorm.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_bf16(
+        &self,
+        batch: &CommandBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        weight: &crate::context::MetalBuffer,
+        res_out: BufferSlice<'_>,
+        norm_out: BufferSlice<'_>,
+        scale: f32,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        self.shared.add_rmsnorm_bf16(
+            batch, a, b, weight, res_out, norm_out, scale, rows, d_dim, eps,
+        )?;
+        Ok(())
+    }
+
+    /// Encodes fused split SwiGLU from `[rows, 2 * inter]` Gate+Up buffer.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on bounds mismatch.
+    pub fn swiglu_split_bf16(
+        &self,
+        batch: &CommandBatch,
+        gate_up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        inter: usize,
+    ) -> Result<(), MetalError> {
+        self.shared
+            .swiglu_split_bf16(batch, gate_up, out, rows, inter)?;
         Ok(())
     }
 
@@ -862,6 +907,82 @@ impl MetalOps {
         batch.set_bytes(5, &s_u);
         batch.set_bytes(6, &off_u);
         batch.dispatch_threads((kv_stride, seq_len, 1), (64, 4, 1));
+        Ok(())
+    }
+
+    /// Splits fused `qkv[batch * seq_len, (num_heads + 2*num_kv_heads) * head_dim]` into `q_out`,
+    /// `k_dst[kv_pos_offset..]`, and `v_dst[kv_pos_offset..]`, optionally applying LongRoPE to
+    /// `Q` and `K` in the same kernel.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] on bounds mismatch or odd `head_dim`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_rope_bf16(
+        &self,
+        batch_enc: &CommandBatch,
+        qkv: BufferSlice<'_>,
+        q_out: BufferSlice<'_>,
+        k_dst: BufferSlice<'_>,
+        v_dst: BufferSlice<'_>,
+        rope: Option<(&MetalBuffer, &MetalBuffer, usize)>,
+        batch: usize,
+        seq_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        kv_pos_offset: usize,
+    ) -> Result<(), MetalError> {
+        if !head_dim.is_multiple_of(2) || head_dim == 0 {
+            return Err(MetalError::Shape(format!(
+                "split_qkv_rope head_dim must be non-zero even, got {head_dim}"
+            )));
+        }
+        let bl = batch
+            .checked_mul(seq_len)
+            .ok_or_else(|| MetalError::Shape("split_qkv_rope bl overflow".to_owned()))?;
+        let total_heads = num_heads + 2 * num_kv_heads;
+        check_bf16_bounds("split_qkv.qkv", qkv, bl, total_heads * head_dim)?;
+        check_bf16_bounds("split_qkv.q", q_out, bl, num_heads * head_dim)?;
+        check_bf16_bounds(
+            "split_qkv.k",
+            k_dst,
+            kv_pos_offset + bl,
+            num_kv_heads * head_dim,
+        )?;
+        check_bf16_bounds(
+            "split_qkv.v",
+            v_dst,
+            kv_pos_offset + bl,
+            num_kv_heads * head_dim,
+        )?;
+        if bl == 0 || total_heads == 0 {
+            return Ok(());
+        }
+        let (cos_buf, sin_buf, rope_off, apply_rope) = match rope {
+            Some((c, s, off)) => (c, s, off, 1u32),
+            None => (&self.dummy_f32_buf, &self.dummy_f32_buf, 0usize, 0u32),
+        };
+        let l_u = to_u32("split_qkv.seq_len", seq_len)?;
+        let h_u = to_u32("split_qkv.num_heads", num_heads)?;
+        let kh_u = to_u32("split_qkv.num_kv_heads", num_kv_heads)?;
+        let d_u = to_u32("split_qkv.head_dim", head_dim)?;
+        let ro_u = to_u32("split_qkv.rope_offset", rope_off)?;
+        let kvo_u = to_u32("split_qkv.kv_pos_offset", kv_pos_offset)?;
+        batch_enc.set_pipeline(&self.split_qkv_rope_bf16);
+        batch_enc.set_slice(0, qkv);
+        batch_enc.set_slice(1, q_out);
+        batch_enc.set_slice(2, k_dst);
+        batch_enc.set_slice(3, v_dst);
+        batch_enc.set_buffer(4, cos_buf, 0);
+        batch_enc.set_buffer(5, sin_buf, 0);
+        batch_enc.set_bytes(6, &l_u);
+        batch_enc.set_bytes(7, &h_u);
+        batch_enc.set_bytes(8, &kh_u);
+        batch_enc.set_bytes(9, &d_u);
+        batch_enc.set_bytes(10, &ro_u);
+        batch_enc.set_bytes(11, &kvo_u);
+        batch_enc.set_bytes(12, &apply_rope);
+        batch_enc.dispatch_threads((head_dim / 2, total_heads, bl), (32, 4, 1));
         Ok(())
     }
 
@@ -1563,5 +1684,127 @@ mod tests {
         assert_eq!(got_fsq[n - 1].to_f32(), 1.0);
         assert_eq!(got_silu[0].to_f32(), 0.0);
         assert!((got_silu[n - 1].to_f32() - 1000.0).abs() <= 8.0);
+    }
+
+    #[test]
+    fn test_should_match_cpu_reference_for_split_qkv_rope_bf16() {
+        let ctx = Arc::new(MetalContext::new().expect("metal ctx"));
+        let ops = MetalOps::new(ctx.clone()).expect("metal ops");
+
+        // Case A: batched bidirectional with RoPE and offset=3, kv_pos_offset=0
+        // Case B: single-batch KV-cache append at kv_pos_offset=7 with RoPE offset=7
+        // Case C: batched without RoPE (rope=None)
+        let cases = [
+            (
+                2_usize,
+                5_usize,
+                6_usize,
+                2_usize,
+                64_usize,
+                Some(3_usize),
+                0_usize,
+            ),
+            (1, 3, 4, 2, 64, Some(7), 7),
+            (2, 4, 4, 2, 32, None, 0),
+        ];
+
+        for (idx, &(b, l, nh, nkv, hd, rope_off, kv_off)) in cases.iter().enumerate() {
+            let bl = b * l;
+            let total_h = nh + 2 * nkv;
+            let qkv_b = to_bf16(&det_vec(bl * total_h * hd, 1.0, 500 + idx as u64));
+            let max_pos = rope_off.unwrap_or(0) + l + 2;
+            let mut cos_f = vec![0.0_f32; max_pos * hd];
+            let mut sin_f = vec![0.0_f32; max_pos * hd];
+            for p in 0..max_pos {
+                for d in 0..hd {
+                    let ang = (p as f32) * 0.17 + (d as f32) * 0.03;
+                    cos_f[p * hd + d] = ang.cos();
+                    sin_f[p * hd + d] = ang.sin();
+                }
+            }
+
+            let qkv_buf = ctx.buffer_from_slice(&qkv_b).expect("qkv");
+            let cos_buf = ctx.buffer_from_slice(&cos_f).expect("cos");
+            let sin_buf = ctx.buffer_from_slice(&sin_f).expect("sin");
+            let q_buf = ctx.alloc_buffer(bl * nh * hd * 2).expect("q");
+            let k_buf = ctx.alloc_buffer((kv_off + bl) * nkv * hd * 2).expect("k");
+            let v_buf = ctx.alloc_buffer((kv_off + bl) * nkv * hd * 2).expect("v");
+
+            let batch = ctx.begin_batch().expect("batch");
+            ops.split_qkv_rope_bf16(
+                &batch,
+                qkv_buf.as_slice(),
+                q_buf.as_slice(),
+                k_buf.as_slice(),
+                v_buf.as_slice(),
+                rope_off.map(|off| (&cos_buf, &sin_buf, off)),
+                b,
+                l,
+                nh,
+                nkv,
+                hd,
+                kv_off,
+            )
+            .expect("split_qkv_rope");
+            batch.commit_and_wait().expect("commit");
+
+            let got_q = q_buf.read_vec::<bf16>(0, bl * nh * hd).expect("read q");
+            let got_k = k_buf
+                .read_vec::<bf16>(0, (kv_off + bl) * nkv * hd)
+                .expect("read k");
+            let got_v = v_buf
+                .read_vec::<bf16>(0, (kv_off + bl) * nkv * hd)
+                .expect("read v");
+
+            let half = hd / 2;
+            for bi in 0..b {
+                for li in 0..l {
+                    let row = bi * l + li;
+                    let src_row = row * total_h * hd;
+                    // Check Q
+                    for h in 0..nh {
+                        for d in 0..half {
+                            let x0 = qkv_b[src_row + h * hd + d].to_f32();
+                            let x1 = qkv_b[src_row + h * hd + d + half].to_f32();
+                            let (e0, e1) = if let Some(off) = rope_off {
+                                let p = off + li;
+                                (
+                                    x0 * cos_f[p * hd + d] - x1 * sin_f[p * hd + d],
+                                    x1 * cos_f[p * hd + d + half] + x0 * sin_f[p * hd + d + half],
+                                )
+                            } else {
+                                (x0, x1)
+                            };
+                            let dst_idx = (row * nh + h) * hd;
+                            assert!((got_q[dst_idx + d].to_f32() - e0).abs() < 0.02);
+                            assert!((got_q[dst_idx + d + half].to_f32() - e1).abs() < 0.02);
+                        }
+                    }
+                    // Check K & V at kv_off + row
+                    for kh in 0..nkv {
+                        let dst_kv = ((kv_off + row) * nkv + kh) * hd;
+                        let src_k = src_row + (nh + kh) * hd;
+                        let src_v = src_row + (nh + nkv + kh) * hd;
+                        for d in 0..half {
+                            let x0 = qkv_b[src_k + d].to_f32();
+                            let x1 = qkv_b[src_k + d + half].to_f32();
+                            let (e0, e1) = if let Some(off) = rope_off {
+                                let p = off + li;
+                                (
+                                    x0 * cos_f[p * hd + d] - x1 * sin_f[p * hd + d],
+                                    x1 * cos_f[p * hd + d + half] + x0 * sin_f[p * hd + d + half],
+                                )
+                            } else {
+                                (x0, x1)
+                            };
+                            assert!((got_k[dst_kv + d].to_f32() - e0).abs() < 0.02);
+                            assert!((got_k[dst_kv + d + half].to_f32() - e1).abs() < 0.02);
+                            assert_eq!(got_v[dst_kv + d], qkv_b[src_v + d]);
+                            assert_eq!(got_v[dst_kv + d + half], qkv_b[src_v + d + half]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

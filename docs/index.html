@@ -669,9 +669,9 @@
                   <tr>
                     <td><strong>VoxCPM2</strong></td>
                     <td><span data-i18n="cap_vox">48 kHz Zero-Shot TTS + Voice Design</span><br /><code class="mono">mlx-community/VoxCPM2-8bit</code></td>
-                    <td class="num"><strong>2.06× RT</strong> (3.04–3.28 s)<br /><span style="color:var(--muted)">1.19 s cold + 1st clip</span></td>
+                    <td class="num"><strong>4.42× RT</strong> (4.36–4.42×)<br /><span style="color:var(--muted)">0.65 s cold + 1st clip</span></td>
                     <td class="num"><strong>3.96× RT</strong> (1.34–1.62 s, 80GB)<br /><span style="color:var(--muted)">3.92× RT on 40GB</span></td>
-                    <td class="num">3.58 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num">3.06–3.58 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="voxcpm" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                   <tr>
@@ -1321,8 +1321,9 @@ tensa asr hello.wav --align-text "Hello from Tensa."
                   Studio-grade 48 kHz neural speech synthesis uniting a language model backbone, flow-matching diffusion acoustic decoder (DiT), AudioVAE vocoder, and cross-platform WSOLA speed control. Supports natural-language voice design (<code>--instruct</code>), zero-shot cloning, and continuation cloning.
                 </p>
                 <div class="feature-pills">
+                  <span class="pill metal">4.42× Realtime on M5 Pro (1.44× vs mlx-audio)</span>
                   <span class="pill cuda">3.96× Realtime on A100</span>
-                  <span class="pill metal">1.19 s Cold + 1st Clip on M5</span>
+                  <span class="pill metal">0.65 s Cold + 1st Clip on M5</span>
                   <span class="pill accent">Native 48 kHz WAV</span>
                   <span class="pill">Voice Design (--instruct)</span>
                   <span class="pill">Zero-Shot Cloning</span>
@@ -1355,28 +1356,28 @@ tensa asr hello.wav --align-text "Hello from Tensa."
                 </div>
                 <div class="scope-bar">
                   <span class="scope-tag mode">Identical Weights: mlx-community/VoxCPM2-8bit · 48 kHz</span>
-                  <span class="scope-tag proto">5.3–6.7 s Synthesized Speech</span>
+                  <span class="scope-tag proto">4.6–7.2 s Synthesized Speech (tensa serve HTTP+CLI)</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa (Apple M5 Pro, Direct Metal 4 NAX + Fused QKV/SwiGLU + Tiled VAE)</span><span class="bar-val metal">4.42× RT (4.36–4.42×, 1.06–1.64 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">tensa (NVIDIA A100-80GB, parallel-group QMV)</span><span class="bar-val cuda">3.96× RT (1.34–1.62 s)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:89.6%"></div></div>
                   </div>
                   <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">tensa (NVIDIA A100-40GB, optimized vs R1 2.81 s)</span><span class="bar-val cuda">3.92× RT (1.27–1.35 s)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:99%"></div></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:88.7%"></div></div>
                   </div>
                   <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">mlx-audio 0.6.10 (Apple M5 Pro, Python MLX warm)</span><span class="bar-val purple">3.08× RT (2.36–3.08×)</span></div>
-                    <div class="bar-track"><div class="bar-fill purple" style="width:77.8%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (Apple M5 Pro, Native Metal 4 NAX)</span><span class="bar-val metal">2.06× RT (3.04–3.28 s)</span></div>
-                    <div class="bar-track"><div class="bar-fill metal" style="width:52.0%"></div></div>
+                    <div class="bar-track"><div class="bar-fill purple" style="width:69.7%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="vox_c1_f">
-                  <strong>Transparent comparison:</strong> On Apple M5 Pro warm loops, Python <code>mlx-audio</code> currently leads (3.08× vs 2.06× RT). On NVIDIA A100, <code>tensa</code> delivers <strong>3.96× RT</strong> (2.1× faster than Round 1 via parallel-group 8-bit QMV).
+                  <strong>Same-machine M5 Pro victory:</strong> Zero-TG direct-device Metal 4 NAX (<code>BM=32/16/8</code> + Split-K), fused QKV/Gate+Up projections, cross-layer <code>add_rmsnorm</code>, and <code>simdgroup_float8x8</code> Implicit-GEMM AudioVAE lift <code>tensa</code> from 2.06× to <strong>4.42× RT</strong> (<strong>1.44× faster than Python <code>mlx-audio</code> 3.08×</strong>, <strong>2.15× faster than prior baseline</strong>, deterministic engine parity <code>4.37× RT</code>).
                 </div>
               </div>
 
@@ -1390,8 +1391,8 @@ tensa asr hello.wav --align-text "Hello from Tensa."
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa (cold load + 1st synthesized clip combined)</span><span class="bar-val metal">1.19 s · 3.06 → 0.00 GiB</span></div>
-                    <div class="bar-track"><div class="bar-fill metal" style="width:59.6%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">tensa (cold load + 1st synthesized clip combined)</span><span class="bar-val metal">0.65 s · 3.06 → 0.00 GiB</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:32.5%"></div></div>
                   </div>
                   <div class="bar-row">
                     <div class="bar-meta"><span class="bar-name">mlx-audio 0.6.10 (Python + model load before 1st clip)</span><span class="bar-val purple">2.00 s · 3.09 GiB resident</span></div>
@@ -1399,7 +1400,7 @@ tensa asr hello.wav --align-text "Hello from Tensa."
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="vox_c2_f">
-                  Zero Python interpreter startup lets <code>tensa</code> finish loading AND generating the first clip faster than Python MLX finishes loading, then release all 3.06 GiB on unload.
+                  Zero Python interpreter startup + direct fused weight loading lets <code>tensa</code> load AND synthesize the first clip in <strong>0.65 s</strong> (3.1× faster than Python MLX finishes loading alone), holding steady at 3.06 GiB via intra-batch VAE buffer recycling and releasing 100% on unload.
                 </div>
               </div>
             </div>
@@ -2077,9 +2078,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         asr_c2_f: "<code>tensa</code> 通过 HTTP+CLI 端到端输出双轨逐字+净化 Diff，耗时仍低于 <code>whisper.cpp</code> 纯计算时间（6.24 s 音频达 <strong>31.7× 实时</strong>），卸载后从 <code>1.17 GiB → 0.00 GiB</code>。",
         vox_desc: "录音棚级 48 kHz 神经语音合成引擎，集成语言模型骨干、流匹配扩散声学解码器（DiT）、AudioVAE 声码器与跨平台 WSOLA 变速。支持自然语言音色设计（<code>--instruct</code>）、零样本与续写克隆。",
         vox_c1_t: "同一份权重（VoxCPM2-8bit）— 热态实时倍率对比（越高越快）",
-        vox_c1_f: "<strong>客观说明：</strong>Apple M5 Pro 热态循环下 Python <code>mlx-audio</code> 目前更快（3.08× vs 2.06× 实时）；在 NVIDIA A100 上 <code>tensa</code> 凭借跨分组并行 8-bit QMV 达到 <strong>3.96× 实时</strong>（较首轮提速 2.1×）。",
+        vox_c1_f: "<strong>Apple M5 Pro 同机反超：</strong>凭借零共享内存直读 Metal 4 NAX（<code>BM=32/16/8</code> + Split-K）、QKV/Gate+Up 融合投影、跨层 <code>add_rmsnorm</code> 及 <code>simdgroup_float8x8</code> Implicit-GEMM AudioVAE，<code>tensa</code> 由 2.06× 跃升至 <strong>4.42× 实时</strong>（<strong>领先 Python <code>mlx-audio</code> 3.08× 达 1.44×</strong>，较此前基线提速 <strong>2.15×</strong>，纯引擎确定性实测 <code>4.37×</code>）。",
         vox_c2_t: "Apple M5 Pro 同机冷启动与显存治理对比",
-        vox_c2_f: "零 Python 解释器开销使 <code>tensa</code> 完成模型加载加首句合成仅需 1.19 s（快于 mlx-audio 纯加载的 2.00 s），卸载后立即释放全部 3.06 GiB。",
+        vox_c2_f: "零 Python 解释器开销加融合直读加载使 <code>tensa</code> 完成模型加载加首句合成仅需 <strong>0.65 s</strong>（比 mlx-audio 纯加载 2.00 s 还快 3.1×），AudioVAE 批次内显存复用将常驻显存稳控在 3.06 GiB，卸载后立即归零。",
         itts_desc: "零样本音色克隆与表现力语音合成引擎，串联 GPT 语义生成、CFM 流匹配 DiT 与基于 Implicit-GEMM 的 BigVGANv2 声码器。支持 8 类情绪向量、<code>[[emo=happy:0.7]]</code> 导演脚本、<code>.itts_voice</code> 音色快照与 NDJSON 流式分块。",
         itts_c1_t: "真机零样本音色克隆实测（GPT + CFM DiT + Implicit-GEMM BigVGANv2）",
         itts_c1_f: "<strong>共享算子红利：</strong>将朴素 Conv1d/ConvTranspose1d 替换为 <code>tensa-ops</code> 分块 Implicit-GEMM Tensor Core 内核后，A100 端到端耗时由 5.49 s 降至 4.22 s，A100-80GB 零样本克隆突破 <strong>1.06× 实时倍率</strong>。",

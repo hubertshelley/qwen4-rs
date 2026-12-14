@@ -497,6 +497,195 @@ impl LinearWeight {
             })
         }
     }
+
+    /// Loads and row-concatenates multiple projections sharing `in_features` (such as Q+K+V or
+    /// Gate+Up) into a single contiguous GPU [`LinearWeight`] with zero duplicate allocations.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if parts are empty, mismatched in quantization format/params, or
+    /// fail to read from safetensors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fused(
+        reader: &SafetensorsReader,
+        parts: &[(&str, usize)],
+        in_features: usize,
+        expect_bias: bool,
+        default_group_size: Option<usize>,
+        default_bits: Option<usize>,
+        ctx: &MetalContext,
+        mut residency: Option<&mut MetalResidencySet>,
+    ) -> Result<Self, MetalError> {
+        if parts.is_empty() {
+            return Err(MetalError::Shape(
+                "load_fused requires >= 1 part".to_owned(),
+            ));
+        }
+        let total_out: usize = parts.iter().map(|(_, n)| *n).sum();
+
+        let first_prefix = parts[0].0;
+        let is_quant = reader.contains(&format!("{first_prefix}.scales"));
+        let has_bias = expect_bias
+            || parts
+                .iter()
+                .any(|(p, _)| reader.contains(&format!("{p}.bias")));
+
+        let bias = if has_bias {
+            let mut b_buf = ctx.alloc_buffer(total_out * 2)?;
+            let mut byte_off = 0usize;
+            for &(prefix, out_n) in parts {
+                let b_key = format!("{prefix}.bias");
+                let part_bytes = out_n * 2;
+                if reader.contains(&b_key) {
+                    let (part_buf, shape) = reader.load_bf16_buffer(&b_key, ctx, None)?;
+                    if shape != [out_n] {
+                        return Err(MetalError::Shape(format!(
+                            "'{b_key}' expected [{out_n}], got {shape:?}"
+                        )));
+                    }
+                    let src: Vec<u8> = part_buf.read_vec(0, part_bytes)?;
+                    b_buf.write_bytes(byte_off, &src)?;
+                } else {
+                    b_buf.zero_range(byte_off, part_bytes)?;
+                }
+                byte_off += part_bytes;
+            }
+            if let Some(res) = residency.as_deref_mut() {
+                res.add_buffer(&b_buf);
+            }
+            Some(b_buf)
+        } else {
+            None
+        };
+
+        if is_quant {
+            let mut group_size = 0usize;
+            let mut bits = 0usize;
+            let mut w_total_bytes = 0usize;
+            let mut s_total_bytes = 0usize;
+            let mut meta_list = Vec::with_capacity(parts.len());
+
+            for &(prefix, out_n) in parts {
+                let w_key = format!("{prefix}.weight");
+                let s_key = format!("{prefix}.scales");
+                let z_key = format!("{prefix}.biases");
+                let w_info = reader
+                    .tensor_info(&w_key)
+                    .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{w_key}'")))?;
+                let s_info = reader
+                    .tensor_info(&s_key)
+                    .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{s_key}'")))?;
+                if w_info.dtype != "U32" {
+                    return Err(MetalError::Shape(format!(
+                        "'{w_key}' quantized weight must be U32, got '{}'",
+                        w_info.dtype
+                    )));
+                }
+                if w_info.shape.len() != 2 || w_info.shape[0] != out_n {
+                    return Err(MetalError::Shape(format!(
+                        "'{w_key}' expected rows={out_n}, got {:?}",
+                        w_info.shape
+                    )));
+                }
+                let (gs, b) = infer_quant_params(
+                    &w_key,
+                    &w_info.shape,
+                    &s_info.shape,
+                    in_features,
+                    default_group_size,
+                    default_bits,
+                )?;
+                if group_size == 0 {
+                    group_size = gs;
+                    bits = b;
+                } else if group_size != gs || bits != b {
+                    return Err(MetalError::Shape(format!(
+                        "mismatched quant params in load_fused at '{prefix}': ({gs},{b}) != \
+                         ({group_size},{bits})"
+                    )));
+                }
+                let s_bytes = out_n * (in_features / gs) * 2;
+                w_total_bytes += w_info.byte_len;
+                s_total_bytes += s_bytes;
+                meta_list.push((w_key, s_key, z_key, w_info.byte_len, s_bytes));
+            }
+
+            let mut w_buf = ctx.alloc_buffer(w_total_bytes)?;
+            let mut s_buf = ctx.alloc_buffer(s_total_bytes)?;
+            let mut z_buf = ctx.alloc_buffer(s_total_bytes)?;
+            let mut w_off = 0usize;
+            let mut s_off = 0usize;
+
+            for (w_key, s_key, z_key, w_bytes, s_bytes) in meta_list {
+                reader
+                    .repo
+                    .read_into(&w_key, &mut w_buf.as_mut_bytes()?[w_off..w_off + w_bytes])
+                    .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+                let (ps, _) = reader.load_bf16_buffer(&s_key, ctx, None)?;
+                let (pz, _) = reader.load_bf16_buffer(&z_key, ctx, None)?;
+                let ps_bytes: Vec<u8> = ps.read_vec(0, s_bytes)?;
+                let pz_bytes: Vec<u8> = pz.read_vec(0, s_bytes)?;
+                s_buf.write_bytes(s_off, &ps_bytes)?;
+                z_buf.write_bytes(s_off, &pz_bytes)?;
+                w_off += w_bytes;
+                s_off += s_bytes;
+            }
+            if let Some(res) = residency {
+                res.add_buffer(&w_buf);
+                res.add_buffer(&s_buf);
+                res.add_buffer(&z_buf);
+            }
+            Ok(Self::AffineQuantized {
+                weight: w_buf,
+                scales: s_buf,
+                biases: z_buf,
+                bias,
+                in_features,
+                out_features: total_out,
+                group_size,
+                bits,
+            })
+        } else {
+            let total_bytes = total_out * in_features * 2;
+            let mut w_buf = ctx.alloc_buffer(total_bytes)?;
+            let mut byte_off = 0usize;
+            for &(prefix, out_n) in parts {
+                let w_key = format!("{prefix}.weight");
+                let info = reader
+                    .tensor_info(&w_key)
+                    .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{w_key}'")))?;
+                if info.shape != [out_n, in_features] {
+                    return Err(MetalError::Shape(format!(
+                        "'{w_key}' expected [{out_n}, {in_features}], got {:?}",
+                        info.shape
+                    )));
+                }
+                let part_bytes = out_n * in_features * 2;
+                if info.dtype == "BF16" {
+                    reader
+                        .repo
+                        .read_into(
+                            &w_key,
+                            &mut w_buf.as_mut_bytes()?[byte_off..byte_off + part_bytes],
+                        )
+                        .map_err(|e| MetalError::Safetensors(e.to_string()))?;
+                } else {
+                    let (tmp, _) = reader.load_bf16_buffer(&w_key, ctx, None)?;
+                    let tmp_bytes: Vec<u8> = tmp.read_vec(0, part_bytes)?;
+                    w_buf.write_bytes(byte_off, &tmp_bytes)?;
+                }
+                byte_off += part_bytes;
+            }
+            if let Some(res) = residency {
+                res.add_buffer(&w_buf);
+            }
+            Ok(Self::Bf16 {
+                weight: w_buf,
+                bias,
+                in_features,
+                out_features: total_out,
+            })
+        }
+    }
 }
 
 /// Storage format for a dense BF16 or MLX affine-quantized token embedding table.

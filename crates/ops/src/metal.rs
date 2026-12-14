@@ -84,6 +84,11 @@ pub struct SharedBf16Ops {
     bf16_gemv: ComputePipeline,
     bf16_gemm: ComputePipeline,
     bf16_gemm_nax: Option<ComputePipeline>,
+    bf16_gemm_nax_bm32_bn32: Option<ComputePipeline>,
+    bf16_gemm_nax_splitk_bm32: Option<ComputePipeline>,
+    bf16_gemm_nax_bm16: Option<ComputePipeline>,
+    bf16_gemm_nax_splitk_bm16: Option<ComputePipeline>,
+    bf16_gemm_nax_splitk_bm8: Option<ComputePipeline>,
     qmv_affine_8b: ComputePipeline,
     qmv_affine_4b: ComputePipeline,
     qmm_affine_8b: ComputePipeline,
@@ -94,7 +99,9 @@ pub struct SharedBf16Ops {
     embed_lookup_q8: ComputePipeline,
     embed_lookup_q4: ComputePipeline,
     rmsnorm_bf16: ComputePipeline,
+    add_rmsnorm_bf16: ComputePipeline,
     swiglu_bf16: ComputePipeline,
+    swiglu_split_bf16: ComputePipeline,
     silu_bf16: ComputePipeline,
     add_scaled_bf16: ComputePipeline,
     f32_to_bf16: ComputePipeline,
@@ -156,6 +163,31 @@ impl SharedBf16Ops {
             } else {
                 None
             },
+            bf16_gemm_nax_bm32_bn32: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax_bm32_bn32")?)
+            } else {
+                None
+            },
+            bf16_gemm_nax_splitk_bm32: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax_splitk_bm32")?)
+            } else {
+                None
+            },
+            bf16_gemm_nax_bm16: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax_bm16")?)
+            } else {
+                None
+            },
+            bf16_gemm_nax_splitk_bm16: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax_splitk_bm16")?)
+            } else {
+                None
+            },
+            bf16_gemm_nax_splitk_bm8: if use_nax {
+                Some(lib.pipeline("bf16_gemm_nax_splitk_bm8")?)
+            } else {
+                None
+            },
             qmv_affine_8b: lib.pipeline("qmv_affine_8b")?,
             qmv_affine_4b: lib.pipeline("qmv_affine_4b")?,
             qmm_affine_8b: lib.pipeline("qmm_affine_8b")?,
@@ -174,7 +206,9 @@ impl SharedBf16Ops {
             embed_lookup_q8: lib.pipeline("embed_lookup_q8")?,
             embed_lookup_q4: lib.pipeline("embed_lookup_q4")?,
             rmsnorm_bf16: lib.pipeline("rmsnorm_bf16")?,
+            add_rmsnorm_bf16: lib.pipeline("add_rmsnorm_bf16")?,
             swiglu_bf16: lib.pipeline("swiglu_bf16")?,
+            swiglu_split_bf16: lib.pipeline("swiglu_split_bf16")?,
             silu_bf16: lib.pipeline("silu_bf16")?,
             add_scaled_bf16: lib.pipeline("add_scaled_bf16")?,
             f32_to_bf16: lib.pipeline("f32_to_bf16")?,
@@ -259,11 +293,37 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &n_u);
             batch.set_bytes(6, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
-        } else if allow_nax
-            && let Some(nax) = &self.bf16_gemm_nax
-            && m >= 4
-        {
-            batch.set_pipeline(nax);
+        } else if allow_nax && let Some(nax_32) = &self.bf16_gemm_nax {
+            let (pso, grid) = if m <= 8
+                && k >= 256
+                && let Some(p) = &self.bf16_gemm_nax_splitk_bm8
+            {
+                (p, (n.div_ceil(16), m.div_ceil(8), 1))
+            } else if m <= 16
+                && n <= 1024
+                && k >= 512
+                && let Some(p) = &self.bf16_gemm_nax_splitk_bm16
+            {
+                (p, (n.div_ceil(16), m.div_ceil(16), 1))
+            } else if m <= 16
+                && let Some(p) = &self.bf16_gemm_nax_bm16
+            {
+                (p, (n.div_ceil(64), m.div_ceil(16), 1))
+            } else if m <= 32
+                && n <= 1024
+                && k >= 512
+                && let Some(p) = &self.bf16_gemm_nax_splitk_bm32
+            {
+                (p, (n.div_ceil(16), m.div_ceil(32), 1))
+            } else if m <= 32
+                && n <= 4096
+                && let Some(p) = &self.bf16_gemm_nax_bm32_bn32
+            {
+                (p, (n.div_ceil(32), m.div_ceil(32), 1))
+            } else {
+                (nax_32, (n.div_ceil(64), m.div_ceil(32), 1))
+            };
+            batch.set_pipeline(pso);
             batch.set_slice(0, x);
             batch.set_buffer(1, weight, 0);
             batch.set_buffer(2, bias_buf, 0);
@@ -272,7 +332,7 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &k_u);
             batch.set_bytes(6, &n_u);
             batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups(grid, (128, 1, 1));
         } else {
             batch.set_pipeline(&self.bf16_gemm);
             batch.set_slice(0, x);
@@ -533,6 +593,97 @@ impl SharedBf16Ops {
         batch.set_bytes(3, &d_u);
         batch.set_bytes(4, &eps);
         batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Encodes fused scaled residual add + RMSNorm:
+    /// `res_out = a + scale * b` and `norm_out = weight * rmsnorm(res_out, eps)`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on zero `d_dim` or bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_bf16(
+        &self,
+        batch: &ScopedBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        res_out: BufferSlice<'_>,
+        norm_out: BufferSlice<'_>,
+        scale: f32,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if d_dim == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "add_rmsnorm_bf16",
+                reason: "d_dim must be non-zero".to_owned(),
+            });
+        }
+        check_bf16_bounds("add_rmsnorm.a", a, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.b", b, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.res_out", res_out, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.norm_out", norm_out, rows, d_dim)?;
+        let w_need = checked_bf16_bytes("add_rmsnorm.w", 1, d_dim)?;
+        if weight.byte_len() < w_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "add_rmsnorm_bf16",
+                reason: format!(
+                    "weight buffer too small ({} < {w_need} bytes)",
+                    weight.byte_len()
+                ),
+            });
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let d_u = to_u32("add_rmsnorm.d", d_dim)?;
+        batch.set_pipeline(&self.add_rmsnorm_bf16);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_buffer(2, weight, 0);
+        batch.set_slice(3, res_out);
+        batch.set_slice(4, norm_out);
+        batch.set_bytes(5, &scale);
+        batch.set_bytes(6, &d_u);
+        batch.set_bytes(7, &eps);
+        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Encodes fused split SwiGLU from concatenated `[rows, 2 * inter]` Gate+Up output:
+    /// `out[r, c] = silu(gate_up[r, c]) * gate_up[r, inter + c]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds mismatch.
+    pub fn swiglu_split_bf16(
+        &self,
+        batch: &ScopedBatch,
+        gate_up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        inter: usize,
+    ) -> Result<()> {
+        let two_inter = inter
+            .checked_mul(2)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "swiglu_split_bf16",
+                reason: "inter * 2 overflow".to_owned(),
+            })?;
+        check_bf16_bounds("swiglu_split.gate_up", gate_up, rows, two_inter)?;
+        check_bf16_bounds("swiglu_split.out", out, rows, inter)?;
+        if rows == 0 || inter == 0 {
+            return Ok(());
+        }
+        let r_u = to_u32("swiglu_split.rows", rows)?;
+        let i_u = to_u32("swiglu_split.inter", inter)?;
+        batch.set_pipeline(&self.swiglu_split_bf16);
+        batch.set_slice(0, gate_up);
+        batch.set_slice(1, out);
+        batch.set_bytes(2, &r_u);
+        batch.set_bytes(3, &i_u);
+        batch.dispatch_threads((inter, rows, 1), (64, 4, 1));
         Ok(())
     }
 
@@ -867,48 +1018,136 @@ mod tests {
         let f32_ops = SharedF32Ops::for_runtime(&rt).expect("init SharedF32Ops");
         assert!(f32_ops.f32_gemv().max_threads_per_tg() > 0);
 
-        // Verify BF16 GEMV + GEMM against CPU reference
-        let m = 5usize;
-        let k = 64usize;
-        let n = 16usize;
-        let x_f32: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
-        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
-        let x_bf: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
-        let w_bf: Vec<u16> = w_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        // Verify BF16 GEMV + all Metal 4 NAX GEMM regimes (BM=8 splitk, BM=16, BM=32
+        // splitk/bn32/bn64)
+        for &(m, k, n) in &[
+            (1usize, 64usize, 16usize),
+            (5, 64, 16),
+            (5, 256, 70),
+            (14, 512, 70),
+            (22, 512, 70),
+            (22, 128, 130),
+            (37, 50, 70),
+        ] {
+            let x_f32: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+            let w_f32: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+            let b_f32: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.02).collect();
+            let x_bf: Vec<u16> = x_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+            let w_bf: Vec<u16> = w_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+            let b_bf: Vec<u16> = b_f32.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
 
-        let x_buf = rt.buffer_from_slice(&x_bf).expect("x buf");
-        let w_buf = rt.buffer_from_slice(&w_bf).expect("w buf");
-        let y_buf = rt.alloc_buffer(m * n * 2).expect("y buf");
+            let x_buf = rt.buffer_from_slice(&x_bf).expect("x buf");
+            let w_buf = rt.buffer_from_slice(&w_bf).expect("w buf");
+            let b_buf = rt.buffer_from_slice(&b_bf).expect("b buf");
+            let y_buf = rt.alloc_buffer(m * n * 2).expect("y buf");
+
+            let batch = rt.begin_batch().expect("batch");
+            bf16_ops
+                .linear_bf16(
+                    &batch,
+                    x_buf.as_slice(),
+                    &w_buf,
+                    Some(&b_buf),
+                    y_buf.as_slice(),
+                    m,
+                    k,
+                    n,
+                    true,
+                )
+                .expect("linear_bf16");
+            batch.commit_and_wait().expect("commit");
+
+            let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ref_val = bf16::from_bits(b_bf[c]).to_f32();
+                    for j in 0..k {
+                        ref_val += bf16::from_bits(x_bf[r * k + j]).to_f32()
+                            * bf16::from_bits(w_bf[c * k + j]).to_f32();
+                    }
+                    let got = bf16::from_bits(y_out[r * n + c]).to_f32();
+                    let tol = 0.05 + ref_val.abs() * 0.02;
+                    assert!(
+                        (got - ref_val).abs() <= tol,
+                        "shape=({m},{k},{n}) mismatch at ({r},{c}): got={got} ref={ref_val}"
+                    );
+                }
+            }
+        }
+
+        // Verify fused add_rmsnorm_bf16 & swiglu_split_bf16
+        let rows = 4usize;
+        let dim = 64usize;
+        let a_bf: Vec<u16> = (0..rows * dim)
+            .map(|i| bf16::from_f32(((i % 9) as f32 - 4.0) * 0.1).to_bits())
+            .collect();
+        let b_bf: Vec<u16> = (0..rows * dim)
+            .map(|i| bf16::from_f32(((i % 7) as f32 - 3.0) * 0.1).to_bits())
+            .collect();
+        let nw_bf: Vec<u16> = (0..dim)
+            .map(|i| bf16::from_f32(0.8 + (i % 5) as f32 * 0.1).to_bits())
+            .collect();
+        let a_buf = rt.buffer_from_slice(&a_bf).expect("a");
+        let b_buf = rt.buffer_from_slice(&b_bf).expect("b");
+        let nw_buf = rt.buffer_from_slice(&nw_bf).expect("nw");
+        let res_buf = rt.alloc_buffer(rows * dim * 2).expect("res");
+        let norm_buf = rt.alloc_buffer(rows * dim * 2).expect("norm");
+
+        let inter = 32usize;
+        let gu_bf: Vec<u16> = (0..rows * 2 * inter)
+            .map(|i| bf16::from_f32(((i % 11) as f32 - 5.0) * 0.2).to_bits())
+            .collect();
+        let gu_buf = rt.buffer_from_slice(&gu_bf).expect("gu");
+        let sw_buf = rt.alloc_buffer(rows * inter * 2).expect("sw");
 
         let batch = rt.begin_batch().expect("batch");
         bf16_ops
-            .linear_bf16(
+            .add_rmsnorm_bf16(
                 &batch,
-                x_buf.as_slice(),
-                &w_buf,
-                None,
-                y_buf.as_slice(),
-                m,
-                k,
-                n,
-                true,
+                a_buf.as_slice(),
+                b_buf.as_slice(),
+                &nw_buf,
+                res_buf.as_slice(),
+                norm_buf.as_slice(),
+                0.5,
+                rows,
+                dim,
+                1e-5,
             )
-            .expect("linear_bf16");
+            .expect("add_rmsnorm_bf16");
+        bf16_ops
+            .swiglu_split_bf16(&batch, gu_buf.as_slice(), sw_buf.as_slice(), rows, inter)
+            .expect("swiglu_split_bf16");
         batch.commit_and_wait().expect("commit");
 
-        let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
-        for r in 0..m {
-            for c in 0..n {
-                let mut ref_val = 0.0f32;
-                for j in 0..k {
-                    ref_val += bf16::from_bits(x_bf[r * k + j]).to_f32()
-                        * bf16::from_bits(w_bf[c * k + j]).to_f32();
-                }
-                let got = bf16::from_bits(y_out[r * n + c]).to_f32();
-                assert!(
-                    (got - ref_val).abs() < 5e-2,
-                    "mismatch at ({r},{c}): got={got} ref={ref_val}"
-                );
+        let res_out: Vec<u16> = res_buf.read_vec(0, rows * dim).expect("res_out");
+        let norm_out: Vec<u16> = norm_buf.read_vec(0, rows * dim).expect("norm_out");
+        for r in 0..rows {
+            let mut sum_sq = 0.0f32;
+            let mut row_vals = Vec::with_capacity(dim);
+            for c in 0..dim {
+                let v = bf16::from_bits(a_bf[r * dim + c]).to_f32()
+                    + 0.5 * bf16::from_bits(b_bf[r * dim + c]).to_f32();
+                row_vals.push(v);
+                sum_sq += v * v;
+                let got_r = bf16::from_bits(res_out[r * dim + c]).to_f32();
+                assert!((got_r - v).abs() < 2e-2);
+            }
+            let inv = (sum_sq / (dim as f32) + 1e-5).sqrt().recip();
+            for c in 0..dim {
+                let exp = bf16::from_bits(nw_bf[c]).to_f32() * (row_vals[c] * inv);
+                let got_n = bf16::from_bits(norm_out[r * dim + c]).to_f32();
+                assert!((got_n - exp).abs() < 3e-2);
+            }
+        }
+        let sw_out: Vec<u16> = sw_buf.read_vec(0, rows * inter).expect("sw_out");
+        for r in 0..rows {
+            for c in 0..inter {
+                let g = bf16::from_bits(gu_bf[r * 2 * inter + c]).to_f32();
+                let u = bf16::from_bits(gu_bf[r * 2 * inter + inter + c]).to_f32();
+                let exp = (g / (1.0 + (-g).exp())) * u;
+                let got = bf16::from_bits(sw_out[r * inter + c]).to_f32();
+                assert!((got - exp).abs() < 3e-2);
             }
         }
     }
