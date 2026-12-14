@@ -36,6 +36,9 @@ pub struct ArtifactMeta {
     pub size_bytes: u64,
     /// Short summary or prompt preview.
     pub title: String,
+    /// Optional structured JSON metadata (dimensions, seed, BPM, SVG stats, ASR payload, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
     /// Unix creation timestamp in seconds.
     pub created_at_unix_s: u64,
 }
@@ -82,15 +85,34 @@ impl ArtifactStore {
                  extension TEXT NOT NULL,
                  size_bytes INTEGER NOT NULL,
                  title TEXT NOT NULL,
-                 created_at_unix_s INTEGER NOT NULL
+                 created_at_unix_s INTEGER NOT NULL,
+                 metadata_json TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_artifacts_cap_created
                  ON artifacts (capability, created_at_unix_s DESC);",
         )?;
+        // Automatic idempotent migration for pre-existing tensa.sqlite3 databases.
+        let has_metadata_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(artifacts)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            cols.iter().any(|c| c == "metadata_json")
+        };
+        if !has_metadata_col {
+            conn.execute_batch("ALTER TABLE artifacts ADD COLUMN metadata_json TEXT;")?;
+        }
         Ok(Self {
             root_dir,
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Returns the managed data root directory used by this store.
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
     }
 
     /// Persists `bytes` as a new managed artifact and records its metadata in SQLite.
@@ -107,11 +129,36 @@ impl ArtifactStore {
         title: &str,
         bytes: &[u8],
     ) -> Result<ArtifactMeta> {
+        self.put_bytes_with_metadata(
+            capability, model_id, mime_type, extension, title, bytes, None,
+        )
+        .await
+    }
+
+    /// Persists `bytes` as a new managed artifact with optional structured JSON `metadata`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidArgument`] for an invalid extension, or I/O / SQLite errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_bytes_with_metadata(
+        &self,
+        capability: ModelCapability,
+        model_id: &str,
+        mime_type: &str,
+        extension: &str,
+        title: &str,
+        bytes: &[u8],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<ArtifactMeta> {
         let ext = sanitize_extension(extension)?;
         let id = Uuid::new_v4().to_string();
         let path = self.blob_path(&id, &ext);
         tokio::fs::write(&path, bytes).await?;
 
+        let metadata_json = metadata
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok());
         let meta = ArtifactMeta {
             id: id.clone(),
             capability,
@@ -120,6 +167,7 @@ impl ArtifactStore {
             extension: ext,
             size_bytes: bytes.len() as u64,
             title: title.chars().take(240).collect(),
+            metadata,
             created_at_unix_s: unix_now_s(),
         };
 
@@ -131,7 +179,8 @@ impl ArtifactStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.execute(
                 "INSERT INTO artifacts (id, capability, model_id, mime_type, extension, \
-                 size_bytes, title, created_at_unix_s) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 size_bytes, title, created_at_unix_s, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, \
+                 ?6, ?7, ?8, ?9)",
                 params![
                     meta_clone.id,
                     meta_clone.capability.as_str(),
@@ -141,6 +190,7 @@ impl ArtifactStore {
                     i64::try_from(meta_clone.size_bytes).unwrap_or(i64::MAX),
                     meta_clone.title,
                     i64::try_from(meta_clone.created_at_unix_s).unwrap_or(i64::MAX),
+                    metadata_json,
                 ],
             )?;
             Ok(())
@@ -166,7 +216,7 @@ impl ArtifactStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = guard.prepare(
             "SELECT id, capability, model_id, mime_type, extension, size_bytes, title, \
-             created_at_unix_s FROM artifacts WHERE id = ?1",
+             created_at_unix_s, metadata_json FROM artifacts WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id])?;
         let Some(row) = rows.next()? else {
@@ -196,7 +246,7 @@ impl ArtifactStore {
         if let Some(cap) = capability {
             let mut stmt = guard.prepare(
                 "SELECT id, capability, model_id, mime_type, extension, size_bytes, title, \
-                 created_at_unix_s FROM artifacts WHERE capability = ?1 ORDER BY \
+                 created_at_unix_s, metadata_json FROM artifacts WHERE capability = ?1 ORDER BY \
                  created_at_unix_s DESC LIMIT ?2",
             )?;
             let mut rows = stmt.query(params![cap.as_str(), cap_limit])?;
@@ -208,7 +258,8 @@ impl ArtifactStore {
         } else {
             let mut stmt = guard.prepare(
                 "SELECT id, capability, model_id, mime_type, extension, size_bytes, title, \
-                 created_at_unix_s FROM artifacts ORDER BY created_at_unix_s DESC LIMIT ?1",
+                 created_at_unix_s, metadata_json FROM artifacts ORDER BY created_at_unix_s DESC \
+                 LIMIT ?1",
             )?;
             let mut rows = stmt.query(params![cap_limit])?;
             while let Some(row) = rows.next()? {
@@ -270,6 +321,10 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactMeta> {
     };
     let size_i64: i64 = row.get(5)?;
     let created_i64: i64 = row.get(7)?;
+    let metadata_str: Option<String> = row.get(8)?;
+    let metadata = metadata_str
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
     Ok(ArtifactMeta {
         id: row.get(0)?,
         capability,
@@ -278,6 +333,7 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactMeta> {
         extension: row.get(4)?,
         size_bytes: u64::try_from(size_i64).unwrap_or(0),
         title: row.get(6)?,
+        metadata,
         created_at_unix_s: u64::try_from(created_i64).unwrap_or(0),
     })
 }

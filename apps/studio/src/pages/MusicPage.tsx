@@ -1,373 +1,1175 @@
-import { Download, Loader2, Music, Play, Sparkles, XCircle } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import { type JobRecord } from "../runtimeApi";
-
-interface MusicPreset {
-  id: string;
-  label: string;
-  labelZh: string;
-  category: string;
-  caption: string;
-  defaultBpm: number;
-  defaultDurationSecs: number;
-  instrumental: boolean;
-}
-
-interface HistoryItem {
-  id: string;
-  capability: string;
-  modelId: string;
-  mimeType: string;
-  sizeBytes: number;
-  title: string;
-  createdAtUnixS: number;
-}
+import {
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  Copy,
+  Dices,
+  Disc3,
+  Download,
+  Library,
+  Loader2,
+  Music,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { copyTextToClipboard } from "../clipboard";
+import { WaveformPlayer } from "../components/studio/WaveformPlayer";
+import {
+  cancelRuntimeJob,
+  deleteArtifact,
+  fetchArtifactMeta,
+  fetchHistory,
+  formatBytes,
+  formatTimeAgo,
+  isTerminalJobState,
+  type HistoryEntry,
+  type JobRecord,
+  subscribeJobEvents,
+  utf8ByteLength,
+} from "../runtimeApi";
 
 interface MusicPageProps {
   onModelActivity: () => void;
 }
 
+interface MusicPreset {
+  id: string;
+  label: string;
+  labelZh?: string;
+  category: string;
+  categoryZh?: string;
+  caption: string;
+  defaultDurationSecs: number;
+  defaultBpm: number;
+  instrumental: boolean;
+}
+
+interface SavedSongMeta {
+  id: string;
+  title: string;
+  caption: string;
+  lyrics: string;
+  bpm?: number | null;
+  keyscale?: string | null;
+  timesignature?: string | null;
+  language?: string | null;
+  abc?: string | null;
+  preset?: string | null;
+  mode: string;
+  seed?: number | null;
+  durationSecs: number;
+  wavBytes: number;
+  createdAtUnix: number;
+}
+
+interface MusicPlan {
+  bpm?: number;
+  caption?: string;
+  durationSecs?: number;
+  keyscale?: string;
+  language?: string;
+  timesignature?: string;
+}
+
+type MusicTab = "studio" | "library";
+type ExecMode = "streamed" | "wholeSong" | "staged";
+
+const CATEGORY_CHIPS = [
+  { id: "all", label: "All" },
+  { id: "motif", label: "Motif BGM" },
+  { id: "pop", label: "Pop & Electronic" },
+  { id: "acoustic", label: "Acoustic" },
+  { id: "ambient", label: "Ambient" },
+];
+
+const DURATION_QUICK = [
+  { secs: 30, label: "30s" },
+  { secs: 60, label: "1m" },
+  { secs: 120, label: "2m" },
+  { secs: 240, label: "4m" },
+  { secs: 600, label: "10m" },
+];
+
+const LYRIC_TAGS = ["[Verse]", "[Chorus]", "[Bridge]", "[Outro]"];
+
+function resolveMusicStageStep(stage?: string, phase?: string): 0 | 1 | 2 | 3 | 4 {
+  const s = `${stage ?? ""} ${phase ?? ""}`.toLowerCase();
+  if (s.includes("completed") || s.includes("done")) return 4;
+  if (s.includes("master")) return 3;
+  if (s.includes("dit") || s.includes("vae") || s.includes("render") || s.includes("decode")) {
+    return 2;
+  }
+  if (s.includes("lm") || s.includes("token") || s.includes("music")) return 1;
+  return 0;
+}
+
 export function MusicPage({ onModelActivity }: MusicPageProps) {
+  const [subTab, setSubTab] = useState<MusicTab>("studio");
   const [presets, setPresets] = useState<MusicPreset[]>([]);
-  const [selectedPreset, setSelectedPreset] = useState<string>("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [selectedPreset, setSelectedPreset] = useState("");
+
   const [prompt, setPrompt] = useState(
-    "Warm lo-fi synthwave instrumental with mellow electric piano, crisp vinyl drums, and airy pads.",
+    "Warm cinematic synthwave and soft acoustic guitar pulse for a late-night coding session, atmospheric pads, crisp electronic drums",
   );
+  const [withLyrics, setWithLyrics] = useState(false);
   const [lyrics, setLyrics] = useState("");
-  const [durationSecs, setDurationSecs] = useState<number>(30);
-  const [bpm, setBpm] = useState<number>(110);
-  const [seed, setSeed] = useState<string>("");
-  const [unloadAfter, setUnloadAfter] = useState<boolean>(false);
+  const [durationSecs, setDurationSecs] = useState(30);
+  const [bpmInput, setBpmInput] = useState("");
+  const [mode, setMode] = useState<ExecMode>("streamed");
+  const [seedInput, setSeedInput] = useState("");
+  const [useAbc, setUseAbc] = useState(false);
 
-  const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
+  const [job, setJob] = useState<JobRecord | null>(null);
+  const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [artifactId, setArtifactId] = useState<string | null>(null);
-  const [history, setHistory] = useState<HistoryItem[]>([]);
 
-  const loadPresetsAndHistory = useCallback(async () => {
+  const [activeArtifact, setActiveArtifact] = useState<HistoryEntry | null>(null);
+  const [saveTitle, setSaveTitle] = useState("Untitled Track");
+  const [savingLibrary, setSavingLibrary] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [copiedCli, setCopiedCli] = useState(false);
+
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [library, setLibrary] = useState<SavedSongMeta[]>([]);
+  const [libraryQuery, setLibraryQuery] = useState("");
+
+  const unsubRef = useRef<(() => void) | null>(null);
+
+  const refreshHistory = useCallback(async () => {
+    const items = await fetchHistory("music", 30);
+    setHistory(items);
+    setActiveArtifact((cur) => cur ?? items[0] ?? null);
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
     try {
-      const [pRes, hRes] = await Promise.all([
-        fetch("/v1/music/presets"),
-        fetch("/v1/history?capability=music&limit=12"),
-      ]);
-      if (pRes.ok) {
-        const data = (await pRes.json()) as { presets?: MusicPreset[] };
-        setPresets(data.presets ?? []);
-      }
-      if (hRes.ok) {
-        const hData = (await hRes.json()) as { items?: HistoryItem[] };
-        setHistory(hData.items ?? []);
-      }
+      const resp = await fetch("/v1/music/library");
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { songs?: SavedSongMeta[] };
+      setLibrary(data.songs ?? []);
     } catch {
-      // Ignore transient errors while daemon starts.
+      // ignore
     }
   }, []);
 
   useEffect(() => {
-    void loadPresetsAndHistory();
-  }, [loadPresetsAndHistory]);
+    void fetch("/v1/music/presets")
+      .then((r) => (r.ok ? r.json() : { presets: [] }))
+      .then((data: { presets?: MusicPreset[] }) => {
+        setPresets(data.presets ?? []);
+      })
+      .catch(() => {});
+    void refreshHistory();
+    void refreshLibrary();
+    return () => {
+      unsubRef.current?.();
+    };
+  }, [refreshHistory, refreshLibrary]);
 
+  const isRunning =
+    job !== null &&
+    (job.state === "queued" || job.state === "loading_model" || job.state === "running");
+
+  // 250ms elapsed timer while generating.
   useEffect(() => {
-    if (!activeJob || ["completed", "failed", "cancelled"].includes(activeJob.state)) {
-      return;
-    }
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await fetch(`/v1/jobs/${activeJob.id}`);
-        if (!res.ok) return;
-        const job = (await res.json()) as JobRecord;
-        setActiveJob(job);
-        if (job.state === "completed") {
-          setArtifactId(job.artifactId ?? null);
-          onModelActivity();
-          void loadPresetsAndHistory();
-        } else if (job.state === "failed") {
-          setError(job.error ?? "Music generation failed");
-          onModelActivity();
-        }
-      } catch {
-        // Ignore transient poll errors.
-      }
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [activeJob, loadPresetsAndHistory, onModelActivity]);
+    if (!isRunning || startedAtMs === null) return;
+    const id = window.setInterval(() => {
+      setElapsedSec((Date.now() - startedAtMs) / 1000);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isRunning, startedAtMs]);
 
-  const busy =
-    activeJob !== null && !["completed", "failed", "cancelled"].includes(activeJob.state);
+  const applyPreset = (p: MusicPreset) => {
+    setSelectedPreset(p.id);
+    setPrompt(p.caption);
+    setDurationSecs(Math.max(15, Math.min(600, p.defaultDurationSecs)));
+    setWithLyrics(!p.instrumental);
+    setBpmInput(""); // Keep BPM automatic unless user explicitly overrides.
+    setSaveTitle(p.label);
+  };
 
-  const handleGenerate = async () => {
-    if (!prompt.trim() || busy) return;
+  const handleGenerate = useCallback(async () => {
+    if (isRunning || (!prompt.trim() && !selectedPreset)) return;
     setError(null);
-    setArtifactId(null);
+    setSavedNotice(null);
+    unsubRef.current?.();
+
+    const parsedBpm = bpmInput.trim() ? Number(bpmInput.trim()) : undefined;
+    const parsedSeed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
+
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (unloadAfter) {
-        headers["X-Tensa-Keep-Alive"] = "0";
-      }
-      const parsedSeed = seed.trim() ? Number(seed.trim()) : undefined;
-      const res = await fetch("/v1/music/generations", {
+      const resp = await fetch("/v1/music/generations", {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          prompt: prompt.trim(),
+          prompt: prompt.trim() || undefined,
           preset: selectedPreset || undefined,
-          lyrics: lyrics.trim() || undefined,
+          lyrics: withLyrics && lyrics.trim() ? lyrics.trim() : "[Instrumental]",
           durationSecs,
-          bpm,
-          seed: Number.isFinite(parsedSeed) ? parsedSeed : undefined,
+          bpm:
+            parsedBpm !== undefined && Number.isFinite(parsedBpm)
+              ? Math.max(20, Math.min(300, Math.round(parsedBpm)))
+              : undefined,
+          seed:
+            parsedSeed !== undefined && Number.isFinite(parsedSeed)
+              ? Math.max(0, Math.floor(parsedSeed))
+              : undefined,
+          mode,
+          useAbc,
         }),
       });
-      if (!res.ok) {
-        const msg = await res.text();
-        throw new Error(msg || `HTTP ${res.status}`);
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `HTTP ${resp.status}`);
       }
-      const job = (await res.json()) as JobRecord;
-      setActiveJob(job);
+      const created = (await resp.json()) as JobRecord;
+      setJob(created);
+      setStartedAtMs(Date.now());
+      setElapsedSec(0);
       onModelActivity();
+
+      unsubRef.current = subscribeJobEvents(
+        created.id,
+        (updated) => {
+          setJob(updated);
+          if (isTerminalJobState(updated.state)) {
+            onModelActivity();
+            if (updated.state === "completed" && updated.artifactId) {
+              void fetchArtifactMeta(updated.artifactId).then((entry) => {
+                if (entry) {
+                  setActiveArtifact(entry);
+                  setSaveTitle(entry.title.slice(0, 48) || "Untitled Track");
+                }
+                void refreshHistory();
+              });
+            } else if (updated.state === "failed") {
+              setError(updated.error ?? "Music generation failed");
+            }
+          }
+        },
+        (errMsg) => setError(errMsg),
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, [
+    isRunning,
+    prompt,
+    selectedPreset,
+    withLyrics,
+    lyrics,
+    durationSecs,
+    bpmInput,
+    seedInput,
+    mode,
+    useAbc,
+    onModelActivity,
+    refreshHistory,
+  ]);
 
   const handleCancel = async () => {
-    if (!activeJob) return;
-    await fetch(`/v1/jobs/${activeJob.id}/cancel`, { method: "POST" });
+    if (!job) return;
+    await cancelRuntimeJob(job.id);
+    unsubRef.current?.();
+    onModelActivity();
   };
 
+  const handleSaveToLibrary = async () => {
+    if (!activeArtifact || !saveTitle.trim() || savingLibrary) return;
+    setSavingLibrary(true);
+    setError(null);
+    setSavedNotice(null);
+    try {
+      const resp = await fetch("/v1/music/library", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          artifactId: activeArtifact.id,
+          title: saveTitle.trim(),
+          preset: selectedPreset || undefined,
+        }),
+      });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `HTTP ${resp.status}`);
+      }
+      setSavedNotice(`Saved "${saveTitle.trim()}" to Library`);
+      await refreshLibrary();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingLibrary(false);
+    }
+  };
+
+  const handleDeleteLibrarySong = async (id: string) => {
+    await fetch(`/v1/music/library/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await refreshLibrary();
+  };
+
+  const handleRemixSong = (song: SavedSongMeta) => {
+    setPrompt(song.caption);
+    const isInst = !song.lyrics || song.lyrics.trim() === "[Instrumental]";
+    setWithLyrics(!isInst);
+    setLyrics(isInst ? "" : song.lyrics);
+    if (song.durationSecs > 0) {
+      setDurationSecs(Math.max(15, Math.min(600, Math.round(song.durationSecs))));
+    }
+    setBpmInput(song.bpm ? String(song.bpm) : "");
+    setSeedInput(song.seed !== undefined && song.seed !== null ? String(song.seed) : "");
+    setSelectedPreset(song.preset ?? "");
+    if (song.mode === "whole-song" || song.mode === "wholeSong") setMode("wholeSong");
+    else if (song.mode === "staged") setMode("staged");
+    else setMode("streamed");
+    setSaveTitle(`${song.title} (Remix)`);
+    setSubTab("studio");
+  };
+
+  const handleDeleteHistory = async (id: string) => {
+    await deleteArtifact(id);
+    if (activeArtifact?.id === id) setActiveArtifact(null);
+    await refreshHistory();
+  };
+
+  const filteredPresets = useMemo(() => {
+    if (categoryFilter === "all") return presets;
+    return presets.filter((p) =>
+      p.category.toLowerCase().includes(categoryFilter.toLowerCase()),
+    );
+  }, [presets, categoryFilter]);
+
+  const filteredLibrary = useMemo(() => {
+    const q = libraryQuery.trim().toLowerCase();
+    if (!q) return library;
+    return library.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.caption.toLowerCase().includes(q) ||
+        (s.preset ?? "").toLowerCase().includes(q),
+    );
+  }, [library, libraryQuery]);
+
+  const jobMeta = (job?.metadata ?? {}) as Record<string, unknown>;
+  const activeArtMeta = (activeArtifact?.metadata ?? {}) as Record<string, unknown>;
+  const plan: MusicPlan | null =
+    (jobMeta.plan as MusicPlan | undefined) ??
+    (activeArtMeta.bpm || activeArtMeta.keyscale
+      ? {
+          bpm: typeof activeArtMeta.bpm === "number" ? activeArtMeta.bpm : undefined,
+          keyscale:
+            typeof activeArtMeta.keyscale === "string" ? activeArtMeta.keyscale : undefined,
+          timesignature:
+            typeof activeArtMeta.timesignature === "string"
+              ? activeArtMeta.timesignature
+              : undefined,
+          language:
+            typeof activeArtMeta.language === "string" ? activeArtMeta.language : undefined,
+          caption:
+            typeof activeArtMeta.refinedCaption === "string"
+              ? activeArtMeta.refinedCaption
+              : undefined,
+        }
+      : null);
+  const abcScore =
+    typeof jobMeta.abc === "string"
+      ? jobMeta.abc
+      : typeof activeArtMeta.abc === "string"
+        ? activeArtMeta.abc
+        : null;
+
+  const progressPct = Math.round((job?.progress ?? 0) * 100);
+  const activeStep = resolveMusicStageStep(
+    typeof jobMeta.stage === "string" ? jobMeta.stage : job?.state,
+    typeof jobMeta.phase === "string" ? jobMeta.phase : job?.stage,
+  );
+  const etaSecs =
+    isRunning && job && job.progress > 0.08 && job.progress < 0.99
+      ? Math.max(1, Math.round((elapsedSec / job.progress) * (1 - job.progress)))
+      : null;
+
+  const promptBytes = utf8ByteLength(prompt);
+  const advancedSummary = [
+    bpmInput ? `${bpmInput} BPM` : null,
+    mode !== "streamed" ? mode : null,
+    seedInput ? `seed ${seedInput}` : null,
+    useAbc ? "ABC" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const cliMirror = useMemo(() => {
+    const parts = [
+      "acemusic compose",
+      `--caption ${JSON.stringify(prompt.trim() || "ambient synth")}`,
+      `--duration ${durationSecs}`,
+    ];
+    if (bpmInput.trim()) parts.push(`--bpm ${bpmInput.trim()}`);
+    if (mode !== "streamed") {
+      parts.push(`--mode ${mode === "wholeSong" ? "whole-song" : mode}`);
+    }
+    if (seedInput.trim()) parts.push(`--seed ${seedInput.trim()}`);
+    if (useAbc) parts.push("--use-abc");
+    if (withLyrics && lyrics.trim()) parts.push(`--lyrics ${JSON.stringify(lyrics.trim())}`);
+    return parts.join(" ");
+  }, [prompt, durationSecs, bpmInput, mode, seedInput, useAbc, withLyrics, lyrics]);
+
   return (
-    <div className="flex h-full flex-col overflow-y-auto p-6">
-      <div className="mx-auto w-full max-w-4xl space-y-6">
-        <div>
-          <h1 className="flex items-center gap-2 text-lg font-semibold text-zinc-100">
-            <Music className="h-5 w-5 text-emerald-400" />
-            Music Studio (ACE-Music-V1-Flash)
-          </h1>
-          <p className="text-xs text-zinc-400">
-            Native Metal 3/4 NAX music generation with 48 kHz 24-bit stereo mastering (-16 LUFS),
-            async job tracking, and on-demand GPU loading.
-          </p>
+    <div className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#FAF9F5] dark:bg-[#141413]">
+      {/* Sub-header with Studio / Library tabs */}
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#E5E2D9] bg-white/80 px-5 dark:border-[#2A2A27] dark:bg-[#181816]/90">
+        <div className="flex items-center gap-3">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#D97757]/15 text-[#D97757]">
+            <Music className="h-4 w-4" />
+          </div>
+          <div>
+            <h1 className="font-serif-editorial text-base font-semibold leading-tight text-[#141413] dark:text-[#F4F3EE]">
+              ACE-Music Studio
+            </h1>
+            <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+              ACE-Music-V1-Flash · -16 LUFS · 24-bit · 48 kHz Stereo Mastering
+            </p>
+          </div>
         </div>
 
-        <div className="grid gap-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
-          {presets.length > 0 && (
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                Style Preset
-              </label>
-              <select
-                value={selectedPreset}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setSelectedPreset(id);
-                  const found = presets.find((p) => p.id === id);
-                  if (found) {
-                    setPrompt(found.caption);
-                    setBpm(found.defaultBpm);
-                    setDurationSecs(found.defaultDurationSecs);
+        <div className="inline-flex rounded-xl border border-[#E5E2D9] bg-[#F5F3EC] p-0.5 dark:border-[#2E2E2B] dark:bg-[#141413]">
+          <button
+            type="button"
+            onClick={() => setSubTab("studio")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              subTab === "studio"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Disc3 className="h-3.5 w-3.5" />
+            Studio
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSubTab("library");
+              void refreshLibrary();
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              subTab === "library"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Library className="h-3.5 w-3.5" />
+            Library ({library.length})
+          </button>
+        </div>
+      </div>
+
+      {subTab === "studio" ? (
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(400px,470px)_minmax(0,1fr)]">
+          {/* Left Composer Column */}
+          <aside className="flex min-h-0 flex-col space-y-4 overflow-y-auto border-b border-[#E5E2D9] bg-[#F5F3EC]/70 p-4 lg:border-r lg:border-b-0 dark:border-[#2A2A27] dark:bg-[#181816]">
+            {/* Step 1: Style Presets */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  1. Style Inspiration ({presets.length})
+                </span>
+                {selectedPreset && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPreset("")}
+                    className="text-[11px] text-[#D97757] hover:underline"
+                  >
+                    Clear preset
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {CATEGORY_CHIPS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setCategoryFilter(c.id)}
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                      categoryFilter === c.id
+                        ? "bg-[#D97757] text-white"
+                        : "border border-[#E5E2D9] bg-white text-[#6B6A64] hover:border-[#D97757]/50 dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#9E9C94]"
+                    }`}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid max-h-48 grid-cols-2 gap-1.5 overflow-y-auto pr-0.5">
+                {filteredPresets.map((p) => {
+                  const active = selectedPreset === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => applyPreset(p)}
+                      className={`rounded-xl border p-2 text-left transition ${
+                        active
+                          ? "border-[#D97757] bg-[#D97757]/12 dark:bg-[#D97757]/20"
+                          : "border-[#E5E2D9] bg-white hover:border-[#D97757]/50 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                      }`}
+                    >
+                      <div className="truncate text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        {p.label}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[#8C8A82]">
+                        <span>{p.defaultDurationSecs}s</span>
+                        <span>·</span>
+                        <span>{p.instrumental ? "Instrumental" : "Vocal"}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Step 2: Prompt & Lyrics */}
+            <div className="space-y-2.5 rounded-2xl border border-[#E5E2D9] bg-white p-3.5 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  2. Describe Music
+                </span>
+                <span
+                  className={`font-mono text-[10px] ${
+                    promptBytes > 4096 ? "text-red-500" : "text-[#8C8A82]"
+                  }`}
+                >
+                  {promptBytes} / 4096 B
+                </span>
+              </div>
+              <textarea
+                rows={4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleGenerate();
                   }
                 }}
-                className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500"
-              >
-                <option value="">Custom prompt</option>
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label} ({p.defaultBpm} BPM · {p.defaultDurationSecs}s)
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              Musical Prompt / Style Caption
-            </label>
-            <textarea
-              rows={3}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 p-3 text-sm text-zinc-100 outline-none focus:border-emerald-500"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-              Lyrics (Optional — leave empty for instrumental)
-            </label>
-            <textarea
-              rows={3}
-              value={lyrics}
-              onChange={(e) => setLyrics(e.target.value)}
-              placeholder="[Verse] ..."
-              className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 p-3 text-sm text-zinc-100 outline-none focus:border-emerald-500"
-            />
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div>
-              <div className="mb-1 flex justify-between text-xs text-zinc-400">
-                <span>Duration</span>
-                <span className="font-mono text-zinc-200">{durationSecs}s</span>
-              </div>
-              <input
-                type="range"
-                min={10}
-                max={180}
-                step={5}
-                value={durationSecs}
-                onChange={(e) => setDurationSecs(Number(e.target.value))}
-                className="w-full accent-emerald-500"
+                placeholder="Genre, instruments, mood, tempo feel, production aesthetic…"
+                className="w-full rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-2.5 text-xs leading-relaxed outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
               />
-            </div>
 
-            <div>
-              <div className="mb-1 flex justify-between text-xs text-zinc-400">
-                <span>Tempo</span>
-                <span className="font-mono text-zinc-200">{bpm} BPM</span>
-              </div>
-              <input
-                type="range"
-                min={50}
-                max={200}
-                step={2}
-                value={bpm}
-                onChange={(e) => setBpm(Number(e.target.value))}
-                className="w-full accent-emerald-500"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs text-zinc-400">Seed (Optional)</label>
-              <input
-                type="text"
-                value={seed}
-                onChange={(e) => setSeed(e.target.value)}
-                placeholder="Random"
-                className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-3 py-1.5 text-sm text-zinc-100 outline-none focus:border-emerald-500"
-              />
-            </div>
-          </div>
-
-          {activeJob && busy && (
-            <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
-              <div className="flex items-center justify-between text-xs text-zinc-300">
-                <span>
-                  {activeJob.state}: {activeJob.stage}
-                </span>
-                <span className="font-mono">{Math.round(activeJob.progress * 100)}%</span>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                <div
-                  className="h-full bg-emerald-500 transition-all"
-                  style={{ width: `${Math.round(activeJob.progress * 100)}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-3 py-2 text-xs text-red-300">
-              {error}
-            </div>
-          )}
-
-          <div className="flex items-center justify-between pt-1">
-            <label className="flex items-center gap-2 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                checked={unloadAfter}
-                onChange={(e) => setUnloadAfter(e.target.checked)}
-                className="rounded border-zinc-700 accent-emerald-500"
-              />
-              Unload GPU immediately after generation
-            </label>
-            <div className="flex items-center gap-2">
-              {busy && (
+              {/* Instrumental vs Lyrics Segmented Switch */}
+              <div className="grid grid-cols-2 gap-1 rounded-xl border border-[#E5E2D9] bg-[#F5F3EC] p-0.5 dark:border-[#2E2E2B] dark:bg-[#141413]">
                 <button
                   type="button"
-                  onClick={() => void handleCancel()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 hover:bg-zinc-800"
+                  onClick={() => setWithLyrics(false)}
+                  className={`rounded-lg py-1 text-xs font-medium transition ${
+                    !withLyrics
+                      ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                      : "text-[#6B6A64] dark:text-[#9E9C94]"
+                  }`}
                 >
-                  <XCircle className="h-3.5 w-3.5" />
-                  Cancel
+                  Instrumental
                 </button>
-              )}
-              <button
-                type="button"
-                disabled={busy || !prompt.trim()}
-                onClick={() => void handleGenerate()}
-                className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {busy ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Generating…
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="h-4 w-4" />
-                    Generate Music
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {artifactId && (
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-900/50 bg-emerald-950/20 p-4">
-            <audio controls src={`/v1/artifacts/${artifactId}`} className="min-w-[260px] flex-1" />
-            <a
-              href={`/v1/artifacts/${artifactId}`}
-              download={`tensa-music-${artifactId.slice(0, 8)}.wav`}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Download 24-bit WAV
-            </a>
-          </div>
-        )}
-
-        {history.length > 0 && (
-          <div className="space-y-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Recent Generated Tracks
-            </h2>
-            <div className="divide-y divide-zinc-800/80 rounded-xl border border-zinc-800 bg-zinc-900/40">
-              {history.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                <button
+                  type="button"
+                  onClick={() => setWithLyrics(true)}
+                  className={`rounded-lg py-1 text-xs font-medium transition ${
+                    withLyrics
+                      ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                      : "text-[#6B6A64] dark:text-[#9E9C94]"
+                  }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium text-zinc-200">
-                      {item.title || item.id}
-                    </div>
-                    <div className="text-zinc-500">
-                      {item.modelId} · {(item.sizeBytes / (1024 * 1024)).toFixed(2)} MiB
+                  With Lyrics
+                </button>
+              </div>
+
+              {withLyrics && (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap gap-1">
+                    {LYRIC_TAGS.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() =>
+                          setLyrics((prev) =>
+                            prev.trim() ? `${prev.trimEnd()}\n\n${tag}\n` : `${tag}\n`,
+                          )
+                        }
+                        className="rounded-md border border-[#E5E2D9] bg-[#FAF9F5] px-2 py-0.5 font-mono text-[10px] text-[#57564F] hover:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#B5B3AB]"
+                      >
+                        + {tag}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={lyrics}
+                    onChange={(e) => setLyrics(e.target.value)}
+                    placeholder="[Verse]\nNeon lights along the wet street..."
+                    className="w-full rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-2.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  />
+                </div>
+              )}
+
+              {/* Duration Slider + Quick Pills (15..600s) */}
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Duration
+                  </span>
+                  <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                    {durationSecs}s ({Math.floor(durationSecs / 60)}m {durationSecs % 60}s)
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={15}
+                  max={600}
+                  step={5}
+                  value={durationSecs}
+                  onChange={(e) => setDurationSecs(Number(e.target.value))}
+                  className="w-full accent-[#D97757]"
+                />
+                <div className="flex flex-wrap gap-1">
+                  {DURATION_QUICK.map((d) => (
+                    <button
+                      key={d.secs}
+                      type="button"
+                      onClick={() => setDurationSecs(d.secs)}
+                      className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] transition ${
+                        durationSecs === d.secs
+                          ? "bg-[#D97757] text-white"
+                          : "border border-[#E5E2D9] text-[#6B6A64] hover:border-[#D97757]/50 dark:border-[#2E2E2B] dark:text-[#9E9C94]"
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Collapsible Advanced Settings */}
+            <details className="rounded-2xl border border-[#E5E2D9] bg-white p-3 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+              <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                <span>Advanced Settings</span>
+                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#8C8A82]">
+                  {advancedSummary || "Auto"}
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </span>
+              </summary>
+              <div className="mt-3 space-y-3 border-t border-[#ECE9DF] pt-3 dark:border-[#2A2A27]">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      BPM (blank = Auto)
+                    </span>
+                    <input
+                      type="number"
+                      min={20}
+                      max={300}
+                      placeholder="Auto"
+                      value={bpmInput}
+                      onChange={(e) => setBpmInput(e.target.value)}
+                      className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      Schedule Mode
+                    </span>
+                    <select
+                      value={mode}
+                      onChange={(e) => setMode(e.target.value as ExecMode)}
+                      className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                    >
+                      <option value="streamed">Streamed (Recommended)</option>
+                      <option value="wholeSong">Whole-Song (Global Coherence)</option>
+                      <option value="staged">Staged (Low Memory)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="flex items-end gap-2">
+                  <label className="flex-1 space-y-1">
+                    <span className="block text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      Seed (optional)
+                    </span>
+                    <input
+                      type="number"
+                      placeholder="Random"
+                      value={seedInput}
+                      onChange={(e) => setSeedInput(e.target.value)}
+                      className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    title="Randomize seed"
+                    onClick={() => setSeedInput(String(Math.floor(Math.random() * 1_000_000)))}
+                    className="inline-flex h-8 items-center justify-center rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 text-[#57564F] hover:bg-[#F2EFE7] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#B5B3AB]"
+                  >
+                    <Dices className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-[#57564F] dark:text-[#B5B3AB]">
+                  <input
+                    type="checkbox"
+                    checked={useAbc}
+                    onChange={(e) => setUseAbc(e.target.checked)}
+                    className="accent-[#D97757]"
+                  />
+                  <span>Enable ABC symbolic notation intermediate stage</span>
+                </label>
+              </div>
+            </details>
+
+            {error && (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300">
+                {error}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={isRunning || (!prompt.trim() && !selectedPreset) || promptBytes > 4096}
+              onClick={() => void handleGenerate()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#D97757] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#C66545] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isRunning ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              {isRunning ? "Composing…" : "Compose Music (⌘+Enter)"}
+            </button>
+          </aside>
+
+          {/* Right Stage: Live 4-Stage SSE Pipeline + Plan/ABC + Waveform Player + History */}
+          <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-5">
+            <div className="w-full space-y-4">
+              {/* Step 3: Live 4-Stage Progress & Telemetry Card */}
+              <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        isRunning
+                          ? "animate-pulse bg-[#D97757]"
+                          : job?.state === "completed"
+                            ? "bg-emerald-500"
+                            : "bg-[#B8B5AC]"
+                      }`}
+                    />
+                    <span>3. Generation Pipeline</span>
+                  </div>
+                  {isRunning && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancel()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-600 hover:bg-red-500/20 dark:text-red-300"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      Cancel
+                    </button>
+                  )}
+                </div>
+
+                {/* 4-Stage Pipeline Pills */}
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    { idx: 0, label: "1. Plan" },
+                    { idx: 1, label: "2. Acoustic Tokens" },
+                    { idx: 2, label: "3. Audio Render" },
+                    { idx: 3, label: "4. Master WAV" },
+                  ].map((st) => {
+                    const done = activeStep > st.idx || job?.state === "completed";
+                    const active = isRunning && activeStep === st.idx;
+                    return (
+                      <div
+                        key={st.label}
+                        className={`rounded-xl border px-3 py-1.5 text-center text-xs font-medium transition ${
+                          done
+                            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            : active
+                              ? "border-[#D97757] bg-[#D97757]/12 text-[#C66545] dark:text-[#E89174]"
+                              : "border-[#E5E2D9] bg-[#FAF9F5] text-[#8C8A82] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                        }`}
+                      >
+                        {st.label}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Progress Bar */}
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#ECE9DF] dark:bg-[#262624]">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      isRunning ? "shimmer-bar" : "bg-[#D97757]"
+                    }`}
+                    style={{ width: `${job ? Math.max(2, progressPct) : 0}%` }}
+                  />
+                </div>
+
+                <div className="mt-2 flex items-center justify-between text-xs text-[#57564F] dark:text-[#B5B3AB]">
+                  <span className="truncate">
+                    {typeof jobMeta.detail === "string"
+                      ? jobMeta.detail
+                      : job?.stage ?? "Ready to compose"}
+                  </span>
+                  <span className="font-mono font-semibold">{progressPct}%</span>
+                </div>
+
+                {/* 4-Cell Telemetry Grid */}
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div className="rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] px-3 py-2 dark:border-[#2A2A27] dark:bg-[#141413]">
+                    <div className="text-[10px] text-[#8C8A82]">Substep</div>
+                    <div className="mt-0.5 truncate font-mono text-xs font-semibold">
+                      {typeof jobMeta.phase === "string" ? jobMeta.phase : "—"}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <audio
-                      controls
-                      preload="none"
-                      src={`/v1/artifacts/${item.id}`}
-                      className="h-8 w-52"
-                    />
-                    <a
-                      href={`/v1/artifacts/${item.id}`}
-                      download={`${item.id}.wav`}
-                      className="rounded-md border border-zinc-700 p-1.5 text-zinc-400 hover:text-zinc-100"
-                    >
-                      <Play className="h-3 w-3" />
-                    </a>
+                  <div className="rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] px-3 py-2 dark:border-[#2A2A27] dark:bg-[#141413]">
+                    <div className="text-[10px] text-[#8C8A82]">Acoustic Tokens</div>
+                    <div className="mt-0.5 font-mono text-xs font-semibold">
+                      {typeof jobMeta.generatedTokens === "number"
+                        ? `${jobMeta.generatedTokens} / ${jobMeta.targetTokens ?? "?"}`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] px-3 py-2 dark:border-[#2A2A27] dark:bg-[#141413]">
+                    <div className="text-[10px] text-[#8C8A82]">Decoded Frames (25Hz)</div>
+                    <div className="mt-0.5 font-mono text-xs font-semibold">
+                      {typeof jobMeta.decodedFrames === "number"
+                        ? jobMeta.decodedFrames
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] px-3 py-2 dark:border-[#2A2A27] dark:bg-[#141413]">
+                    <div className="text-[10px] text-[#8C8A82]">Elapsed / ETA</div>
+                    <div className="mt-0.5 font-mono text-xs font-semibold">
+                      {elapsedSec > 0 ? `${elapsedSec.toFixed(1)}s` : "—"}
+                      {etaSecs !== null ? ` / ~${etaSecs}s` : ""}
+                    </div>
                   </div>
                 </div>
-              ))}
+
+                {/* Musical Plan & ABC Score Reveal */}
+                {plan && (
+                  <div className="mt-3 rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3 text-xs dark:border-[#2E2E2B] dark:bg-[#141413]">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                      <span className="font-sans font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        Musical Plan:
+                      </span>
+                      {plan.bpm && (
+                        <span className="rounded bg-[#D97757]/15 px-2 py-0.5 text-[#C66545] dark:text-[#E89174]">
+                          {plan.bpm} BPM
+                        </span>
+                      )}
+                      {plan.keyscale && (
+                        <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
+                          {plan.keyscale}
+                        </span>
+                      )}
+                      {plan.timesignature && (
+                        <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
+                          {plan.timesignature}
+                        </span>
+                      )}
+                      {plan.language && (
+                        <span className="rounded bg-white px-2 py-0.5 dark:bg-[#222220]">
+                          {plan.language}
+                        </span>
+                      )}
+                    </div>
+                    {plan.caption && (
+                      <p className="mt-1.5 text-[11px] text-[#57564F] dark:text-[#A3A199]">
+                        {plan.caption}
+                      </p>
+                    )}
+                    {abcScore && (
+                      <pre className="mt-2 max-h-36 overflow-auto rounded-lg bg-[#161614] p-2.5 font-mono text-[11px] text-[#E7E5DF]">
+                        {abcScore}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Step 4: Mastered Waveform Player + Save to Library + CLI Mirror */}
+              <div className="space-y-3 rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                    4. Audition &amp; Export
+                  </span>
+                  <span className="rounded-full border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-0.5 font-mono text-[10px] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#9E9C94]">
+                    -16 LUFS · 24-bit · 48 kHz · Space to play/pause
+                  </span>
+                </div>
+
+                <WaveformPlayer
+                  compact
+                  src={activeArtifact?.url ?? null}
+                  enableSpaceShortcut={subTab === "studio"}
+                  height={84}
+                  extraControls={
+                    activeArtifact ? (
+                      <a
+                        href={activeArtifact.url}
+                        download={`${saveTitle.trim() || "track"}.wav`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E2D9] px-2.5 py-1 text-xs font-medium transition hover:bg-[#F5F3EC] dark:border-[#2E2E2B] dark:hover:bg-[#262624]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download WAV ({formatBytes(activeArtifact.sizeBytes)})
+                      </a>
+                    ) : null
+                  }
+                />
+
+                {activeArtifact && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-[#ECE9DF] pt-3 dark:border-[#2A2A27]">
+                    <input
+                      value={saveTitle}
+                      onChange={(e) => setSaveTitle(e.target.value)}
+                      placeholder="Track title…"
+                      className="min-w-[180px] flex-1 rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-3 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingLibrary || !saveTitle.trim()}
+                      onClick={() => void handleSaveToLibrary()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#D97757] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#C66545] disabled:opacity-45"
+                    >
+                      <BookmarkPlus className="h-3.5 w-3.5" />
+                      {savingLibrary ? "Saving…" : "Save to Library"}
+                    </button>
+                    {savedNotice && (
+                      <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                        {savedNotice}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Equivalent CLI Command Mirror */}
+                <div className="rounded-xl border border-[#ECE9DF] bg-[#FAF9F5] p-2.5 dark:border-[#2A2A27] dark:bg-[#141413]">
+                  <div className="mb-1 flex items-center justify-between text-[10px] text-[#8C8A82]">
+                    <span>Equivalent CLI</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(cliMirror).then((ok) => {
+                          if (ok) {
+                            setCopiedCli(true);
+                            setTimeout(() => setCopiedCli(false), 1600);
+                          }
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-[#141413] dark:hover:text-[#F4F3EE]"
+                    >
+                      {copiedCli ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedCli ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <code className="block overflow-x-auto font-mono text-[11px] whitespace-nowrap text-[#57564F] dark:text-[#B5B3AB]">
+                    {cliMirror}
+                  </code>
+                </div>
+              </div>
+
+              {/* Recent Generated Session History */}
+              <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                <div className="mb-2.5 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                    Recent Generations ({history.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshHistory()}
+                    className="rounded p-1 text-[#6B6A64] hover:bg-black/5 dark:hover:bg-white/10"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {history.length === 0 ? (
+                  <p className="text-xs text-[#8C8A82]">No generated tracks yet.</p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
+                    {history.map((item) => {
+                      const m = (item.metadata ?? {}) as Record<string, unknown>;
+                      const selected = activeArtifact?.id === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`group flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+                            selected
+                              ? "border-[#D97757] bg-[#D97757]/10"
+                              : "border-[#ECE9DF] bg-[#FAF9F5] hover:border-[#D97757]/40 dark:border-[#2A2A27] dark:bg-[#141413]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveArtifact(item);
+                              setSaveTitle(item.title.slice(0, 48));
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate font-medium text-[#141413] dark:text-[#F4F3EE]">
+                              {item.title}
+                            </div>
+                            <div className="mt-0.5 font-mono text-[10px] text-[#8C8A82]">
+                              {typeof m.bpm === "number" ? `${m.bpm} BPM · ` : ""}
+                              {typeof m.durationSecs === "number"
+                                ? `${m.durationSecs.toFixed(0)}s · `
+                                : ""}
+                              {formatBytes(item.sizeBytes)} · {formatTimeAgo(item.createdAtUnixS)}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete"
+                            onClick={() => void handleDeleteHistory(item.id)}
+                            className="rounded p-1 text-[#8C8A82] opacity-0 transition hover:bg-red-500/15 hover:text-red-500 group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="pb-2 text-center text-[11px] text-[#8C8A82]">
+                Powered by ACE-Music-V1-Flash (ACE Music · acemusic.ai)
+              </div>
             </div>
+          </section>
+        </div>
+      ) : (
+        /* Persistent Song Library View */
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5">
+          <div className="w-full space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="relative min-w-[260px] flex-1 max-w-md">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#8C8A82]" />
+                <input
+                  value={libraryQuery}
+                  onChange={(e) => setLibraryQuery(e.target.value)}
+                  placeholder="Search saved tracks by title, prompt, or preset…"
+                  className="w-full rounded-xl border border-[#E5E2D9] bg-white py-2 pr-3 pl-9 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshLibrary()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-xs font-medium hover:bg-[#F5F3EC] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:hover:bg-[#262624]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh
+              </button>
+            </div>
+
+            {filteredLibrary.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[#DFDCD2] bg-white/60 py-16 text-center text-xs text-[#8C8A82] dark:border-[#2E2E2B] dark:bg-[#181816]">
+                No saved songs in Library yet. Compose a track in Studio and click{" "}
+                <strong>Save to Library</strong>.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {filteredLibrary.map((song) => (
+                  <div
+                    key={song.id}
+                    className="flex flex-col justify-between gap-3 rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="font-serif-editorial text-base font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                          {song.title}
+                        </h3>
+                        <button
+                          type="button"
+                          title="Delete saved track"
+                          onClick={() => void handleDeleteLibrarySong(song.id)}
+                          className="rounded p-1 text-[#8C8A82] transition hover:bg-red-500/15 hover:text-red-500"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1 font-mono text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        {song.bpm && (
+                          <span className="rounded bg-[#D97757]/12 px-2 py-0.5 text-[#C66545] dark:text-[#E89174]">
+                            {song.bpm} BPM
+                          </span>
+                        )}
+                        {song.keyscale && (
+                          <span className="rounded bg-[#F2EFE7] px-2 py-0.5 dark:bg-[#262624]">
+                            {song.keyscale}
+                          </span>
+                        )}
+                        <span className="rounded bg-[#F2EFE7] px-2 py-0.5 dark:bg-[#262624]">
+                          {song.durationSecs.toFixed(0)}s
+                        </span>
+                        <span className="rounded bg-[#F2EFE7] px-2 py-0.5 dark:bg-[#262624]">
+                          {formatBytes(song.wavBytes)}
+                        </span>
+                        {song.seed !== undefined && song.seed !== null && (
+                          <span className="rounded bg-[#F2EFE7] px-2 py-0.5 dark:bg-[#262624]">
+                            seed {song.seed}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="line-clamp-2 text-xs text-[#57564F] dark:text-[#A3A199]">
+                        {song.caption}
+                      </p>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      <audio
+                        controls
+                        src={`/v1/music/library/${encodeURIComponent(song.id)}/audio.wav`}
+                        className="h-9 w-full"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleRemixSong(song)}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#D97757]/50 bg-[#D97757]/10 px-3 py-1.5 text-xs font-medium text-[#C66545] transition hover:bg-[#D97757]/20 dark:text-[#E89174]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Remix in Studio
+                        </button>
+                        <a
+                          href={`/v1/music/library/${encodeURIComponent(song.id)}/audio.wav`}
+                          download={`${song.title}.wav`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E5E2D9] px-3 py-1.5 text-xs font-medium transition hover:bg-[#F5F3EC] dark:border-[#2E2E2B] dark:hover:bg-[#262624]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          WAV
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -19,7 +19,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderMap, HeaderName, HeaderValue, Method, header},
     middleware as axum_mw,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use qwen4_rs_core::ServerConfig;
 use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
@@ -196,6 +196,14 @@ pub fn build_chat_v1_router(state: AppState) -> Router {
         .route("/state/{id}", delete(routes::state::delete_state))
         .route("/sandbox/run", post(routes::sandbox::run_sandbox))
         .route(
+            "/users",
+            get(routes::conversations::list_users).post(routes::conversations::create_user),
+        )
+        .route(
+            "/users/{id}",
+            patch(routes::conversations::update_user).delete(routes::conversations::delete_user),
+        )
+        .route(
             "/conversations",
             get(routes::conversations::list_conversations),
         )
@@ -278,6 +286,7 @@ pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Rout
                 Method::GET,
                 Method::POST,
                 Method::PUT,
+                Method::PATCH,
                 Method::DELETE,
                 Method::OPTIONS,
             ]))
@@ -287,6 +296,7 @@ pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Rout
                 HeaderName::from_static("x-api-key"),
                 HeaderName::from_static("anthropic-version"),
                 HeaderName::from_static(KEEP_ALIVE_HEADER),
+                HeaderName::from_static(routes::conversations::USER_ID_HEADER),
             ]));
         router.layer(cors)
     } else {

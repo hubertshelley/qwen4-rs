@@ -42,6 +42,7 @@ indextts = [
     "tts",
     "dep:index-tts-rs-core",
     "dep:index-tts-rs-director",
+    "dep:secrecy",
     "dep:tempfile",
 ]
 music = [

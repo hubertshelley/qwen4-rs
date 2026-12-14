@@ -9,12 +9,15 @@ import type {
   ToolCallItem,
 } from "./types";
 
-function authHeaders(apiKey: string): Record<string, string> {
+function authHeaders(apiKey: string, userId?: string): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
   if (apiKey.trim()) {
     headers["Authorization"] = `Bearer ${apiKey.trim()}`;
+  }
+  if (userId && userId.trim()) {
+    headers["X-Tensa-User"] = userId.trim();
   }
   return headers;
 }
@@ -72,10 +75,11 @@ export async function forkState(
 
 export async function fetchConversationsFromDb(
   apiKey: string,
+  userId = "default",
 ): Promise<{ conversations: Conversation[]; persistent: boolean } | null> {
   try {
     const res = await fetch("/v1/conversations", {
-      headers: authHeaders(apiKey),
+      headers: authHeaders(apiKey, userId),
     });
     if (!res.ok) return null;
     const body = (await res.json()) as {
@@ -96,13 +100,15 @@ export async function fetchConversationsFromDb(
 export async function saveConversationToDb(
   conv: Conversation,
   apiKey: string,
+  userId = "default",
 ): Promise<void> {
   try {
     await fetch(`/v1/conversations/${encodeURIComponent(conv.id)}`, {
       method: "PUT",
-      headers: authHeaders(apiKey),
+      headers: authHeaders(apiKey, userId),
       body: JSON.stringify({
         id: conv.id,
+        userId,
         title: conv.title,
         model: conv.model,
         apiMode: conv.apiMode,
@@ -120,11 +126,12 @@ export async function saveConversationToDb(
 export async function deleteConversationFromDb(
   id: string,
   apiKey: string,
+  userId = "default",
 ): Promise<void> {
   try {
     await fetch(`/v1/conversations/${encodeURIComponent(id)}`, {
       method: "DELETE",
-      headers: authHeaders(apiKey),
+      headers: authHeaders(apiKey, userId),
     });
   } catch {
     // Non-fatal
@@ -133,10 +140,11 @@ export async function deleteConversationFromDb(
 
 export async function fetchStudioSettingsFromDb(
   apiKey: string,
+  userId = "default",
 ): Promise<Partial<ChatSettings> | null> {
   try {
     const res = await fetch("/v1/studio/settings", {
-      headers: authHeaders(apiKey),
+      headers: authHeaders(apiKey, userId),
     });
     if (!res.ok) return null;
     const body = (await res.json()) as { settings?: Partial<ChatSettings> | null };
@@ -149,13 +157,14 @@ export async function fetchStudioSettingsFromDb(
 export async function saveStudioSettingsToDb(
   settings: ChatSettings,
   apiKey: string,
+  userId = "default",
 ): Promise<void> {
   try {
     const { apiKey: _secret, ...persistable } = settings;
     void _secret;
     await fetch("/v1/studio/settings", {
       method: "PUT",
-      headers: authHeaders(apiKey),
+      headers: authHeaders(apiKey, userId),
       body: JSON.stringify(persistable),
     });
   } catch {

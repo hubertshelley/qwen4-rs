@@ -348,15 +348,23 @@ pub async fn runtime_events(
     });
 
     let rx = state.models.subscribe_events();
-    let live_stream = stream::unfold(rx, |mut rx| async move {
+    let shutdown_rx = state.shutdown.subscribe();
+    let live_stream = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
-                    return Some((Ok(Event::default().event("runtime").data(data)), rx));
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = crate::wait_shutdown_rx(&mut shutdown_rx) => return None,
+                recv = rx.recv() => match recv {
+                    Ok(ev) => {
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
+                        return Some((Ok(Event::default().event("runtime").data(data)), (rx, shutdown_rx)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
@@ -397,27 +405,37 @@ pub async fn job_events(State(state): State<TensaServerState>, Path(id): Path<St
         Ok(pair) => pair,
         Err(err) => return error_response(err),
     };
+    let already_terminal = snapshot.state.is_terminal();
     let initial_data = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned());
     let initial = stream::once(async move {
         Ok::<Event, Infallible>(Event::default().event("job").data(initial_data))
     });
-    let live = stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev.job).unwrap_or_else(|_| "{}".to_owned());
-                    let is_terminal = ev.job.state.is_terminal();
-                    let event = Event::default().event("job").data(data);
-                    if is_terminal {
-                        return Some((Ok(event), rx));
-                    }
-                    return Some((Ok(event), rx));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+    let shutdown_rx = state.shutdown.subscribe();
+    let live = stream::unfold(
+        (rx, shutdown_rx, already_terminal),
+        |(mut rx, mut shutdown_rx, finished)| async move {
+            if finished || *shutdown_rx.borrow() {
+                return None;
             }
-        }
-    });
+            loop {
+                tokio::select! {
+                    biased;
+                    () = crate::wait_shutdown_rx(&mut shutdown_rx) => return None,
+                    recv = rx.recv() => match recv {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev.job)
+                                .unwrap_or_else(|_| "{}".to_owned());
+                            let is_terminal = ev.job.state.is_terminal();
+                            let event = Event::default().event("job").data(data);
+                            return Some((Ok(event), (rx, shutdown_rx, is_terminal)));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
     Sse::new(initial.chain(live))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
@@ -441,6 +459,24 @@ pub async fn get_artifact(
         headers.insert(header::CONTENT_TYPE, ct);
     }
     (StatusCode::OK, headers, bytes).into_response()
+}
+
+/// `GET /v1/artifacts/{id}/meta`
+pub async fn get_artifact_meta(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.artifacts.get(&id) {
+        Ok((meta, _)) => {
+            let url = format!("/v1/artifacts/{}", meta.id);
+            Json(tensa_runtime::HistoryEntry {
+                artifact: meta,
+                url,
+            })
+            .into_response()
+        }
+        Err(err) => error_response(err),
+    }
 }
 
 /// `DELETE /v1/artifacts/{id}`

@@ -1,23 +1,26 @@
 //! On-demand IndexTTS-2.5 expressive TTS loader, director script execution (`[[emo=...]]`),
-//! and `.itts_voice` profile management backed by [`tensa_runtime::ModelManager`]
-//! (`clade:RFC-109`).
+//! NDJSON per-utterance streaming, DeepSeek pacing annotation, and `.itts_voice` profile
+//! management backed by [`tensa_runtime::ModelManager`] (`clade:RFC-109`).
 #![forbid(unsafe_code)]
 
-use std::{any::Any, path::PathBuf, sync::Arc, time::Instant};
+use std::{any::Any, path::PathBuf, str::FromStr, sync::Arc, time::Instant};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use index_tts_rs_core::{
     CfmParams, DurationFactor, EmoAlpha, EngineConfig, IndexTtsEngine, Language, SampleRate,
     SamplingParams, SpeakerSource, SynthesisRequest, SynthesisText, Temperature, TopK, VoiceId,
     VoiceStore, config::EmotionVector, dsp::encode_wav_i16_bytes, models::CoreMetal,
     voice::default_voices_dir,
 };
-use index_tts_rs_director::{plan_utterances, prepend_silence};
+use index_tts_rs_director::{Director, DirectorConfig, plan_utterances, prepend_silence};
+use secrecy::SecretString;
 use serde::Serialize;
 use tensa_core::Backend;
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
 };
+use tokio::sync::mpsc;
 
 /// Resident IndexTTS-2.5 synthesis engine registered inside [`tensa_runtime::ModelManager`].
 ///
@@ -147,7 +150,8 @@ impl ModelLoader for IndexTtsLoader {
     }
 }
 
-/// Normalized synthesis parameters forwarded from `/v1/audio/speech` to IndexTTS-2.5.
+/// Normalized synthesis parameters forwarded from `/v1/audio/speech` and
+/// `/v1/audio/indextts/stream` to IndexTTS-2.5.
 #[derive(Debug)]
 pub struct IndexTtsSynthParams<'a> {
     /// Text or `[[emo=...]]` director script to synthesize.
@@ -161,15 +165,28 @@ pub struct IndexTtsSynthParams<'a> {
     /// Optional 8-class emotion vector `[happy, angry, sad, afraid, disgusted, melancholic,
     /// surprised, calm]`.
     pub emo_vector: Option<[f32; 8]>,
+    /// Optional compact emotion spec string (e.g. `"melancholic:0.45,calm:0.25"`).
+    pub emo_spec: Option<&'a str>,
     /// Optional emotion blending alpha (`0.0..=2.0`, default `1.0`).
     pub emo_alpha: Option<f32>,
-    /// Speaking rate multiplier (`0.5..=2.0`, default `1.0`).
+    /// Speaking rate multiplier (`0.25..=4.0`, default `1.0`).
     pub speed: f32,
+    /// Paragraph pause in milliseconds for blank-line / director scripts (`0..=5000`, default
+    /// `600`).
+    pub paragraph_pause_ms: Option<u32>,
+    /// Output sample rate (`22050` native or `48000` bandwidth-extended).
+    pub sample_rate: Option<u32>,
+    /// Enable cross-segment GPT prefix prosody continuity.
+    pub continuity: bool,
     /// Optional GPT sampling temperature (`0.05..=2.0`).
     pub temperature: Option<f32>,
     /// Optional GPT top-k (`0..=8194`, default `3`).
     pub top_k: Option<u32>,
-    /// Optional language tag (`"zh"` or `"en"`).
+    /// Optional deterministic RNG seed.
+    pub seed: Option<u64>,
+    /// Optional greedy decoding toggle.
+    pub greedy: bool,
+    /// Optional language tag (`zh`, `en`, `zh/en`, `yue`, `ja`, `es`, `ar`).
     pub language: Option<&'a str>,
     /// Output format (`"wav"` or `"pcm"`).
     pub format: &'a str,
@@ -198,8 +215,8 @@ pub struct IndexTtsSynthOutcome {
 pub struct IndexTtsVoiceDto {
     /// Voice identifier (without `.itts_voice` suffix).
     pub id: String,
-    /// Human-readable file path on disk.
-    pub path: String,
+    /// Approximate duration of the reference prompt in seconds.
+    pub duration_secs: f32,
     /// File size in bytes.
     pub size_bytes: u64,
 }
@@ -213,33 +230,29 @@ pub async fn list_indextts_voices() -> Vec<IndexTtsVoiceDto> {
     let Ok(entries) = store.list() else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let size_bytes = tokio::fs::metadata(&entry.path)
-            .await
-            .map_or(0, |m| m.len());
-        out.push(IndexTtsVoiceDto {
-            id: entry.voice_id.as_str().to_owned(),
-            path: entry.path.display().to_string(),
-            size_bytes,
-        });
-    }
-    out
+    entries
+        .into_iter()
+        .map(|entry| IndexTtsVoiceDto {
+            id: entry.voice_id,
+            duration_secs: entry.duration_secs,
+            size_bytes: entry.size_bytes,
+        })
+        .collect()
 }
 
-/// Runs expressive synthesis on `engine`, supporting `.itts_voice` profiles, inline reference WAV
-/// cloning, 8-class emotion vectors, and `[[emo=...]]`/`[[pause=...]]`/`[[speed=...]]` director
-/// scripts.
-///
-/// # Errors
-/// Returns a human-readable validation or synthesis error string.
-pub async fn synthesize_indextts(
+struct PreparedIndexTts {
+    base_req: SynthesisRequest,
+    paragraph_pause_ms: u32,
+    _temp_ref_guard: Option<tempfile::NamedTempFile>,
+    _temp_emo_guard: Option<tempfile::NamedTempFile>,
+}
+
+fn prepare_indextts_request(
     engine: &IndexTtsEngine,
-    params: IndexTtsSynthParams<'_>,
-) -> Result<IndexTtsSynthOutcome, String> {
-    let started = Instant::now();
-    let _temp_ref_guard: Option<tempfile::NamedTempFile>;
-    let _temp_emo_guard: Option<tempfile::NamedTempFile>;
+    params: &IndexTtsSynthParams<'_>,
+) -> Result<PreparedIndexTts, String> {
+    let temp_ref_guard: Option<tempfile::NamedTempFile>;
+    let temp_emo_guard: Option<tempfile::NamedTempFile>;
 
     let speaker = if let Some(wav_bytes) = params.ref_wav {
         let mut tmp = tempfile::Builder::new()
@@ -250,14 +263,14 @@ pub async fn synthesize_indextts(
         std::io::Write::write_all(&mut tmp, wav_bytes)
             .map_err(|e| format!("failed to write temp ref wav: {e}"))?;
         let path = tmp.path().to_path_buf();
-        _temp_ref_guard = Some(tmp);
+        temp_ref_guard = Some(tmp);
         SpeakerSource::ReferenceAudio(path)
     } else if let Some(voice_name) = params.voice.map(str::trim).filter(|s| !s.is_empty()) {
-        _temp_ref_guard = None;
+        temp_ref_guard = None;
         let vid = VoiceId::new(voice_name).map_err(|e| format!("invalid IndexTTS voice: {e}"))?;
         SpeakerSource::VoiceId(vid)
     } else {
-        _temp_ref_guard = None;
+        temp_ref_guard = None;
         let voices = engine
             .voice_store()
             .list()
@@ -281,22 +294,14 @@ pub async fn synthesize_indextts(
         std::io::Write::write_all(&mut tmp, wav_bytes)
             .map_err(|e| format!("failed to write temp emo wav: {e}"))?;
         let path = tmp.path().to_path_buf();
-        _temp_emo_guard = Some(tmp);
+        temp_emo_guard = Some(tmp);
         Some(path)
     } else {
-        _temp_emo_guard = None;
+        temp_emo_guard = None;
         None
     };
 
-    let language = match params
-        .language
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("en" | "english") => Language::En,
-        Some("zh" | "chinese" | "zh-cn") => Language::Zh,
-        _ => infer_language(params.text),
-    };
+    let language = parse_indextts_language(params.language, params.text)?;
 
     let duration_factor = DurationFactor::new(params.speed.recip())
         .map_err(|e| format!("invalid speed for IndexTTS: {e}"))?;
@@ -305,6 +310,8 @@ pub async fn synthesize_indextts(
         .build();
 
     let mut sampling = SamplingParams::default();
+    sampling.greedy = params.greedy;
+    sampling.seed = params.seed;
     if let Some(t) = params.temperature {
         sampling.temperature = Temperature::new(t).map_err(|e| e.to_string())?;
     }
@@ -312,13 +319,21 @@ pub async fn synthesize_indextts(
         sampling.top_k = TopK::new(k).map_err(|e| e.to_string())?;
     }
 
-    let emo_vector = match params.emo_vector {
-        Some(arr) => Some(EmotionVector::new(arr).map_err(|e| e.to_string())?),
-        None => None,
+    let emo_vector = if let Some(arr) = params.emo_vector {
+        Some(EmotionVector::new(arr).map_err(|e| e.to_string())?)
+    } else if let Some(spec) = params.emo_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        EmotionVector::parse_spec(spec).map_err(|e| e.to_string())?
+    } else {
+        None
     };
     let emo_alpha = match params.emo_alpha {
         Some(a) => EmoAlpha::new(a).map_err(|e| e.to_string())?,
         None => EmoAlpha::default(),
+    };
+
+    let sample_rate = match params.sample_rate {
+        Some(48_000) => SampleRate::Hifi,
+        _ => SampleRate::Native,
     };
 
     let synth_text = SynthesisText::new(params.text).map_err(|e| e.to_string())?;
@@ -331,15 +346,37 @@ pub async fn synthesize_indextts(
         .emo_audio_path(emo_audio_path)
         .emo_alpha(emo_alpha)
         .emo_vector(emo_vector)
-        .sample_rate(SampleRate::Native)
+        .sample_rate(sample_rate)
+        .continuity(params.continuity)
         .build();
 
-    let sample_rate = base_req.sample_rate.hz();
+    let paragraph_pause_ms = params.paragraph_pause_ms.unwrap_or(600).min(5_000);
+    Ok(PreparedIndexTts {
+        base_req,
+        paragraph_pause_ms,
+        _temp_ref_guard: temp_ref_guard,
+        _temp_emo_guard: temp_emo_guard,
+    })
+}
+
+/// Runs expressive synthesis on `engine`, supporting `.itts_voice` profiles, inline reference WAV
+/// cloning, 8-class emotion vectors, and `[[emo=...]]`/`[[pause=...]]`/`[[speed=...]]` director
+/// scripts.
+///
+/// # Errors
+/// Returns a human-readable validation or synthesis error string.
+pub async fn synthesize_indextts(
+    engine: &IndexTtsEngine,
+    params: IndexTtsSynthParams<'_>,
+) -> Result<IndexTtsSynthOutcome, String> {
+    let started = Instant::now();
+    let prepared = prepare_indextts_request(engine, &params)?;
+    let sample_rate = prepared.base_req.sample_rate.hz();
     let mut pcm_i16: Vec<i16> = Vec::new();
 
-    if params.text.contains("[[") {
-        let plan =
-            plan_utterances(&base_req, 500).map_err(|e| format!("invalid director script: {e}"))?;
+    if params.text.contains("[[") || params.text.contains("\n\n") {
+        let plan = plan_utterances(&prepared.base_req, prepared.paragraph_pause_ms)
+            .map_err(|e| format!("invalid director script: {e}"))?;
         for part in plan.utterances {
             let mut res = engine
                 .synthesize(part.request)
@@ -351,7 +388,7 @@ pub async fn synthesize_indextts(
         }
     } else {
         let res = engine
-            .synthesize(base_req)
+            .synthesize(prepared.base_req)
             .await
             .map_err(|e| e.to_string())?;
         pcm_i16 = res.pcm_i16;
@@ -385,6 +422,107 @@ pub async fn synthesize_indextts(
             duration_ms,
             elapsed_ms,
         })
+    }
+}
+
+/// Streams IndexTTS-2.5 utterances incrementally as NDJSON events (`chunk` / `done` / `error`)
+/// while accumulating the complete WAV bytes for optional artifact persistence.
+pub async fn synthesize_indextts_stream(
+    engine: IndexTtsEngine,
+    params: IndexTtsSynthParams<'_>,
+    tx: mpsc::Sender<serde_json::Value>,
+) -> Result<(Vec<u8>, u32, u64, u64), String> {
+    let started = Instant::now();
+    let prepared = prepare_indextts_request(&engine, &params)?;
+    let sample_rate = prepared.base_req.sample_rate.hz();
+
+    let plan = plan_utterances(&prepared.base_req, prepared.paragraph_pause_ms)
+        .map_err(|e| format!("invalid director script: {e}"))?;
+    let total = plan.utterances.len().max(1);
+    let mut full_pcm: Vec<i16> = Vec::new();
+    let mut cumulative_samples: usize = 0;
+
+    for (idx, part) in plan.utterances.into_iter().enumerate() {
+        let part_text = part.request.text.as_str().to_owned();
+        let mut res = engine
+            .synthesize(part.request)
+            .await
+            .map_err(|e| e.to_string())?;
+        prepend_silence(&mut res.pcm_i16, sample_rate, part.pause_before_ms)
+            .map_err(|e| format!("failed to insert director silence: {e}"))?;
+
+        let start_secs = cumulative_samples as f64 / f64::from(sample_rate);
+        cumulative_samples = cumulative_samples.saturating_add(res.pcm_i16.len());
+        full_pcm.extend_from_slice(&res.pcm_i16);
+
+        let mut pcm_bytes = Vec::with_capacity(res.pcm_i16.len().saturating_mul(2));
+        for s in &res.pcm_i16 {
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let pcm_b64 = BASE64.encode(&pcm_bytes);
+        let chunk_evt = serde_json::json!({
+            "event": "chunk",
+            "pcmBase64": pcm_b64,
+            "sampleRate": sample_rate,
+            "utteranceIndex": idx + 1,
+            "totalUtterances": total,
+            "elapsedSecs": started.elapsed().as_secs_f64(),
+            "startSecs": start_secs,
+            "text": part_text,
+        });
+        if tx.send(chunk_evt).await.is_err() {
+            return Err("client disconnected".to_owned());
+        }
+    }
+
+    let wav_bytes = encode_wav_i16_bytes(&full_pcm, sample_rate)
+        .map_err(|e| format!("failed to encode IndexTTS WAV: {e}"))?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let duration_ms = ((full_pcm.len() as f64 / f64::from(sample_rate)) * 1000.0).round() as u64;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok((wav_bytes, sample_rate, duration_ms, elapsed_ms))
+}
+
+/// Annotates reading text with text-preserving `[[emo=...]]`, `[[temp=...]]`, `[[speed=...]]`,
+/// and `[[pause=...]]` controls via DeepSeek (`index-tts-rs-director`).
+///
+/// # Errors
+/// Returns an error string when no DeepSeek API key is configured or the provider request fails.
+pub async fn annotate_script(
+    input: &str,
+    poetry: Option<bool>,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("input text must not be empty".to_owned());
+    }
+    if trimmed.contains("[[") {
+        return Err("input already contains [[...]] reading controls".to_owned());
+    }
+    let director = match api_key.filter(|k| !k.trim().is_empty()) {
+        Some(key) => Director::new(DirectorConfig::default(), SecretString::from(key))
+            .map_err(|e| e.to_string())?,
+        None => Director::from_env(DirectorConfig::default()).map_err(|e| e.to_string())?,
+    };
+    let is_poetry = poetry.unwrap_or_else(|| trimmed.contains("\n\n"));
+    director
+        .annotate(trimmed, is_poetry)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn parse_indextts_language(raw: Option<&str>, text: &str) -> Result<Language, String> {
+    let Some(code) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(infer_language(text));
+    };
+    let lower = code.to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" => Ok(infer_language(text)),
+        "english" => Ok(Language::En),
+        "chinese" | "zh-cn" => Ok(Language::Zh),
+        _ => Language::from_str(&lower)
+            .map_err(|e| format!("invalid IndexTTS language `{code}`: {e}")),
     }
 }
 

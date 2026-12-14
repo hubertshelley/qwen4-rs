@@ -753,7 +753,9 @@ async fn cmd_pull(
         resolved.source_label
     )?;
     writeln!(out, "  model_dir : {}", resolved.model_dir.display())?;
-    writeln!(out, "  tokenizer : {}", resolved.tokenizer_path.display())?;
+    if let Some(ref tok) = resolved.tokenizer_path {
+        writeln!(out, "  tokenizer : {}", tok.display())?;
+    }
     if let Some(ref tmpl) = resolved.chat_template_path {
         writeln!(out, "  template  : {}", tmpl.display())?;
     }
@@ -853,6 +855,9 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         } else {
             web::embedded_web_router()
         }
+    } else if let Some(embedded) = web::embedded_web_router() {
+        tracing::info!("serving embedded Tensa Studio UI");
+        Some(embedded)
     } else if tokio::fs::try_exists(PathBuf::from("apps/studio/dist/index.html"))
         .await
         .unwrap_or(false)
@@ -865,9 +870,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             ),
         )
     } else {
-        web::embedded_web_router()
+        None
     };
 
+    let shutdown = server_state.shutdown_signal();
     let router =
         build_unified_router_with_extensions(server_state, applied.extensions, studio_fallback);
 
@@ -884,19 +890,20 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         None
     };
 
-    let result = tensa_server::serve(
+    let result = tensa_server::serve_with_shutdown(
         router,
         args.bind,
         args.uds,
         applied.advertised_capabilities,
         model_summary,
+        shutdown,
     )
     .await;
     if let Some(task) = open_browser_task {
         task.abort();
     }
-    watchdog.stop().await;
-    let _ = models.unload_all_idle().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), watchdog.stop()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), models.unload_all_idle()).await;
     result.context("tensa server exited with error")
 }
 

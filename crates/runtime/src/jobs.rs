@@ -69,6 +69,9 @@ pub struct JobRecord {
     /// Failure description when `state == JobState::Failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Capability-specific structured progress/result telemetry (plan, ABC, GPU MiB, stats, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
     /// Unix timestamp (seconds) when created.
     pub created_at_unix_s: u64,
     /// Unix timestamp (seconds) when last updated.
@@ -141,6 +144,7 @@ impl JobManager {
             stage: "queued".to_owned(),
             artifact_id: None,
             error: None,
+            metadata: None,
             created_at_unix_s: now,
             updated_at_unix_s: now,
         };
@@ -171,6 +175,23 @@ impl JobManager {
         progress: f32,
         stage: impl Into<String>,
     ) -> Result<JobRecord> {
+        self.update_progress_with_meta(job_id, state, progress, stage, None)
+    }
+
+    /// Updates a job's state, normalized progress, stage label, and merges optional JSON `patch`
+    /// fields into [`JobRecord::metadata`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::JobNotFound`] if `job_id` does not exist.
+    pub fn update_progress_with_meta(
+        &self,
+        job_id: &str,
+        state: JobState,
+        progress: f32,
+        stage: impl Into<String>,
+        patch: Option<serde_json::Value>,
+    ) -> Result<JobRecord> {
         let mut guard = self
             .jobs
             .lock()
@@ -182,6 +203,32 @@ impl JobManager {
             entry.record.state = state;
             entry.record.progress = progress.clamp(0.0, 1.0);
             entry.record.stage = stage.into();
+            if let Some(patch_val) = patch {
+                merge_json_metadata(&mut entry.record.metadata, patch_val);
+            }
+            entry.record.updated_at_unix_s = unix_now_s();
+            let _ = entry.tx.send(JobEvent {
+                job: entry.record.clone(),
+            });
+        }
+        Ok(entry.record.clone())
+    }
+
+    /// Merges structured metadata into a running job without changing its progress percentage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::JobNotFound`] if `job_id` does not exist.
+    pub fn patch_metadata(&self, job_id: &str, patch: serde_json::Value) -> Result<JobRecord> {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard
+            .get_mut(job_id)
+            .ok_or_else(|| RuntimeError::JobNotFound(job_id.to_owned()))?;
+        if !entry.record.state.is_terminal() {
+            merge_json_metadata(&mut entry.record.metadata, patch);
             entry.record.updated_at_unix_s = unix_now_s();
             let _ = entry.tx.send(JobEvent {
                 job: entry.record.clone(),
@@ -196,6 +243,20 @@ impl JobManager {
     ///
     /// Returns [`RuntimeError::JobNotFound`] if `job_id` does not exist.
     pub fn complete(&self, job_id: &str, artifact_id: Option<String>) -> Result<JobRecord> {
+        self.complete_with_meta(job_id, artifact_id, None)
+    }
+
+    /// Marks `job_id` as completed with an optional output `artifact_id` and merged JSON metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::JobNotFound`] if `job_id` does not exist.
+    pub fn complete_with_meta(
+        &self,
+        job_id: &str,
+        artifact_id: Option<String>,
+        patch: Option<serde_json::Value>,
+    ) -> Result<JobRecord> {
         let mut guard = self
             .jobs
             .lock()
@@ -208,6 +269,9 @@ impl JobManager {
             entry.record.progress = 1.0;
             entry.record.stage = "completed".to_owned();
             entry.record.artifact_id = artifact_id;
+            if let Some(patch_val) = patch {
+                merge_json_metadata(&mut entry.record.metadata, patch_val);
+            }
             entry.record.updated_at_unix_s = unix_now_s();
             let _ = entry.tx.send(JobEvent {
                 job: entry.record.clone(),
@@ -312,6 +376,19 @@ impl JobManager {
             .get(job_id)
             .ok_or_else(|| RuntimeError::JobNotFound(job_id.to_owned()))?;
         Ok((entry.record.clone(), entry.tx.subscribe()))
+    }
+}
+
+fn merge_json_metadata(slot: &mut Option<serde_json::Value>, patch: serde_json::Value) {
+    match (slot.as_mut(), patch) {
+        (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(incoming)) => {
+            for (k, v) in incoming {
+                existing.insert(k, v);
+            }
+        }
+        (_, incoming) => {
+            *slot = Some(incoming);
+        }
     }
 }
 
