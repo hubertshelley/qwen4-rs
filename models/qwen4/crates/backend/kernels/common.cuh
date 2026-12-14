@@ -24,6 +24,8 @@
 typedef unsigned int uint;
 typedef unsigned short ushort;
 typedef unsigned char uchar;
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
 
 #define Q4_GRID_PARAM const uint3 q4_threads_per_grid, const uint3 q4_block_offset
 #define Q4_KERNEL extern "C" __global__ void
