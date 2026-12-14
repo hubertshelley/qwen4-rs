@@ -425,7 +425,9 @@ impl<B: Backend> MarlinKernels<B> {
         if total_tiles >= target_blocks {
             return 1;
         }
-        let desired = (target_blocks / total_tiles).max(1);
+        // Round up when `total_tiles` is below `sm_count` (e.g. 64 CTAs on 108 SMs -> split_k=2
+        // instead of integer-floor 108/64=1 leaving 44 SMs idle! `clade:RFC-131`).
+        let desired = target_blocks.div_ceil(total_tiles).max(1);
         let max_by_k = k_tiles / 2;
         let max_by_buf = MARLIN_SPLIT_K_MAX_TILE_SPLITS / total_tiles;
         u32::try_from(desired.min(max_by_k).min(max_by_buf).clamp(1, 32)).unwrap_or(1)
@@ -494,8 +496,8 @@ impl<B: Backend> MarlinKernels<B> {
         if w.out_dim <= 512 {
             // Keep BM=16 up to M<=32 (`clade:RFC-131` M1): for narrow-N projections such as
             // `hc.down` (`N=260, K=8192`) at `M=32`, BM=16 doubles `tg_y` (1->2) so `split_k`
-            // halves (12->6) with higher SM occupancy (8 vs 6 CTAs/SM) and half the atomic
-            // partial-reduction traffic.
+            // halves (12->6) with higher SM occupancy (8 vs 6 CTAs/SM); at `M>=64`, BM=32 halves
+            // sA staging traffic and beats BM=16 on A100-80GB.
             let (bm, kernel) = match (m <= 32, w.bits) {
                 (true, 4) => (16_usize, &self.gemm_bn32_16_4b),
                 (false, 4) => (32_usize, &self.gemm_bn32_32_4b),
@@ -529,7 +531,15 @@ impl<B: Backend> MarlinKernels<B> {
             return batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 2, 1));
         }
 
-        let (bm, kernel) = match (m <= 16, w.bits) {
+        let tg_x = (w.out_dim as usize).div_ceil(64);
+        // Prefer lower-register BM=16 (`61` regs -> 6 CTAs/SM, zero split-K atomic overhead!) when
+        // BM=32 would launch fewer CTAs than SMs (e.g. `N=2048 -> tg_x=32` at `M=64`: BM=32 gives
+        // only 64 CTAs leaving 44/108 SMs idle, while BM=16 gives 128 CTAs with full L2 weight
+        // reuse! `clade:RFC-131`).
+        let sm_target = (self.sm_count as usize).max(108);
+        let use_bm16 =
+            m <= 16 || (m <= 64 && tg_x.saturating_mul((m as usize).div_ceil(32)) < sm_target);
+        let (bm, kernel) = match (use_bm16, w.bits) {
             (true, 4) => (16_usize, &self.gemm16_4b),
             (false, 4) => (32_usize, &self.gemm32_4b),
             (true, 8) => (16_usize, &self.gemm16_8b),
@@ -541,7 +551,6 @@ impl<B: Backend> MarlinKernels<B> {
                 });
             }
         };
-        let tg_x = (w.out_dim as usize).div_ceil(64);
         let tg_y = (m as usize).div_ceil(bm);
         let total_tiles = tg_x.saturating_mul(tg_y);
         let split_k = self.choose_split_k(total_tiles, k_tiles);

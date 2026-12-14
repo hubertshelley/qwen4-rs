@@ -723,16 +723,21 @@ impl<V> PrefixCache<V> {
 
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
     /// `MIN_AUTO_PREFIX_HIT` tokens), clones it with `clone_fn`, and promotes it to MRU position.
-    fn has_match(&self, prompt_ids: &[u32]) -> bool {
+    fn longest_match_len(&self, prompt_ids: &[u32]) -> usize {
         if self.max_entries == 0 || prompt_ids.len() <= MIN_AUTO_PREFIX_HIT {
-            return false;
+            return 0;
         }
-        self.entries.iter().any(|entry| {
-            let n = entry.token_ids.len();
-            n >= MIN_AUTO_PREFIX_HIT
-                && n < prompt_ids.len()
-                && prompt_ids.get(..n) == Some(entry.token_ids.as_slice())
-        })
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let n = entry.token_ids.len();
+                (n >= MIN_AUTO_PREFIX_HIT
+                    && n < prompt_ids.len()
+                    && prompt_ids.get(..n) == Some(entry.token_ids.as_slice()))
+                .then_some(n)
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     fn match_longest_with<F, E>(
@@ -1192,25 +1197,38 @@ fn run_gpu_thread(
                 .saturating_sub(active_sessions.len())
                 .min(PACKED_PREFILL_MAX_PROMPTS);
             let is_packable = |req: &GenerateCommand, pc: &PrefixCache| -> bool {
+                // Only defer to prefix-cache cloning when a substantial prefix (>= 64 tokens or
+                // >= 75% of the prompt) is already cached; a tiny chat-template system header
+                // (~19 tokens) is ~14x faster via one Packed Prefill than 32 serial prefills
+                // (`clade:RFC-131` M0).
+                let hit_len = pc.longest_match_len(&req.prompt_ids);
+                let major_cache_hit = hit_len >= 64
+                    || hit_len.saturating_mul(4) >= req.prompt_ids.len().saturating_mul(3);
                 !req.cancel.load(Ordering::Relaxed)
                     && req.base_state_id.is_none()
                     && req.matcher.is_none()
                     && !req.prompt_ids.is_empty()
                     && req.prompt_ids.len() <= PACKED_PREFILL_MAX_TOKENS
-                    && !pc.has_match(&req.prompt_ids)
+                    && !major_cache_hit
                     && !qwen4_rs_engine::SamplingConfig::from_sampling_params(&req.params)
                         .has_penalties()
             };
             let shares_prefix_with_other =
                 |idx: usize, queue: &VecDeque<GenerateCommand>| -> bool {
                     let p = &queue[idx].prompt_ids;
-                    if p.len() < MIN_AUTO_PREFIX_HIT {
+                    // Require a substantial shared prefix (>= 64 tokens or >= 75% of prompt length)
+                    // so distinct chat prompts sharing only a ~19-token template header still pack!
+                    let thresh = 64_usize
+                        .min(p.len().saturating_mul(3) / 4)
+                        .max(MIN_AUTO_PREFIX_HIT);
+                    if p.len() < thresh {
                         return false;
                     }
-                    let head = &p[..MIN_AUTO_PREFIX_HIT];
-                    queue.iter().enumerate().any(|(j, other)| {
-                        j != idx && other.prompt_ids.get(..MIN_AUTO_PREFIX_HIT) == Some(head)
-                    })
+                    let head = &p[..thresh];
+                    queue
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| j != idx && other.prompt_ids.get(..thresh) == Some(head))
                 };
 
             let mut pack_count = 0_usize;

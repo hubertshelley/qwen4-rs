@@ -230,6 +230,7 @@ fn main() -> Result<()> {
     println!("========================================================================");
 
     let mut ws = model.new_batched_decode_workspace(u32::try_from(max_b).unwrap_or(16), max_ctx)?;
+    ws.set_async_prime(true);
 
     // Optional packed multi-prompt prefill latency + exact parity verification against solo B=1!
     if test_packed_prefill {

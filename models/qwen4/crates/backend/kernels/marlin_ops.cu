@@ -1452,8 +1452,10 @@ __device__ __forceinline__ void build_marlin_tasks_impl(
     threadgroup_barrier_all();
 
     // 8-warp parallel exclusive prefix sum splitting experts into (`clade:RFC-131` M2):
-    //   - TC tasks (`m_cnt >= 5`) -> `tasks[0..n_tc]`, `tasks_meta[0] = n_tc`
-    //   - Small GEMV tasks (`m_cnt in {1..4}`) -> `tasks[1024..1024+n_sm]`, `tasks_meta[1] = n_sm`
+    //   - TC tasks (`m_cnt >= 3`) -> `tasks[0..n_tc]`, `tasks_meta[0] = n_tc`
+    //   - Small GEMV tasks (`m_cnt in {1, 2}`) -> `tasks[1024..1024+n_sm]`, `tasks_meta[1] = n_sm`
+    // (`m_cnt >= 3` runs ~16x faster ALU on 312 TFLOPS BF16 Tensor Cores than 19.5 TFLOPS scalar
+    // FP32 CUDA cores, and keeps `moe_marlin_gate_up_small_4b` at 32 warps/SM with 0 spills.)
     __shared__ uint warp_s_sum[8u];
     __shared__ uint warp_tc_sum[8u];
     __shared__ uint warp_sm_sum[8u];
@@ -1463,8 +1465,8 @@ __device__ __forceinline__ void build_marlin_tasks_impl(
         const uint c = (tid < p.E) ? counts[tid] : 0u;
         const uint full = c >> 4;
         const uint rem = c & 15u;
-        const uint tc = full + ((rem >= 5u) ? 1u : 0u);
-        const uint sm = (rem >= 1u && rem <= 4u) ? 1u : 0u;
+        const uint tc = full + ((rem >= 3u) ? 1u : 0u);
+        const uint sm = (rem == 1u || rem == 2u) ? 1u : 0u;
         uint ps = c;
         uint pt = tc;
         uint pm = sm;
@@ -1535,8 +1537,8 @@ __device__ __forceinline__ void build_marlin_tasks_impl(
             running_s += c;
             const uint full = c >> 4;
             const uint rem = c & 15u;
-            const uint tc = full + ((rem >= 5u) ? 1u : 0u);
-            const uint sm = (rem >= 1u && rem <= 4u) ? 1u : 0u;
+            const uint tc = full + ((rem >= 3u) ? 1u : 0u);
+            const uint sm = (rem == 1u || rem == 2u) ? 1u : 0u;
             tc_cnt[e] = tc;
             tc_off[e] = running_t;
             running_t += tc;
@@ -2205,23 +2207,12 @@ __device__ __forceinline__ void moe_marlin_gate_up_small_4b_impl(
             (static_cast<size_t>(expert) * static_cast<size_t>(pair_per_expert) + static_cast<size_t>(pair_tile)) *
             static_cast<size_t>(k_tiles);
 
-        switch (m_cnt) {
-            case 1u:
-                moe_gate_up_small_warp_m<1u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
-                                             inter_out, pair_tile, lane, p);
-                break;
-            case 2u:
-                moe_gate_up_small_warp_m<2u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
-                                             inter_out, pair_tile, lane, p);
-                break;
-            case 3u:
-                moe_gate_up_small_warp_m<3u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
-                                             inter_out, pair_tile, lane, p);
-                break;
-            default:
-                moe_gate_up_small_warp_m<4u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin,
-                                             inter_out, pair_tile, lane, p);
-                break;
+        if (m_cnt == 1u) {
+            moe_gate_up_small_warp_m<1u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin, inter_out,
+                                         pair_tile, lane, p);
+        } else {
+            moe_gate_up_small_warp_m<2u>(x, sorted_slots, m_start, tile_base, k_tiles, gu_marlin, sb_marlin, inter_out,
+                                         pair_tile, lane, p);
         }
     }
 }
@@ -2318,23 +2309,12 @@ __device__ __forceinline__ void moe_marlin_down_small_f32_4b_impl(
             (static_cast<size_t>(expert) * static_cast<size_t>(n_tiles_expert) + static_cast<size_t>(n_tile)) *
             static_cast<size_t>(k_tiles);
 
-        switch (m_cnt) {
-            case 1u:
-                moe_down_small_warp_m<1u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
-                                          sb_marlin, accum_f32, n_tile, lane, p);
-                break;
-            case 2u:
-                moe_down_small_warp_m<2u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
-                                          sb_marlin, accum_f32, n_tile, lane, p);
-                break;
-            case 3u:
-                moe_down_small_warp_m<3u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
-                                          sb_marlin, accum_f32, n_tile, lane, p);
-                break;
-            default:
-                moe_down_small_warp_m<4u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
-                                          sb_marlin, accum_f32, n_tile, lane, p);
-                break;
+        if (m_cnt == 1u) {
+            moe_down_small_warp_m<1u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
+                                      sb_marlin, accum_f32, n_tile, lane, p);
+        } else {
+            moe_down_small_warp_m<2u>(inter, sorted_slots, top_weights, m_start, tile_base, k_tiles, down_marlin,
+                                      sb_marlin, accum_f32, n_tile, lane, p);
         }
     }
 }
