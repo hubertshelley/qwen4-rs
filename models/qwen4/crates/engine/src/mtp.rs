@@ -1438,9 +1438,11 @@ mod tests {
     fn test_should_adapt_mtp_k_with_hysteresis_and_probe() {
         use super::AdaptiveMtpController;
         let mut ctrl = AdaptiveMtpController::new(None);
-        // Starts at K=2 for small B <= 8, K=1 for larger B > 8.
+        // Starts at K=2 for B <= 32 (`clade:RFC-131` M3), K=1 for B > 32.
         assert_eq!(ctrl.choose_k(4, true), 2);
-        assert_eq!(ctrl.choose_k(16, true), 1);
+        assert_eq!(ctrl.choose_k(16, true), 2);
+        assert_eq!(ctrl.choose_k(32, true), 2);
+        assert_eq!(ctrl.choose_k(64, true), 1);
 
         // Low acceptance rate drops K=2 -> K=1 -> K=0 only after min hold (>= 8 steps).
         let mut c2 = AdaptiveMtpController::new(None);
@@ -1465,6 +1467,20 @@ mod tests {
         c2.observe(4, 4);
         assert_eq!(c2.choose_k(4, true), 1);
 
+        // Throughput-driven downgrade (`clade:RFC-131` M3): if K=2 measures lower sustained tok/s
+        // than K=1 on a high-batch workload even at moderate acceptance, step down after min_hold.
+        let mut tp = AdaptiveMtpController::new(None);
+        // Seed K=1 baseline throughput (~2400 tok/s: 32 + 24 = 56 tok in 23.3 ms), which counts as
+        // step 1 of the hold window. Next 6 observations keep K=2; step 8 drops K=2 -> K=1.
+        tp.observe_with_cycle_ms(24, 32, 32, 1, 23.3);
+        for _ in 0..6 {
+            assert_eq!(tp.choose_k(32, true), 2);
+            tp.observe_with_cycle_ms(32, 64, 32, 2, 32.0);
+        }
+        assert_eq!(tp.choose_k(32, true), 2);
+        tp.observe_with_cycle_ms(32, 64, 32, 2, 32.0);
+        assert_eq!(tp.choose_k(32, true), 1);
+
         // Explicit override always wins.
         let mut ov = AdaptiveMtpController::new(Some(0));
         assert_eq!(ov.choose_k(4, true), 0);
@@ -1473,18 +1489,23 @@ mod tests {
     }
 }
 
-/// EWMA acceptance-rate controller with hysteresis that dynamically selects Batched MTP depth
-/// `K in {0, 1, 2}` (`clade:RFC-129` M2).
+/// EWMA acceptance-rate & throughput-driven controller with hysteresis that dynamically selects
+/// Batched MTP depth `K in {0, 1, 2}` (`clade:RFC-129` M2, `clade:RFC-131` M3).
 ///
 /// - Respects an explicit `TENSA_BATCHED_MTP_K` override when provided.
-/// - Enforces a minimum hold window (`>= 8` steps) and hysteresis bands (`0.55 / 0.65` for `K=2 <->
-///   K=1`, `0.25 / 0.33` for `K=1 <-> K=0`) so CUDA Graph caches never thrash.
+/// - Unlocks `K = 2` up to `B <= 32` (`S <= 96`), where MoE weight reads grow only `+9.7%` vs `S =
+///   64` while delivering `+25–30%` more tokens per cycle.
+/// - Enforces a minimum hold window (`>= 8` steps) and hysteresis bands (`0.55 / 0.65` for `B <=
+///   8`, `0.45 / 0.58` for `B in 9..=32`, `0.25 / 0.33` for `K=1 <-> K=0`) plus sustained `tok/s`
+///   comparison so CUDA Graph caches never thrash.
 /// - Periodically probes `K=1` every 32 steps while in `K=0` so high-entropy bursts automatically
 ///   recover speculative speedups once entropy drops.
 #[derive(Debug, Clone)]
 pub struct AdaptiveMtpController {
     override_k: Option<usize>,
     ewma_accept: f32,
+    ewma_tps_k1: Option<f32>,
+    ewma_tps_k2: Option<f32>,
     current_k: usize,
     steps_in_state: usize,
     steps_at_k0: usize,
@@ -1495,6 +1516,8 @@ impl AdaptiveMtpController {
     const MIN_HOLD_STEPS: usize = 8;
     const K0_PROBE_INTERVAL: usize = 32;
     const EWMA_ALPHA: f32 = 0.15;
+    /// Maximum batch size eligible for automatic `K = 2` (`S = 3 * 32 = 96`).
+    const MAX_AUTO_K2_BATCH: usize = 32;
 
     /// Creates a controller with optional fixed `K` override (`0`, `1`, or `2`).
     #[must_use]
@@ -1502,6 +1525,8 @@ impl AdaptiveMtpController {
         Self {
             override_k,
             ewma_accept: 0.70,
+            ewma_tps_k1: None,
+            ewma_tps_k2: None,
             current_k: 2,
             steps_in_state: 0,
             steps_at_k0: 0,
@@ -1529,7 +1554,7 @@ impl AdaptiveMtpController {
             }
             return 0;
         }
-        if self.current_k == 2 && (!can_k2 || batch_size > 8) {
+        if self.current_k == 2 && (!can_k2 || batch_size > Self::MAX_AUTO_K2_BATCH) {
             return 1;
         }
         self.current_k
@@ -1537,8 +1562,52 @@ impl AdaptiveMtpController {
 
     /// Updates the controller with `(accepted_drafts, total_drafted)` observed in the last step.
     pub fn observe(&mut self, accepted_drafts: usize, total_drafted: usize) {
+        self.observe_inner(accepted_drafts, total_drafted, 0, self.current_k, None);
+    }
+
+    /// Updates the controller with `(accepted_drafts, total_drafted, batch_size, k_used, cycle_ms)`
+    /// so high-batch workloads (`B in 9..=32`) adapt on both draft acceptance and real sustained
+    /// `tok/s` (`clade:RFC-131` M3).
+    pub fn observe_with_cycle_ms(
+        &mut self,
+        accepted_drafts: usize,
+        total_drafted: usize,
+        batch_size: usize,
+        k_used: usize,
+        cycle_ms: f32,
+    ) {
+        let tps = if cycle_ms > 0.05 && batch_size > 0 {
+            let emitted = batch_size.saturating_add(accepted_drafts) as f32;
+            Some(emitted * 1000.0 / cycle_ms)
+        } else {
+            None
+        };
+        self.observe_inner(accepted_drafts, total_drafted, batch_size, k_used, tps);
+    }
+
+    fn observe_inner(
+        &mut self,
+        accepted_drafts: usize,
+        total_drafted: usize,
+        batch_size: usize,
+        k_used: usize,
+        cycle_tps: Option<f32>,
+    ) {
         if self.override_k.is_some() || total_drafted == 0 {
             return;
+        }
+        if let Some(tps) = cycle_tps {
+            let slot = match k_used {
+                1 => Some(&mut self.ewma_tps_k1),
+                2 => Some(&mut self.ewma_tps_k2),
+                _ => None,
+            };
+            if let Some(target) = slot {
+                *target = Some(match *target {
+                    Some(prev) => (1.0 - Self::EWMA_ALPHA) * prev + Self::EWMA_ALPHA * tps,
+                    None => tps,
+                });
+            }
         }
         let ratio = (accepted_drafts as f32 / total_drafted as f32).clamp(0.0, 1.0);
         if self.probing_from_k0 {
@@ -1558,8 +1627,18 @@ impl AdaptiveMtpController {
             return;
         }
 
+        let (k2_drop_floor, k2_rise_ceil) = if batch_size > 8 {
+            (0.45_f32, 0.58_f32)
+        } else {
+            (0.55_f32, 0.65_f32)
+        };
+        let k2_slower_than_k1 = match (self.ewma_tps_k2, self.ewma_tps_k1) {
+            (Some(t2), Some(t1)) => t2 < t1 * 0.95,
+            _ => false,
+        };
+
         match self.current_k {
-            2 if self.ewma_accept < 0.55 => {
+            2 if self.ewma_accept < k2_drop_floor || k2_slower_than_k1 => {
                 self.current_k = 1;
                 self.steps_in_state = 0;
             }
@@ -1568,7 +1647,7 @@ impl AdaptiveMtpController {
                 self.steps_in_state = 0;
                 self.steps_at_k0 = 0;
             }
-            1 if self.ewma_accept > 0.65 => {
+            1 if self.ewma_accept > k2_rise_ceil && !k2_slower_than_k1 => {
                 self.current_k = 2;
                 self.steps_in_state = 0;
             }
