@@ -1336,6 +1336,72 @@ TENSA_KERNEL_BOUNDS(256, 4) rmsnorm_bf16(
     }
 }
 
+TENSA_KERNEL add_rmsnorm_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* a,
+    const bf16_t* b,
+    const bf16_t* weight,
+    bf16_t* res_out,
+    bf16_t* norm_out,
+    float scale,
+    uint d_dim,
+    float eps
+) {
+    __shared__ float partial[32];
+    const uint row = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    const uint tg_size = blockDim.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const ulong base = static_cast<ulong>(row) * static_cast<ulong>(d_dim);
+    const bf16_t* ar = a + base;
+    const bf16_t* br = b + base;
+    bf16_t* rr = res_out + base;
+    bf16_t* nr = norm_out + base;
+
+    float sum_sq = 0.0f;
+    for (uint i = tid; i < d_dim; i += tg_size) {
+        float v = fmaf(scale, bf16_to_f32(__ldg(br + i)), bf16_to_f32(__ldg(ar + i)));
+        rr[i] = f32_to_bf16(v);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    if (lane == 0u) partial[sg] = sum_sq;
+    __syncthreads();
+
+    const uint num_sg = (tg_size + 31u) >> 5;
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0u; s < num_sg; ++s) total += partial[s];
+        partial[0] = rsqrtf(total / float(d_dim) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = partial[0];
+
+    for (uint i = tid; i < d_dim; i += tg_size) {
+        nr[i] = f32_to_bf16(bf16_to_f32(__ldg(weight + i)) * (bf16_to_f32(rr[i]) * inv_rms));
+    }
+}
+
+TENSA_KERNEL swiglu_split_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* gate_up,
+    bf16_t* out,
+    uint rows,
+    uint inter
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= inter || r >= rows) return;
+    const ulong src_base = static_cast<ulong>(r) * static_cast<ulong>(inter * 2u);
+    float g = bf16_to_f32(__ldg(gate_up + src_base + static_cast<ulong>(c)));
+    float u = bf16_to_f32(__ldg(gate_up + src_base + static_cast<ulong>(inter + c)));
+    out[static_cast<ulong>(r) * static_cast<ulong>(inter) + static_cast<ulong>(c)] =
+        f32_to_bf16(tensa_silu_f32(g) * u);
+}
+
 TENSA_KERNEL swiglu_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* gate,

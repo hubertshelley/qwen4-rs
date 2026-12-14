@@ -64,6 +64,74 @@ kernel void kv_cache_write_bf16(
     v_cache[dst_idx] = v_in[src_idx];
 }
 
+/// Fused QKV split + optional LongRoPE + direct write into Q and K/V buffers (or KV cache).
+/// - `qkv`: `[B * L, (H_q + 2 * H_kv) * D]` BF16
+/// - `q_out`: `[B * L, H_q * D]` BF16
+/// - `k_dst`, `v_dst`: `[>= kv_pos_offset + B * L, H_kv * D]` BF16
+/// Grid: `(D/2, H_q + 2 * H_kv, B * L)`.
+kernel void split_qkv_rope_bf16(
+    device const bf16_t* qkv [[buffer(0)]],
+    device bf16_t* q_out [[buffer(1)]],
+    device bf16_t* k_dst [[buffer(2)]],
+    device bf16_t* v_dst [[buffer(3)]],
+    device const float* cos_table [[buffer(4)]],
+    device const float* sin_table [[buffer(5)]],
+    constant uint& seq_len [[buffer(6)]],
+    constant uint& num_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant uint& rope_offset [[buffer(10)]],
+    constant uint& kv_pos_offset [[buffer(11)]],
+    constant uint& apply_rope [[buffer(12)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint half_d = head_dim >> 1;
+    uint total_heads = num_heads + 2u * num_kv_heads;
+    uint d = gid.x;
+    uint h = gid.y;
+    uint bl = gid.z;
+    if (d >= half_d || h >= total_heads) return;
+
+    ulong qkv_row_stride = (ulong)total_heads * (ulong)head_dim;
+    ulong src_base = (ulong)bl * qkv_row_stride + (ulong)h * (ulong)head_dim;
+    bf16_t b0 = qkv[src_base + d];
+    bf16_t b1 = qkv[src_base + d + half_d];
+
+    if (h < num_heads) {
+        ulong dst_base = ((ulong)bl * (ulong)num_heads + (ulong)h) * (ulong)head_dim;
+        if (apply_rope != 0u) {
+            uint pos = rope_offset + (bl % seq_len);
+            ulong tbase = (ulong)pos * (ulong)head_dim;
+            float x0 = bf16_to_f32(b0);
+            float x1 = bf16_to_f32(b1);
+            q_out[dst_base + d]          = f32_to_bf16(fma(x0, cos_table[tbase + d], -x1 * sin_table[tbase + d]));
+            q_out[dst_base + d + half_d] = f32_to_bf16(fma(x1, cos_table[tbase + d + half_d], x0 * sin_table[tbase + d + half_d]));
+        } else {
+            q_out[dst_base + d]          = b0;
+            q_out[dst_base + d + half_d] = b1;
+        }
+    } else if (h < num_heads + num_kv_heads) {
+        uint kh = h - num_heads;
+        ulong dst_base = ((ulong)(kv_pos_offset + bl) * (ulong)num_kv_heads + (ulong)kh) * (ulong)head_dim;
+        if (apply_rope != 0u) {
+            uint pos = rope_offset + (bl % seq_len);
+            ulong tbase = (ulong)pos * (ulong)head_dim;
+            float x0 = bf16_to_f32(b0);
+            float x1 = bf16_to_f32(b1);
+            k_dst[dst_base + d]          = f32_to_bf16(fma(x0, cos_table[tbase + d], -x1 * sin_table[tbase + d]));
+            k_dst[dst_base + d + half_d] = f32_to_bf16(fma(x1, cos_table[tbase + d + half_d], x0 * sin_table[tbase + d + half_d]));
+        } else {
+            k_dst[dst_base + d]          = b0;
+            k_dst[dst_base + d + half_d] = b1;
+        }
+    } else {
+        uint vh = h - num_heads - num_kv_heads;
+        ulong dst_base = ((ulong)(kv_pos_offset + bl) * (ulong)num_kv_heads + (ulong)vh) * (ulong)head_dim;
+        v_dst[dst_base + d]          = b0;
+        v_dst[dst_base + d + half_d] = b1;
+    }
+}
+
 /// Causal GQA Scaled Dot-Product Attention (`B == 1`):
 /// - `q`: `[L_q, H_q, D]` BF16
 /// - `k_cache`, `v_cache`: `[>= total_kv_len, H_kv, D]` BF16

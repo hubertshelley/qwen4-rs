@@ -6,7 +6,11 @@
 //! - [`MetalFsq`] (Finite Scalar Quantization bottleneck)
 //! - [`MetalLocDiTV2`] & [`MetalUnifiedCfm`] (Local Diffusion Transformer + FP32 Euler CFG-Zero\*)
 
-use std::{collections::HashMap, f32::consts::FRAC_PI_2, sync::Mutex};
+use std::{
+    collections::HashMap,
+    f32::consts::FRAC_PI_2,
+    sync::{Arc, Mutex},
+};
 
 use half::bf16;
 use voxcpm_metal_runtime::{
@@ -528,10 +532,12 @@ struct MetalAttention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    hidden_size: usize,
     scale: f32,
-    q_proj: MetalLinear,
-    k_proj: MetalLinear,
-    v_proj: MetalLinear,
+    qkv_weight: LinearWeight,
+    q_lora: Option<LoraWeights>,
+    k_lora: Option<LoraWeights>,
+    v_lora: Option<LoraWeights>,
     o_proj: MetalLinear,
 }
 
@@ -550,33 +556,13 @@ impl MetalAttention {
         let gs = quant.map(|q| q.group_size as usize);
         let bits = quant.map(|q| q.bits as usize);
 
-        let q_proj = MetalLinear::load(
+        let q_key = format!("{prefix}.q_proj");
+        let k_key = format!("{prefix}.k_proj");
+        let v_key = format!("{prefix}.v_proj");
+        let qkv_weight = LinearWeight::load_fused(
             reader,
-            &format!("{prefix}.q_proj"),
+            &[(&q_key, q_out), (&k_key, kv_out), (&v_key, kv_out)],
             config.hidden_size,
-            q_out,
-            false,
-            gs,
-            bits,
-            ctx,
-            residency.as_deref_mut(),
-        )?;
-        let k_proj = MetalLinear::load(
-            reader,
-            &format!("{prefix}.k_proj"),
-            config.hidden_size,
-            kv_out,
-            false,
-            gs,
-            bits,
-            ctx,
-            residency.as_deref_mut(),
-        )?;
-        let v_proj = MetalLinear::load(
-            reader,
-            &format!("{prefix}.v_proj"),
-            config.hidden_size,
-            kv_out,
             false,
             gs,
             bits,
@@ -598,12 +584,18 @@ impl MetalAttention {
             num_heads: config.num_attention_heads,
             num_kv_heads: config.num_key_value_heads,
             head_dim,
+            hidden_size: config.hidden_size,
             scale: 1.0 / (head_dim as f32).sqrt(),
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_weight,
+            q_lora: None,
+            k_lora: None,
+            v_lora: None,
             o_proj,
         })
+    }
+
+    fn has_qkv_lora(&self) -> bool {
+        self.q_lora.is_some() || self.k_lora.is_some() || self.v_lora.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -621,57 +613,94 @@ impl MetalAttention {
         let mark = arena.mark();
         let q_stride = self.num_heads * self.head_dim;
         let kv_stride = self.num_kv_heads * self.head_dim;
+        let qkv_stride = q_stride + 2 * kv_stride;
 
+        let qkv_bytes = seq_len * qkv_stride * 2;
         let q_bytes = seq_len * q_stride * 2;
-        let kv_bytes = seq_len * kv_stride * 2;
+        let qkv_slice = arena.alloc_slice(qkv_bytes)?;
         let q_slice = arena.alloc_slice(q_bytes)?;
-        let k_slice = arena.alloc_slice(kv_bytes)?;
-        let v_slice = arena.alloc_slice(kv_bytes)?;
         let attn_slice = arena.alloc_slice(q_bytes)?;
 
-        self.q_proj
-            .forward(ops, batch, arena, x, q_slice, seq_len)?;
-        self.k_proj
-            .forward(ops, batch, arena, x, k_slice, seq_len)?;
-        self.v_proj
-            .forward(ops, batch, arena, x, v_slice, seq_len)?;
+        ops.linear(batch, x, &self.qkv_weight, qkv_slice, seq_len)?;
 
-        if let Some((cos, sin, pos_off)) = rope {
-            ops.apply_rope_bf16(
+        let prev_len = cache.len;
+        if !self.has_qkv_lora() {
+            ops.split_qkv_rope_bf16(
                 batch,
+                qkv_slice,
                 q_slice,
-                cos,
-                sin,
+                cache.k_buf.as_slice(),
+                cache.v_buf.as_slice(),
+                rope,
                 1,
                 seq_len,
                 self.num_heads,
-                self.head_dim,
-                pos_off,
-            )?;
-            ops.apply_rope_bf16(
-                batch,
-                k_slice,
-                cos,
-                sin,
-                1,
-                seq_len,
                 self.num_kv_heads,
                 self.head_dim,
-                pos_off,
+                prev_len,
+            )?;
+        } else {
+            let kv_bytes = seq_len * kv_stride * 2;
+            let k_slice = arena.alloc_slice(kv_bytes)?;
+            let v_slice = arena.alloc_slice(kv_bytes)?;
+            ops.split_qkv_rope_bf16(
+                batch,
+                qkv_slice,
+                q_slice,
+                k_slice,
+                v_slice,
+                None,
+                1,
+                seq_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                0,
+            )?;
+            if let Some(lora) = &self.q_lora {
+                ops.add_lora(batch, arena, x, lora, q_slice, seq_len)?;
+            }
+            if let Some(lora) = &self.k_lora {
+                ops.add_lora(batch, arena, x, lora, k_slice, seq_len)?;
+            }
+            if let Some(lora) = &self.v_lora {
+                ops.add_lora(batch, arena, x, lora, v_slice, seq_len)?;
+            }
+            if let Some((cos, sin, pos_off)) = rope {
+                ops.apply_rope_bf16(
+                    batch,
+                    q_slice,
+                    cos,
+                    sin,
+                    1,
+                    seq_len,
+                    self.num_heads,
+                    self.head_dim,
+                    pos_off,
+                )?;
+                ops.apply_rope_bf16(
+                    batch,
+                    k_slice,
+                    cos,
+                    sin,
+                    1,
+                    seq_len,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    pos_off,
+                )?;
+            }
+            ops.kv_cache_write_bf16(
+                batch,
+                k_slice,
+                v_slice,
+                &cache.k_buf,
+                &cache.v_buf,
+                seq_len,
+                kv_stride,
+                prev_len,
             )?;
         }
-
-        let prev_len = cache.len;
-        ops.kv_cache_write_bf16(
-            batch,
-            k_slice,
-            v_slice,
-            &cache.k_buf,
-            &cache.v_buf,
-            seq_len,
-            kv_stride,
-            prev_len,
-        )?;
         cache.len = prev_len + seq_len;
 
         ops.sdpa_causal_gqa_bf16(
@@ -711,44 +740,82 @@ impl MetalAttention {
         let rows = batch_size * seq_len;
         let q_stride = self.num_heads * self.head_dim;
         let kv_stride = self.num_kv_heads * self.head_dim;
+        let qkv_stride = q_stride + 2 * kv_stride;
 
+        let qkv_bytes = rows * qkv_stride * 2;
         let q_bytes = rows * q_stride * 2;
         let kv_bytes = rows * kv_stride * 2;
+        let qkv_slice = arena.alloc_slice(qkv_bytes)?;
         let q_slice = arena.alloc_slice(q_bytes)?;
         let k_slice = arena.alloc_slice(kv_bytes)?;
         let v_slice = arena.alloc_slice(kv_bytes)?;
         let attn_slice = arena.alloc_slice(q_bytes)?;
 
-        self.q_proj
-            .forward(ops, batch_enc, arena, x, q_slice, rows)?;
-        self.k_proj
-            .forward(ops, batch_enc, arena, x, k_slice, rows)?;
-        self.v_proj
-            .forward(ops, batch_enc, arena, x, v_slice, rows)?;
+        ops.linear(batch_enc, x, &self.qkv_weight, qkv_slice, rows)?;
 
-        if let Some((cos, sin, pos_off)) = rope {
-            ops.apply_rope_bf16(
+        if !self.has_qkv_lora() {
+            ops.split_qkv_rope_bf16(
                 batch_enc,
+                qkv_slice,
                 q_slice,
-                cos,
-                sin,
+                k_slice,
+                v_slice,
+                rope,
                 batch_size,
                 seq_len,
                 self.num_heads,
-                self.head_dim,
-                pos_off,
-            )?;
-            ops.apply_rope_bf16(
-                batch_enc,
-                k_slice,
-                cos,
-                sin,
-                batch_size,
-                seq_len,
                 self.num_kv_heads,
                 self.head_dim,
-                pos_off,
+                0,
             )?;
+        } else {
+            ops.split_qkv_rope_bf16(
+                batch_enc,
+                qkv_slice,
+                q_slice,
+                k_slice,
+                v_slice,
+                None,
+                batch_size,
+                seq_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                0,
+            )?;
+            if let Some(lora) = &self.q_lora {
+                ops.add_lora(batch_enc, arena, x, lora, q_slice, rows)?;
+            }
+            if let Some(lora) = &self.k_lora {
+                ops.add_lora(batch_enc, arena, x, lora, k_slice, rows)?;
+            }
+            if let Some(lora) = &self.v_lora {
+                ops.add_lora(batch_enc, arena, x, lora, v_slice, rows)?;
+            }
+            if let Some((cos, sin, pos_off)) = rope {
+                ops.apply_rope_bf16(
+                    batch_enc,
+                    q_slice,
+                    cos,
+                    sin,
+                    batch_size,
+                    seq_len,
+                    self.num_heads,
+                    self.head_dim,
+                    pos_off,
+                )?;
+                ops.apply_rope_bf16(
+                    batch_enc,
+                    k_slice,
+                    cos,
+                    sin,
+                    batch_size,
+                    seq_len,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    pos_off,
+                )?;
+            }
         }
 
         ops.sdpa_full_bf16(
@@ -777,17 +844,27 @@ impl MetalAttention {
         adapters: &HashMap<String, LoraWeights>,
     ) -> Result<usize> {
         let mut matched = 0;
-        for (name, proj) in [
-            ("q_proj", &self.q_proj),
-            ("k_proj", &self.k_proj),
-            ("v_proj", &self.v_proj),
-            ("o_proj", &self.o_proj),
-        ] {
+        let q_out = self.num_heads * self.head_dim;
+        let kv_out = self.num_kv_heads * self.head_dim;
+        for (name, out_f) in [("q_proj", q_out), ("k_proj", kv_out), ("v_proj", kv_out)] {
             let key = format!("{prefix}.{name}");
             if let Some(a) = adapters.get(&key) {
-                proj.validate_lora(&key, a)?;
+                if a.in_features != self.hidden_size || a.out_features != out_f {
+                    return Err(VoxCpmError::Weight {
+                        key,
+                        message: format!(
+                            "LoRA adapter shape mismatch: adapter=({}->{}) != layer=({}->{})",
+                            a.in_features, a.out_features, self.hidden_size, out_f
+                        ),
+                    });
+                }
                 matched += 1;
             }
+        }
+        let o_key = format!("{prefix}.o_proj");
+        if let Some(a) = adapters.get(&o_key) {
+            self.o_proj.validate_lora(&o_key, a)?;
+            matched += 1;
         }
         Ok(matched)
     }
@@ -798,24 +875,29 @@ impl MetalAttention {
         adapters: &mut HashMap<String, LoraWeights>,
     ) -> Result<usize> {
         let mut applied = 0;
-        for (name, proj) in [
-            ("q_proj", &mut self.q_proj),
-            ("k_proj", &mut self.k_proj),
-            ("v_proj", &mut self.v_proj),
-            ("o_proj", &mut self.o_proj),
-        ] {
-            if let Some(a) = adapters.remove(&format!("{prefix}.{name}")) {
-                proj.set_lora(Some(a))?;
-                applied += 1;
-            }
+        if let Some(a) = adapters.remove(&format!("{prefix}.q_proj")) {
+            self.q_lora = Some(a);
+            applied += 1;
+        }
+        if let Some(a) = adapters.remove(&format!("{prefix}.k_proj")) {
+            self.k_lora = Some(a);
+            applied += 1;
+        }
+        if let Some(a) = adapters.remove(&format!("{prefix}.v_proj")) {
+            self.v_lora = Some(a);
+            applied += 1;
+        }
+        if let Some(a) = adapters.remove(&format!("{prefix}.o_proj")) {
+            self.o_proj.set_lora(Some(a))?;
+            applied += 1;
         }
         Ok(applied)
     }
 
     fn clear_lora(&mut self) {
-        let _ = self.q_proj.set_lora(None);
-        let _ = self.k_proj.set_lora(None);
-        let _ = self.v_proj.set_lora(None);
+        self.q_lora = None;
+        self.k_lora = None;
+        self.v_lora = None;
         let _ = self.o_proj.set_lora(None);
     }
 }
@@ -823,9 +905,11 @@ impl MetalAttention {
 /// SwiGLU feed-forward block.
 #[derive(Debug)]
 struct MetalMlp {
-    gate_proj: MetalLinear,
-    up_proj: MetalLinear,
+    gate_up_weight: LinearWeight,
+    gate_lora: Option<LoraWeights>,
+    up_lora: Option<LoraWeights>,
     down_proj: MetalLinear,
+    hidden_size: usize,
     intermediate_size: usize,
 }
 
@@ -840,22 +924,15 @@ impl MetalMlp {
     ) -> Result<Self> {
         let gs = quant.map(|q| q.group_size as usize);
         let bits = quant.map(|q| q.bits as usize);
-        let gate_proj = MetalLinear::load(
+        let gate_key = format!("{prefix}.gate_proj");
+        let up_key = format!("{prefix}.up_proj");
+        let gate_up_weight = LinearWeight::load_fused(
             reader,
-            &format!("{prefix}.gate_proj"),
+            &[
+                (&gate_key, config.intermediate_size),
+                (&up_key, config.intermediate_size),
+            ],
             config.hidden_size,
-            config.intermediate_size,
-            false,
-            gs,
-            bits,
-            ctx,
-            residency.as_deref_mut(),
-        )?;
-        let up_proj = MetalLinear::load(
-            reader,
-            &format!("{prefix}.up_proj"),
-            config.hidden_size,
-            config.intermediate_size,
             false,
             gs,
             bits,
@@ -874,9 +951,11 @@ impl MetalMlp {
             residency,
         )?;
         Ok(Self {
-            gate_proj,
-            up_proj,
+            gate_up_weight,
+            gate_lora: None,
+            up_lora: None,
             down_proj,
+            hidden_size: config.hidden_size,
             intermediate_size: config.intermediate_size,
         })
     }
@@ -892,13 +971,28 @@ impl MetalMlp {
     ) -> Result<()> {
         let mark = arena.mark();
         let inter_bytes = rows * self.intermediate_size * 2;
-        let gate = arena.alloc_slice(inter_bytes)?;
-        let up = arena.alloc_slice(inter_bytes)?;
+        let gate_up = arena.alloc_slice(inter_bytes * 2)?;
+        let act = arena.alloc_slice(inter_bytes)?;
 
-        self.gate_proj.forward(ops, batch, arena, x, gate, rows)?;
-        self.up_proj.forward(ops, batch, arena, x, up, rows)?;
-        ops.swiglu_bf16(batch, gate, up, gate, rows * self.intermediate_size)?;
-        self.down_proj.forward(ops, batch, arena, gate, out, rows)?;
+        ops.linear(batch, x, &self.gate_up_weight, gate_up, rows)?;
+
+        if self.gate_lora.is_none() && self.up_lora.is_none() {
+            ops.swiglu_split_bf16(batch, gate_up, act, rows, self.intermediate_size)?;
+        } else {
+            let gate = arena.alloc_slice(inter_bytes)?;
+            let up = arena.alloc_slice(inter_bytes)?;
+            ops.slice_seq_tail_bf16(batch, gate_up, gate, rows, 2, 0, 1, self.intermediate_size)?;
+            ops.slice_seq_tail_bf16(batch, gate_up, up, rows, 2, 1, 1, self.intermediate_size)?;
+            if let Some(lora) = &self.gate_lora {
+                ops.add_lora(batch, arena, x, lora, gate, rows)?;
+            }
+            if let Some(lora) = &self.up_lora {
+                ops.add_lora(batch, arena, x, lora, up, rows)?;
+            }
+            ops.swiglu_bf16(batch, gate, up, act, rows * self.intermediate_size)?;
+        }
+
+        self.down_proj.forward(ops, batch, arena, act, out, rows)?;
         arena.restore(mark);
         Ok(())
     }
@@ -909,16 +1003,25 @@ impl MetalMlp {
         adapters: &HashMap<String, LoraWeights>,
     ) -> Result<usize> {
         let mut matched = 0;
-        for (name, proj) in [
-            ("gate_proj", &self.gate_proj),
-            ("up_proj", &self.up_proj),
-            ("down_proj", &self.down_proj),
-        ] {
+        for name in ["gate_proj", "up_proj"] {
             let key = format!("{prefix}.{name}");
             if let Some(a) = adapters.get(&key) {
-                proj.validate_lora(&key, a)?;
+                if a.in_features != self.hidden_size || a.out_features != self.intermediate_size {
+                    return Err(VoxCpmError::Weight {
+                        key,
+                        message: format!(
+                            "LoRA adapter shape mismatch: adapter=({}->{}) != layer=({}->{})",
+                            a.in_features, a.out_features, self.hidden_size, self.intermediate_size
+                        ),
+                    });
+                }
                 matched += 1;
             }
+        }
+        let down_key = format!("{prefix}.down_proj");
+        if let Some(a) = adapters.get(&down_key) {
+            self.down_proj.validate_lora(&down_key, a)?;
+            matched += 1;
         }
         Ok(matched)
     }
@@ -929,22 +1032,24 @@ impl MetalMlp {
         adapters: &mut HashMap<String, LoraWeights>,
     ) -> Result<usize> {
         let mut applied = 0;
-        for (name, proj) in [
-            ("gate_proj", &mut self.gate_proj),
-            ("up_proj", &mut self.up_proj),
-            ("down_proj", &mut self.down_proj),
-        ] {
-            if let Some(a) = adapters.remove(&format!("{prefix}.{name}")) {
-                proj.set_lora(Some(a))?;
-                applied += 1;
-            }
+        if let Some(a) = adapters.remove(&format!("{prefix}.gate_proj")) {
+            self.gate_lora = Some(a);
+            applied += 1;
+        }
+        if let Some(a) = adapters.remove(&format!("{prefix}.up_proj")) {
+            self.up_lora = Some(a);
+            applied += 1;
+        }
+        if let Some(a) = adapters.remove(&format!("{prefix}.down_proj")) {
+            self.down_proj.set_lora(Some(a))?;
+            applied += 1;
         }
         Ok(applied)
     }
 
     fn clear_lora(&mut self) {
-        let _ = self.gate_proj.set_lora(None);
-        let _ = self.up_proj.set_lora(None);
+        self.gate_lora = None;
+        self.up_lora = None;
         let _ = self.down_proj.set_lora(None);
     }
 }
@@ -1014,49 +1119,54 @@ impl MetalMiniCpmLayer {
         })
     }
 
-    /// Runs one causal layer, reading `x[seq_len, H]` and writing updated `x` into `out[seq_len,
-    /// H]` (may alias `x` safely).
+    /// Runs one causal layer using pre-normalized input `norm_in`, writing updated residual into
+    /// `out` and fused post-MLP normalized output for `next_norm` into `next_norm_out`.
     #[allow(clippy::too_many_arguments)]
-    fn forward_causal(
+    fn forward_causal_fused(
         &self,
         ops: &MetalOps,
         batch: &CommandBatch,
         arena: &ScratchArena,
         x: BufferSlice<'_>,
+        norm_in: BufferSlice<'_>,
         out: BufferSlice<'_>,
+        next_norm: &MetalRmsNorm,
+        next_norm_out: BufferSlice<'_>,
         seq_len: usize,
         rope: Option<(&MetalBuffer, &MetalBuffer, usize)>,
         cache: &mut MetalLayerKvCache,
     ) -> Result<()> {
         let mark = arena.mark();
         let bytes = seq_len * self.hidden_size * 2;
-        let norm_buf = arena.alloc_slice(bytes)?;
         let sub_buf = arena.alloc_slice(bytes)?;
 
-        self.input_layernorm
-            .forward(ops, batch, x, norm_buf, seq_len)?;
         self.self_attn
-            .forward_causal(ops, batch, arena, norm_buf, sub_buf, seq_len, rope, cache)?;
-        ops.add_scaled_bf16(
+            .forward_causal(ops, batch, arena, norm_in, sub_buf, seq_len, rope, cache)?;
+        ops.add_rmsnorm_bf16(
             batch,
             x,
             sub_buf,
+            &self.post_attention_layernorm.weight,
             out,
+            norm_in,
             self.residual_scale,
-            seq_len * self.hidden_size,
+            seq_len,
+            self.hidden_size,
+            self.post_attention_layernorm.eps,
         )?;
-
-        self.post_attention_layernorm
-            .forward(ops, batch, out, norm_buf, seq_len)?;
         self.mlp
-            .forward(ops, batch, arena, norm_buf, sub_buf, seq_len)?;
-        ops.add_scaled_bf16(
+            .forward(ops, batch, arena, norm_in, sub_buf, seq_len)?;
+        ops.add_rmsnorm_bf16(
             batch,
             out,
             sub_buf,
+            &next_norm.weight,
             out,
+            next_norm_out,
             self.residual_scale,
-            seq_len * self.hidden_size,
+            seq_len,
+            self.hidden_size,
+            next_norm.eps,
         )?;
 
         arena.restore(mark);
@@ -1064,13 +1174,16 @@ impl MetalMiniCpmLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_bidirectional(
+    fn forward_bidirectional_fused(
         &self,
         ops: &MetalOps,
         batch_enc: &CommandBatch,
         arena: &ScratchArena,
         x: BufferSlice<'_>,
+        norm_in: BufferSlice<'_>,
         out: BufferSlice<'_>,
+        next_norm: &MetalRmsNorm,
+        next_norm_out: BufferSlice<'_>,
         batch_size: usize,
         seq_len: usize,
         rope: Option<(&MetalBuffer, &MetalBuffer, usize)>,
@@ -1078,34 +1191,36 @@ impl MetalMiniCpmLayer {
         let mark = arena.mark();
         let rows = batch_size * seq_len;
         let bytes = rows * self.hidden_size * 2;
-        let norm_buf = arena.alloc_slice(bytes)?;
         let sub_buf = arena.alloc_slice(bytes)?;
 
-        self.input_layernorm
-            .forward(ops, batch_enc, x, norm_buf, rows)?;
         self.self_attn.forward_bidirectional(
-            ops, batch_enc, arena, norm_buf, sub_buf, batch_size, seq_len, rope,
+            ops, batch_enc, arena, norm_in, sub_buf, batch_size, seq_len, rope,
         )?;
-        ops.add_scaled_bf16(
+        ops.add_rmsnorm_bf16(
             batch_enc,
             x,
             sub_buf,
+            &self.post_attention_layernorm.weight,
             out,
+            norm_in,
             self.residual_scale,
-            rows * self.hidden_size,
+            rows,
+            self.hidden_size,
+            self.post_attention_layernorm.eps,
         )?;
-
-        self.post_attention_layernorm
-            .forward(ops, batch_enc, out, norm_buf, rows)?;
         self.mlp
-            .forward(ops, batch_enc, arena, norm_buf, sub_buf, rows)?;
-        ops.add_scaled_bf16(
+            .forward(ops, batch_enc, arena, norm_in, sub_buf, rows)?;
+        ops.add_rmsnorm_bf16(
             batch_enc,
             out,
             sub_buf,
+            &next_norm.weight,
             out,
+            next_norm_out,
             self.residual_scale,
-            rows * self.hidden_size,
+            rows,
+            self.hidden_size,
+            next_norm.eps,
         )?;
 
         arena.restore(mark);
@@ -1276,32 +1391,47 @@ impl MetalMiniCpmModel {
         let rope_ref = rope_tables.as_ref().map(RopeTables::refs);
 
         let mark = arena.mark();
-        let h_bytes = seq_len * self.hidden_size * 2;
-        let h_slice = arena.alloc_slice(h_bytes)?;
+        if self.layers.is_empty() {
+            self.norm.forward(ops, batch, inputs_embeds, out, seq_len)?;
+        } else {
+            let h_bytes = seq_len * self.hidden_size * 2;
+            let h_slice = arena.alloc_slice(h_bytes)?;
+            let norm_slice = arena.alloc_slice(h_bytes)?;
 
-        for (idx, layer) in self.layers.iter().enumerate() {
-            let layer_in = if idx == 0 { inputs_embeds } else { h_slice };
-            let layer_cache = cache.layers.get_mut(idx).ok_or_else(|| {
-                VoxCpmError::Config(format!("KV cache missing layer index {idx}"))
-            })?;
-            layer.forward_causal(
+            self.layers[0].input_layernorm.forward(
                 ops,
                 batch,
-                arena,
-                layer_in,
-                h_slice,
+                inputs_embeds,
+                norm_slice,
                 seq_len,
-                rope_ref,
-                layer_cache,
             )?;
-        }
 
-        let norm_in = if self.layers.is_empty() {
-            inputs_embeds
-        } else {
-            h_slice
-        };
-        self.norm.forward(ops, batch, norm_in, out, seq_len)?;
+            let last_idx = self.layers.len() - 1;
+            for (idx, layer) in self.layers.iter().enumerate() {
+                let layer_in = if idx == 0 { inputs_embeds } else { h_slice };
+                let layer_cache = cache.layers.get_mut(idx).ok_or_else(|| {
+                    VoxCpmError::Config(format!("KV cache missing layer index {idx}"))
+                })?;
+                let (next_norm, next_norm_out) = if idx < last_idx {
+                    (&self.layers[idx + 1].input_layernorm, norm_slice)
+                } else {
+                    (&self.norm, out)
+                };
+                layer.forward_causal_fused(
+                    ops,
+                    batch,
+                    arena,
+                    layer_in,
+                    norm_slice,
+                    h_slice,
+                    next_norm,
+                    next_norm_out,
+                    seq_len,
+                    rope_ref,
+                    layer_cache,
+                )?;
+            }
+        }
         arena.restore(mark);
 
         if let Some(RopeTables::Owned { cos, sin, .. }) = rope_tables {
@@ -1332,22 +1462,45 @@ impl MetalMiniCpmModel {
 
         let mark = arena.mark();
         let rows = batch_size * seq_len;
-        let h_bytes = rows * self.hidden_size * 2;
-        let h_slice = arena.alloc_slice(h_bytes)?;
-
-        for (idx, layer) in self.layers.iter().enumerate() {
-            let layer_in = if idx == 0 { inputs_embeds } else { h_slice };
-            layer.forward_bidirectional(
-                ops, batch_enc, arena, layer_in, h_slice, batch_size, seq_len, rope_ref,
-            )?;
-        }
-
-        let norm_in = if self.layers.is_empty() {
-            inputs_embeds
+        if self.layers.is_empty() {
+            self.norm
+                .forward(ops, batch_enc, inputs_embeds, out, rows)?;
         } else {
-            h_slice
-        };
-        self.norm.forward(ops, batch_enc, norm_in, out, rows)?;
+            let h_bytes = rows * self.hidden_size * 2;
+            let h_slice = arena.alloc_slice(h_bytes)?;
+            let norm_slice = arena.alloc_slice(h_bytes)?;
+
+            self.layers[0].input_layernorm.forward(
+                ops,
+                batch_enc,
+                inputs_embeds,
+                norm_slice,
+                rows,
+            )?;
+
+            let last_idx = self.layers.len() - 1;
+            for (idx, layer) in self.layers.iter().enumerate() {
+                let layer_in = if idx == 0 { inputs_embeds } else { h_slice };
+                let (next_norm, next_norm_out) = if idx < last_idx {
+                    (&self.layers[idx + 1].input_layernorm, norm_slice)
+                } else {
+                    (&self.norm, out)
+                };
+                layer.forward_bidirectional_fused(
+                    ops,
+                    batch_enc,
+                    arena,
+                    layer_in,
+                    norm_slice,
+                    h_slice,
+                    next_norm,
+                    next_norm_out,
+                    batch_size,
+                    seq_len,
+                    rope_ref,
+                )?;
+            }
+        }
         arena.restore(mark);
         if let Some(RopeTables::Owned { cos, sin, .. }) = rope_tables {
             owned_rope_keepalive.push(cos);
@@ -1778,11 +1931,11 @@ impl MetalLocDiTV2 {
     }
 }
 
-/// Cached timestep schedule + sinusoidal embeddings for a given `(n_timesteps, use_cfg_zero_star)`.
+/// Cached timestep schedule + pre-evaluated `time_mlp + delta_time_mlp` output buffer for a
+/// given `(n_timesteps, use_cfg_zero_star)`.
 #[derive(Debug)]
 struct CachedCfmSchedule {
-    t_sin_buf: MetalBuffer,
-    dt_sin_buf: MetalBuffer,
+    t_comb_buf: Arc<MetalBuffer>,
     step_dts: Vec<f32>,
     zero_init_steps: usize,
 }
@@ -1899,12 +2052,9 @@ impl MetalUnifiedCfm {
             prefix_len,
         )?;
 
-        // Project all `n_timesteps` time_mlp + delta_time_mlp rows using cached sinusoidal buffers
-        // (zero CPU sin/cos recomputation and zero Metal buffer allocations per patch).
-        let all_t_bytes = opts.n_timesteps * hidden * 2;
-        let t_mlp_slice = arena.alloc_slice(all_t_bytes)?;
-        let dt_mlp_slice = arena.alloc_slice(all_t_bytes)?;
-        let (step_dts, zero_init_steps) = {
+        // Reuse pre-computed `t_comb = time_mlp(t_sin) + delta_time_mlp(dt_sin)` buffer across all
+        // patches (zero sinusoidal recomputation and zero MLP dispatches per patch).
+        let (t_comb_buf, step_dts, zero_init_steps) = {
             let mut cache_guard = self.schedule_cache.lock().map_err(|_| {
                 VoxCpmError::InvalidInput("CFM schedule cache mutex poisoned".into())
             })?;
@@ -1947,40 +2097,49 @@ impl MetalUnifiedCfm {
                     }
                     let t_sin_buf = ops.ctx().buffer_from_slice(&step_t_embs)?;
                     let dt_sin_buf = ops.ctx().buffer_from_slice(&step_dt_embs)?;
+                    let all_t_bytes = opts.n_timesteps * hidden * 2;
+                    let t_comb_buf = ops.ctx().alloc_buffer(all_t_bytes)?;
+                    let dt_tmp_buf = ops.ctx().alloc_buffer(all_t_bytes)?;
+                    let init_arena = ScratchArena::new(ops.ctx(), (all_t_bytes * 4).max(65536))?;
+                    let init_batch = ops.ctx().begin_batch()?;
+                    self.estimator.time_mlp.forward(
+                        ops,
+                        &init_batch,
+                        &init_arena,
+                        t_sin_buf.as_slice(),
+                        t_comb_buf.as_slice(),
+                        opts.n_timesteps,
+                    )?;
+                    self.estimator.delta_time_mlp.forward(
+                        ops,
+                        &init_batch,
+                        &init_arena,
+                        dt_sin_buf.as_slice(),
+                        dt_tmp_buf.as_slice(),
+                        opts.n_timesteps,
+                    )?;
+                    ops.add_scaled_bf16(
+                        &init_batch,
+                        t_comb_buf.as_slice(),
+                        dt_tmp_buf.as_slice(),
+                        t_comb_buf.as_slice(),
+                        1.0,
+                        opts.n_timesteps * hidden,
+                    )?;
+                    init_batch.commit_and_wait()?;
                     e.insert(CachedCfmSchedule {
-                        t_sin_buf,
-                        dt_sin_buf,
+                        t_comb_buf: Arc::new(t_comb_buf),
                         step_dts,
                         zero_init_steps,
                     })
                 }
             };
-            self.estimator.time_mlp.forward(
-                ops,
-                batch,
-                arena,
-                entry.t_sin_buf.as_slice(),
-                t_mlp_slice,
-                opts.n_timesteps,
-            )?;
-            self.estimator.delta_time_mlp.forward(
-                ops,
-                batch,
-                arena,
-                entry.dt_sin_buf.as_slice(),
-                dt_mlp_slice,
-                opts.n_timesteps,
-            )?;
-            (entry.step_dts.clone(), entry.zero_init_steps)
+            (
+                Arc::clone(&entry.t_comb_buf),
+                entry.step_dts.clone(),
+                entry.zero_init_steps,
+            )
         };
-        ops.add_scaled_bf16(
-            batch,
-            t_mlp_slice,
-            dt_mlp_slice,
-            t_mlp_slice,
-            1.0,
-            opts.n_timesteps * hidden,
-        )?;
 
         // Per-step working buffers inside the arena.
         let x_bf16_bytes = elems * 2;
@@ -2009,7 +2168,7 @@ impl MetalUnifiedCfm {
                 .in_proj
                 .forward(ops, batch, arena, x_bf16_slice, x_proj_slice, p_len)?;
 
-            let t_comb_step = t_mlp_slice.subslice(step_idx * hidden * 2, hidden * 2)?;
+            let t_comb_step = t_comb_buf.subslice(step_idx * hidden * 2, hidden * 2)?;
             ops.assemble_dit_tokens_bf16(
                 batch,
                 mu_bf16,

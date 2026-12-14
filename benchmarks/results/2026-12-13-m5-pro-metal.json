@@ -109,14 +109,25 @@
       "version": "0.1.0",
       "model": "mlx-community/VoxCPM2-8bit",
       "sample_rate_hz": 48000,
-      "cold_load_plus_first_clip_s": 1.193,
+      "cold_load_plus_first_clip_s": 0.646,
       "resident_memory_gib": 3.06,
       "runs": [
-        {"wall_s": 3.035, "audio_s": 6.24, "rtf": 2.06},
-        {"wall_s": 3.283, "audio_s": 6.72, "rtf": 2.05}
+        {"wall_s": 1.055, "audio_s": 4.64, "rtf": 4.40},
+        {"wall_s": 1.285, "audio_s": 5.60, "rtf": 4.36},
+        {"wall_s": 1.159, "audio_s": 5.12, "rtf": 4.42},
+        {"wall_s": 1.643, "audio_s": 7.20, "rtf": 4.38}
       ],
-      "best_rtf": 2.06,
-      "note": "Unloads cleanly to 0.00 GiB via `tensa unload --all`"
+      "best_rtf": 4.42,
+      "pure_engine_deterministic_seed42": {
+        "audio_s": 6.88,
+        "wall_s": 1.575,
+        "rtf": 4.37,
+        "patches": 43,
+        "ms_per_patch": 36.64,
+        "rms": 0.14094
+      },
+      "previous_baseline_rtf": 2.06,
+      "note": "Direct-device Metal 4 NAX BF16 GEMM (BM=32/16/8 + Split-K) + fused QKV/GateUp + split_qkv_rope + add_rmsnorm + simdgroup_float8x8 Implicit-GEMM AudioVAE + intra-batch scratch recycling. 2.15x faster than prior 2.06x baseline and 1.44x faster than Python mlx-audio 0.6.10 (3.08x). Stays at 3.06 GiB allocated across warm runs and unloads cleanly to 0.00 GiB via `tensa unload --all`."
     }
   ],
   "other_tensa_modalities": [

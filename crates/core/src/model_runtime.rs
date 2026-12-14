@@ -138,6 +138,22 @@ impl<B: Backend> ModelRuntime<B> {
             inner: RefCell::new(inner),
         })
     }
+
+    /// Starts a new [`ScopedBatch`] with `caller_keeps_alive = true`, allowing the backend (e.g.
+    /// Metal `commandBufferWithUnretainedReferences`) to skip per-dispatch reference retention.
+    /// Callers must keep every bound buffer alive until the returned batch completes.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if batch recorder creation fails.
+    pub fn begin_unretained_batch(&self) -> Result<ScopedBatch<B>> {
+        let inner = self.shared.begin(BatchOptions {
+            concurrent: false,
+            caller_keeps_alive: true,
+        })?;
+        Ok(ScopedBatch {
+            inner: RefCell::new(inner),
+        })
+    }
 }
 
 /// Host-visible GPU buffer with bounds-checked host read/write helpers.

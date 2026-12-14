@@ -117,7 +117,9 @@ pub struct SharedBf16Ops {
     embed_lookup_q8: CudaKernel,
     embed_lookup_q4: CudaKernel,
     rmsnorm_bf16: CudaKernel,
+    add_rmsnorm_bf16: CudaKernel,
     swiglu_bf16: CudaKernel,
+    swiglu_split_bf16: CudaKernel,
     silu_bf16: CudaKernel,
     add_scaled_bf16: CudaKernel,
     f32_to_bf16: CudaKernel,
@@ -193,7 +195,9 @@ impl SharedBf16Ops {
             embed_lookup_q8: lib.pipeline("embed_lookup_q8")?,
             embed_lookup_q4: lib.pipeline("embed_lookup_q4")?,
             rmsnorm_bf16: lib.pipeline("rmsnorm_bf16")?,
+            add_rmsnorm_bf16: lib.pipeline("add_rmsnorm_bf16")?,
             swiglu_bf16: lib.pipeline("swiglu_bf16")?,
+            swiglu_split_bf16: lib.pipeline("swiglu_split_bf16")?,
             silu_bf16: lib.pipeline("silu_bf16")?,
             add_scaled_bf16: lib.pipeline("add_scaled_bf16")?,
             f32_to_bf16: lib.pipeline("f32_to_bf16")?,
@@ -545,6 +549,97 @@ impl SharedBf16Ops {
         batch.set_bytes(3, &d_u);
         batch.set_bytes(4, &eps);
         batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Encodes fused scaled residual add + RMSNorm:
+    /// `res_out = a + scale * b` and `norm_out = weight * rmsnorm(res_out, eps)`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on zero `d_dim` or bounds mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_bf16(
+        &self,
+        batch: &ScopedBatch,
+        a: BufferSlice<'_>,
+        b: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        res_out: BufferSlice<'_>,
+        norm_out: BufferSlice<'_>,
+        scale: f32,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if d_dim == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "add_rmsnorm_bf16",
+                reason: "d_dim must be non-zero".to_owned(),
+            });
+        }
+        check_bf16_bounds("add_rmsnorm.a", a, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.b", b, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.res_out", res_out, rows, d_dim)?;
+        check_bf16_bounds("add_rmsnorm.norm_out", norm_out, rows, d_dim)?;
+        let w_need = checked_bf16_bytes("add_rmsnorm.w", 1, d_dim)?;
+        if weight.byte_len() < w_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "add_rmsnorm_bf16",
+                reason: format!(
+                    "weight buffer too small ({} < {w_need} bytes)",
+                    weight.byte_len()
+                ),
+            });
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let d_u = to_u32("add_rmsnorm.d", d_dim)?;
+        batch.set_pipeline(&self.add_rmsnorm_bf16);
+        batch.set_slice(0, a);
+        batch.set_slice(1, b);
+        batch.set_buffer(2, weight, 0);
+        batch.set_slice(3, res_out);
+        batch.set_slice(4, norm_out);
+        batch.set_bytes(5, &scale);
+        batch.set_bytes(6, &d_u);
+        batch.set_bytes(7, &eps);
+        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Encodes fused split SwiGLU from concatenated `[rows, 2 * inter]` Gate+Up output:
+    /// `out[r, c] = silu(gate_up[r, c]) * gate_up[r, inter + c]`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds mismatch.
+    pub fn swiglu_split_bf16(
+        &self,
+        batch: &ScopedBatch,
+        gate_up: BufferSlice<'_>,
+        out: BufferSlice<'_>,
+        rows: usize,
+        inter: usize,
+    ) -> Result<()> {
+        let two_inter = inter
+            .checked_mul(2)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "swiglu_split_bf16",
+                reason: "inter * 2 overflow".to_owned(),
+            })?;
+        check_bf16_bounds("swiglu_split.gate_up", gate_up, rows, two_inter)?;
+        check_bf16_bounds("swiglu_split.out", out, rows, inter)?;
+        if rows == 0 || inter == 0 {
+            return Ok(());
+        }
+        let r_u = to_u32("swiglu_split.rows", rows)?;
+        let i_u = to_u32("swiglu_split.inter", inter)?;
+        batch.set_pipeline(&self.swiglu_split_bf16);
+        batch.set_slice(0, gate_up);
+        batch.set_slice(1, out);
+        batch.set_bytes(2, &r_u);
+        batch.set_bytes(3, &i_u);
+        batch.dispatch_threads((inter, rows, 1), (64, 4, 1));
         Ok(())
     }
 
