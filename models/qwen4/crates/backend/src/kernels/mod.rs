@@ -22,8 +22,8 @@ use tensa_core::{
 
 use crate::{
     params::{
-        EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams, PleGateParams,
-        PleHashParams, QsaParams, RequantParams, SampleParams,
+        BatchedMtpSampleParams, EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams,
+        MoeParams, PleGateParams, PleHashParams, QsaParams, RequantParams, SampleParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -149,6 +149,12 @@ pub struct Qwen4Kernels<B: Backend> {
     pub sample_top_p: B::Kernel,
     /// GPU exact target probability extractor for Leviathan speculative verification.
     pub target_prob_of_token: B::Kernel,
+    /// Batched speculative draft sampler emitting sparse Q_s
+    /// (`gpu_mtp_draft_sample_batched_native`, `clade:RFC-129` M2).
+    pub mtp_draft_sample_batched: B::Kernel,
+    /// Batched speculative verify + exact residual rejection / bonus sampler
+    /// (`gpu_mtp_verify_sample_batched_native`, `clade:RFC-129` M2).
+    pub mtp_verify_sample_batched: B::Kernel,
     /// QSA sparse indexer block-key update (`r=4` mean-pool + RMSNorm + RoPE).
     pub qsa_indexer_update: B::Kernel,
     /// QSA sparse indexer query preparation (`q_norm` + NeoX RoPE + scale).
@@ -494,6 +500,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             logits_apply_penalties: lib.kernel("logits_apply_penalties_native")?,
             sample_top_p: lib.kernel("gpu_sample_top_p_native")?,
             target_prob_of_token: lib.kernel("gpu_target_prob_of_token_native")?,
+            mtp_draft_sample_batched: lib.kernel("gpu_mtp_draft_sample_batched_native")?,
+            mtp_verify_sample_batched: lib.kernel("gpu_mtp_verify_sample_batched_native")?,
             qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_native")?,
             qsa_indexer_prep_q: lib.kernel("qsa_indexer_prep_q_native")?,
             qsa_indexer_score: lib.kernel("qsa_indexer_score_blocks_native")?,
@@ -3329,6 +3337,76 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(3, map_view)?;
         batch.set_bytes(4, &params)?;
         batch.dispatch_threadgroups((params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes batched speculative draft sampling (`clade:RFC-129` M2): draws per-slot draft
+    /// tokens from sparse truncated distributions `Q_s` (`M = params.sparse_m <= 64`) using
+    /// per-slot `BatchedSampleSlotDesc` parameters (greedy when `inv_temp <= 0.0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_draft_sample_batched(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        slot_descs: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        out_draft_ids: B::View<'_>,
+        out_draft_dist: B::View<'_>,
+        mut params: BatchedMtpSampleParams,
+    ) -> Result<()> {
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        params.mode = 0;
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(&self.mtp_draft_sample_batched)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, slot_descs)?;
+        batch.set_buffer(2, map_view)?;
+        batch.set_buffer(3, out_draft_ids)?;
+        batch.set_buffer(4, out_draft_dist)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((params.b as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes batched speculative verify + exact residual Gumbel-Max rejection sampling
+    /// (`params.mode = 1`) or bonus sampling (`params.mode = 2`, `clade:RFC-129` M2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_verify_sample_batched(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        slot_descs: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        draft_ids: B::View<'_>,
+        draft_dist: B::View<'_>,
+        out_tok_ids: B::View<'_>,
+        out_accepted: B::View<'_>,
+        mut params: BatchedMtpSampleParams,
+    ) -> Result<()> {
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(&self.mtp_verify_sample_batched)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, slot_descs)?;
+        batch.set_buffer(2, map_view)?;
+        batch.set_buffer(3, draft_ids)?;
+        batch.set_buffer(4, draft_dist)?;
+        batch.set_buffer(5, out_tok_ids)?;
+        batch.set_buffer(6, out_accepted)?;
+        batch.set_bytes(7, &params)?;
+        batch.dispatch_threadgroups((params.b as usize, 1, 1), (256, 1, 1))
     }
 
     /// Encodes QSA sparse indexer block-key update (`r=4` mean-pool + RMSNorm + RoPE).

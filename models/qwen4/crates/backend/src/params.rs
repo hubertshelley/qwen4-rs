@@ -322,3 +322,51 @@ pub struct RequantParams {
     /// Destination bit width (`3`, `4`, or `6`; destination group size is always `64`).
     pub dst_bits: u32,
 }
+
+/// Number of sparse `(token_id, prob)` entries stored per slot in the batched speculative draft
+/// distribution (`clade:RFC-129` M2; `64 * 8 = 512` bytes/slot).
+pub const MTP_SPARSE_DIST_M: u32 = 64;
+
+/// Per-slot sampling parameters for batched speculative draft/verify (`clade:RFC-129` M2).
+///
+/// 32 bytes, 8-byte aligned. Updated in host-visible memory per step without mutating kernel
+/// parameters so CUDA Graph stays 100% constant across heterogeneous sampling sessions.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchedSampleSlotDesc {
+    /// `1.0 / temperature` (`<= 0.0` triggers exact greedy argmax).
+    pub inv_temp: f32,
+    /// Top-P nucleus probability threshold (`0 < top_p <= 1.0`).
+    pub top_p: f32,
+    /// Min-P relative threshold (`0.0` = disabled).
+    pub min_p: f32,
+    /// Top-K limit (`0` = disabled).
+    pub top_k: u32,
+    /// Per-slot deterministic RNG seed for Philox2x32.
+    pub rng_seed: u32,
+    /// Reserved alignment padding.
+    pub _pad0: u32,
+    /// Reserved alignment padding.
+    pub _pad1: u32,
+    /// Reserved alignment padding.
+    pub _pad2: u32,
+}
+
+/// Uniform parameters for batched speculative draft and verify sampling kernels
+/// (`clade:RFC-129` M2).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BatchedMtpSampleParams {
+    /// Batch size `B` (number of slots).
+    pub b: u32,
+    /// Active vocabulary size `V`.
+    pub v: u32,
+    /// Non-zero when a compact-to-original vocabulary map is bound.
+    pub use_vocab_map: u32,
+    /// Number of sparse draft distribution entries per slot ([`MTP_SPARSE_DIST_M`] = 64).
+    pub sparse_m: u32,
+    /// RNG domain separation salt (distinct across draft1/draft2/ver0/ver1/bonus).
+    pub stage_salt: u32,
+    /// Execution mode: `0` = draft sample, `1` = verify + rejection resample, `2` = bonus sample.
+    pub mode: u32,
+}

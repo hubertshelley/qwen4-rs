@@ -24,8 +24,8 @@ pub use model::{
     BatchedDecodeWorkspace, BatchedMtpSlotOutcome, BatchedSlotSampling, GenReport, Qwen4Model,
 };
 pub use mtp::{
-    DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver, MaskAction, MtpHead, MtpReport,
-    PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
+    AdaptiveMtpController, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver,
+    MaskAction, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
 };
 pub use session::{BatchedSlotPrep, StreamSession, StreamStepOutcome, slot_sampling_views};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};

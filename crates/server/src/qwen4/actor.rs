@@ -1064,7 +1064,8 @@ fn run_gpu_thread(
     let batched_mtp_k_override: Option<usize> = std::env::var("TENSA_BATCHED_MTP_K")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&k| k == 1 || k == 2);
+        .filter(|&k| k <= 2);
+    let mut adaptive_mtp = qwen4_rs_engine::AdaptiveMtpController::new(batched_mtp_k_override);
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -1546,62 +1547,62 @@ fn run_gpu_thread(
                             let all_mtp_eligible = cfg.mtp_enabled
                                 && cur_preps.iter().all(|p| match p {
                                     BatchedSlotPrep::Ready {
-                                        sampling,
                                         penalty_bufs,
                                         grammar_mask,
                                         ..
-                                    } => {
-                                        sampling.is_greedy()
-                                            && penalty_bufs.is_none()
-                                            && grammar_mask.is_none()
-                                    }
+                                    } => penalty_bufs.is_none() && grammar_mask.is_none(),
                                     BatchedSlotPrep::Finished(_) => false,
                                 });
-                            let use_batched_mtp = all_mtp_eligible && {
+                            let (can_k1, can_k2) = if all_mtp_eligible {
                                 let cache_refs: Vec<&mut EngineCache> =
                                     cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
-                                let ok = model.can_batched_mtp(&cache_refs);
-                                if !ok {
+                                let k1 = model.can_batched_mtp(&cache_refs);
+                                let k2 = k1 && model.can_batched_mtp_k2(&cache_refs);
+                                if !k1 {
                                     tracing::debug!(
                                         batch = cache_refs.len(),
                                         "falling back to non-MTP batched decode because a slot \
                                          lacks aligned MTP cache"
                                     );
                                 }
-                                ok
+                                (k1, k2)
+                            } else {
+                                (false, false)
+                            };
+                            let chosen_k = if can_k1 {
+                                adaptive_mtp.choose_k(cur_sessions.len(), can_k2)
+                            } else {
+                                0
                             };
 
                             let mut next_sessions: Vec<ActiveSession> =
                                 Vec::with_capacity(cur_sessions.len());
                             let mut any_finished = false;
 
-                            if use_batched_mtp {
+                            if chosen_k >= 1 {
                                 let max_accept: Vec<usize> = cur_sessions
                                     .iter()
                                     .map(|s| s.session.remaining_tokens())
                                     .collect();
-                                let cur_b = cur_sessions.len();
                                 let mtp_res = {
                                     let mut cache_refs: Vec<&mut EngineCache> =
                                         cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
-                                    let prefer_k2 = match batched_mtp_k_override {
-                                        Some(2) => true,
-                                        Some(1) => false,
-                                        _ => cur_b <= 8,
-                                    };
-                                    if prefer_k2 && model.can_batched_mtp_k2(&cache_refs) {
-                                        model.step_batched_mtp_k2_decode(
+                                    let slot_views = slot_sampling_views(&cur_preps);
+                                    if chosen_k == 2 && can_k2 {
+                                        model.step_batched_mtp_k2_decode_sampled(
                                             &cur_inputs,
                                             &eos_ids,
                                             &max_accept,
+                                            Some(&slot_views),
                                             &mut cache_refs,
                                             ws,
                                         )
                                     } else {
-                                        model.step_batched_mtp_decode(
+                                        model.step_batched_mtp_decode_sampled(
                                             &cur_inputs,
                                             &eos_ids,
                                             &max_accept,
+                                            Some(&slot_views),
                                             &mut cache_refs,
                                             ws,
                                         )
@@ -1609,9 +1610,13 @@ fn run_gpu_thread(
                                 };
                                 match mtp_res {
                                     Ok(outcomes) => {
+                                        let mut step_acc = 0_usize;
+                                        let mut step_drafted = 0_usize;
                                         for (mut active, outcome) in
                                             cur_sessions.into_iter().zip(outcomes)
                                         {
+                                            step_acc += usize::from(outcome.accepted_drafts);
+                                            step_drafted += usize::from(outcome.drafted);
                                             let tx = active.req.tx.clone();
                                             let cancel = Arc::clone(&active.req.cancel);
                                             let commit_res =
@@ -1640,6 +1645,7 @@ fn run_gpu_thread(
                                                 }
                                             }
                                         }
+                                        adaptive_mtp.observe(step_acc, step_drafted);
                                     }
                                     Err(e) => {
                                         let msg = e.to_string();

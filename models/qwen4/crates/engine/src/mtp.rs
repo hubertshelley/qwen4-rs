@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use qwen4_rs_backend::{
-    Backend, CommandList, DeviceBuffer, DeviceView, EmbedParams, HcNormParams, QsaParams,
-    QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, SafetensorsRepo, SampleParams,
+    Backend, BatchedMtpSampleParams, CommandList, DeviceBuffer, DeviceView, EmbedParams,
+    HcNormParams, MTP_SPARSE_DIST_M, QsaParams, QuantWeight, Qwen4Backend, Qwen4Kernels,
+    Qwen4QuantExt, SafetensorsRepo, SampleParams,
 };
 use qwen4_rs_core::{DenseBits, FinishReason, SamplingParams};
 
@@ -1037,6 +1038,44 @@ impl<B: Backend> MtpHead<B> {
         out_draft_toks: Option<B::View<'_>>,
         out_h: Option<B::View<'_>>,
     ) -> Result<()> {
+        self.encode_batched_step_sampled(
+            batch,
+            pipes,
+            tc,
+            embed,
+            hidden_in,
+            next_token_ids,
+            s,
+            mtp_qsa_slots,
+            scratch,
+            out_draft_toks,
+            out_h,
+            None,
+        )
+    }
+
+    /// Batched MTP step supporting both greedy (`stochastic_draft = None`) and per-slot stochastic
+    /// drafting emitting sparse truncated distributions `Q_s` (`clade:RFC-129` M2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoder or buffer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_batched_step_sampled(
+        &self,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        tc: &TextConfig,
+        embed: &QuantWeight<B>,
+        hidden_in: B::View<'_>,
+        next_token_ids: B::View<'_>,
+        s: u32,
+        mtp_qsa_slots: B::View<'_>,
+        scratch: &Scratch<B>,
+        out_draft_toks: Option<B::View<'_>>,
+        out_h: Option<B::View<'_>>,
+        stochastic_draft: Option<(B::View<'_>, B::View<'_>, u32)>,
+    ) -> Result<()> {
         let d = tc.hidden_size;
         let hc = tc.hc_count;
         let lr = tc.hc_lowrank_dim;
@@ -1244,14 +1283,33 @@ impl<B: Backend> MtpHead<B> {
         self.draft_lm_head
             .encode_matmul(pipes, batch, mixed_v, logits_v, s)?;
         batch.barrier()?;
-        pipes.argmax_bf16_mapped(
-            batch,
-            logits_v,
-            draft_toks_out,
-            c2o,
-            s,
-            self.shortlist_vocab,
-        )?;
+        if let Some((slot_descs, draft_dist_out, stage_salt)) = stochastic_draft {
+            pipes.mtp_draft_sample_batched(
+                batch,
+                logits_v,
+                slot_descs,
+                c2o,
+                draft_toks_out,
+                draft_dist_out,
+                BatchedMtpSampleParams {
+                    b: s,
+                    v: self.shortlist_vocab,
+                    use_vocab_map: u32::from(c2o.is_some()),
+                    sparse_m: MTP_SPARSE_DIST_M,
+                    stage_salt,
+                    mode: 0,
+                },
+            )?;
+        } else {
+            pipes.argmax_bf16_mapped(
+                batch,
+                logits_v,
+                draft_toks_out,
+                c2o,
+                s,
+                self.shortlist_vocab,
+            )?;
+        }
         batch.barrier()?;
         Ok(())
     }
@@ -1373,6 +1431,148 @@ mod tests {
         // Short burst of 20 spaces / newlines (< 64)
         for _ in 0..20 {
             assert_eq!(d.push(198), None);
+        }
+    }
+
+    #[test]
+    fn test_should_adapt_mtp_k_with_hysteresis_and_probe() {
+        use super::AdaptiveMtpController;
+        let mut ctrl = AdaptiveMtpController::new(None);
+        // Starts at K=2 for small B <= 8, K=1 for larger B > 8.
+        assert_eq!(ctrl.choose_k(4, true), 2);
+        assert_eq!(ctrl.choose_k(16, true), 1);
+
+        // Low acceptance rate drops K=2 -> K=1 -> K=0 only after min hold (>= 8 steps).
+        let mut c2 = AdaptiveMtpController::new(None);
+        for _ in 0..7 {
+            assert_eq!(c2.choose_k(4, true), 2);
+            c2.observe(0, 8);
+        }
+        // Step 8 crosses min_hold and drops from 2 -> 1.
+        c2.observe(0, 8);
+        assert_eq!(c2.choose_k(4, true), 1);
+        for _ in 0..8 {
+            c2.observe(0, 4);
+        }
+        assert_eq!(c2.choose_k(4, true), 0);
+
+        // First call above already counted as step 1 at K=0; next 30 stay 0, step 32 probes K=1.
+        for _ in 0..30 {
+            assert_eq!(c2.choose_k(4, true), 0);
+        }
+        assert_eq!(c2.choose_k(4, true), 1);
+        // High acceptance on probe immediately recovers to K=1!
+        c2.observe(4, 4);
+        assert_eq!(c2.choose_k(4, true), 1);
+
+        // Explicit override always wins.
+        let mut ov = AdaptiveMtpController::new(Some(0));
+        assert_eq!(ov.choose_k(4, true), 0);
+        ov.observe(8, 8);
+        assert_eq!(ov.choose_k(4, true), 0);
+    }
+}
+
+/// EWMA acceptance-rate controller with hysteresis that dynamically selects Batched MTP depth
+/// `K in {0, 1, 2}` (`clade:RFC-129` M2).
+///
+/// - Respects an explicit `TENSA_BATCHED_MTP_K` override when provided.
+/// - Enforces a minimum hold window (`>= 8` steps) and hysteresis bands (`0.55 / 0.65` for `K=2 <->
+///   K=1`, `0.25 / 0.33` for `K=1 <-> K=0`) so CUDA Graph caches never thrash.
+/// - Periodically probes `K=1` every 32 steps while in `K=0` so high-entropy bursts automatically
+///   recover speculative speedups once entropy drops.
+#[derive(Debug, Clone)]
+pub struct AdaptiveMtpController {
+    override_k: Option<usize>,
+    ewma_accept: f32,
+    current_k: usize,
+    steps_in_state: usize,
+    steps_at_k0: usize,
+    probing_from_k0: bool,
+}
+
+impl AdaptiveMtpController {
+    const MIN_HOLD_STEPS: usize = 8;
+    const K0_PROBE_INTERVAL: usize = 32;
+    const EWMA_ALPHA: f32 = 0.15;
+
+    /// Creates a controller with optional fixed `K` override (`0`, `1`, or `2`).
+    #[must_use]
+    pub const fn new(override_k: Option<usize>) -> Self {
+        Self {
+            override_k,
+            ewma_accept: 0.70,
+            current_k: 2,
+            steps_in_state: 0,
+            steps_at_k0: 0,
+            probing_from_k0: false,
+        }
+    }
+
+    /// Returns the current EWMA draft acceptance ratio in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn ewma_accept(&self) -> f32 {
+        self.ewma_accept
+    }
+
+    /// Chooses speculative depth `K in {0, 1, 2}` for the upcoming step of batch size `batch_size`.
+    pub fn choose_k(&mut self, batch_size: usize, can_k2: bool) -> usize {
+        if let Some(k) = self.override_k {
+            return if k == 2 && !can_k2 { 1 } else { k.min(2) };
+        }
+        if self.current_k == 0 {
+            self.steps_at_k0 = self.steps_at_k0.saturating_add(1);
+            if self.steps_at_k0 >= Self::K0_PROBE_INTERVAL {
+                self.steps_at_k0 = 0;
+                self.probing_from_k0 = true;
+                return 1;
+            }
+            return 0;
+        }
+        if self.current_k == 2 && (!can_k2 || batch_size > 8) {
+            return 1;
+        }
+        self.current_k
+    }
+
+    /// Updates the controller with `(accepted_drafts, total_drafted)` observed in the last step.
+    pub fn observe(&mut self, accepted_drafts: usize, total_drafted: usize) {
+        if self.override_k.is_some() || total_drafted == 0 {
+            return;
+        }
+        let ratio = (accepted_drafts as f32 / total_drafted as f32).clamp(0.0, 1.0);
+        if self.probing_from_k0 {
+            self.probing_from_k0 = false;
+            if ratio >= 0.33 {
+                self.current_k = 1;
+                self.ewma_accept = ratio.max(0.40);
+                self.steps_in_state = 0;
+                self.steps_at_k0 = 0;
+            }
+            return;
+        }
+
+        self.ewma_accept = (1.0 - Self::EWMA_ALPHA) * self.ewma_accept + Self::EWMA_ALPHA * ratio;
+        self.steps_in_state = self.steps_in_state.saturating_add(1);
+        if self.steps_in_state < Self::MIN_HOLD_STEPS {
+            return;
+        }
+
+        match self.current_k {
+            2 if self.ewma_accept < 0.55 => {
+                self.current_k = 1;
+                self.steps_in_state = 0;
+            }
+            1 if self.ewma_accept < 0.25 => {
+                self.current_k = 0;
+                self.steps_in_state = 0;
+                self.steps_at_k0 = 0;
+            }
+            1 if self.ewma_accept > 0.65 => {
+                self.current_k = 2;
+                self.steps_in_state = 0;
+            }
+            _ => {}
         }
     }
 }

@@ -13,8 +13,9 @@ pub mod weights_ext;
 
 pub use kernels::{MarlinView, MarlinWeight, Qwen4Kernels};
 pub use params::{
-    EmbedParams, GdnParams, GdnSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams,
-    HcNormParams, IndexerParams, MoeParams, PleGateParams, PleHashParams, PleSlotDesc, QsaParams,
+    BatchedMtpSampleParams, BatchedSampleSlotDesc, EmbedParams, GdnParams, GdnSlotDesc,
+    GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams, IndexerParams,
+    MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams, PleSlotDesc, QsaParams,
     QsaSlotDesc, RequantParams, SampleParams,
 };
 pub use quant_ext::Qwen4QuantExt;
