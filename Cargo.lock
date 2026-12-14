@@ -1428,6 +1428,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-schnell-core"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "image",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4878,6 +4893,7 @@ dependencies = [
  "cohere-transcribe",
  "cohere-transcribe-core",
  "flume",
+ "flux-schnell-core",
  "futures-util",
  "governor",
  "image",

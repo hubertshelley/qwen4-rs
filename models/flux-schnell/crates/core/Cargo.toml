@@ -1,0 +1,33 @@
+[package]
+name = "flux-schnell-core"
+description = "Pure-Rust FLUX.1-schnell (Apache 2.0) text-to-image & runtime safetensors LoRA adapter engine on tensa-core + tensa-ops"
+categories = ["multimedia::images", "science"]
+keywords = ["flux", "image-generation", "lora", "tensa", "diffusion"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+half.workspace = true
+image.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

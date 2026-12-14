@@ -7,6 +7,7 @@ members = [
     "models/index-tts/crates/*",
     "models/ace-music/crates/*",
     "models/ltx/crates/*",
+    "models/flux-schnell/crates/*",
     "models/unlimited-svg/crates/*",
     "apps/*",
 ]
@@ -145,6 +146,9 @@ ltx-vae = { version = "0.1.0", path = "models/ltx/crates/vae" }
 
 # unlimited-svg model crates
 unlimited-svg = { version = "0.1.0", path = "models/unlimited-svg/crates/unlimited-svg" }
+
+# flux-schnell image + LoRA model crates
+flux-schnell-core = { version = "0.1.0", path = "models/flux-schnell/crates/core" }
 unlimited-svg-core = { version = "0.1.0", path = "models/unlimited-svg/crates/core" }
 unlimited-svg-metal-runtime = { version = "0.1.1", path = "models/unlimited-svg/crates/metal-runtime" }
 

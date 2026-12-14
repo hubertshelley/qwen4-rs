@@ -20,6 +20,8 @@ pub enum ModelCapability {
     Music,
     /// Video generation.
     Video,
+    /// Text-to-image generation (with optional runtime LoRA adapters).
+    Image,
     /// Raster-to-SVG vectorization.
     Svg,
 }
@@ -34,6 +36,7 @@ impl ModelCapability {
             Self::Asr => "asr",
             Self::Music => "music",
             Self::Video => "video",
+            Self::Image => "image",
             Self::Svg => "svg",
         }
     }
