@@ -5,6 +5,11 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+#if __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
 
 using namespace metal;
 
@@ -34,6 +39,31 @@ kernel void swiglu_bf16(
     float g = float(gate[gid]);
     float silu = g / (1.0f + exp(-g));
     out[gid] = bfloat(silu * float(up[gid]));
+}
+
+struct SwigluSplitParams {
+    uint rows;
+    uint inter_dim;
+};
+
+/// Fused split SwiGLU: reads `gate_up[rows, 2 * inter_dim]` -> writes `silu(gate) * up` to `out[rows, inter_dim]`.
+/// Grid: `(inter_dim, rows, 1)`.
+kernel void swiglu_split_bf16(
+    const device bfloat* gate_up [[buffer(0)]],
+    device bfloat* out [[buffer(1)]],
+    constant SwigluSplitParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint r = gid.y;
+    if (i >= p.inter_dim || r >= p.rows) {
+        return;
+    }
+    size_t src_base = size_t(r) * size_t(2u * p.inter_dim);
+    float g = float(gate_up[src_base + size_t(i)]);
+    float u = float(gate_up[src_base + size_t(p.inter_dim + i)]);
+    float silu = g / (1.0f + exp(-g));
+    out[size_t(r) * size_t(p.inter_dim) + size_t(i)] = bfloat(silu * u);
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +496,6 @@ kernel void moe_down_combine_q8(
         }
     }
 }
-
 kernel void moe_down_combine_q4(
     const device bfloat* inter [[buffer(0)]],
     const device uchar* down_q [[buffer(1)]],
@@ -538,4 +567,588 @@ kernel void moe_down_combine_q4(
             hidden[idx] = bfloat(float(hidden[idx]) + float(shared_out[idx]) + val);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5. GPU Grouped-GEMM MoE Prefill (32x weight reuse via Metal 4 NAX / Metal 3 simdgroup_matrix!)
+//    Eliminates 100x redundant expert weight DRAM reads on prefill (S ~ 1060).
+// ---------------------------------------------------------------------------
+
+/// Groups `S * top_k` routed assignments by expert `0..E-1` deterministically without atomics.
+/// Grid: `(1, 1, 1)`, TG: `(64, 1, 1)` (1 thread per expert).
+kernel void moe_group_tokens(
+    const device uint* topk_idx [[buffer(0)]],
+    device uint* expert_offsets [[buffer(1)]], // [E + 1]
+    device uint* sorted_tokens [[buffer(2)]],  // [S * top_k] -> s_idx
+    device uint* inv_map [[buffer(3)]],        // [S * top_k] -> grouped_pos
+    constant MoeParams& p [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    uint total = p.S * p.top_k;
+    uint cnt = 0u;
+    if (tid < p.E) {
+        for (uint sk = 0u; sk < total; ++sk) {
+            if (topk_idx[sk] == tid) ++cnt;
+        }
+    }
+    threadgroup uint s_cnt[64];
+    s_cnt[tid] = cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0u; e < p.E; ++e) {
+            expert_offsets[e] = acc;
+            uint c = s_cnt[e];
+            s_cnt[e] = acc;
+            acc += c;
+        }
+        expert_offsets[p.E] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < p.E) {
+        uint pos = s_cnt[tid];
+        for (uint sk = 0u; sk < total; ++sk) {
+            if (topk_idx[sk] == tid) {
+                sorted_tokens[pos] = sk / p.top_k;
+                inv_map[sk] = pos;
+                ++pos;
+            }
+        }
+    }
+}
+
+/// Gathers `x[sorted_tokens[pos], d]` into contiguous `x_grouped[pos, d]`.
+/// Grid: `(D, S * top_k, 1)`.
+kernel void moe_gather_bf16(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* sorted_tokens [[buffer(1)]],
+    device bfloat* x_grouped [[buffer(2)]],
+    constant MoeParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint pos = gid.y;
+    uint total = p.S * p.top_k;
+    if (d >= p.D || pos >= total) return;
+    uint s = sorted_tokens[pos];
+    x_grouped[size_t(pos) * size_t(p.D) + size_t(d)] = x[size_t(s) * size_t(p.D) + size_t(d)];
+}
+
+/// Scatters & combines grouped expert outputs with `shared_out` into `hidden` (in-place residual).
+/// Grid: `(D, S, 1)`.
+kernel void moe_scatter_combine_bf16(
+    const device bfloat* down_grouped [[buffer(0)]],
+    const device uint* inv_map [[buffer(1)]],
+    const device float* topk_w [[buffer(2)]],
+    const device bfloat* shared_out [[buffer(3)]],
+    device bfloat* hidden [[buffer(4)]],
+    constant MoeParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint s = gid.y;
+    if (d >= p.D || s >= p.S) return;
+    size_t idx = size_t(s) * size_t(p.D) + size_t(d);
+    float acc = float(hidden[idx]) + float(shared_out[idx]);
+    for (uint k = 0u; k < p.top_k; ++k) {
+        uint sk = s * p.top_k + k;
+        uint pos = inv_map[sk];
+        acc = fma(topk_w[sk], float(down_grouped[size_t(pos) * size_t(p.D) + size_t(d)]), acc);
+    }
+    hidden[idx] = bfloat(acc);
+}
+
+#if __METAL_VERSION__ >= 400
+template <int BITS>
+static inline void dequant_tile_32x64(
+    const device uchar* W_q,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    threadgroup bfloat* sB,
+    size_t row_base,
+    uint col0,
+    uint n_dim,
+    uint k_dim,
+    uint g,
+    uint tid
+) {
+    constexpr uint BK = 64u;
+    uint n_groups = k_dim / 64u;
+    uint k_bytes = (BITS == 8) ? k_dim : (k_dim >> 1);
+    uint r = tid >> 2;
+    uint chunk = (tid & 3u) << 4;
+    uint gn = col0 + r;
+    uint k0 = g * BK;
+    threadgroup bfloat* dst = sB + r * BK + chunk;
+    if (gn < n_dim) {
+        size_t full_row = row_base + size_t(gn);
+        size_t gidx = full_row * size_t(n_groups) + size_t(g);
+        float sc = float(scales[gidx]);
+        float zr = float(biases[gidx]);
+        if (BITS == 8) {
+            const device uchar4* qp = reinterpret_cast<const device uchar4*>(
+                W_q + full_row * size_t(k_bytes) + size_t(k0 + chunk)
+            );
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                uchar4 qv = qp[j];
+                dst[j * 4u + 0u] = bfloat(fma(float(qv.x), sc, zr));
+                dst[j * 4u + 1u] = bfloat(fma(float(qv.y), sc, zr));
+                dst[j * 4u + 2u] = bfloat(fma(float(qv.z), sc, zr));
+                dst[j * 4u + 3u] = bfloat(fma(float(qv.w), sc, zr));
+            }
+        } else {
+            const device uint* qp = reinterpret_cast<const device uint*>(
+                W_q + full_row * size_t(k_bytes) + size_t((k0 + chunk) >> 1)
+            );
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 2u; ++j) {
+                uint pv = qp[j];
+                dst[j * 8u + 0u] = bfloat(fma(float( pv        & 0xFu), sc, zr));
+                dst[j * 8u + 1u] = bfloat(fma(float((pv >>  4) & 0xFu), sc, zr));
+                dst[j * 8u + 2u] = bfloat(fma(float((pv >>  8) & 0xFu), sc, zr));
+                dst[j * 8u + 3u] = bfloat(fma(float((pv >> 12) & 0xFu), sc, zr));
+                dst[j * 8u + 4u] = bfloat(fma(float((pv >> 16) & 0xFu), sc, zr));
+                dst[j * 8u + 5u] = bfloat(fma(float((pv >> 20) & 0xFu), sc, zr));
+                dst[j * 8u + 6u] = bfloat(fma(float((pv >> 24) & 0xFu), sc, zr));
+                dst[j * 8u + 7u] = bfloat(fma(float((pv >> 28) & 0xFu), sc, zr));
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) dst[j] = bfloat(0.0f);
+    }
+}
+#endif
+
+/// Grouped MoE Gate+Up+SwiGLU (BF16). Grid: `(ceil(I / 32), ceil(S / 32), E)`, TG: `(128, 1, 1)`.
+kernel void moe_grouped_gate_up_swiglu_bf16(
+    const device bfloat* x_grouped [[buffer(0)]],
+    const device bfloat* gate_w [[buffer(1)]],
+    const device bfloat* up_w [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    device bfloat* inter_grouped [[buffer(4)]],
+    constant MoeParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    uint e = tgid.z;
+    if (e >= p.E) return;
+    uint off = expert_offsets[e];
+    uint cnt = expert_offsets[e + 1u] - off;
+    uint local_m0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (local_m0 >= cnt || col0 >= p.I) return;
+
+    uint m_rem = min(BM, cnt - local_m0);
+    uint n_rem = min(BN, p.I - col0);
+    size_t e_row_base = size_t(e) * size_t(p.I);
+
+#if __METAL_VERSION__ >= 400
+    constexpr uint BK = 64u;
+    using DevBf16T = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, metal::execution_simdgroups<4>> mm;
+    auto cG = mm.template get_destination_cooperative_tensor<DevBf16T, DevBf16T, float>();
+    auto cU = mm.template get_destination_cooperative_tensor<DevBf16T, DevBf16T, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) { cG[i] = 0.0f; cU[i] = 0.0f; }
+    }
+    device bfloat* x_base = const_cast<device bfloat*>(x_grouped) + size_t(off + local_m0) * size_t(p.D);
+    device bfloat* g_base = const_cast<device bfloat*>(gate_w) + (e_row_base + size_t(col0)) * size_t(p.D);
+    device bfloat* u_base = const_cast<device bfloat*>(up_w) + (e_row_base + size_t(col0)) * size_t(p.D);
+    for (uint k0 = 0u; k0 < p.D; k0 += BK) {
+        int k_rem = int(min(BK, p.D - k0));
+        auto tA = DevBf16T(x_base + k0, dextents<int, 2>(k_rem, int(m_rem)), array<int, 2>{1, int(p.D)});
+        auto tG = DevBf16T(g_base + k0, dextents<int, 2>(k_rem, int(n_rem)), array<int, 2>{1, int(p.D)});
+        auto tU = DevBf16T(u_base + k0, dextents<int, 2>(k_rem, int(n_rem)), array<int, 2>{1, int(p.D)});
+        mm.run(tA, tG, cG);
+        mm.run(tA, tU, cU);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) {
+            auto coord = cG.get_multidimensional_index(i);
+            uint lm = uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (lm < m_rem && gn < p.I) {
+                float gv = cG[i];
+                float silu = gv / (1.0f + exp(-gv));
+                inter_grouped[size_t(off + local_m0 + lm) * size_t(p.I) + size_t(gn)] = bfloat(silu * cU[i]);
+            }
+        }
+    }
+#else
+    uint tid = sgitg * 32u + lane;
+    for (uint idx = tid; idx < m_rem * n_rem; idx += 128u) {
+        uint lm = idx / n_rem;
+        uint ln = idx % n_rem;
+        const device bfloat* xr = x_grouped + size_t(off + local_m0 + lm) * size_t(p.D);
+        size_t wrow = (e_row_base + size_t(col0 + ln)) * size_t(p.D);
+        float gv = 0.0f, uv = 0.0f;
+        for (uint k = 0u; k < p.D; ++k) {
+            float xv = float(xr[k]);
+            gv = fma(xv, float(gate_w[wrow + k]), gv);
+            uv = fma(xv, float(up_w[wrow + k]), uv);
+        }
+        float silu = gv / (1.0f + exp(-gv));
+        inter_grouped[size_t(off + local_m0 + lm) * size_t(p.I) + size_t(col0 + ln)] = bfloat(silu * uv);
+    }
+#endif
+}
+
+template <int BITS>
+static inline void moe_grouped_gate_up_swiglu_q_impl(
+    const device bfloat* x_grouped,
+    const device uchar* gate_q,
+    const device bfloat* gate_s,
+    const device bfloat* gate_b,
+    const device uchar* up_q,
+    const device bfloat* up_s,
+    const device bfloat* up_b,
+    const device uint* expert_offsets,
+    device bfloat* inter_grouped,
+    constant MoeParams& p,
+    uint3 tgid,
+    uint sgitg,
+    uint lane,
+    threadgroup bfloat* sB
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 64u;
+    uint e = tgid.z;
+    if (e >= p.E) return;
+    uint off = expert_offsets[e];
+    uint cnt = expert_offsets[e + 1u] - off;
+    uint local_m0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (local_m0 >= cnt || col0 >= p.I) return;
+
+    uint m_rem = min(BM, cnt - local_m0);
+    uint n_rem = min(BN, p.I - col0);
+    uint tid = sgitg * 32u + lane;
+    size_t e_row_base = size_t(e) * size_t(p.I);
+    uint n_groups = p.D / 64u;
+
+#if __METAL_VERSION__ >= 400
+    using DevBf16T = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16T = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, metal::execution_simdgroups<4>> mm;
+    auto cG = mm.template get_destination_cooperative_tensor<DevBf16T, TgBf16T, float>();
+    auto cU = mm.template get_destination_cooperative_tensor<DevBf16T, TgBf16T, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) { cG[i] = 0.0f; cU[i] = 0.0f; }
+    }
+    device bfloat* x_base = const_cast<device bfloat*>(x_grouped) + size_t(off + local_m0) * size_t(p.D);
+    auto tB = TgBf16T(sB, dextents<int, 2>(int(BK), int(n_rem)), array<int, 2>{1, int(BK)});
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        uint k0 = g * BK;
+        auto tA = DevBf16T(x_base + k0, dextents<int, 2>(int(BK), int(m_rem)), array<int, 2>{1, int(p.D)});
+        dequant_tile_32x64<BITS>(gate_q, gate_s, gate_b, sB, e_row_base, col0, p.I, p.D, g, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tA, tB, cG);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        dequant_tile_32x64<BITS>(up_q, up_s, up_b, sB, e_row_base, col0, p.I, p.D, g, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tA, tB, cU);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) {
+            auto coord = cG.get_multidimensional_index(i);
+            uint lm = uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (lm < m_rem && gn < p.I) {
+                float gv = cG[i];
+                float silu = gv / (1.0f + exp(-gv));
+                inter_grouped[size_t(off + local_m0 + lm) * size_t(p.I) + size_t(gn)] = bfloat(silu * cU[i]);
+            }
+        }
+    }
+#else
+    uint k_bytes = (BITS == 8) ? p.D : (p.D >> 1);
+    for (uint idx = tid; idx < m_rem * n_rem; idx += 128u) {
+        uint lm = idx / n_rem;
+        uint ln = idx % n_rem;
+        const device bfloat* xr = x_grouped + size_t(off + local_m0 + lm) * size_t(p.D);
+        size_t full_row = e_row_base + size_t(col0 + ln);
+        float gv = 0.0f, uv = 0.0f;
+        for (uint g = 0u; g < n_groups; ++g) {
+            size_t gidx = full_row * size_t(n_groups) + size_t(g);
+            float gs = float(gate_s[gidx]), gb = float(gate_b[gidx]);
+            float us = float(up_s[gidx]), ub = float(up_b[gidx]);
+            for (uint kk = 0u; kk < 64u; ++kk) {
+                uint k = g * 64u + kk;
+                float xv = float(xr[k]);
+                float gw, uw;
+                if (BITS == 8) {
+                    gw = fma(float(gate_q[full_row * size_t(k_bytes) + k]), gs, gb);
+                    uw = fma(float(up_q[full_row * size_t(k_bytes) + k]), us, ub);
+                } else {
+                    uchar gp = gate_q[full_row * size_t(k_bytes) + (k >> 1)];
+                    uchar up = up_q[full_row * size_t(k_bytes) + (k >> 1)];
+                    gw = fma(float(((k & 1u) == 0u) ? (gp & 0xFu) : (gp >> 4)), gs, gb);
+                    uw = fma(float(((k & 1u) == 0u) ? (up & 0xFu) : (up >> 4)), us, ub);
+                }
+                gv = fma(xv, gw, gv);
+                uv = fma(xv, uw, uv);
+            }
+        }
+        float silu = gv / (1.0f + exp(-gv));
+        inter_grouped[size_t(off + local_m0 + lm) * size_t(p.I) + size_t(col0 + ln)] = bfloat(silu * uv);
+    }
+#endif
+}
+
+kernel void moe_grouped_gate_up_swiglu_q8(
+    const device bfloat* x_grouped [[buffer(0)]],
+    const device uchar* gate_q [[buffer(1)]],
+    const device bfloat* gate_s [[buffer(2)]],
+    const device bfloat* gate_b [[buffer(3)]],
+    const device uchar* up_q [[buffer(4)]],
+    const device bfloat* up_s [[buffer(5)]],
+    const device bfloat* up_b [[buffer(6)]],
+    const device uint* expert_offsets [[buffer(7)]],
+    device bfloat* inter_grouped [[buffer(8)]],
+    constant MoeParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup bfloat sB[32 * 64];
+    moe_grouped_gate_up_swiglu_q_impl<8>(x_grouped, gate_q, gate_s, gate_b, up_q, up_s, up_b, expert_offsets, inter_grouped, p, tgid, sgitg, lane, sB);
+}
+
+kernel void moe_grouped_gate_up_swiglu_q4(
+    const device bfloat* x_grouped [[buffer(0)]],
+    const device uchar* gate_q [[buffer(1)]],
+    const device bfloat* gate_s [[buffer(2)]],
+    const device bfloat* gate_b [[buffer(3)]],
+    const device uchar* up_q [[buffer(4)]],
+    const device bfloat* up_s [[buffer(5)]],
+    const device bfloat* up_b [[buffer(6)]],
+    const device uint* expert_offsets [[buffer(7)]],
+    device bfloat* inter_grouped [[buffer(8)]],
+    constant MoeParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup bfloat sB[32 * 64];
+    moe_grouped_gate_up_swiglu_q_impl<4>(x_grouped, gate_q, gate_s, gate_b, up_q, up_s, up_b, expert_offsets, inter_grouped, p, tgid, sgitg, lane, sB);
+}
+
+/// Grouped MoE Down projection (BF16). Grid: `(ceil(D / 32), ceil(S / 32), E)`, TG: `(128, 1, 1)`.
+kernel void moe_grouped_down_bf16(
+    const device bfloat* inter_grouped [[buffer(0)]],
+    const device bfloat* down_w [[buffer(1)]],
+    const device uint* expert_offsets [[buffer(2)]],
+    device bfloat* down_grouped [[buffer(3)]],
+    constant MoeParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    uint e = tgid.z;
+    if (e >= p.E) return;
+    uint off = expert_offsets[e];
+    uint cnt = expert_offsets[e + 1u] - off;
+    uint local_m0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (local_m0 >= cnt || col0 >= p.D) return;
+
+    uint m_rem = min(BM, cnt - local_m0);
+    uint n_rem = min(BN, p.D - col0);
+    size_t e_row_base = size_t(e) * size_t(p.D);
+
+#if __METAL_VERSION__ >= 400
+    constexpr uint BK = 64u;
+    using DevBf16T = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, metal::execution_simdgroups<4>> mm;
+    auto cD = mm.template get_destination_cooperative_tensor<DevBf16T, DevBf16T, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cD.get_capacity(); ++i) {
+        if (cD.is_valid_element(i)) cD[i] = 0.0f;
+    }
+    device bfloat* x_base = const_cast<device bfloat*>(inter_grouped) + size_t(off + local_m0) * size_t(p.I);
+    device bfloat* w_base = const_cast<device bfloat*>(down_w) + (e_row_base + size_t(col0)) * size_t(p.I);
+    for (uint k0 = 0u; k0 < p.I; k0 += BK) {
+        int k_rem = int(min(BK, p.I - k0));
+        auto tA = DevBf16T(x_base + k0, dextents<int, 2>(k_rem, int(m_rem)), array<int, 2>{1, int(p.I)});
+        auto tB = DevBf16T(w_base + k0, dextents<int, 2>(k_rem, int(n_rem)), array<int, 2>{1, int(p.I)});
+        mm.run(tA, tB, cD);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cD.get_capacity(); ++i) {
+        if (cD.is_valid_element(i)) {
+            auto coord = cD.get_multidimensional_index(i);
+            uint lm = uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (lm < m_rem && gn < p.D) {
+                down_grouped[size_t(off + local_m0 + lm) * size_t(p.D) + size_t(gn)] = bfloat(cD[i]);
+            }
+        }
+    }
+#else
+    uint tid = sgitg * 32u + lane;
+    for (uint idx = tid; idx < m_rem * n_rem; idx += 128u) {
+        uint lm = idx / n_rem;
+        uint ln = idx % n_rem;
+        const device bfloat* xr = inter_grouped + size_t(off + local_m0 + lm) * size_t(p.I);
+        size_t wrow = (e_row_base + size_t(col0 + ln)) * size_t(p.I);
+        float acc = 0.0f;
+        for (uint k = 0u; k < p.I; ++k) acc = fma(float(xr[k]), float(down_w[wrow + k]), acc);
+        down_grouped[size_t(off + local_m0 + lm) * size_t(p.D) + size_t(col0 + ln)] = bfloat(acc);
+    }
+#endif
+}
+
+template <int BITS>
+static inline void moe_grouped_down_q_impl(
+    const device bfloat* inter_grouped,
+    const device uchar* down_q,
+    const device bfloat* down_s,
+    const device bfloat* down_b,
+    const device uint* expert_offsets,
+    device bfloat* down_grouped,
+    constant MoeParams& p,
+    uint3 tgid,
+    uint sgitg,
+    uint lane,
+    threadgroup bfloat* sB
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 64u;
+    uint e = tgid.z;
+    if (e >= p.E) return;
+    uint off = expert_offsets[e];
+    uint cnt = expert_offsets[e + 1u] - off;
+    uint local_m0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (local_m0 >= cnt || col0 >= p.D) return;
+
+    uint m_rem = min(BM, cnt - local_m0);
+    uint n_rem = min(BN, p.D - col0);
+    uint tid = sgitg * 32u + lane;
+    size_t e_row_base = size_t(e) * size_t(p.D);
+    uint n_groups = p.I / 64u;
+
+#if __METAL_VERSION__ >= 400
+    using DevBf16T = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16T = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, metal::execution_simdgroups<4>> mm;
+    auto cD = mm.template get_destination_cooperative_tensor<DevBf16T, TgBf16T, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cD.get_capacity(); ++i) {
+        if (cD.is_valid_element(i)) cD[i] = 0.0f;
+    }
+    device bfloat* x_base = const_cast<device bfloat*>(inter_grouped) + size_t(off + local_m0) * size_t(p.I);
+    auto tB = TgBf16T(sB, dextents<int, 2>(int(BK), int(n_rem)), array<int, 2>{1, int(BK)});
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        uint k0 = g * BK;
+        dequant_tile_32x64<BITS>(down_q, down_s, down_b, sB, e_row_base, col0, p.D, p.I, g, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = DevBf16T(x_base + k0, dextents<int, 2>(int(BK), int(m_rem)), array<int, 2>{1, int(p.I)});
+        mm.run(tA, tB, cD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cD.get_capacity(); ++i) {
+        if (cD.is_valid_element(i)) {
+            auto coord = cD.get_multidimensional_index(i);
+            uint lm = uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (lm < m_rem && gn < p.D) {
+                down_grouped[size_t(off + local_m0 + lm) * size_t(p.D) + size_t(gn)] = bfloat(cD[i]);
+            }
+        }
+    }
+#else
+    uint k_bytes = (BITS == 8) ? p.I : (p.I >> 1);
+    for (uint idx = tid; idx < m_rem * n_rem; idx += 128u) {
+        uint lm = idx / n_rem;
+        uint ln = idx % n_rem;
+        const device bfloat* xr = inter_grouped + size_t(off + local_m0 + lm) * size_t(p.I);
+        size_t full_row = e_row_base + size_t(col0 + ln);
+        float acc = 0.0f;
+        for (uint g = 0u; g < n_groups; ++g) {
+            size_t gidx = full_row * size_t(n_groups) + size_t(g);
+            float sc = float(down_s[gidx]), zr = float(down_b[gidx]);
+            for (uint kk = 0u; kk < 64u; ++kk) {
+                uint k = g * 64u + kk;
+                float wv = (BITS == 8)
+                    ? fma(float(down_q[full_row * size_t(k_bytes) + k]), sc, zr)
+                    : fma(float(((k & 1u) == 0u) ? (down_q[full_row * size_t(k_bytes) + (k >> 1)] & 0xFu) : (down_q[full_row * size_t(k_bytes) + (k >> 1)] >> 4)), sc, zr);
+                acc = fma(float(xr[k]), wv, acc);
+            }
+        }
+        down_grouped[size_t(off + local_m0 + lm) * size_t(p.D) + size_t(col0 + ln)] = bfloat(acc);
+    }
+#endif
+}
+
+kernel void moe_grouped_down_q8(
+    const device bfloat* inter_grouped [[buffer(0)]],
+    const device uchar* down_q [[buffer(1)]],
+    const device bfloat* down_s [[buffer(2)]],
+    const device bfloat* down_b [[buffer(3)]],
+    const device uint* expert_offsets [[buffer(4)]],
+    device bfloat* down_grouped [[buffer(5)]],
+    constant MoeParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup bfloat sB[32 * 64];
+    moe_grouped_down_q_impl<8>(inter_grouped, down_q, down_s, down_b, expert_offsets, down_grouped, p, tgid, sgitg, lane, sB);
+}
+
+kernel void moe_grouped_down_q4(
+    const device bfloat* inter_grouped [[buffer(0)]],
+    const device uchar* down_q [[buffer(1)]],
+    const device bfloat* down_s [[buffer(2)]],
+    const device bfloat* down_b [[buffer(3)]],
+    const device uint* expert_offsets [[buffer(4)]],
+    device bfloat* down_grouped [[buffer(5)]],
+    constant MoeParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup bfloat sB[32 * 64];
+    moe_grouped_down_q_impl<4>(inter_grouped, down_q, down_s, down_b, expert_offsets, down_grouped, p, tgid, sgitg, lane, sB);
 }

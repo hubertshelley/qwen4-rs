@@ -9,7 +9,8 @@ use unlimited_svg_core::{
     TraceResult, extract_and_validate_svg, preprocess_bytes, preprocess_file,
 };
 use unlimited_svg_metal_runtime::{
-    DeviceContext, MetalContext, MetalResidencySet, ResidencySet, SafetensorsReader,
+    DeviceContext, MetalContext, MetalResidencySet, ResidencySet, SafetensorsReader, ScratchArena,
+    StorageMode,
 };
 
 use crate::{
@@ -104,6 +105,7 @@ pub struct SvgEngine {
     tokenizer: Tokenizer,
     kv_cache: KvCache,
     decode_scratch: DecodeScratch,
+    vision_arena: Option<ScratchArena>,
     residency: MetalResidencySet,
     prompt_ids: Vec<u32>,
     model_dir: String,
@@ -225,6 +227,7 @@ impl SvgEngine {
             tokenizer,
             kv_cache,
             decode_scratch,
+            vision_arena: None,
             residency,
             prompt_ids,
             model_dir: files.root_dir.display().to_string(),
@@ -307,6 +310,20 @@ impl SvgEngine {
         self.vision.encode_stages(&self.ctx, &pre.chw_f32)
     }
 
+    fn encode_vision_reused(&mut self, pre: &PreprocessedImage) -> Result<VisionStages> {
+        if self.vision_arena.is_none() {
+            self.vision_arena = Some(
+                self.ctx
+                    .alloc_arena(240 * 1024 * 1024, StorageMode::Private)?,
+            );
+        }
+        let Some(arena) = self.vision_arena.as_mut() else {
+            return self.vision.encode_stages(&self.ctx, &pre.chw_f32);
+        };
+        self.vision
+            .encode_stages_with_arena(&self.ctx, &pre.chw_f32, arena)
+    }
+
     /// Runs prefill + `n_tokens` greedy decode steps returning raw token IDs and first-step logits
     /// (used by golden-parity tests against PyTorch CPU reference).
     ///
@@ -318,7 +335,7 @@ impl SvgEngine {
         pre: &PreprocessedImage,
         n_tokens: usize,
     ) -> Result<(VisionStages, Vec<f32>, Vec<u32>)> {
-        let stages = self.vision.encode_stages(&self.ctx, &pre.chw_f32)?;
+        let stages = self.encode_vision_reused(pre)?;
         let mut rng = make_rng(Some(0));
         let first = self.decoder.prefill(
             &self.ctx,
@@ -370,7 +387,7 @@ impl SvgEngine {
         let t_total = Instant::now();
 
         let t_vis = Instant::now();
-        let stages = self.vision.encode_stages(&self.ctx, &pre.chw_f32)?;
+        let stages = self.encode_vision_reused(pre)?;
         let vision_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
 
         let mut rng = make_rng(options.seed);

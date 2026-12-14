@@ -51,35 +51,31 @@ const SPLIT_KV_PARTITIONS: usize = 16;
 
 #[derive(Debug)]
 struct DenseMlpWeights {
-    gate_w: MetalBuffer,
-    up_w: MetalBuffer,
-    down_w: MetalBuffer,
+    gate_up: WeightMatrix, // [2 * 6848, 1280]
+    down_w: WeightMatrix,  // [1280, 6848]
 }
 
 #[derive(Debug)]
 struct MoeMlpWeights {
     router_w: MetalBuffer,
-    experts_gate: WeightMatrix, // [64 * 896, 1280]
-    experts_up: WeightMatrix,   // [64 * 896, 1280]
-    experts_down: WeightMatrix, // [64 * 1280, 896]
-    shared_gate: MetalBuffer,   // [1792, 1280]
-    shared_up: MetalBuffer,     // [1792, 1280]
-    shared_down: MetalBuffer,   // [1280, 1792]
+    experts_gate: WeightMatrix,   // [64 * 896, 1280]
+    experts_up: WeightMatrix,     // [64 * 896, 1280]
+    experts_down: WeightMatrix,   // [64 * 1280, 896]
+    shared_gate_up: WeightMatrix, // [2 * 1792, 1280]
+    shared_down: WeightMatrix,    // [1280, 1792]
 }
 
 #[derive(Debug)]
 enum LayerMlp {
-    Dense(DenseMlpWeights),
+    Dense(Box<DenseMlpWeights>),
     Moe(Box<MoeMlpWeights>),
 }
 
 #[derive(Debug)]
 struct DecoderLayerWeights {
     input_ln: MetalBuffer,
-    q_proj: MetalBuffer,
-    k_proj: MetalBuffer,
-    v_proj: MetalBuffer,
-    o_proj: MetalBuffer,
+    qkv_proj: WeightMatrix, // [3 * 1280, 1280]
+    o_proj: WeightMatrix,   // [1280, 1280]
     post_attn_ln: MetalBuffer,
     mlp: LayerMlp,
 }
@@ -169,18 +165,17 @@ pub struct DecodeScratch {
     arena: ScratchArena,
     hidden: ArenaSlot,
     normed: ArenaSlot,
+    qkv: ArenaSlot,
     q: ArenaSlot,
-    k: ArenaSlot,
-    v: ArenaSlot,
     attn_out: ArenaSlot,
     o_out: ArenaSlot,
     partial_o: ArenaSlot,
     partial_m: ArenaSlot,
     partial_l: ArenaSlot,
-    dense_gate: ArenaSlot,
-    dense_up: ArenaSlot,
-    shared_gate: ArenaSlot,
-    shared_up: ArenaSlot,
+    dense_gate_up: ArenaSlot,
+    dense_inter: ArenaSlot,
+    shared_gate_up: ArenaSlot,
+    shared_inter: ArenaSlot,
     shared_out: ArenaSlot,
     topk_idx: ArenaSlot,
     topk_w: ArenaSlot,
@@ -188,7 +183,8 @@ pub struct DecodeScratch {
     logits_bf16: ArenaSlot,
     argmax_vals: ArenaSlot,
     argmax_ids: ArenaSlot,
-    // Small shared host-visible buffers for 1-token input & 4-byte greedy output (or f32 logits)
+    // Small shared host-visible buffers for 1-token input & 4-byte greedy/top-p output (or f32
+    // logits)
     token_in: MetalBuffer,
     token_out: MetalBuffer,
     logits_f32: MetalBuffer,
@@ -204,18 +200,17 @@ impl DecodeScratch {
         let mut arena = ctx.alloc_arena(4 * 1024 * 1024, StorageMode::Private)?;
         let hidden = arena.reserve(LLM_DIM * 2)?;
         let normed = arena.reserve(LLM_DIM * 2)?;
+        let qkv = arena.reserve(3 * LLM_DIM * 2)?;
         let q = arena.reserve(LLM_DIM * 2)?;
-        let k = arena.reserve(LLM_DIM * 2)?;
-        let v = arena.reserve(LLM_DIM * 2)?;
         let attn_out = arena.reserve(LLM_DIM * 2)?;
         let o_out = arena.reserve(LLM_DIM * 2)?;
         let partial_o = arena.reserve(LLM_HEADS * SPLIT_KV_PARTITIONS * LLM_HEAD_DIM * 4)?;
         let partial_m = arena.reserve(LLM_HEADS * SPLIT_KV_PARTITIONS * 4)?;
         let partial_l = arena.reserve(LLM_HEADS * SPLIT_KV_PARTITIONS * 4)?;
-        let dense_gate = arena.reserve(LLM_DENSE_INTER * 2)?;
-        let dense_up = arena.reserve(LLM_DENSE_INTER * 2)?;
-        let shared_gate = arena.reserve(LLM_SHARED_INTER * 2)?;
-        let shared_up = arena.reserve(LLM_SHARED_INTER * 2)?;
+        let dense_gate_up = arena.reserve(2 * LLM_DENSE_INTER * 2)?;
+        let dense_inter = arena.reserve(LLM_DENSE_INTER * 2)?;
+        let shared_gate_up = arena.reserve(2 * LLM_SHARED_INTER * 2)?;
+        let shared_inter = arena.reserve(LLM_SHARED_INTER * 2)?;
         let shared_out = arena.reserve(LLM_DIM * 2)?;
         let topk_idx = arena.reserve(LLM_TOP_K * 4)?;
         let topk_w = arena.reserve(LLM_TOP_K * 4)?;
@@ -232,18 +227,17 @@ impl DecodeScratch {
             arena,
             hidden,
             normed,
+            qkv,
             q,
-            k,
-            v,
             attn_out,
             o_out,
             partial_o,
             partial_m,
             partial_l,
-            dense_gate,
-            dense_up,
-            shared_gate,
-            shared_up,
+            dense_gate_up,
+            dense_inter,
+            shared_gate_up,
+            shared_inter,
             shared_out,
             topk_idx,
             topk_w,
@@ -283,47 +277,75 @@ impl DeepseekDecoder {
             let input_ln = reader
                 .load_bf16_buffer(ctx, &format!("{pfx}.input_layernorm.weight"))?
                 .1;
-            let q_proj = reader
-                .load_bf16_buffer(ctx, &format!("{pfx}.self_attn.q_proj.weight"))?
-                .1;
-            let k_proj = reader
-                .load_bf16_buffer(ctx, &format!("{pfx}.self_attn.k_proj.weight"))?
-                .1;
-            let v_proj = reader
-                .load_bf16_buffer(ctx, &format!("{pfx}.self_attn.v_proj.weight"))?
-                .1;
-            let o_proj = reader
-                .load_bf16_buffer(ctx, &format!("{pfx}.self_attn.o_proj.weight"))?
-                .1;
+            let (_, qkv_bf16) = reader.load_stacked_bf16_experts(
+                ctx,
+                &[
+                    format!("{pfx}.self_attn.q_proj.weight"),
+                    format!("{pfx}.self_attn.k_proj.weight"),
+                    format!("{pfx}.self_attn.v_proj.weight"),
+                ],
+            )?;
+            let qkv_proj =
+                WeightMatrix::from_bf16_buffer(ctx, qkv_bf16, 3 * LLM_DIM, LLM_DIM, precision)?;
+            let (_, o_bf16) =
+                reader.load_bf16_buffer(ctx, &format!("{pfx}.self_attn.o_proj.weight"))?;
+            let o_proj = WeightMatrix::from_bf16_buffer(ctx, o_bf16, LLM_DIM, LLM_DIM, precision)?;
             let post_attn_ln = reader
                 .load_bf16_buffer(ctx, &format!("{pfx}.post_attention_layernorm.weight"))?
                 .1;
 
             let mlp = if l == 0 {
-                LayerMlp::Dense(DenseMlpWeights {
-                    gate_w: reader
-                        .load_bf16_buffer(ctx, &format!("{pfx}.mlp.gate_proj.weight"))?
-                        .1,
-                    up_w: reader
-                        .load_bf16_buffer(ctx, &format!("{pfx}.mlp.up_proj.weight"))?
-                        .1,
-                    down_w: reader
-                        .load_bf16_buffer(ctx, &format!("{pfx}.mlp.down_proj.weight"))?
-                        .1,
-                })
+                let (_, gu_bf16) = reader.load_stacked_bf16_experts(
+                    ctx,
+                    &[
+                        format!("{pfx}.mlp.gate_proj.weight"),
+                        format!("{pfx}.mlp.up_proj.weight"),
+                    ],
+                )?;
+                let gate_up = WeightMatrix::from_bf16_buffer(
+                    ctx,
+                    gu_bf16,
+                    2 * LLM_DENSE_INTER,
+                    LLM_DIM,
+                    precision,
+                )?;
+                let (_, down_bf16) =
+                    reader.load_bf16_buffer(ctx, &format!("{pfx}.mlp.down_proj.weight"))?;
+                let down_w = WeightMatrix::from_bf16_buffer(
+                    ctx,
+                    down_bf16,
+                    LLM_DIM,
+                    LLM_DENSE_INTER,
+                    precision,
+                )?;
+                LayerMlp::Dense(Box::new(DenseMlpWeights { gate_up, down_w }))
             } else {
                 let router_w = reader
                     .load_bf16_buffer(ctx, &format!("{pfx}.mlp.gate.weight"))?
                     .1;
-                let shared_gate = reader
-                    .load_bf16_buffer(ctx, &format!("{pfx}.mlp.shared_experts.gate_proj.weight"))?
-                    .1;
-                let shared_up = reader
-                    .load_bf16_buffer(ctx, &format!("{pfx}.mlp.shared_experts.up_proj.weight"))?
-                    .1;
-                let shared_down = reader
-                    .load_bf16_buffer(ctx, &format!("{pfx}.mlp.shared_experts.down_proj.weight"))?
-                    .1;
+                let (_, sgu_bf16) = reader.load_stacked_bf16_experts(
+                    ctx,
+                    &[
+                        format!("{pfx}.mlp.shared_experts.gate_proj.weight"),
+                        format!("{pfx}.mlp.shared_experts.up_proj.weight"),
+                    ],
+                )?;
+                let shared_gate_up = WeightMatrix::from_bf16_buffer(
+                    ctx,
+                    sgu_bf16,
+                    2 * LLM_SHARED_INTER,
+                    LLM_DIM,
+                    precision,
+                )?;
+                let (_, sdown_bf16) = reader
+                    .load_bf16_buffer(ctx, &format!("{pfx}.mlp.shared_experts.down_proj.weight"))?;
+                let shared_down = WeightMatrix::from_bf16_buffer(
+                    ctx,
+                    sdown_bf16,
+                    LLM_DIM,
+                    LLM_SHARED_INTER,
+                    precision,
+                )?;
 
                 let gate_names: Vec<String> = (0..LLM_NUM_EXPERTS)
                     .map(|e| format!("{pfx}.mlp.experts.{e}.gate_proj.weight"))
@@ -366,17 +388,14 @@ impl DeepseekDecoder {
                     experts_gate,
                     experts_up,
                     experts_down,
-                    shared_gate,
-                    shared_up,
+                    shared_gate_up,
                     shared_down,
                 }))
             };
 
             layers.push(DecoderLayerWeights {
                 input_ln,
-                q_proj,
-                k_proj,
-                v_proj,
+                qkv_proj,
                 o_proj,
                 post_attn_ln,
                 mlp,
@@ -404,18 +423,18 @@ impl DeepseekDecoder {
         out.push(&self.final_norm);
         self.lm_head.push_buffers(out);
         for l in &self.layers {
-            out.extend([
-                &l.input_ln,
-                &l.q_proj,
-                &l.k_proj,
-                &l.v_proj,
-                &l.o_proj,
-                &l.post_attn_ln,
-            ]);
+            out.extend([&l.input_ln, &l.post_attn_ln]);
+            l.qkv_proj.push_buffers(out);
+            l.o_proj.push_buffers(out);
             match &l.mlp {
-                LayerMlp::Dense(d) => out.extend([&d.gate_w, &d.up_w, &d.down_w]),
+                LayerMlp::Dense(d) => {
+                    d.gate_up.push_buffers(out);
+                    d.down_w.push_buffers(out);
+                }
                 LayerMlp::Moe(m) => {
-                    out.extend([&m.router_w, &m.shared_gate, &m.shared_up, &m.shared_down]);
+                    out.push(&m.router_w);
+                    m.shared_gate_up.push_buffers(out);
+                    m.shared_down.push_buffers(out);
                     m.experts_gate.push_buffers(out);
                     m.experts_up.push_buffers(out);
                     m.experts_down.push_buffers(out);
@@ -461,48 +480,59 @@ impl DeepseekDecoder {
         }
         kv.reset();
 
-        // Allocate prefill arena (~48 MiB for seq_len=1060)
-        let mut pf_arena = ctx.alloc_arena(64 * 1024 * 1024, StorageMode::Private)?;
+        // Allocate single reusable prefill arena and execute ALL 12 layers + lm_head + sampler in
+        // ONE single unretained CommandBatch (zero mid-prefill GPU sync stalls!).
+        let pf_bytes = (seq_len * 44_000 * 2).max(96 * 1024 * 1024);
+        let mut pf_arena = ctx.alloc_arena(pf_bytes, StorageMode::Private)?;
         let slot_hidden = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
         let slot_normed = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
+        let slot_qkv = pf_arena.reserve(seq_len * 3 * LLM_DIM * 2)?;
         let slot_q = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
-        let slot_k = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
-        let slot_v = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
         let slot_attn = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
         let slot_o = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
-        let mlp_mark = pf_arena.checkpoint();
+        let slot_dense_gu = pf_arena.reserve(seq_len * 2 * LLM_DENSE_INTER * 2)?;
+        let slot_dense_inter = pf_arena.reserve(seq_len * LLM_DENSE_INTER * 2)?;
+        let slot_sout = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
+        let slot_tidx = pf_arena.reserve(seq_len * LLM_TOP_K * 4)?;
+        let slot_tw = pf_arena.reserve(seq_len * LLM_TOP_K * 4)?;
+        let slot_inter = pf_arena.reserve(seq_len * LLM_TOP_K * LLM_MOE_INTER * 2)?;
+        let slot_exp_off = pf_arena.reserve((LLM_NUM_EXPERTS + 1) * 4)?;
+        let slot_sorted_toks = pf_arena.reserve(seq_len * LLM_TOP_K * 4)?;
+        let slot_inv_map = pf_arena.reserve(seq_len * LLM_TOP_K * 4)?;
+
+        let shared_gu_view = pf_arena
+            .buffer()
+            .slice(slot_dense_gu.offset, seq_len * 2 * LLM_SHARED_INTER * 2)?;
+        let shared_inter_view = pf_arena
+            .buffer()
+            .slice(slot_dense_inter.offset, seq_len * LLM_SHARED_INTER * 2)?;
+        let moe_grouped_x_view = pf_arena
+            .buffer()
+            .slice(slot_dense_gu.offset, seq_len * LLM_TOP_K * LLM_DIM * 2)?;
 
         let ids_buf = ctx.buffer_from_slice(prompt_ids)?;
+        let mut batch = ctx.begin_unretained_batch()?;
 
-        // Embed prompt tokens + scatter visual tokens into [vis_offset..vis_offset+num_vis]
-        {
-            let mut batch = ctx.begin_batch()?;
-            ops::embed_lookup(
-                ctx,
-                &mut batch,
-                ids_buf.view(),
-                self.embed_tokens.view(),
-                pf_arena.view(slot_hidden)?,
-                seq_len,
-                LLM_DIM,
-            )?;
-            ops::scatter_vis_tokens(
-                ctx,
-                &mut batch,
-                vis_tokens.view(),
-                pf_arena.view(slot_hidden)?,
-                vis_offset,
-                num_vis,
-                LLM_DIM,
-            )?;
-            batch.commit_and_wait()?;
-        }
+        ops::embed_lookup(
+            ctx,
+            &mut batch,
+            ids_buf.view(),
+            self.embed_tokens.view(),
+            pf_arena.view(slot_hidden)?,
+            seq_len,
+            LLM_DIM,
+        )?;
+        ops::scatter_vis_tokens(
+            ctx,
+            &mut batch,
+            vis_tokens.view(),
+            pf_arena.view(slot_hidden)?,
+            vis_offset,
+            num_vis,
+            LLM_DIM,
+        )?;
 
-        // Run all 12 layers over full prompt (one batch per layer keeps memory tiny and GPU snappy)
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            pf_arena.rewind_to(mlp_mark);
-            let mut batch = ctx.begin_batch()?;
-
             ops::rms_norm_bf16(
                 ctx,
                 &mut batch,
@@ -513,45 +543,19 @@ impl DeepseekDecoder {
                 LLM_DIM,
                 LLM_RMS_EPS,
             )?;
-            ops::linear_bf16(
+            ops::linear_weight(
                 ctx,
                 &mut batch,
                 pf_arena.view(slot_normed)?,
-                layer.q_proj.view(),
-                None,
+                &layer.qkv_proj,
+                pf_arena.view(slot_qkv)?,
+                seq_len,
+            )?;
+            ops::rope_and_kv_write_qkv(
+                ctx,
+                &mut batch,
+                pf_arena.view(slot_qkv)?,
                 pf_arena.view(slot_q)?,
-                seq_len,
-                LLM_DIM,
-                LLM_DIM,
-            )?;
-            ops::linear_bf16(
-                ctx,
-                &mut batch,
-                pf_arena.view(slot_normed)?,
-                layer.k_proj.view(),
-                None,
-                pf_arena.view(slot_k)?,
-                seq_len,
-                LLM_DIM,
-                LLM_DIM,
-            )?;
-            ops::linear_bf16(
-                ctx,
-                &mut batch,
-                pf_arena.view(slot_normed)?,
-                layer.v_proj.view(),
-                None,
-                pf_arena.view(slot_v)?,
-                seq_len,
-                LLM_DIM,
-                LLM_DIM,
-            )?;
-            ops::rope_and_kv_write(
-                ctx,
-                &mut batch,
-                pf_arena.view(slot_q)?,
-                pf_arena.view(slot_k)?,
-                pf_arena.view(slot_v)?,
                 kv.k_caches[l_idx].view(),
                 kv.v_caches[l_idx].view(),
                 seq_len,
@@ -572,29 +576,19 @@ impl DeepseekDecoder {
                 LLM_HEADS,
                 LLM_HEAD_DIM,
             )?;
-            ops::linear_bf16(
+            ops::linear_weight(
                 ctx,
                 &mut batch,
                 pf_arena.view(slot_attn)?,
-                layer.o_proj.view(),
-                None,
+                &layer.o_proj,
                 pf_arena.view(slot_o)?,
                 seq_len,
-                LLM_DIM,
-                LLM_DIM,
             )?;
-            ops::residual_add_bf16(
+            ops::add_rms_norm_bf16(
                 ctx,
                 &mut batch,
                 pf_arena.view(slot_hidden)?,
                 pf_arena.view(slot_o)?,
-                seq_len * LLM_DIM,
-            )?;
-
-            ops::rms_norm_bf16(
-                ctx,
-                &mut batch,
-                pf_arena.view(slot_hidden)?,
                 layer.post_attn_ln.view(),
                 pf_arena.view(slot_normed)?,
                 seq_len,
@@ -604,48 +598,29 @@ impl DeepseekDecoder {
 
             match &layer.mlp {
                 LayerMlp::Dense(d) => {
-                    let s_gate = pf_arena.reserve(seq_len * LLM_DENSE_INTER * 2)?;
-                    let s_up = pf_arena.reserve(seq_len * LLM_DENSE_INTER * 2)?;
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
                         pf_arena.view(slot_normed)?,
-                        d.gate_w.view(),
-                        None,
-                        pf_arena.view(s_gate)?,
+                        &d.gate_up,
+                        pf_arena.view(slot_dense_gu)?,
+                        seq_len,
+                    )?;
+                    ops::swiglu_split_bf16(
+                        ctx,
+                        &mut batch,
+                        pf_arena.view(slot_dense_gu)?,
+                        pf_arena.view(slot_dense_inter)?,
                         seq_len,
                         LLM_DENSE_INTER,
-                        LLM_DIM,
                     )?;
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
-                        pf_arena.view(slot_normed)?,
-                        d.up_w.view(),
-                        None,
-                        pf_arena.view(s_up)?,
-                        seq_len,
-                        LLM_DENSE_INTER,
-                        LLM_DIM,
-                    )?;
-                    ops::swiglu_bf16(
-                        ctx,
-                        &mut batch,
-                        pf_arena.view(s_gate)?,
-                        pf_arena.view(s_up)?,
-                        pf_arena.view(s_gate)?,
-                        seq_len * LLM_DENSE_INTER,
-                    )?;
-                    ops::linear_bf16(
-                        ctx,
-                        &mut batch,
-                        pf_arena.view(s_gate)?,
-                        d.down_w.view(),
-                        None,
+                        pf_arena.view(slot_dense_inter)?,
+                        &d.down_w,
                         pf_arena.view(slot_o)?,
                         seq_len,
-                        LLM_DIM,
-                        LLM_DENSE_INTER,
                     )?;
                     ops::residual_add_bf16(
                         ctx,
@@ -656,112 +631,109 @@ impl DeepseekDecoder {
                     )?;
                 }
                 LayerMlp::Moe(m) => {
-                    let s_sgate = pf_arena.reserve(seq_len * LLM_SHARED_INTER * 2)?;
-                    let s_sup = pf_arena.reserve(seq_len * LLM_SHARED_INTER * 2)?;
-                    let s_sout = pf_arena.reserve(seq_len * LLM_DIM * 2)?;
-                    let s_tidx = pf_arena.reserve(seq_len * LLM_TOP_K * 4)?;
-                    let s_tw = pf_arena.reserve(seq_len * LLM_TOP_K * 4)?;
-                    let s_inter = pf_arena.reserve(seq_len * LLM_TOP_K * LLM_MOE_INTER * 2)?;
-
-                    // Shared experts (2 fused)
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
                         pf_arena.view(slot_normed)?,
-                        m.shared_gate.view(),
-                        None,
-                        pf_arena.view(s_sgate)?,
+                        &m.shared_gate_up,
+                        shared_gu_view,
                         seq_len,
-                        LLM_SHARED_INTER,
-                        LLM_DIM,
                     )?;
-                    ops::linear_bf16(
+                    ops::swiglu_split_bf16(
                         ctx,
                         &mut batch,
-                        pf_arena.view(slot_normed)?,
-                        m.shared_up.view(),
-                        None,
-                        pf_arena.view(s_sup)?,
+                        shared_gu_view,
+                        shared_inter_view,
                         seq_len,
                         LLM_SHARED_INTER,
-                        LLM_DIM,
                     )?;
-                    ops::swiglu_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
-                        pf_arena.view(s_sgate)?,
-                        pf_arena.view(s_sup)?,
-                        pf_arena.view(s_sgate)?,
-                        seq_len * LLM_SHARED_INTER,
-                    )?;
-                    ops::linear_bf16(
-                        ctx,
-                        &mut batch,
-                        pf_arena.view(s_sgate)?,
-                        m.shared_down.view(),
-                        None,
-                        pf_arena.view(s_sout)?,
+                        shared_inter_view,
+                        &m.shared_down,
+                        pf_arena.view(slot_sout)?,
                         seq_len,
-                        LLM_DIM,
-                        LLM_SHARED_INTER,
                     )?;
 
-                    // Routed Top-6 MoE + fused combine + shared + residual
                     ops::moe_router_topk6(
                         ctx,
                         &mut batch,
                         pf_arena.view(slot_normed)?,
                         m.router_w.view(),
-                        pf_arena.view(s_tidx)?,
-                        pf_arena.view(s_tw)?,
+                        pf_arena.view(slot_tidx)?,
+                        pf_arena.view(slot_tw)?,
                         seq_len,
                         LLM_DIM,
                         LLM_NUM_EXPERTS,
                         LLM_TOP_K,
                     )?;
-                    ops::moe_gate_up_swiglu(
-                        ctx,
-                        &mut batch,
-                        pf_arena.view(slot_normed)?,
-                        &m.experts_gate,
-                        &m.experts_up,
-                        pf_arena.view(s_tidx)?,
-                        pf_arena.view(s_inter)?,
-                        seq_len,
-                        LLM_DIM,
-                        LLM_MOE_INTER,
-                        LLM_NUM_EXPERTS,
-                        LLM_TOP_K,
-                    )?;
-                    ops::moe_down_combine(
-                        ctx,
-                        &mut batch,
-                        pf_arena.view(s_inter)?,
-                        &m.experts_down,
-                        pf_arena.view(s_tidx)?,
-                        pf_arena.view(s_tw)?,
-                        pf_arena.view(s_sout)?,
-                        pf_arena.view(slot_hidden)?,
-                        seq_len,
-                        LLM_DIM,
-                        LLM_MOE_INTER,
-                        LLM_NUM_EXPERTS,
-                        LLM_TOP_K,
-                    )?;
+                    if seq_len > 4 {
+                        ops::moe_grouped_prefill(
+                            ctx,
+                            &mut batch,
+                            pf_arena.view(slot_normed)?,
+                            &m.experts_gate,
+                            &m.experts_up,
+                            &m.experts_down,
+                            pf_arena.view(slot_tidx)?,
+                            pf_arena.view(slot_tw)?,
+                            pf_arena.view(slot_sout)?,
+                            pf_arena.view(slot_hidden)?,
+                            pf_arena.view(slot_exp_off)?,
+                            pf_arena.view(slot_sorted_toks)?,
+                            pf_arena.view(slot_inv_map)?,
+                            moe_grouped_x_view,
+                            pf_arena.view(slot_inter)?,
+                            seq_len,
+                            LLM_DIM,
+                            LLM_MOE_INTER,
+                            LLM_NUM_EXPERTS,
+                            LLM_TOP_K,
+                        )?;
+                    } else {
+                        ops::moe_gate_up_swiglu(
+                            ctx,
+                            &mut batch,
+                            pf_arena.view(slot_normed)?,
+                            &m.experts_gate,
+                            &m.experts_up,
+                            pf_arena.view(slot_tidx)?,
+                            pf_arena.view(slot_inter)?,
+                            seq_len,
+                            LLM_DIM,
+                            LLM_MOE_INTER,
+                            LLM_NUM_EXPERTS,
+                            LLM_TOP_K,
+                        )?;
+                        ops::moe_down_combine(
+                            ctx,
+                            &mut batch,
+                            pf_arena.view(slot_inter)?,
+                            &m.experts_down,
+                            pf_arena.view(slot_tidx)?,
+                            pf_arena.view(slot_tw)?,
+                            pf_arena.view(slot_sout)?,
+                            pf_arena.view(slot_hidden)?,
+                            seq_len,
+                            LLM_DIM,
+                            LLM_MOE_INTER,
+                            LLM_NUM_EXPERTS,
+                            LLM_TOP_K,
+                        )?;
+                    }
                 }
             }
-            batch.commit_and_wait()?;
         }
 
         kv.cur_len = seq_len;
 
-        // Final norm + lm_head on ONLY the last token `[seq_len - 1]` -> sample token 0
+        // Final norm + lm_head on ONLY the last token `[seq_len - 1]` -> GPU sampler
         let last_row_off = (seq_len - 1) * LLM_DIM * 2;
         let last_hidden = pf_arena
             .buffer()
             .slice(slot_hidden.offset + last_row_off, LLM_DIM * 2)?;
 
-        let mut batch = ctx.begin_batch()?;
         ops::rms_norm_bf16(
             ctx,
             &mut batch,
@@ -791,21 +763,23 @@ impl DeepseekDecoder {
                 scratch.token_out.view(),
                 LLM_VOCAB_SIZE,
             )?;
-            batch.commit_and_wait()?;
-            let tok = scratch.token_out.to_vec::<u32>()?[0];
-            Ok(tok)
         } else {
-            ops::logits_bf16_to_f32(
+            let rand_u: f32 = rng.random();
+            ops::sample_top_p_bf16(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.logits_bf16)?,
-                scratch.logits_f32.view(),
+                scratch.arena.view(scratch.argmax_vals)?,
+                scratch.arena.view(scratch.argmax_ids)?,
+                scratch.token_out.view(),
                 LLM_VOCAB_SIZE,
+                temperature,
+                top_p,
+                rand_u,
             )?;
-            batch.commit_and_wait()?;
-            let logits = scratch.logits_f32.to_vec::<f32>()?;
-            Ok(sample_top_p(&logits, temperature, top_p, rng))
         }
+        batch.commit_and_wait()?;
+        Ok(scratch.token_out.to_vec::<u32>()?[0])
     }
 
     /// Executes ONE autoregressive decode step (`S == 1`) across all 12 layers + `lm_head` +
@@ -835,7 +809,7 @@ impl DeepseekDecoder {
         scratch.token_in.write_slice(&[token_id])?;
 
         let kv_len = pos + 1;
-        let mut batch = ctx.begin_batch()?;
+        let mut batch = ctx.begin_unretained_batch()?;
 
         ops::embed_lookup(
             ctx,
@@ -858,45 +832,19 @@ impl DeepseekDecoder {
                 LLM_DIM,
                 LLM_RMS_EPS,
             )?;
-            ops::linear_bf16(
+            ops::linear_weight(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.normed)?,
-                layer.q_proj.view(),
-                None,
+                &layer.qkv_proj,
+                scratch.arena.view(scratch.qkv)?,
+                1,
+            )?;
+            ops::rope_and_kv_write_qkv(
+                ctx,
+                &mut batch,
+                scratch.arena.view(scratch.qkv)?,
                 scratch.arena.view(scratch.q)?,
-                1,
-                LLM_DIM,
-                LLM_DIM,
-            )?;
-            ops::linear_bf16(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.normed)?,
-                layer.k_proj.view(),
-                None,
-                scratch.arena.view(scratch.k)?,
-                1,
-                LLM_DIM,
-                LLM_DIM,
-            )?;
-            ops::linear_bf16(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.normed)?,
-                layer.v_proj.view(),
-                None,
-                scratch.arena.view(scratch.v)?,
-                1,
-                LLM_DIM,
-                LLM_DIM,
-            )?;
-            ops::rope_and_kv_write(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.q)?,
-                scratch.arena.view(scratch.k)?,
-                scratch.arena.view(scratch.v)?,
                 kv.k_caches[l_idx].view(),
                 kv.v_caches[l_idx].view(),
                 1,
@@ -920,29 +868,19 @@ impl DeepseekDecoder {
                 LLM_HEAD_DIM,
                 SPLIT_KV_PARTITIONS,
             )?;
-            ops::linear_bf16(
+            ops::linear_weight(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.attn_out)?,
-                layer.o_proj.view(),
-                None,
+                &layer.o_proj,
                 scratch.arena.view(scratch.o_out)?,
                 1,
-                LLM_DIM,
-                LLM_DIM,
             )?;
-            ops::residual_add_bf16(
+            ops::add_rms_norm_bf16(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.hidden)?,
                 scratch.arena.view(scratch.o_out)?,
-                LLM_DIM,
-            )?;
-
-            ops::rms_norm_bf16(
-                ctx,
-                &mut batch,
-                scratch.arena.view(scratch.hidden)?,
                 layer.post_attn_ln.view(),
                 scratch.arena.view(scratch.normed)?,
                 1,
@@ -952,46 +890,29 @@ impl DeepseekDecoder {
 
             match &layer.mlp {
                 LayerMlp::Dense(d) => {
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
                         scratch.arena.view(scratch.normed)?,
-                        d.gate_w.view(),
-                        None,
-                        scratch.arena.view(scratch.dense_gate)?,
+                        &d.gate_up,
+                        scratch.arena.view(scratch.dense_gate_up)?,
+                        1,
+                    )?;
+                    ops::swiglu_split_bf16(
+                        ctx,
+                        &mut batch,
+                        scratch.arena.view(scratch.dense_gate_up)?,
+                        scratch.arena.view(scratch.dense_inter)?,
                         1,
                         LLM_DENSE_INTER,
-                        LLM_DIM,
                     )?;
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
-                        scratch.arena.view(scratch.normed)?,
-                        d.up_w.view(),
-                        None,
-                        scratch.arena.view(scratch.dense_up)?,
-                        1,
-                        LLM_DENSE_INTER,
-                        LLM_DIM,
-                    )?;
-                    ops::swiglu_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.dense_gate)?,
-                        scratch.arena.view(scratch.dense_up)?,
-                        scratch.arena.view(scratch.dense_gate)?,
-                        LLM_DENSE_INTER,
-                    )?;
-                    ops::linear_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.dense_gate)?,
-                        d.down_w.view(),
-                        None,
+                        scratch.arena.view(scratch.dense_inter)?,
+                        &d.down_w,
                         scratch.arena.view(scratch.o_out)?,
                         1,
-                        LLM_DIM,
-                        LLM_DENSE_INTER,
                     )?;
                     ops::residual_add_bf16(
                         ctx,
@@ -1002,46 +923,29 @@ impl DeepseekDecoder {
                     )?;
                 }
                 LayerMlp::Moe(m) => {
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
                         scratch.arena.view(scratch.normed)?,
-                        m.shared_gate.view(),
-                        None,
-                        scratch.arena.view(scratch.shared_gate)?,
+                        &m.shared_gate_up,
+                        scratch.arena.view(scratch.shared_gate_up)?,
+                        1,
+                    )?;
+                    ops::swiglu_split_bf16(
+                        ctx,
+                        &mut batch,
+                        scratch.arena.view(scratch.shared_gate_up)?,
+                        scratch.arena.view(scratch.shared_inter)?,
                         1,
                         LLM_SHARED_INTER,
-                        LLM_DIM,
                     )?;
-                    ops::linear_bf16(
+                    ops::linear_weight(
                         ctx,
                         &mut batch,
-                        scratch.arena.view(scratch.normed)?,
-                        m.shared_up.view(),
-                        None,
-                        scratch.arena.view(scratch.shared_up)?,
-                        1,
-                        LLM_SHARED_INTER,
-                        LLM_DIM,
-                    )?;
-                    ops::swiglu_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.shared_gate)?,
-                        scratch.arena.view(scratch.shared_up)?,
-                        scratch.arena.view(scratch.shared_gate)?,
-                        LLM_SHARED_INTER,
-                    )?;
-                    ops::linear_bf16(
-                        ctx,
-                        &mut batch,
-                        scratch.arena.view(scratch.shared_gate)?,
-                        m.shared_down.view(),
-                        None,
+                        scratch.arena.view(scratch.shared_inter)?,
+                        &m.shared_down,
                         scratch.arena.view(scratch.shared_out)?,
                         1,
-                        LLM_DIM,
-                        LLM_SHARED_INTER,
                     )?;
 
                     ops::moe_router_topk6(
@@ -1089,7 +993,7 @@ impl DeepseekDecoder {
             }
         }
 
-        // Final norm + lm_head + sampler in the exact same single CommandBuffer!
+        // Final norm + lm_head + GPU sampler in the exact same single CommandBuffer!
         ops::rms_norm_bf16(
             ctx,
             &mut batch,
@@ -1121,20 +1025,23 @@ impl DeepseekDecoder {
                 scratch.token_out.view(),
                 LLM_VOCAB_SIZE,
             )?;
-            batch.commit_and_wait()?;
-            Ok(scratch.token_out.to_vec::<u32>()?[0])
         } else {
-            ops::logits_bf16_to_f32(
+            let rand_u: f32 = rng.random();
+            ops::sample_top_p_bf16(
                 ctx,
                 &mut batch,
                 scratch.arena.view(scratch.logits_bf16)?,
-                scratch.logits_f32.view(),
+                scratch.arena.view(scratch.argmax_vals)?,
+                scratch.arena.view(scratch.argmax_ids)?,
+                scratch.token_out.view(),
                 LLM_VOCAB_SIZE,
+                temperature,
+                top_p,
+                rand_u,
             )?;
-            batch.commit_and_wait()?;
-            let logits = scratch.logits_f32.to_vec::<f32>()?;
-            Ok(sample_top_p(&logits, temperature, top_p, rng))
         }
+        batch.commit_and_wait()?;
+        Ok(scratch.token_out.to_vec::<u32>()?[0])
     }
 
     /// Reads the `f32` logits from the most recent `prefill` / `decode_step` when needed for tests.
@@ -1167,44 +1074,4 @@ pub fn make_rng(seed: Option<u64>) -> StdRng {
         Some(s) => StdRng::seed_from_u64(s),
         None => StdRng::from_os_rng(),
     }
-}
-
-fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng: &mut StdRng) -> u32 {
-    let inv_t = 1.0 / temperature.max(1e-5);
-    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-
-    // Filter to top-256 candidates before sorting to keep CPU sampling < 0.2 ms.
-    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
-    let threshold = max_l - 20.0 * temperature;
-    for (idx, &v) in logits.iter().enumerate() {
-        if v >= threshold {
-            cands.push((idx as u32, ((v - max_l) * inv_t).exp()));
-        }
-    }
-    if cands.is_empty() {
-        return 0;
-    }
-    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let total_prob: f32 = cands.iter().map(|c| c.1).sum();
-    let cutoff = total_prob * top_p;
-    let mut cum = 0.0f32;
-    let mut kept = 0usize;
-    for c in &cands {
-        cum += c.1;
-        kept += 1;
-        if cum >= cutoff {
-            break;
-        }
-    }
-    let slice = &cands[..kept.max(1)];
-    let norm: f32 = slice.iter().map(|c| c.1).sum();
-    let mut r = rng.random::<f32>() * norm;
-    for &(id, p) in slice {
-        r -= p;
-        if r <= 0.0 {
-            return id;
-        }
-    }
-    slice[0].0
 }
