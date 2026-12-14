@@ -19,10 +19,11 @@ use std::{
 };
 
 use qwen4_rs_backend::{
-    Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps, DeviceView,
-    EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams, KernelEncoder, MarlinWeight,
-    MoeParams, PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight,
-    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
+    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams, HcMixParams,
+    HcNormParams, IndexerParams, KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams,
+    PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Backend,
+    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
@@ -379,6 +380,9 @@ struct BatchedMtpWorkspace<B: Backend> {
     /// intermediate host-device synchronization!
     verify_ids_buf: B::Buffer,
     verify_out_buf: B::Buffer,
+    verify_accepted_buf: B::Buffer,
+    sample_slot_descs: B::Buffer,
+    draft_dist_buf: B::Buffer,
     verify_h_out: B::Buffer,
     spec_gdn_rec: Vec<Vec<B::Buffer>>,
     spec_gdn_conv: Vec<Vec<B::Buffer>>,
@@ -436,6 +440,9 @@ struct BatchedMtpK2Workspace<B: Backend> {
     prime_ids_buf: B::Buffer,
     verify_ids_buf: B::Buffer,
     verify_out_buf: B::Buffer,
+    verify_accepted_buf: B::Buffer,
+    sample_slot_descs: B::Buffer,
+    draft_dist_buf: B::Buffer,
     verify_h_out: B::Buffer,
     spec1_gdn_rec: Vec<Vec<B::Buffer>>,
     spec2_gdn_rec: Vec<Vec<B::Buffer>>,
@@ -1661,6 +1668,20 @@ impl<B: Backend> Qwen4Model<B> {
         let prime_ids_buf = self.ctx.alloc_buffer(io_b, Placement::Host)?;
         let verify_ids_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
         let verify_out_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
+        let verify_accepted_buf = self.ctx.alloc_zeroed_buffer(io_2b, Placement::Host)?;
+        let sample_slot_descs = self.ctx.alloc_zeroed_buffer(
+            cap_usize
+                .saturating_mul(std::mem::size_of::<BatchedSampleSlotDesc>())
+                .max(64),
+            Placement::Host,
+        )?;
+        let draft_dist_buf = self.ctx.alloc_zeroed_buffer(
+            cap_usize
+                .saturating_mul(MTP_SPARSE_DIST_M as usize)
+                .saturating_mul(8)
+                .max(64),
+            Placement::Device,
+        )?;
         let verify_h_out = self
             .ctx
             .alloc_buffer(two_cap_usize * hc_d_bytes, Placement::Device)?;
@@ -1776,6 +1797,9 @@ impl<B: Backend> Qwen4Model<B> {
             prime_ids_buf,
             verify_ids_buf,
             verify_out_buf,
+            verify_accepted_buf,
+            sample_slot_descs,
+            draft_dist_buf,
             verify_h_out,
             spec_gdn_rec,
             spec_gdn_conv,
@@ -1825,14 +1849,39 @@ impl<B: Backend> Qwen4Model<B> {
         caches: &mut [&mut ModelCache<B>],
         ws: &mut BatchedDecodeWorkspace<B>,
     ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_mtp_decode_sampled(cur_toks, eos_ids, max_accept, None, caches, ws)
+    }
+
+    /// Runs ONE lossless zero-copy pointer-swap `K = 1` Batched MTP speculative decode cycle
+    /// supporting both greedy (`slots = None` or all greedy) and per-slot stochastic
+    /// temperature/top-p/top-k/min-p sampling (`clade:RFC-129` M2) inside ONE constant CUDA Graph!
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_batched_mtp_decode_sampled(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
         let b = caches.len();
-        if b < 2 || cur_toks.len() != b || max_accept.len() != b {
+        if b < 2
+            || cur_toks.len() != b
+            || max_accept.len() != b
+            || slots.is_some_and(|s| s.len() != b)
+        {
             return Err(EngineError::InvalidInput(format!(
                 "batched MTP decode length mismatch: b={b}, cur_toks={}, max_accept={}",
                 cur_toks.len(),
                 max_accept.len()
             )));
         }
+        let use_stochastic = slots.is_some_and(|sl| sl.iter().any(|s| !s.sampling.is_greedy()));
         let Some(mtp) = self.mtp.as_ref() else {
             return Err(EngineError::InvalidInput(
                 "batched MTP requested on model without MTP head".to_owned(),
@@ -1881,6 +1930,24 @@ impl<B: Backend> Qwen4Model<B> {
         //    host-device synchronization!
         // -------------------------------------------------------------------
         mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        if use_stochastic && let Some(sl) = slots {
+            let descs: Vec<BatchedSampleSlotDesc> = sl
+                .iter()
+                .map(|s| BatchedSampleSlotDesc {
+                    inv_temp: if s.sampling.is_greedy() {
+                        0.0
+                    } else {
+                        1.0 / s.sampling.temperature
+                    },
+                    top_p: s.sampling.top_p,
+                    min_p: s.sampling.min_p,
+                    top_k: s.sampling.top_k,
+                    rng_seed: s.step_seed,
+                    ..BatchedSampleSlotDesc::default()
+                })
+                .collect();
+            mtp_ws.sample_slot_descs.write_slice(&descs)?;
+        }
         {
             let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
@@ -2129,7 +2196,20 @@ impl<B: Backend> Qwen4Model<B> {
                 .slice(mtp_ws.mtp_draft_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
             let draft_in_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
             let draft_out_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
-            mtp.encode_batched_step(
+            let draft_stochastic = if use_stochastic {
+                Some((
+                    mtp_ws
+                        .sample_slot_descs
+                        .slice(0, b * std::mem::size_of::<BatchedSampleSlotDesc>())?,
+                    mtp_ws
+                        .draft_dist_buf
+                        .slice(0, b * (MTP_SPARSE_DIST_M as usize) * 8)?,
+                    0x11_u32,
+                ))
+            } else {
+                None
+            };
+            mtp.encode_batched_step_sampled(
                 &mut batch,
                 &self.pipes,
                 tc,
@@ -2141,6 +2221,7 @@ impl<B: Backend> Qwen4Model<B> {
                 &ws.scratch,
                 Some(draft_out_v),
                 None,
+                draft_stochastic,
             )?;
             batch.barrier()?;
             self.pipes.embedding_tile(
@@ -2546,14 +2627,62 @@ impl<B: Backend> Qwen4Model<B> {
             self.lm_head
                 .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s2_u32)?;
             batch.barrier()?;
-            self.pipes.argmax_bf16_mapped(
-                &mut batch,
-                logits_v,
-                mtp_ws.verify_out_buf.view(),
-                self.vocab_c2o(),
-                s2_u32,
-                self.active_vocab(),
-            )?;
+            if use_stochastic {
+                let row_bytes = (self.active_vocab() as usize) * 2;
+                let sd_v = mtp_ws
+                    .sample_slot_descs
+                    .slice(0, b * std::mem::size_of::<BatchedSampleSlotDesc>())?;
+                let dist_v = mtp_ws
+                    .draft_dist_buf
+                    .slice(0, b * (MTP_SPARSE_DIST_M as usize) * 8)?;
+                let draft_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
+                // Concurrent: [verify+reject tok0 || bonus sample tok1] inside the same graph!
+                self.pipes.mtp_verify_sample_batched(
+                    &mut batch,
+                    logits_v.subslice(0, b * row_bytes)?,
+                    sd_v,
+                    self.vocab_c2o(),
+                    draft_v,
+                    dist_v,
+                    mtp_ws.verify_out_buf.slice(0, b * 4)?,
+                    mtp_ws.verify_accepted_buf.slice(0, b * 4)?,
+                    BatchedMtpSampleParams {
+                        b: b_u32,
+                        v: self.active_vocab(),
+                        use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                        sparse_m: MTP_SPARSE_DIST_M,
+                        stage_salt: 0x33,
+                        mode: 1,
+                    },
+                )?;
+                self.pipes.mtp_verify_sample_batched(
+                    &mut batch,
+                    logits_v.subslice(b * row_bytes, b * row_bytes)?,
+                    sd_v,
+                    self.vocab_c2o(),
+                    draft_v,
+                    dist_v,
+                    mtp_ws.verify_out_buf.slice(b * 4, b * 4)?,
+                    mtp_ws.verify_accepted_buf.slice(b * 4, b * 4)?,
+                    BatchedMtpSampleParams {
+                        b: b_u32,
+                        v: self.active_vocab(),
+                        use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                        sparse_m: MTP_SPARSE_DIST_M,
+                        stage_salt: 0x55,
+                        mode: 2,
+                    },
+                )?;
+            } else {
+                self.pipes.argmax_bf16_mapped(
+                    &mut batch,
+                    logits_v,
+                    mtp_ws.verify_out_buf.view(),
+                    self.vocab_c2o(),
+                    s2_u32,
+                    self.active_vocab(),
+                )?;
+            }
             batch.barrier()?;
             batch.commit_and_wait()?;
         }
@@ -2578,7 +2707,12 @@ impl<B: Backend> Qwen4Model<B> {
             let pred1 = mtp_ws.verify_out_buf.read_scalar::<u32>(b + slot_i)?;
             let draft = mtp_ws.verify_ids_buf.read_scalar::<u32>(b + slot_i)?;
             let can_emit_two = max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
-            let accepted = draft == pred0 && can_emit_two;
+            let draft_accepted = if use_stochastic {
+                mtp_ws.verify_accepted_buf.read_scalar::<u32>(slot_i)? != 0
+            } else {
+                draft == pred0
+            };
+            let accepted = draft_accepted && can_emit_two;
 
             if accepted {
                 // O(1) zero-copy pointer swap of speculative states into `caches[slot_i]`!
@@ -2863,6 +2997,20 @@ impl<B: Backend> Qwen4Model<B> {
         let prime_ids_buf = self.ctx.alloc_buffer(io_2b, Placement::Host)?;
         let verify_ids_buf = self.ctx.alloc_buffer(io_3b, Placement::Host)?;
         let verify_out_buf = self.ctx.alloc_buffer(io_3b, Placement::Host)?;
+        let verify_accepted_buf = self.ctx.alloc_zeroed_buffer(io_3b, Placement::Host)?;
+        let sample_slot_descs = self.ctx.alloc_zeroed_buffer(
+            cap_usize
+                .saturating_mul(std::mem::size_of::<BatchedSampleSlotDesc>())
+                .max(64),
+            Placement::Host,
+        )?;
+        let draft_dist_buf = self.ctx.alloc_zeroed_buffer(
+            two_cap_usize
+                .saturating_mul(MTP_SPARSE_DIST_M as usize)
+                .saturating_mul(8)
+                .max(64),
+            Placement::Device,
+        )?;
         let verify_h_out = self
             .ctx
             .alloc_buffer(three_cap_usize * hc_d_bytes, Placement::Device)?;
@@ -3024,6 +3172,9 @@ impl<B: Backend> Qwen4Model<B> {
             prime_ids_buf,
             verify_ids_buf,
             verify_out_buf,
+            verify_accepted_buf,
+            sample_slot_descs,
+            draft_dist_buf,
             verify_h_out,
             spec1_gdn_rec,
             spec2_gdn_rec,
@@ -3073,14 +3224,39 @@ impl<B: Backend> Qwen4Model<B> {
         caches: &mut [&mut ModelCache<B>],
         ws: &mut BatchedDecodeWorkspace<B>,
     ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_mtp_k2_decode_sampled(cur_toks, eos_ids, max_accept, None, caches, ws)
+    }
+
+    /// Runs ONE lossless zero-copy 3-way pointer-swap `K = 2` Batched MTP speculative decode cycle
+    /// supporting both greedy and per-slot stochastic temperature/top-p/top-k/min-p sampling
+    /// (`clade:RFC-129` M2) inside ONE constant CUDA Graph!
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_batched_mtp_k2_decode_sampled(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
         let b = caches.len();
-        if b < 2 || cur_toks.len() != b || max_accept.len() != b {
+        if b < 2
+            || cur_toks.len() != b
+            || max_accept.len() != b
+            || slots.is_some_and(|s| s.len() != b)
+        {
             return Err(EngineError::InvalidInput(format!(
                 "batched MTP K=2 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
                 cur_toks.len(),
                 max_accept.len()
             )));
         }
+        let use_stochastic = slots.is_some_and(|sl| sl.iter().any(|s| !s.sampling.is_greedy()));
         let Some(mtp) = self.mtp.as_ref() else {
             return Err(EngineError::InvalidInput(
                 "batched MTP K=2 requested on model without MTP head".to_owned(),
@@ -3123,6 +3299,24 @@ impl<B: Backend> Qwen4Model<B> {
 
         // 1. Populate unified Draft1(B) + Draft2(B) + Verify(3B) slot table & initial tokens.
         mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        if use_stochastic && let Some(sl) = slots {
+            let descs: Vec<BatchedSampleSlotDesc> = sl
+                .iter()
+                .map(|s| BatchedSampleSlotDesc {
+                    inv_temp: if s.sampling.is_greedy() {
+                        0.0
+                    } else {
+                        1.0 / s.sampling.temperature
+                    },
+                    top_p: s.sampling.top_p,
+                    min_p: s.sampling.min_p,
+                    top_k: s.sampling.top_k,
+                    rng_seed: s.step_seed,
+                    ..BatchedSampleSlotDesc::default()
+                })
+                .collect();
+            mtp_ws.sample_slot_descs.write_slice(&descs)?;
+        }
         {
             let bytes = mtp_ws.slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
@@ -3403,7 +3597,36 @@ impl<B: Backend> Qwen4Model<B> {
             let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
             let draft1_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
             let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
-            mtp.encode_batched_step(
+            let dist_seg_bytes = b * (MTP_SPARSE_DIST_M as usize) * 8;
+            let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
+            if use_stochastic && let Some(sl) = slots {
+                let descs: Vec<BatchedSampleSlotDesc> = sl
+                    .iter()
+                    .map(|s| BatchedSampleSlotDesc {
+                        inv_temp: if s.sampling.is_greedy() {
+                            0.0
+                        } else {
+                            1.0 / s.sampling.temperature
+                        },
+                        top_p: s.sampling.top_p,
+                        min_p: s.sampling.min_p,
+                        top_k: s.sampling.top_k,
+                        rng_seed: s.step_seed,
+                        ..BatchedSampleSlotDesc::default()
+                    })
+                    .collect();
+                mtp_ws.sample_slot_descs.write_slice(&descs)?;
+            }
+            let d1_stoch = if use_stochastic {
+                Some((
+                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                    mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?,
+                    0x11_u32,
+                ))
+            } else {
+                None
+            };
+            mtp.encode_batched_step_sampled(
                 &mut batch,
                 &self.pipes,
                 tc,
@@ -3415,13 +3638,25 @@ impl<B: Backend> Qwen4Model<B> {
                 &ws.scratch,
                 Some(draft1_v),
                 Some(mtp_ws.draft_h1_out.view()),
+                d1_stoch,
             )?;
             batch.barrier()?;
             // Draft 2: `(draft_h1_out, draft1) -> draft2 into verify_ids[2B..3B]`
             let mtp_d2_slots = mtp_ws
                 .slot_table
                 .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
-            mtp.encode_batched_step(
+            let d2_stoch = if use_stochastic {
+                Some((
+                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                    mtp_ws
+                        .draft_dist_buf
+                        .slice(dist_seg_bytes, dist_seg_bytes)?,
+                    0x22_u32,
+                ))
+            } else {
+                None
+            };
+            mtp.encode_batched_step_sampled(
                 &mut batch,
                 &self.pipes,
                 tc,
@@ -3433,6 +3668,7 @@ impl<B: Backend> Qwen4Model<B> {
                 &ws.scratch,
                 Some(draft2_v),
                 None,
+                d2_stoch,
             )?;
             batch.barrier()?;
 
@@ -3809,14 +4045,78 @@ impl<B: Backend> Qwen4Model<B> {
             self.lm_head
                 .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s3_u32)?;
             batch.barrier()?;
-            self.pipes.argmax_bf16_mapped(
-                &mut batch,
-                logits_v,
-                mtp_ws.verify_out_buf.view(),
-                self.vocab_c2o(),
-                s3_u32,
-                self.active_vocab(),
-            )?;
+            if use_stochastic {
+                let row_bytes = (self.active_vocab() as usize) * 2;
+                let sd_v = mtp_ws.sample_slot_descs.slice(0, sd_bytes)?;
+                let dist0_v = mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?;
+                let dist1_v = mtp_ws
+                    .draft_dist_buf
+                    .slice(dist_seg_bytes, dist_seg_bytes)?;
+                // Concurrent: [verify+reject draft1 || verify+reject draft2 || bonus sample tok2]!
+                self.pipes.mtp_verify_sample_batched(
+                    &mut batch,
+                    logits_v.subslice(0, b * row_bytes)?,
+                    sd_v,
+                    self.vocab_c2o(),
+                    draft1_v,
+                    dist0_v,
+                    mtp_ws.verify_out_buf.slice(0, b * 4)?,
+                    mtp_ws.verify_accepted_buf.slice(0, b * 4)?,
+                    BatchedMtpSampleParams {
+                        b: b_u32,
+                        v: self.active_vocab(),
+                        use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                        sparse_m: MTP_SPARSE_DIST_M,
+                        stage_salt: 0x33,
+                        mode: 1,
+                    },
+                )?;
+                self.pipes.mtp_verify_sample_batched(
+                    &mut batch,
+                    logits_v.subslice(b * row_bytes, b * row_bytes)?,
+                    sd_v,
+                    self.vocab_c2o(),
+                    draft2_v,
+                    dist1_v,
+                    mtp_ws.verify_out_buf.slice(b * 4, b * 4)?,
+                    mtp_ws.verify_accepted_buf.slice(b * 4, b * 4)?,
+                    BatchedMtpSampleParams {
+                        b: b_u32,
+                        v: self.active_vocab(),
+                        use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                        sparse_m: MTP_SPARSE_DIST_M,
+                        stage_salt: 0x44,
+                        mode: 1,
+                    },
+                )?;
+                self.pipes.mtp_verify_sample_batched(
+                    &mut batch,
+                    logits_v.subslice(2 * b * row_bytes, b * row_bytes)?,
+                    sd_v,
+                    self.vocab_c2o(),
+                    draft2_v,
+                    dist1_v,
+                    mtp_ws.verify_out_buf.slice(2 * b * 4, b * 4)?,
+                    mtp_ws.verify_accepted_buf.slice(2 * b * 4, b * 4)?,
+                    BatchedMtpSampleParams {
+                        b: b_u32,
+                        v: self.active_vocab(),
+                        use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                        sparse_m: MTP_SPARSE_DIST_M,
+                        stage_salt: 0x55,
+                        mode: 2,
+                    },
+                )?;
+            } else {
+                self.pipes.argmax_bf16_mapped(
+                    &mut batch,
+                    logits_v,
+                    mtp_ws.verify_out_buf.view(),
+                    self.vocab_c2o(),
+                    s3_u32,
+                    self.active_vocab(),
+                )?;
+            }
             batch.barrier()?;
             batch.commit_and_wait()?;
         }
@@ -3843,9 +4143,18 @@ impl<B: Backend> Qwen4Model<B> {
             let draft1 = mtp_ws.verify_ids_buf.read_scalar::<u32>(b + slot_i)?;
             let draft2 = mtp_ws.verify_ids_buf.read_scalar::<u32>(2 * b + slot_i)?;
 
-            let acc1 = draft1 == pred0 && max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
-            let acc2 =
-                acc1 && draft2 == pred1 && max_accept[slot_i] >= 3 && !eos_ids.contains(&pred1);
+            let acc1_gpu = if use_stochastic {
+                mtp_ws.verify_accepted_buf.read_scalar::<u32>(slot_i)? != 0
+            } else {
+                draft1 == pred0
+            };
+            let acc2_gpu = if use_stochastic {
+                mtp_ws.verify_accepted_buf.read_scalar::<u32>(b + slot_i)? != 0
+            } else {
+                draft2 == pred1
+            };
+            let acc1 = acc1_gpu && max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
+            let acc2 = acc1 && acc2_gpu && max_accept[slot_i] >= 3 && !eos_ids.contains(&pred1);
 
             if acc2 {
                 for (li, layer) in self.layers.iter().enumerate() {

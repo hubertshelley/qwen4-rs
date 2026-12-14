@@ -479,6 +479,536 @@ __device__ __forceinline__ void target_prob_of_token(const uchar* __restrict__ l
     }
 }
 
+// ---------------------------------------------------------------------------
+// 4. Batched Speculative Draft & Exact Rejection Sampling (`clade:RFC-129` M2)
+// ---------------------------------------------------------------------------
+
+struct BatchedSampleSlotDesc {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    uint top_k;
+    uint rng_seed;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct BatchedMtpSampleParams {
+    uint B;
+    uint V;
+    uint use_vocab_map;
+    uint sparse_m;
+    uint stage_salt;
+    uint mode;
+};
+
+constexpr uint MTP_SPARSE_MAX = 64u;
+constexpr uint MTP_HT_SIZE = 256u;
+constexpr uint MTP_EMPTY_TOK = 0xFFFFFFFFu;
+
+// Stateless 4-round Philox2x32 uniform in [1e-7, 1 - 1e-7] (bit-identical to Metal).
+__device__ __forceinline__ float philox_u01(uint seed, uint salt, uint key) {
+    uint hi = seed ^ (salt * 0x9E3779B9u);
+    uint lo = key + 0xBB67AE85u;
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const unsigned long long prod =
+            static_cast<unsigned long long>(lo) * static_cast<unsigned long long>(0xD256D193u);
+        lo = static_cast<uint>(prod >> 32) ^ hi ^ (seed + r * 0x9E3779B9u);
+        hi = static_cast<uint>(prod);
+    }
+    const uint bits = (hi ^ lo) >> 8;
+    const float u = (float(bits) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+}
+
+__device__ __forceinline__ void block_argmax_kv(float my_k, uint my_v, uint lane, uint sg_id,
+                                                float* sg_k, uint* sg_v, float& best_k,
+                                                uint& best_v) {
+    const float sm = simd_max(my_k);
+    const uint cand = (my_k == sm) ? my_v : MTP_EMPTY_TOK;
+    const uint si = simd_min(cand);
+    if (lane == 0u) {
+        sg_k[sg_id] = sm;
+        sg_v[sg_id] = si;
+    }
+    threadgroup_barrier_all();
+    if (sg_id == 0u) {
+        const float k = (lane < NSG) ? sg_k[lane] : neg_inf();
+        const uint v = (lane < NSG) ? sg_v[lane] : MTP_EMPTY_TOK;
+        const float gm = simd_max(k);
+        const uint c2 = (k == gm) ? v : MTP_EMPTY_TOK;
+        const uint gi = simd_min(c2);
+        if (lane == 0u) {
+            sg_k[0] = gm;
+            sg_v[0] = gi;
+        }
+    }
+    threadgroup_barrier_all();
+    best_k = sg_k[0];
+    best_v = sg_v[0];
+}
+
+__device__ __forceinline__ void mtp_draft_sample_batched(
+    const bfloat* __restrict__ logits_bf16,
+    const BatchedSampleSlotDesc* __restrict__ slot_descs,
+    const uint* __restrict__ vocab_map,
+    uint* __restrict__ out_draft_ids,
+    uint2* __restrict__ out_draft_dist,
+    const BatchedMtpSampleParams& p,
+    uint s) {
+    __shared__ float sg_max[NSG];
+    __shared__ uint sg_idx[NSG];
+    __shared__ uint hist_cnt[NBINS];
+    __shared__ float hist_prob[NBINS];
+    __shared__ float tg_delta_strict;
+    __shared__ float tg_delta_edge;
+    __shared__ uint q_count;
+    __shared__ uint s_q_id[MTP_SPARSE_MAX];
+    __shared__ float s_q_w[MTP_SPARSE_MAX];
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    if (s >= p.B) {
+        return;
+    }
+    const BatchedSampleSlotDesc sd = slot_descs[s];
+    const uint sparse_m = min(p.sparse_m, MTP_SPARSE_MAX);
+    const uchar* raw = reinterpret_cast<const uchar*>(logits_bf16);
+    const usize row_base = usize(s) * usize(p.V);
+
+    // Pass 1: exact row max & argmax.
+    float my_best = neg_inf();
+    uint my_arg = 0u;
+    scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+        if (v > my_best) {
+            my_best = v;
+            my_arg = i;
+        }
+        return false;
+    });
+    float max_logit = neg_inf();
+    uint argmax_id = 0u;
+    block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    const uint argmax_orig =
+        (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
+
+    // Greedy fast path (bit-identical to argmax_bf16_mapped).
+    if (sd.inv_temp <= 0.0f || !is_finite(max_logit)) {
+        if (tid < sparse_m) {
+            out_draft_dist[usize(s) * usize(sparse_m) + tid] =
+                (tid == 0u) ? make_uint2(argmax_orig, __float_as_uint(1.0f))
+                            : make_uint2(MTP_EMPTY_TOK, 0u);
+        }
+        if (tid == 0u) {
+            out_draft_ids[s] = argmax_orig;
+        }
+        return;
+    }
+
+    // Pass 2: 256-bin histogram over delta = (max - logit) * inv_temp.
+    hist_cnt[tid] = 0u;
+    hist_prob[tid] = 0.0f;
+    if (tid == 0u) {
+        q_count = 0u;
+    }
+    threadgroup_barrier_all();
+
+    const float min_p_cut = min_p_cutoff(sd.min_p);
+    float local_sum = 0.0f;
+    scan_row(raw, row_base, p.V, 0u, tid, [&](uint, float v) {
+        if (is_finite(v)) {
+            const float delta = (max_logit - v) * sd.inv_temp;
+            local_sum += expf(-delta);
+            if (delta <= min_p_cut) {
+                const uint bin =
+                    (delta >= MAX_DELTA) ? (NBINS - 1u) : static_cast<uint>(delta * BIN_SCALE);
+                atomicAdd(&hist_cnt[bin], 1u);
+            }
+        }
+        return false;
+    });
+    const float total_sum = fmaxf(block_sum(local_sum, sg_max, lane, sg_id), 1e-30f);
+
+    const uint bin_c = hist_cnt[tid];
+    const float bin_delta_mid = (float(tid) + 0.5f) / BIN_SCALE;
+    hist_prob[tid] = float(bin_c) * expf(-bin_delta_mid);
+    threadgroup_barrier_all();
+
+    if (tid == 0u) {
+        SampleParams tmp{};
+        tmp.top_k = sd.top_k;
+        tmp.top_p = sd.top_p;
+        const float delta_cut = histogram_cutoff(hist_cnt, hist_prob, tmp, total_sum, min_p_cut);
+
+        // Find the largest bin boundary whose cumulative count <= sparse_m.
+        uint cum = 0u;
+        float d_strict = -1.0f;
+        float d_edge = delta_cut;
+        for (uint b = 0u; b < NBINS; ++b) {
+            const float b_lo = float(b) / BIN_SCALE;
+            if (b_lo > delta_cut) {
+                break;
+            }
+            const float b_hi = fminf(float(b + 1u) / BIN_SCALE, delta_cut);
+            if (cum + hist_cnt[b] <= sparse_m) {
+                cum += hist_cnt[b];
+                d_strict = b_hi;
+                d_edge = b_hi;
+            } else {
+                d_edge = b_hi;
+                break;
+            }
+        }
+        tg_delta_strict = d_strict;
+        tg_delta_edge = d_edge;
+    }
+    threadgroup_barrier_all();
+
+    const float delta_strict = tg_delta_strict;
+    const float delta_edge = tg_delta_edge;
+
+    // Pass 3a: collect every token strictly within delta_strict (guaranteed <= sparse_m total).
+    if (delta_strict >= 0.0f) {
+        scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+            if (is_finite(v)) {
+                const float delta = (max_logit - v) * sd.inv_temp;
+                if (delta <= delta_strict) {
+                    const uint pos = atomicAdd(&q_count, 1u);
+                    if (pos < sparse_m) {
+                        const uint orig = (p.use_vocab_map != 0u) ? vocab_map[i] : i;
+                        s_q_id[pos] = orig;
+                        s_q_w[pos] = expf(-delta);
+                    }
+                }
+            }
+            return false;
+        });
+        threadgroup_barrier_all();
+    }
+
+    // Pass 3b: top up remaining slots from the boundary bin (delta_strict < delta <= delta_edge).
+    if (q_count < sparse_m && delta_edge > delta_strict) {
+        scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+            if (is_finite(v)) {
+                const float delta = (max_logit - v) * sd.inv_temp;
+                if (delta > delta_strict && delta <= delta_edge) {
+                    const uint pos = atomicAdd(&q_count, 1u);
+                    if (pos < sparse_m) {
+                        const uint orig = (p.use_vocab_map != 0u) ? vocab_map[i] : i;
+                        s_q_id[pos] = orig;
+                        s_q_w[pos] = expf(-delta);
+                    }
+                }
+            }
+            return false;
+        });
+        threadgroup_barrier_all();
+    }
+
+    // Normalize exact sparse Q_s, write out_draft_dist, and sample draft token x ~ Q_s.
+    if (tid == 0u) {
+        uint cnt = min(q_count, sparse_m);
+        if (cnt == 0u) {
+            s_q_id[0] = argmax_orig;
+            s_q_w[0] = 1.0f;
+            cnt = 1u;
+        }
+        float w_sum = 0.0f;
+        for (uint m = 0u; m < cnt; ++m) {
+            w_sum += s_q_w[m];
+        }
+        const float inv_sum = 1.0f / fmaxf(w_sum, 1e-30f);
+        const float u = philox_u01(sd.rng_seed, p.stage_salt, s);
+        float acc = 0.0f;
+        uint chosen = s_q_id[0];
+        bool picked = false;
+        const usize dist_base = usize(s) * usize(sparse_m);
+        for (uint m = 0u; m < sparse_m; ++m) {
+            if (m < cnt) {
+                const float prob = s_q_w[m] * inv_sum;
+                out_draft_dist[dist_base + m] = make_uint2(s_q_id[m], __float_as_uint(prob));
+                acc += prob;
+                if (!picked && acc >= u) {
+                    chosen = s_q_id[m];
+                    picked = true;
+                }
+            } else {
+                out_draft_dist[dist_base + m] = make_uint2(MTP_EMPTY_TOK, 0u);
+            }
+        }
+        if (!picked) {
+            chosen = s_q_id[cnt - 1u];
+        }
+        out_draft_ids[s] = chosen;
+    }
+}
+
+__device__ __forceinline__ void mtp_verify_sample_batched(
+    const bfloat* __restrict__ logits_bf16,
+    const BatchedSampleSlotDesc* __restrict__ slot_descs,
+    const uint* __restrict__ vocab_map,
+    const uint* __restrict__ draft_ids,
+    const uint2* __restrict__ draft_dist,
+    uint* __restrict__ out_tok_ids,
+    uint* __restrict__ out_accepted,
+    const BatchedMtpSampleParams& p,
+    uint s) {
+    __shared__ float sg_max[NSG];
+    __shared__ uint sg_idx[NSG];
+    __shared__ uint hist_cnt[NBINS];
+    __shared__ float hist_prob[NBINS];
+    __shared__ float tg_delta_cut;
+    __shared__ float tg_draft_w;
+    __shared__ uint tg_accepted;
+    __shared__ uint ht_id[MTP_HT_SIZE];
+    __shared__ float ht_prob[MTP_HT_SIZE];
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    if (s >= p.B) {
+        return;
+    }
+    const BatchedSampleSlotDesc sd = slot_descs[s];
+    const uint sparse_m = min(p.sparse_m, MTP_SPARSE_MAX);
+    const uchar* raw = reinterpret_cast<const uchar*>(logits_bf16);
+    const usize row_base = usize(s) * usize(p.V);
+
+    // Pass 1: exact row max & argmax.
+    float my_best = neg_inf();
+    uint my_arg = 0u;
+    scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+        if (v > my_best) {
+            my_best = v;
+            my_arg = i;
+        }
+        return false;
+    });
+    float max_logit = neg_inf();
+    uint argmax_id = 0u;
+    block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    const uint argmax_orig =
+        (p.use_vocab_map != 0u && argmax_id < p.V) ? vocab_map[argmax_id] : argmax_id;
+
+    // Greedy fast path (exact match with argmax_bf16_mapped).
+    if (sd.inv_temp <= 0.0f || !is_finite(max_logit)) {
+        if (tid == 0u) {
+            out_tok_ids[s] = argmax_orig;
+            if (p.mode == 1u) {
+                out_accepted[s] = (draft_ids[s] == argmax_orig) ? 1u : 0u;
+            } else {
+                out_accepted[s] = 1u;
+            }
+        }
+        return;
+    }
+
+    // Pass 2: 256-bin histogram to find target truncation delta_cut.
+    hist_cnt[tid] = 0u;
+    hist_prob[tid] = 0.0f;
+    if (tid == 0u) {
+        tg_draft_w = 0.0f;
+    }
+    threadgroup_barrier_all();
+
+    const float min_p_cut = min_p_cutoff(sd.min_p);
+    float local_sum = 0.0f;
+    scan_row(raw, row_base, p.V, 0u, tid, [&](uint, float v) {
+        if (is_finite(v)) {
+            const float delta = (max_logit - v) * sd.inv_temp;
+            local_sum += expf(-delta);
+            if (delta <= min_p_cut) {
+                const uint bin =
+                    (delta >= MAX_DELTA) ? (NBINS - 1u) : static_cast<uint>(delta * BIN_SCALE);
+                atomicAdd(&hist_cnt[bin], 1u);
+            }
+        }
+        return false;
+    });
+    const float total_sum = fmaxf(block_sum(local_sum, sg_max, lane, sg_id), 1e-30f);
+
+    const uint bin_c = hist_cnt[tid];
+    const float bin_delta_mid = (float(tid) + 0.5f) / BIN_SCALE;
+    hist_prob[tid] = float(bin_c) * expf(-bin_delta_mid);
+    threadgroup_barrier_all();
+
+    if (tid == 0u) {
+        SampleParams tmp{};
+        tmp.top_k = sd.top_k;
+        tmp.top_p = sd.top_p;
+        tg_delta_cut = histogram_cutoff(hist_cnt, hist_prob, tmp, total_sum, min_p_cut);
+    }
+    threadgroup_barrier_all();
+    const float delta_cut = tg_delta_cut;
+
+    // Bonus mode (mode == 2): single-pass Gumbel-Max sample directly from target p(v)!
+    if (p.mode == 2u) {
+        float best_g = neg_inf();
+        uint best_tok = argmax_orig;
+        const uint salt = p.stage_salt ^ 0x5A5A5A5Au;
+        scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+            if (is_finite(v)) {
+                const float delta = (max_logit - v) * sd.inv_temp;
+                if (delta <= delta_cut) {
+                    const uint orig = (p.use_vocab_map != 0u) ? vocab_map[i] : i;
+                    const float u = philox_u01(sd.rng_seed, salt, orig);
+                    const float g_key = -delta - logf(-logf(u));
+                    if (g_key > best_g) {
+                        best_g = g_key;
+                        best_tok = orig;
+                    }
+                }
+            }
+            return false;
+        });
+        float g_max = neg_inf();
+        uint g_tok = argmax_orig;
+        block_argmax_kv(best_g, best_tok, lane, sg_id, sg_max, sg_idx, g_max, g_tok);
+        if (tid == 0u) {
+            out_tok_ids[s] = is_finite(g_max) ? g_tok : argmax_orig;
+            out_accepted[s] = 1u;
+        }
+        return;
+    }
+
+    // Verify mode (mode == 1): Pass 3 computes exact kept_total and target weight of draft_tok.
+    const uint draft_tok = draft_ids[s];
+    float my_kept = 0.0f;
+    scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+        if (is_finite(v)) {
+            const float delta = (max_logit - v) * sd.inv_temp;
+            if (delta <= delta_cut) {
+                const float w = expf(-delta);
+                my_kept += w;
+                const uint orig = (p.use_vocab_map != 0u) ? vocab_map[i] : i;
+                if (orig == draft_tok) {
+                    tg_draft_w = w;
+                }
+            }
+        }
+        return false;
+    });
+    const float kept_total = fmaxf(block_sum(my_kept, sg_max, lane, sg_id), 1e-30f);
+
+    // Exact Leviathan acceptance test: accept iff u <= min(1, p(x) / q(x)).
+    if (tid == 0u) {
+        const float p_x = tg_draft_w / kept_total;
+        float q_x = 0.0f;
+        const usize dist_base = usize(s) * usize(sparse_m);
+        for (uint m = 0u; m < sparse_m; ++m) {
+            const uint2 entry = draft_dist[dist_base + m];
+            if (entry.x == draft_tok) {
+                q_x = __uint_as_float(entry.y);
+                break;
+            }
+        }
+        const float u_acc = philox_u01(sd.rng_seed, p.stage_salt ^ 0xA5A5A5A5u, s);
+        const bool acc = (q_x > 0.0f) && ((p_x >= q_x) || (u_acc * q_x <= p_x));
+        tg_accepted = acc ? 1u : 0u;
+        if (acc) {
+            out_tok_ids[s] = draft_tok;
+            out_accepted[s] = 1u;
+        }
+    }
+    threadgroup_barrier_all();
+
+    if (tg_accepted != 0u) {
+        return;
+    }
+
+    // Rejected: load sparse Q_s (<= 64 entries) into 256-slot open-addressing SMEM hash table.
+    ht_id[tid] = MTP_EMPTY_TOK;
+    ht_prob[tid] = 0.0f;
+    threadgroup_barrier_all();
+
+    if (tid == 0u) {
+        const usize dist_base = usize(s) * usize(sparse_m);
+        for (uint m = 0u; m < sparse_m; ++m) {
+            const uint2 entry = draft_dist[dist_base + m];
+            if (entry.x == MTP_EMPTY_TOK) {
+                continue;
+            }
+            const float qp = __uint_as_float(entry.y);
+            if (qp <= 0.0f) {
+                continue;
+            }
+            uint slot = ((entry.x * 0x9E3779B1u) >> 24) & (MTP_HT_SIZE - 1u);
+            for (uint probe = 0u; probe < MTP_HT_SIZE; ++probe) {
+                if (ht_id[slot] == MTP_EMPTY_TOK || ht_id[slot] == entry.x) {
+                    ht_id[slot] = entry.x;
+                    ht_prob[slot] = qp;
+                    break;
+                }
+                slot = (slot + 1u) & (MTP_HT_SIZE - 1u);
+            }
+        }
+    }
+    threadgroup_barrier_all();
+
+    // Pass 4: single-pass exact residual Gumbel-Max from norm(max(0, p(v) - q(v))) + fallback p(v).
+    const float inv_kept = 1.0f / kept_total;
+    const uint res_salt = p.stage_salt ^ 0x5A5A5A5Au;
+    float best_res_g = neg_inf();
+    uint best_res_tok = argmax_orig;
+    float best_p_g = neg_inf();
+    uint best_p_tok = argmax_orig;
+
+    scan_row(raw, row_base, p.V, 0u, tid, [&](uint i, float v) {
+        if (is_finite(v)) {
+            const float delta = (max_logit - v) * sd.inv_temp;
+            if (delta <= delta_cut) {
+                const uint orig = (p.use_vocab_map != 0u) ? vocab_map[i] : i;
+                const float p_v = expf(-delta) * inv_kept;
+                float q_v = 0.0f;
+                uint slot = ((orig * 0x9E3779B1u) >> 24) & (MTP_HT_SIZE - 1u);
+                for (uint probe = 0u; probe < MTP_HT_SIZE; ++probe) {
+                    const uint k = ht_id[slot];
+                    if (k == MTP_EMPTY_TOK) {
+                        break;
+                    }
+                    if (k == orig) {
+                        q_v = ht_prob[slot];
+                        break;
+                    }
+                    slot = (slot + 1u) & (MTP_HT_SIZE - 1u);
+                }
+                const float u = philox_u01(sd.rng_seed, res_salt, orig);
+                const float gumbel = -logf(-logf(u));
+                const float p_key = -delta + gumbel;
+                if (p_key > best_p_g) {
+                    best_p_g = p_key;
+                    best_p_tok = orig;
+                }
+                const float r_v = p_v - q_v;
+                if (r_v > 1e-12f) {
+                    const float r_key = logf(r_v) + gumbel;
+                    if (r_key > best_res_g) {
+                        best_res_g = r_key;
+                        best_res_tok = orig;
+                    }
+                }
+            }
+        }
+        return false;
+    });
+
+    float res_max = neg_inf();
+    uint res_tok = argmax_orig;
+    block_argmax_kv(best_res_g, best_res_tok, lane, sg_id, sg_max, sg_idx, res_max, res_tok);
+
+    float p_max = neg_inf();
+    uint p_tok = argmax_orig;
+    block_argmax_kv(best_p_g, best_p_tok, lane, sg_id, sg_max, sg_idx, p_max, p_tok);
+
+    if (tid == 0u) {
+        out_tok_ids[s] = is_finite(res_max) ? res_tok : (is_finite(p_max) ? p_tok : argmax_orig);
+        out_accepted[s] = 0u;
+    }
+}
+
 }  // namespace sampler_detail
 
 // Grid: (V, S, 1) threads, block (256, 1, 1).
@@ -532,4 +1062,28 @@ Q4_KERNEL gpu_target_prob_of_token_native(Q4_GRID_PARAM, const uchar* __restrict
     (void)q4_threads_per_grid;
     sampler_detail::target_prob_of_token(logits_raw, draft_ids, out_target_probs, orig_to_compact,
                                          p, threadgroup_position_in_grid().x);
+}
+
+// Grid (threadgroups): (B, 1, 1), block (256, 1, 1).
+Q4_KERNEL gpu_mtp_draft_sample_batched_native(
+    Q4_GRID_PARAM, const bfloat* __restrict__ logits_bf16,
+    const sampler_detail::BatchedSampleSlotDesc* __restrict__ slot_descs,
+    const uint* __restrict__ vocab_map, uint* __restrict__ out_draft_ids,
+    uint2* __restrict__ out_draft_dist, const sampler_detail::BatchedMtpSampleParams p) {
+    (void)q4_threads_per_grid;
+    sampler_detail::mtp_draft_sample_batched(logits_bf16, slot_descs, vocab_map, out_draft_ids,
+                                             out_draft_dist, p, threadgroup_position_in_grid().x);
+}
+
+// Grid (threadgroups): (B, 1, 1), block (256, 1, 1).
+Q4_KERNEL gpu_mtp_verify_sample_batched_native(
+    Q4_GRID_PARAM, const bfloat* __restrict__ logits_bf16,
+    const sampler_detail::BatchedSampleSlotDesc* __restrict__ slot_descs,
+    const uint* __restrict__ vocab_map, const uint* __restrict__ draft_ids,
+    const uint2* __restrict__ draft_dist, uint* __restrict__ out_tok_ids,
+    uint* __restrict__ out_accepted, const sampler_detail::BatchedMtpSampleParams p) {
+    (void)q4_threads_per_grid;
+    sampler_detail::mtp_verify_sample_batched(logits_bf16, slot_descs, vocab_map, draft_ids,
+                                              draft_dist, out_tok_ids, out_accepted, p,
+                                              threadgroup_position_in_grid().x);
 }

@@ -142,6 +142,14 @@ fn main() -> Result<()> {
         .clamp(1, 2);
     let gdn_fp16 = args.iter().any(|a| a == "--gdn-fp16");
     let gdn_int8 = args.iter().any(|a| a == "--gdn-int8");
+    let temperature: f32 = args
+        .windows(2)
+        .find_map(|w| {
+            (w[0] == "--temp")
+                .then(|| w[1].parse::<f32>().ok())
+                .flatten()
+        })
+        .unwrap_or(0.0);
     let test_packed_prefill = args.iter().any(|a| a == "--packed-prefill");
     let print_sample = args.iter().any(|a| a == "--print-sample");
 
@@ -279,8 +287,22 @@ fn main() -> Result<()> {
             cur_toks.push(i32::try_from(first).unwrap_or(0));
             history.push(vec![first]);
         }
-        let slots: Vec<BatchedSlotSampling<'_, DefaultBackend>> =
-            (0..b).map(|_| BatchedSlotSampling::default()).collect();
+        let mut sampling_cfg = SamplingConfig::default();
+        if temperature > 0.0 {
+            sampling_cfg.temperature = temperature;
+            sampling_cfg.top_p = 0.95;
+        }
+        let make_slots = |step_idx: usize| -> Vec<BatchedSlotSampling<'_, DefaultBackend>> {
+            (0..b)
+                .map(|slot_i| BatchedSlotSampling {
+                    sampling: sampling_cfg,
+                    step_seed: u32::try_from(step_idx * 1009 + slot_i * 37 + 1).unwrap_or(1),
+                    penalty_bufs: None,
+                    grammar_mask: None,
+                })
+                .collect()
+        };
+        let slots = make_slots(0);
 
         // Warmup 2 steps
         let mut warmup_caches: Vec<ModelCache<DefaultBackend>> = Vec::with_capacity(b);
@@ -294,14 +316,16 @@ fn main() -> Result<()> {
         }
         let mut warmup_toks = cur_toks.clone();
         let max_accept_all = vec![1024_usize; b];
-        for _ in 0..2 {
+        for wstep in 0..2 {
             let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                 warmup_caches.iter_mut().collect();
+            let wslots = make_slots(wstep);
             if use_mtp && b >= 2 && mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
-                let outcomes = model.step_batched_mtp_k2_decode(
+                let outcomes = model.step_batched_mtp_k2_decode_sampled(
                     &warmup_toks,
                     &[],
                     &max_accept_all,
+                    Some(&wslots),
                     &mut refs_mut,
                     &mut ws,
                 )?;
@@ -311,10 +335,11 @@ fn main() -> Result<()> {
                     }
                 }
             } else if use_mtp && b >= 2 && model.can_batched_mtp(&refs_mut) {
-                let outcomes = model.step_batched_mtp_decode(
+                let outcomes = model.step_batched_mtp_decode_sampled(
                     &warmup_toks,
                     &[],
                     &max_accept_all,
+                    Some(&wslots),
                     &mut refs_mut,
                     &mut ws,
                 )?;
@@ -325,7 +350,7 @@ fn main() -> Result<()> {
                 }
             } else {
                 let next =
-                    model.step_batched_decode(&warmup_toks, &mut refs_mut, &slots, &mut ws)?;
+                    model.step_batched_decode(&warmup_toks, &mut refs_mut, &wslots, &mut ws)?;
                 for (dst, &t) in warmup_toks.iter_mut().zip(next.iter()) {
                     *dst = i32::try_from(t).unwrap_or(0);
                 }
@@ -343,21 +368,24 @@ fn main() -> Result<()> {
             while history.iter().map(Vec::len).min().unwrap_or(0) <= steps {
                 let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                     caches.iter_mut().collect();
+                let step_slots = make_slots(cycles + 10);
                 let outcomes = if mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
                     active_k = 2;
-                    model.step_batched_mtp_k2_decode(
+                    model.step_batched_mtp_k2_decode_sampled(
                         &cur_toks,
                         &[],
                         &max_accept_all,
+                        Some(&step_slots),
                         &mut refs_mut,
                         &mut ws,
                     )?
                 } else {
                     active_k = 1;
-                    model.step_batched_mtp_decode(
+                    model.step_batched_mtp_decode_sampled(
                         &cur_toks,
                         &[],
                         &max_accept_all,
+                        Some(&step_slots),
                         &mut refs_mut,
                         &mut ws,
                     )?
