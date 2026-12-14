@@ -37,28 +37,64 @@ pub const DEFAULT_MODEL_PRESET: &str = "oq4e-mtp";
 /// Companion repo providing `tokenizer.json` + `chat_template.jinja` for weights-only MTP repos.
 pub const DEFAULT_TOKENIZER_REPO: &str = "mlx-community/Qwen4-35B-A3B-4bit-text";
 
-/// Built-in Qwen4 model preset metadata (MLX-format quantized checkpoints on Hugging Face).
+/// Exact minimal file set required from `ACE-Music/ACE-Music-V1-Flash` (~10.5 GB total instead of
+/// the 23 GB multi-quant repo; Metal quantizes `lm/model.safetensors` on load).
+pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "decoder/config.json",
+    "decoder/weights.safetensors",
+    "dit/config.json",
+    "dit/tokenizer/tokenizer.json",
+    "dit/tokenizer/tokenizer_config.json",
+    "dit/tokenizer/vocab.json",
+    "dit/tokenizer/merges.txt",
+    "dit/weights.safetensors",
+    "lm/config.json",
+    "lm/tokenizer.json",
+    "lm/tokenizer_config.json",
+    "lm/loop/config.json",
+    "lm/loop/weights.safetensors",
+    "lm/model.safetensors",
+];
+
+/// Exact 8-bit / BF16 checkpoint files required from `Lightricks/LTX-2.5` (~39.7 GB total).
+pub const LTX_REQUIRED_FILES: &[&str] = &[
+    "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+    "vae/ltx-2.5-audio-vae-bf16.safetensors",
+    "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+];
+
+/// Built-in Tensa model preset metadata (checkpoints hosted on Hugging Face Hub).
 #[derive(Debug, Clone, Copy)]
 pub struct ModelPreset {
-    /// Short CLI name (e.g. `oq4e-mtp`).
+    /// Short CLI name (e.g. `oq4e-mtp`, `ace-music`, `ltx`).
     pub name: &'static str,
     /// Hugging Face repository ID (`org/repo`).
     pub repo_id: &'static str,
     /// Optional companion repo for `tokenizer.json` + `chat_template.jinja` if absent in main
     /// repo.
     pub companion_tokenizer_repo: Option<&'static str>,
-    /// Approximate download size for display in `qwen4 models`.
+    /// Optional explicit allowlist of relative paths to download (omits redundant upstream
+    /// shards).
+    pub required_files: Option<&'static [&'static str]>,
+    /// Whether this model requires a root-level `tokenizer.json` (true for Qwen4 LLM presets).
+    pub requires_root_tokenizer: bool,
+    /// Approximate download size for display in `tensa pull --list`.
     pub approx_size: &'static str,
     /// Short recommendation notes.
     pub description: &'static str,
 }
 
-/// Curated Qwen4-35B-A3B presets for Apple Silicon.
+/// Curated Tensa model presets unified under `~/.cache/huggingface/hub`.
 pub const MODEL_PRESETS: &[ModelPreset] = &[
     ModelPreset {
         name: "oq4e-mtp",
         repo_id: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
         companion_tokenizer_repo: Some(DEFAULT_TOKENIZER_REPO),
+        required_files: None,
+        requires_root_tokenizer: true,
         approx_size: "~29 GB",
         description: "Recommended (M5 Pro 64 GB): mixed 4/6-bit + Lightning MTP (92-100 tok/s)",
     },
@@ -66,6 +102,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "4bit",
         repo_id: "mlx-community/Qwen4-35B-A3B-4bit-text",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: true,
         approx_size: "~20 GB",
         description: "Compact pure 4-bit text weights (includes tokenizer.json)",
     },
@@ -73,6 +111,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "oq6e-mtp",
         repo_id: "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
         companion_tokenizer_repo: Some(DEFAULT_TOKENIZER_REPO),
+        required_files: None,
+        requires_root_tokenizer: true,
         approx_size: "~38 GB",
         description: "High-precision 6-bit mixed weights + Lightning MTP",
     },
@@ -80,6 +120,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "cohere-asr",
         repo_id: "CohereLabs/cohere-transcribe-2.0-nano",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~1.0 GB",
         description: "ASR (456M FastConformer + 10ms alignment + dual-track filler diff)",
     },
@@ -87,6 +129,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "cohere-asr-full",
         repo_id: "CohereLabs/cohere-transcribe-2.0",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~4.0 GB",
         description: "ASR Full 2B multilingual speech-to-text & forced alignment",
     },
@@ -94,6 +138,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "voxcpm",
         repo_id: "mlx-community/VoxCPM2-8bit",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~1.1 GB",
         description: "TTS (48 kHz bilingual speech synthesis + zero-shot voice cloning)",
     },
@@ -101,6 +147,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "voxcpm-4bit",
         repo_id: "mlx-community/VoxCPM2-4bit",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~0.6 GB",
         description: "TTS compact 4-bit quantized VoxCPM2 weights",
     },
@@ -108,6 +156,8 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "voxcpm-bf16",
         repo_id: "mlx-community/VoxCPM2-bf16",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~2.1 GB",
         description: "TTS full BF16 precision VoxCPM2 weights",
     },
@@ -115,13 +165,35 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "indextts",
         repo_id: "yunfengwang/IndexTTS-2.5-mlx",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~3.5 GB",
         description: "TTS (IndexTTS-2.5 expressive 8-class emotion + [[emo=...]] director scripts)",
+    },
+    ModelPreset {
+        name: "ace-music",
+        repo_id: "ACE-Music/ACE-Music-V1-Flash",
+        companion_tokenizer_repo: None,
+        required_files: Some(ACE_MUSIC_REQUIRED_FILES),
+        requires_root_tokenizer: false,
+        approx_size: "~10.5 GB",
+        description: "Music (ACE-Music-V1-Flash 48 kHz stereo song synthesis, 15 Metal files)",
+    },
+    ModelPreset {
+        name: "ltx",
+        repo_id: "Lightricks/LTX-2.5",
+        companion_tokenizer_repo: None,
+        required_files: Some(LTX_REQUIRED_FILES),
+        requires_root_tokenizer: false,
+        approx_size: "~39.7 GB",
+        description: "Video (LTX-2.5 22B Distilled INT8-ConvRot + Gemma 4 + Audio/Video VAE)",
     },
     ModelPreset {
         name: "unlimited-svg",
         repo_id: "baidu/Unlimited-SVG",
         companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
         approx_size: "~6.7 GB",
         description: "SVG (DeepEncoder SAM+CLIP + 12-layer MoE image-to-SVG vectorization)",
     },
@@ -133,13 +205,29 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
 #[must_use]
 #[allow(clippy::disallowed_methods)]
 pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {
+    find_cached_hf_snapshot_with_files(repo_id, &["config.json"])
+}
+
+/// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in
+/// `~/.cache/huggingface/hub` containing every relative path in `required_files`.
+#[must_use]
+#[allow(clippy::disallowed_methods)]
+pub fn find_cached_hf_snapshot_with_files(
+    repo_id: &str,
+    required_files: &[&str],
+) -> Option<PathBuf> {
     let opts = HubOptions::from_env(None, true);
     let snap_dir = opts.resolved_cache_dir().join(repo_cache_dirname(repo_id));
+    let has_all = |candidate: &Path| {
+        required_files
+            .iter()
+            .all(|rel| fs::metadata(candidate.join(rel)).is_ok_and(|m| m.is_file() && m.len() > 0))
+    };
     // Prefer `refs/main` pointer if present and valid.
     let ref_main = snap_dir.join("refs").join("main");
     if let Ok(rev) = fs::read_to_string(&ref_main) {
         let candidate = snap_dir.join("snapshots").join(rev.trim());
-        if candidate.join("config.json").is_file() {
+        if has_all(&candidate) {
             return Some(candidate);
         }
     }
@@ -147,11 +235,85 @@ pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(&snapshots).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.join("config.json").is_file() {
+        if has_all(&path) {
             return Some(path);
         }
     }
     None
+}
+
+/// Silently migrates a legacy standalone model directory (e.g.
+/// `~/.acemusic/models/ACE-Music-V1-Flash` or `~/.cache/ltx/models/LTX-2.5`) into the unified
+/// Hugging Face Hub cache (`~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/local`)
+/// using an atomic filesystem rename (zero extra disk space on APFS/same-volume filesystems) and
+/// leaves a backward-compatible symlink at `legacy_dir`.
+///
+/// Idempotent: if a complete HF cache snapshot already exists, or `legacy_dir` is already a
+/// symlink or incomplete, this returns the existing HF snapshot (or `None`) without modifying
+/// disk state.
+#[must_use]
+#[allow(clippy::disallowed_methods)]
+pub fn migrate_legacy_model_dir_to_hf_cache(
+    legacy_dir: &Path,
+    repo_id: &str,
+    required_files: &[&str],
+) -> Option<PathBuf> {
+    if let Some(existing) = find_cached_hf_snapshot_with_files(repo_id, required_files) {
+        return Some(existing);
+    }
+    let meta = fs::symlink_metadata(legacy_dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let complete = required_files
+        .iter()
+        .all(|rel| fs::metadata(legacy_dir.join(rel)).is_ok_and(|m| m.is_file() && m.len() > 0));
+    if !complete {
+        return None;
+    }
+
+    let opts = HubOptions::from_env(None, true);
+    let repo_dir = opts.resolved_cache_dir().join(repo_cache_dirname(repo_id));
+    let snapshots_dir = repo_dir.join("snapshots");
+    let refs_dir = repo_dir.join("refs");
+    let blobs_dir = repo_dir.join("blobs");
+    let dest = snapshots_dir.join("local");
+    if dest.exists() {
+        return None;
+    }
+    if fs::create_dir_all(&snapshots_dir).is_err()
+        || fs::create_dir_all(&refs_dir).is_err()
+        || fs::create_dir_all(&blobs_dir).is_err()
+    {
+        return None;
+    }
+
+    match fs::rename(legacy_dir, &dest) {
+        Ok(()) => {
+            let _ = fs::write(refs_dir.join("main"), "local");
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(&dest, legacy_dir);
+            }
+            tracing::info!(
+                repo = %repo_id,
+                from = %legacy_dir.display(),
+                to = %dest.display(),
+                "migrated legacy model directory into unified Hugging Face cache"
+            );
+            Some(dest)
+        }
+        Err(err) => {
+            tracing::warn!(
+                repo = %repo_id,
+                from = %legacy_dir.display(),
+                to = %dest.display(),
+                error = %err,
+                "could not rename legacy model directory into Hugging Face cache; keeping original path"
+            );
+            None
+        }
+    }
 }
 
 /// Resolved local paths ready to pass into `ServerConfig`.
@@ -159,8 +321,8 @@ pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {
 pub struct ResolvedModelPaths {
     /// Local directory containing `config.json` and `.safetensors` weights.
     pub model_dir: PathBuf,
-    /// Resolved `tokenizer.json` path (inside `model_dir` or companion snapshot).
-    pub tokenizer_path: PathBuf,
+    /// Resolved `tokenizer.json` path (present for LLM / tokenizer-bearing models).
+    pub tokenizer_path: Option<PathBuf>,
     /// Optional `chat_template.jinja` path (sibling of `tokenizer_path` if present).
     pub chat_template_path: Option<PathBuf>,
     /// Canonical source label (preset repo ID or local path).
@@ -203,8 +365,10 @@ impl std::fmt::Debug for HubOptions {
 
 impl HubOptions {
     /// Builds [`HubOptions`] from environment variables (`HF_ENDPOINT`, `HF_TOKEN`,
-    /// `HUGGING_FACE_HUB_TOKEN`, `HF_HUB_CACHE`, `HF_HOME`).
+    /// `HUGGING_FACE_HUB_TOKEN`, `HF_HUB_CACHE`, `HF_HOME`) and falls back to
+    /// `~/.cache/huggingface/token` (or `$HF_HOME/token`) for gated repositories.
     #[must_use]
+    #[allow(clippy::disallowed_methods)]
     pub fn from_env(endpoint_override: Option<String>, offline: bool) -> Self {
         let endpoint = endpoint_override
             .or_else(|| std::env::var("HF_ENDPOINT").ok())
@@ -213,7 +377,9 @@ impl HubOptions {
         let token = std::env::var("HF_TOKEN")
             .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(read_hf_token_file)
             .map(SecretString::from);
         Self {
             endpoint,
@@ -255,21 +421,40 @@ pub fn find_preset(spec: &str) -> Option<&'static ModelPreset> {
     MODEL_PRESETS.iter().find(|p| {
         p.name == lower
             || (lower == "4bit-text" && p.name == "4bit")
+            || (lower == "ltx-2.5" && p.name == "ltx")
+            || (lower == "ace-music-v1-flash" && p.name == "ace-music")
             || p.repo_id.eq_ignore_ascii_case(spec.trim())
     })
 }
 
-/// Checks whether a Hugging Face repo already has a complete local snapshot on disk and returns
-/// `(snapshot_dir, total_bytes)`.
-///
-/// Used by synchronous CLI inspection commands (`qwen4 models`, `qwen4 doctor`) and startup
-/// cache lookups before the server binds.
-#[must_use]
 #[allow(clippy::disallowed_methods)]
-pub fn find_cached_snapshot(
+fn read_hf_token_file() -> Option<String> {
+    let token_path = if let Ok(hf_home) = std::env::var("HF_HOME")
+        && !hf_home.trim().is_empty()
+    {
+        PathBuf::from(hf_home).join("token")
+    } else {
+        let home = std::env::var("HOME").ok()?;
+        PathBuf::from(home)
+            .join(".cache")
+            .join("huggingface")
+            .join("token")
+    };
+    let text = fs::read_to_string(token_path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn find_cached_snapshot_for_filter(
     cache_dir: &Path,
     repo_id: &str,
     revision: &str,
+    filter: DownloadFilter,
 ) -> Option<(PathBuf, u64)> {
     if validate_repo_id(repo_id).is_err() || validate_revision(revision).is_err() {
         return None;
@@ -283,7 +468,7 @@ pub fn find_cached_snapshot(
     // 1. Direct commit SHA lookup (`snapshots/<revision>`), matching `huggingface_hub`.
     if validate_snapshot_sha(revision).is_ok() {
         let direct = snapshots_dir.join(revision);
-        if is_complete_model_snapshot(&direct) {
+        if is_snapshot_complete_for_filter(&direct, filter) {
             return Some((direct.clone(), dir_size_bytes(&direct)));
         }
     }
@@ -294,7 +479,7 @@ pub fn find_cached_snapshot(
         let sha_trimmed = sha.trim();
         if validate_snapshot_sha(sha_trimmed).is_ok() {
             let candidate = snapshots_dir.join(sha_trimmed);
-            if is_complete_model_snapshot(&candidate) {
+            if is_snapshot_complete_for_filter(&candidate, filter) {
                 return Some((candidate.clone(), dir_size_bytes(&candidate)));
             }
         }
@@ -309,7 +494,7 @@ pub fn find_cached_snapshot(
     if let Ok(entries) = fs::read_dir(&snapshots_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if is_complete_model_snapshot(&path) {
+            if is_snapshot_complete_for_filter(&path, filter) {
                 let mtime = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -392,67 +577,94 @@ pub async fn resolve_or_download_model(
 
     // Case 1: Explicit existing local directory.
     let as_path = Path::new(trimmed);
-    let (model_dir, companion_repo, source_label, mut from_cache) = if as_path.is_dir() {
-        (
-            as_path.to_path_buf(),
-            Some(DEFAULT_TOKENIZER_REPO),
-            as_path.display().to_string(),
-            true,
-        )
-    } else {
-        if looks_like_local_path(trimmed) {
-            bail!(
-                "local model directory `{trimmed}` does not exist (pass a valid directory, a \
-                 preset like `oq4e-mtp`, or a Hugging Face repo ID like `org/model`)"
-            );
-        }
-        let (repo_id, companion) = if let Some(preset) = find_preset(trimmed) {
-            (preset.repo_id.to_owned(), preset.companion_tokenizer_repo)
+    let (model_dir, companion_repo, requires_root_tokenizer, source_label, mut from_cache) =
+        if as_path.is_dir() {
+            (
+                as_path.to_path_buf(),
+                Some(DEFAULT_TOKENIZER_REPO),
+                true,
+                as_path.display().to_string(),
+                true,
+            )
         } else {
-            validate_repo_id(trimmed)?;
-            (trimmed.to_owned(), Some(DEFAULT_TOKENIZER_REPO))
-        };
-
-        if opts.check_updates && opts.offline {
-            bail!("cannot combine `--update` with `--offline`");
-        }
-
-        if !opts.check_updates
-            && let Some((cached_dir, _)) =
-                find_cached_snapshot(&cache_dir, &repo_id, &opts.revision)
-        {
-            tracing::info!(
-                repo = %repo_id,
-                dir = %cached_dir.display(),
-                "using cached Hugging Face model snapshot"
-            );
-            (cached_dir, companion, repo_id, true)
-        } else {
-            if opts.offline {
+            if looks_like_local_path(trimmed) {
                 bail!(
-                    "model `{repo_id}` is not present in local cache ({}) and `--offline` is set; \
-                     run `qwen4 pull {trimmed}` while online first",
-                    cache_dir.display()
+                    "local model directory `{trimmed}` does not exist (pass a valid directory, a \
+                     preset like `oq4e-mtp` / `ace-music` / `ltx`, or a Hugging Face repo ID like \
+                     `org/model`)"
                 );
             }
-            let (downloaded, was_already_latest) =
-                download_repo_files(&repo_id, &cache_dir, opts, DownloadFilter::FullModel)
-                    .await
-                    .with_context(|| {
-                        format!("failed to download model `{repo_id}` from Hugging Face")
-                    })?;
-            (downloaded, companion, repo_id, was_already_latest)
-        }
-    };
+            let (repo_id, companion, filter, requires_tok) =
+                if let Some(preset) = find_preset(trimmed) {
+                    let filter = match preset.required_files {
+                        Some(files) => DownloadFilter::ExactFiles(files),
+                        None => DownloadFilter::FullModel,
+                    };
+                    (
+                        preset.repo_id.to_owned(),
+                        preset.companion_tokenizer_repo,
+                        filter,
+                        preset.requires_root_tokenizer,
+                    )
+                } else {
+                    validate_repo_id(trimmed)?;
+                    (
+                        trimmed.to_owned(),
+                        Some(DEFAULT_TOKENIZER_REPO),
+                        DownloadFilter::FullModel,
+                        true,
+                    )
+                };
 
-    // Resolve tokenizer.json (explicit -> inside model_dir -> companion HF repo).
+            if opts.check_updates && opts.offline {
+                bail!("cannot combine `--update` with `--offline`");
+            }
+
+            if !opts.check_updates
+                && let Some((cached_dir, _)) =
+                    find_cached_snapshot_for_filter(&cache_dir, &repo_id, &opts.revision, filter)
+            {
+                tracing::info!(
+                    repo = %repo_id,
+                    dir = %cached_dir.display(),
+                    "using cached Hugging Face model snapshot"
+                );
+                (cached_dir, companion, requires_tok, repo_id, true)
+            } else {
+                if opts.offline {
+                    bail!(
+                        "model `{repo_id}` is not present in local cache ({}) and `--offline` is \
+                         set; run `tensa pull {trimmed}` while online first",
+                        cache_dir.display()
+                    );
+                }
+                let (downloaded, was_already_latest) =
+                    download_repo_files(&repo_id, &cache_dir, opts, filter)
+                        .await
+                        .with_context(|| {
+                            format!("failed to download model `{repo_id}` from Hugging Face")
+                        })?;
+                (
+                    downloaded,
+                    companion,
+                    requires_tok,
+                    repo_id,
+                    was_already_latest,
+                )
+            }
+        };
+
+    // Resolve tokenizer.json (explicit -> inside model_dir -> companion HF repo when required).
     let tokenizer_path = if let Some(explicit) = explicit_tokenizer {
         if !explicit.is_file() {
             bail!("explicit tokenizer file not found: {}", explicit.display());
         }
-        explicit.to_path_buf()
+        Some(explicit.to_path_buf())
     } else if model_dir.join("tokenizer.json").is_file() {
-        model_dir.join("tokenizer.json")
+        Some(model_dir.join("tokenizer.json"))
+    } else if !requires_root_tokenizer {
+        let nested_lm_tok = model_dir.join("lm").join("tokenizer.json");
+        nested_lm_tok.is_file().then_some(nested_lm_tok)
     } else {
         let tok_repo = companion_repo.unwrap_or(DEFAULT_TOKENIZER_REPO);
         if !opts.check_updates
@@ -463,7 +675,7 @@ pub async fn resolve_or_download_model(
                 path = %cached_tok.display(),
                 "using cached companion tokenizer"
             );
-            cached_tok
+            Some(cached_tok)
         } else {
             if opts.offline {
                 bail!(
@@ -492,7 +704,7 @@ pub async fn resolve_or_download_model(
                     tok_file.display()
                 );
             }
-            tok_file
+            Some(tok_file)
         }
     };
 
@@ -506,7 +718,8 @@ pub async fn resolve_or_download_model(
         Some(explicit.to_path_buf())
     } else {
         let sibling = tokenizer_path
-            .parent()
+            .as_deref()
+            .and_then(Path::parent)
             .map(|p| p.join("chat_template.jinja"))
             .filter(|p| p.is_file());
         sibling.or_else(|| {
@@ -528,6 +741,7 @@ pub async fn resolve_or_download_model(
 enum DownloadFilter {
     FullModel,
     TokenizerOnly,
+    ExactFiles(&'static [&'static str]),
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,10 +800,14 @@ async fn commit_hf_ref(repo_dir: &Path, revision: &str, sha: &str) {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn is_snapshot_complete_for_filter(dir: &Path, filter: DownloadFilter) -> bool {
     match filter {
         DownloadFilter::FullModel => is_complete_model_snapshot(dir),
         DownloadFilter::TokenizerOnly => dir.join("tokenizer.json").is_file(),
+        DownloadFilter::ExactFiles(files) => files
+            .iter()
+            .all(|rel| fs::metadata(dir.join(rel)).is_ok_and(|m| m.is_file() && m.len() > 0)),
     }
 }
 
@@ -740,7 +958,7 @@ async fn download_repo_files(
     }
 
     let label = match filter {
-        DownloadFilter::FullModel => "model",
+        DownloadFilter::FullModel | DownloadFilter::ExactFiles(_) => "model",
         DownloadFilter::TokenizerOnly => "tokenizer",
     };
     let download_count = to_download.len();
@@ -1151,6 +1369,7 @@ fn should_download_file(name: &str, filter: DownloadFilter) -> bool {
                 "tokenizer.json" | "tokenizer_config.json" | "chat_template.jinja"
             )
         }
+        DownloadFilter::ExactFiles(files) => files.contains(&name),
         DownloadFilter::FullModel => {
             name.ends_with(".safetensors")
                 || matches!(
@@ -1204,18 +1423,26 @@ fn repo_cache_dirname(repo_id: &str) -> String {
 
 #[allow(clippy::disallowed_methods)]
 fn dir_size_bytes(dir: &Path) -> u64 {
-    let mut total = 0_u64;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::metadata(&path)
-                && meta.is_file()
-            {
-                total = total.saturating_add(meta.len());
+    fn walk(path: &Path, depth: u8) -> u64 {
+        if depth == 0 {
+            return 0;
+        }
+        let mut total = 0_u64;
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::metadata(&p) {
+                    if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    } else if meta.is_dir() {
+                        total = total.saturating_add(walk(&p, depth - 1));
+                    }
+                }
             }
         }
+        total
     }
-    total
+    walk(dir, 6)
 }
 
 fn bearer_header(token: &SecretString) -> Result<HeaderValue> {
@@ -1540,10 +1767,14 @@ mod tests {
                     .is_file()
             );
             assert!(!res.model_dir.join("README.md").exists());
-            assert!(res.tokenizer_path.is_file());
+            assert!(res.tokenizer_path.as_ref().is_some_and(|p| p.is_file()));
             assert!(res.chat_template_path.as_ref().is_some_and(|p| p.is_file()));
             // Companion weights must NOT be downloaded when only tokenizer is needed!
-            if let Some(tok_dir) = res.tokenizer_path.parent() {
+            if let Some(tok_dir) = res
+                .tokenizer_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+            {
                 assert!(!tok_dir.join("model-00001-of-00004.safetensors").exists());
             }
         }

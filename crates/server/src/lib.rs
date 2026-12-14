@@ -40,11 +40,77 @@ pub use plugin::{
 };
 pub use registry::{EndpointRecord, EndpointRegistryGuard};
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    sync::watch,
+};
 use tower_http::trace::TraceLayer;
 
 /// Default HTTP body limit (128 MiB to accommodate audio/image uploads while bounding DoS).
 const DEFAULT_MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum time to wait for in-flight HTTP connections to drain after a shutdown signal.
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Broadcast shutdown signal shared between `serve*` and long-lived SSE endpoints.
+///
+/// Triggering this signal notifies every active SSE stream (`/v1/runtime/events`,
+/// `/v1/jobs/{id}/events`, etc.) to terminate cleanly so Axum's graceful drain completes
+/// immediately instead of hanging while browser tabs keep EventSource connections open.
+#[derive(Debug, Clone)]
+pub struct ShutdownSignal {
+    tx: watch::Sender<bool>,
+}
+
+impl Default for ShutdownSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShutdownSignal {
+    /// Creates a new untriggered shutdown signal.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx }
+    }
+
+    /// Signals all subscribers that the server is shutting down.
+    pub fn trigger(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Returns `true` once shutdown has been triggered.
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Subscribes a receiver that observes shutdown transitions.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+
+    /// Resolves once shutdown has been triggered (or immediately if already triggered).
+    pub async fn wait(&self) {
+        let mut rx = self.subscribe();
+        wait_shutdown_rx(&mut rx).await;
+    }
+}
+
+/// Awaits until `rx` observes `true` (or its sender is dropped).
+pub(crate) async fn wait_shutdown_rx(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
 
 /// Shared state injected into all `tensa-server` control-plane, job, and artifact handlers.
 #[derive(Debug, Clone)]
@@ -57,6 +123,8 @@ pub struct TensaServerState {
     pub artifacts: ArtifactStore,
     /// Package version reported in `/health`.
     pub version: &'static str,
+    /// Broadcast shutdown signal used to cleanly close SSE streams during server drain.
+    pub shutdown: ShutdownSignal,
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
@@ -65,7 +133,7 @@ pub struct TensaServerState {
 impl TensaServerState {
     /// Creates a new platform server state bundle (without chat routes attached).
     #[must_use]
-    pub const fn new(
+    pub fn new(
         models: ModelManager,
         jobs: JobManager,
         artifacts: ArtifactStore,
@@ -76,6 +144,7 @@ impl TensaServerState {
             jobs,
             artifacts,
             version,
+            shutdown: ShutdownSignal::new(),
             #[cfg(feature = "qwen4")]
             chat: None,
         }
@@ -87,6 +156,12 @@ impl TensaServerState {
     pub fn with_chat(mut self, chat: qwen4::AppState) -> Self {
         self.chat = Some(chat);
         self
+    }
+
+    /// Returns a cloned handle to the server's broadcast shutdown signal.
+    #[must_use]
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.shutdown.clone()
     }
 }
 
@@ -126,6 +201,7 @@ pub fn build_unified_router_with_extensions(
             "/artifacts/{id}",
             get(routes::get_artifact).delete(routes::delete_artifact),
         )
+        .route("/artifacts/{id}/meta", get(routes::get_artifact_meta))
         .route("/history", get(routes::list_history))
         .with_state(state.clone());
 
@@ -200,6 +276,29 @@ pub fn build_unified_router_with_extensions(
         .layer(TraceLayer::new_for_http())
 }
 
+/// Waits for an OS termination signal (`SIGINT` / Ctrl+C, or `SIGTERM` on Unix).
+async fn wait_os_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Serves `router` over TCP (and optionally a Unix Domain Socket for zero-port local CLI access),
 /// atomically registering the bound endpoint in `local-ai/endpoints` until graceful shutdown.
 ///
@@ -213,7 +312,60 @@ pub async fn serve(
     capabilities: Vec<String>,
     model_summary: String,
 ) -> std::io::Result<()> {
+    serve_with_shutdown(
+        router,
+        addr,
+        uds_path,
+        capabilities,
+        model_summary,
+        ShutdownSignal::new(),
+    )
+    .await
+}
+
+/// Serves `router` over TCP (and optionally a UDS listener) using a shared [`ShutdownSignal`].
+///
+/// On the first `SIGINT`/`SIGTERM`, `shutdown.trigger()` immediately closes all active SSE streams
+/// so graceful connection draining finishes promptly. If active connections do not drain within
+/// [`GRACEFUL_DRAIN_TIMEOUT`] or a second signal arrives, draining is aborted so the process
+/// never hangs on Ctrl+C.
+///
+/// # Errors
+///
+/// Returns an I/O error if binding TCP or Unix listeners fails.
+pub async fn serve_with_shutdown(
+    router: Router,
+    addr: SocketAddr,
+    uds_path: Option<PathBuf>,
+    capabilities: Vec<String>,
+    model_summary: String,
+    shutdown: ShutdownSignal,
+) -> std::io::Result<()> {
     let tcp_listener = TcpListener::bind(addr).await?;
+    serve_listener_with_shutdown(
+        tcp_listener,
+        router,
+        uds_path,
+        capabilities,
+        model_summary,
+        shutdown,
+    )
+    .await
+}
+
+/// Serves `router` on a pre-bound [`TcpListener`] with graceful shutdown support.
+///
+/// # Errors
+///
+/// Returns an I/O error if querying the bound address, binding the UDS socket, or serving fails.
+pub async fn serve_listener_with_shutdown(
+    tcp_listener: TcpListener,
+    router: Router,
+    uds_path: Option<PathBuf>,
+    capabilities: Vec<String>,
+    model_summary: String,
+    shutdown: ShutdownSignal,
+) -> std::io::Result<()> {
     let local_addr = tcp_listener.local_addr()?;
     tracing::info!(addr = %local_addr, "tensa HTTP server listening");
 
@@ -234,10 +386,15 @@ pub async fn serve(
         let uds_listener = UnixListener::bind(&path)?;
         tracing::info!(socket = %path.display(), "tensa UDS listener ready");
         let uds_router = router.clone();
+        let uds_shutdown = shutdown.clone();
         let path_cleanup = path.clone();
         Some((
             tokio::spawn(async move {
-                let _ = axum::serve(uds_listener, uds_router).await;
+                let _ = axum::serve(uds_listener, uds_router)
+                    .with_graceful_shutdown(async move {
+                        uds_shutdown.wait().await;
+                    })
+                    .await;
             }),
             path_cleanup,
         ))
@@ -245,20 +402,167 @@ pub async fn serve(
         None
     };
 
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("received shutdown signal, draining tensa server");
+    let signal_shutdown = shutdown.clone();
+    let signal_task = tokio::spawn(async move {
+        wait_os_signal().await;
+        tracing::info!(
+            "received shutdown signal, draining tensa server (press Ctrl+C again to force exit)"
+        );
+        signal_shutdown.trigger();
+    });
+
+    let tcp_shutdown = shutdown.clone();
+    let mut tcp_handle = tokio::spawn(async move {
+        axum::serve(tcp_listener, router)
+            .with_graceful_shutdown(async move {
+                tcp_shutdown.wait().await;
+            })
+            .await
+    });
+
+    let mut forced_exit = false;
+    let res = tokio::select! {
+        joined = &mut tcp_handle => match joined {
+            Ok(res) => res,
+            Err(err) => Err(std::io::Error::other(format!("server task panicked: {err}"))),
+        },
+        () = shutdown.wait() => {
+            // Shutdown was triggered (via OS signal or programmatically): wait briefly for
+            // graceful drain, but abort immediately on a second Ctrl+C or timeout.
+            tokio::select! {
+                joined = &mut tcp_handle => match joined {
+                    Ok(res) => res,
+                    Err(err) => Err(std::io::Error::other(format!("server task panicked: {err}"))),
+                },
+                () = wait_os_signal() => {
+                    tracing::warn!("received second shutdown signal, forcing immediate server stop");
+                    tcp_handle.abort();
+                    forced_exit = true;
+                    Ok(())
+                }
+                () = tokio::time::sleep(GRACEFUL_DRAIN_TIMEOUT) => {
+                    tracing::warn!(
+                        timeout_s = GRACEFUL_DRAIN_TIMEOUT.as_secs(),
+                        "graceful drain timed out with active connections, forcing server stop"
+                    );
+                    tcp_handle.abort();
+                    Ok(())
+                }
+            }
+        }
     };
 
-    let res = axum::serve(tcp_listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    signal_task.abort();
 
     if let Some((handle, path)) = uds_task {
-        handle.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        let mut handle = handle;
+        if tokio::time::timeout(Duration::from_secs(1), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
         let _ = tokio::fs::remove_file(&path).await;
     }
 
+    drop(_registry);
+    if forced_exit {
+        std::process::exit(130);
+    }
+
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct DummyDriver;
+
+    impl MemoryDriver for DummyDriver {
+        fn device_name(&self) -> String {
+            "test-gpu".to_owned()
+        }
+
+        fn device_kind(&self) -> tensa_core::DeviceKind {
+            tensa_core::DeviceKind::Metal
+        }
+
+        fn metal_tier(&self) -> Option<tensa_core::MetalTier> {
+            None
+        }
+
+        fn recommended_max_working_set_bytes(&self) -> u64 {
+            16 * 1024 * 1024 * 1024
+        }
+
+        fn current_allocated_bytes(&self) -> u64 {
+            0
+        }
+
+        fn reclaim(&self, drop_handle: Box<dyn FnOnce() + Send + 'static>) {
+            drop_handle();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_should_drain_gracefully_with_open_runtime_events_sse_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+        let jobs = JobManager::new();
+        let artifacts = ArtifactStore::open(dir.path()).expect("artifact store");
+        let state = TensaServerState::new(models, jobs, artifacts, "0.0.0-test");
+        let shutdown = state.shutdown_signal();
+        let router = build_platform_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            serve_listener_with_shutdown(
+                listener,
+                router,
+                None,
+                Vec::new(),
+                "test".to_owned(),
+                server_shutdown,
+            )
+            .await
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /v1/runtime/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .expect("write request");
+
+        let mut buf = vec![0_u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("snapshot read timed out")
+            .expect("read");
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            head.contains("200 OK"),
+            "expected 200 OK SSE header, got: {head}"
+        );
+
+        // Trigger shutdown while the SSE client connection is still open.
+        shutdown.trigger();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server hung while draining open SSE connection")
+            .expect("server task panicked");
+        assert!(res.is_ok(), "server returned error: {res:?}");
+    }
 }

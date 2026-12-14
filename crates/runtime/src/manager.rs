@@ -159,7 +159,11 @@ pub struct RuntimeStatus {
 
 /// Live events emitted over `/v1/runtime/events` (SSE) to drive Studio's top resource bar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RuntimeEvent {
     /// A model started loading weights onto the GPU.
     ModelLoading {
@@ -167,6 +171,10 @@ pub enum RuntimeEvent {
         model_id: String,
         /// Estimated GPU footprint in bytes.
         estimated_bytes: u64,
+        /// `true` when this is the first time the model is loaded in this daemon session.
+        first_load: bool,
+        /// Unix timestamp (milliseconds) when loading started.
+        started_at_unix_ms: u64,
     },
     /// A model finished loading and is ready to serve requests.
     ModelLoaded {
@@ -176,6 +184,10 @@ pub enum RuntimeEvent {
         allocated_bytes: u64,
         /// Current driver allocated bytes after load.
         device_allocated_bytes: u64,
+        /// `true` when this load was the model's first-time cold startup.
+        first_load: bool,
+        /// Wall-clock load duration in milliseconds.
+        elapsed_ms: u64,
     },
     /// A model was unloaded and its GPU memory reclaimed.
     ModelUnloaded {
@@ -192,6 +204,10 @@ pub enum RuntimeEvent {
         model_id: String,
         /// Error message.
         reason: String,
+        /// `true` when the failed attempt was the model's first-time startup.
+        first_load: bool,
+        /// Wall-clock time elapsed before failure in milliseconds.
+        elapsed_ms: u64,
     },
 }
 
@@ -206,6 +222,9 @@ struct ModelSlot {
     keep_alive: Option<Duration>,
     last_used_at: Instant,
     loaded_at_unix_s: Option<u64>,
+    load_count: u32,
+    loading_started_at: Option<Instant>,
+    loading_started_at_unix_ms: Option<u64>,
     state_notify: Arc<Notify>,
     last_error: Option<String>,
 }
@@ -367,6 +386,9 @@ impl ModelManager {
             keep_alive,
             last_used_at: Instant::now(),
             loaded_at_unix_s: None,
+            load_count: 0,
+            loading_started_at: None,
+            loading_started_at_unix_ms: None,
             state_notify: Arc::new(Notify::new()),
             last_error: None,
         };
@@ -459,6 +481,8 @@ impl ModelManager {
                     keep_alive_s,
                     idle_seconds,
                     loaded_at_unix_s: slot.loaded_at_unix_s,
+                    load_count: slot.load_count,
+                    loading_started_at_unix_ms: slot.loading_started_at_unix_ms,
                 }
             })
             .collect();
@@ -484,6 +508,9 @@ impl ModelManager {
                     descriptor: ModelDescriptor,
                     loader: Arc<dyn ModelLoader>,
                     notify: Arc<Notify>,
+                    first_load: bool,
+                    started_at: Instant,
+                    started_at_unix_ms: u64,
                 },
             }
 
@@ -557,7 +584,12 @@ impl ModelManager {
                             let slot = guard
                                 .get_mut(model_id)
                                 .ok_or_else(|| RuntimeError::ModelNotFound(model_id.to_owned()))?;
+                            let first_load = slot.load_count == 0;
+                            let started_at = Instant::now();
+                            let started_at_unix_ms = unix_now_ms();
                             slot.state = ModelState::Loading;
+                            slot.loading_started_at = Some(started_at);
+                            slot.loading_started_at_unix_ms = Some(started_at_unix_ms);
                             slot.last_error = None;
                             if opts.pin {
                                 slot.pinned = true;
@@ -569,6 +601,9 @@ impl ModelManager {
                                 descriptor: slot.descriptor.clone(),
                                 loader: Arc::clone(&slot.loader),
                                 notify: Arc::clone(&slot.state_notify),
+                                first_load,
+                                started_at,
+                                started_at_unix_ms,
                             }
                         }
                     }
@@ -605,15 +640,21 @@ impl ModelManager {
                     descriptor,
                     loader,
                     notify,
+                    first_load,
+                    started_at,
+                    started_at_unix_ms,
                 } => {
                     let _ = self.inner.events.send(RuntimeEvent::ModelLoading {
                         model_id: descriptor.id.clone(),
                         estimated_bytes: descriptor.estimated_bytes,
+                        first_load,
+                        started_at_unix_ms,
                     });
 
                     let desc_for_task = descriptor.clone();
                     let load_res =
                         tokio::task::spawn_blocking(move || loader.load(&desc_for_task)).await;
+                    let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0);
 
                     match load_res {
                         Ok(Ok(boxed)) => {
@@ -629,6 +670,9 @@ impl ModelManager {
                                     slot.active_leases = slot.active_leases.saturating_add(1);
                                     slot.last_used_at = Instant::now();
                                     slot.loaded_at_unix_s = Some(loaded_at);
+                                    slot.load_count = slot.load_count.saturating_add(1);
+                                    slot.loading_started_at = None;
+                                    slot.loading_started_at_unix_ms = None;
                                     slot.last_error = None;
                                 }
                             }
@@ -636,6 +680,8 @@ impl ModelManager {
                                 model_id: model_id.to_owned(),
                                 allocated_bytes,
                                 device_allocated_bytes: self.inner.driver.current_allocated_bytes(),
+                                first_load,
+                                elapsed_ms,
                             });
                             notify.notify_waiters();
                             return Ok(ModelLease {
@@ -650,12 +696,16 @@ impl ModelManager {
                                 let mut guard = lock_or_recover(&self.inner.slots);
                                 if let Some(slot) = guard.get_mut(model_id) {
                                     slot.state = ModelState::Unloaded;
+                                    slot.loading_started_at = None;
+                                    slot.loading_started_at_unix_ms = None;
                                     slot.last_error = Some(reason.clone());
                                 }
                             }
                             let _ = self.inner.events.send(RuntimeEvent::ModelLoadFailed {
                                 model_id: model_id.to_owned(),
                                 reason: reason.clone(),
+                                first_load,
+                                elapsed_ms,
                             });
                             notify.notify_waiters();
                             return Err(RuntimeError::LoadFailed {
@@ -669,12 +719,16 @@ impl ModelManager {
                                 let mut guard = lock_or_recover(&self.inner.slots);
                                 if let Some(slot) = guard.get_mut(model_id) {
                                     slot.state = ModelState::Unloaded;
+                                    slot.loading_started_at = None;
+                                    slot.loading_started_at_unix_ms = None;
                                     slot.last_error = Some(reason.clone());
                                 }
                             }
                             let _ = self.inner.events.send(RuntimeEvent::ModelLoadFailed {
                                 model_id: model_id.to_owned(),
                                 reason: reason.clone(),
+                                first_load,
+                                elapsed_ms,
                             });
                             notify.notify_waiters();
                             return Err(RuntimeError::LoadFailed {
@@ -876,6 +930,12 @@ fn unix_now_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -895,7 +955,7 @@ mod tests {
 
     use tensa_core::{DeviceKind, MetalTier};
 
-    use super::{AcquireOptions, MemoryDriver, ModelManager, RuntimeConfig};
+    use super::{AcquireOptions, MemoryDriver, ModelManager, RuntimeConfig, RuntimeEvent};
     use crate::{
         error::{Result, RuntimeError},
         model::{LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelState},
@@ -1132,6 +1192,70 @@ mod tests {
         drop(lease0);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(driver.current_allocated_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_emit_first_load_and_reload_events() -> anyhow::Result<()> {
+        let driver = Arc::new(MockDriver::new());
+        let loader = Arc::new(FakeLoader {
+            allocated: Arc::clone(&driver.allocated),
+            load_calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(10),
+        });
+        let manager = ModelManager::new(driver, RuntimeConfig::default());
+        manager.register_model(desc("cold_model", 1_000), loader);
+
+        let mut rx = manager.subscribe_events();
+        let lease1 = manager
+            .acquire("cold_model", AcquireOptions::default())
+            .await?;
+        drop(lease1);
+
+        let ev1 = rx.recv().await?;
+        let ev2 = rx.recv().await?;
+        assert!(matches!(
+            ev1,
+            RuntimeEvent::ModelLoading {
+                ref model_id,
+                first_load: true,
+                ..
+            } if model_id == "cold_model"
+        ));
+        assert!(matches!(
+            ev2,
+            RuntimeEvent::ModelLoaded {
+                ref model_id,
+                first_load: true,
+                ..
+            } if model_id == "cold_model"
+        ));
+
+        let _ = manager.unload("cold_model").await?;
+        let _unloaded = rx.recv().await?;
+
+        let lease2 = manager
+            .acquire("cold_model", AcquireOptions::default())
+            .await?;
+        drop(lease2);
+        let ev3 = rx.recv().await?;
+        let ev4 = rx.recv().await?;
+        assert!(matches!(
+            ev3,
+            RuntimeEvent::ModelLoading {
+                ref model_id,
+                first_load: false,
+                ..
+            } if model_id == "cold_model"
+        ));
+        assert!(matches!(
+            ev4,
+            RuntimeEvent::ModelLoaded {
+                ref model_id,
+                first_load: false,
+                ..
+            } if model_id == "cold_model"
+        ));
         Ok(())
     }
 }

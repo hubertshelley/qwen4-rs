@@ -171,6 +171,12 @@ struct VideoGenerationApiRequest {
     /// Quality preset: `draft`, `balanced` (default), or `cinema`.
     #[serde(default = "default_balanced")]
     quality: String,
+    /// Optional explicit Stage-1 pixel width (multiple of 64; overrides preset).
+    #[serde(default, alias = "stage1_width")]
+    stage1_width: Option<usize>,
+    /// Optional explicit Stage-1 pixel height (multiple of 64; overrides preset).
+    #[serde(default, alias = "stage1_height")]
+    stage1_height: Option<usize>,
     /// Number of pixel video frames (`8*k + 1`, default `49` -> ~2s at 24 fps).
     #[serde(default = "default_frames", alias = "num_frames")]
     num_frames: usize,
@@ -180,6 +186,15 @@ struct VideoGenerationApiRequest {
     /// Random seed (default `10`).
     #[serde(default = "default_seed")]
     seed: u64,
+    /// Optional override for Stage-2 x2 spatial upscale + refinement.
+    #[serde(default, alias = "two_stage")]
+    two_stage: Option<bool>,
+    /// Optional override for fast 2-step Stage-2 refinement schedule.
+    #[serde(default, alias = "fast_stage2")]
+    fast_stage2: Option<bool>,
+    /// Optional override for Gemma text context length (128..=1024, multiple of 128).
+    #[serde(default, alias = "text_context_len")]
+    text_context_len: Option<usize>,
     /// Generate synchronized 48 kHz stereo audio (default `true`).
     #[serde(default = "default_true", alias = "enable_audio")]
     enable_audio: bool,
@@ -214,8 +229,8 @@ fn resolve_video_model_id(
         requested,
         ModelCapability::Video,
         "video_model_unavailable",
-        "no LTX video model is registered on this tensa daemon; pass `--video-model-dir` or set \
-         `LTX_MODELS_DIR`",
+        "no LTX video model is registered on this tensa daemon; run `tensa pull ltx`, pass \
+         `--video-model-dir`, or set `LTX_MODELS_DIR`",
     )
 }
 
@@ -253,7 +268,43 @@ async fn handle_create_video_job(
         "cinema" | "high" => QualityPreset::Cinema,
         _ => QualityPreset::Balanced,
     };
-    let gen_cfg = preset.to_config(req.seed, req.num_frames, req.frame_rate, req.enable_audio);
+    let mut gen_cfg = preset.to_config(req.seed, req.num_frames, req.frame_rate, req.enable_audio);
+    if let Some(w) = req.stage1_width {
+        if !(128..=1024).contains(&w) || !w.is_multiple_of(64) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_stage1_width",
+                "`stage1Width` must be a multiple of 64 within 128..=1024",
+            );
+        }
+        gen_cfg.stage1_width = w;
+    }
+    if let Some(h) = req.stage1_height {
+        if !(128..=1024).contains(&h) || !h.is_multiple_of(64) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_stage1_height",
+                "`stage1Height` must be a multiple of 64 within 128..=1024",
+            );
+        }
+        gen_cfg.stage1_height = h;
+    }
+    if let Some(two_stage) = req.two_stage {
+        gen_cfg.two_stage = two_stage;
+    }
+    if let Some(fast_s2) = req.fast_stage2 {
+        gen_cfg.fast_stage2 = fast_s2;
+    }
+    if let Some(ctx_len) = req.text_context_len {
+        if !(128..=1024).contains(&ctx_len) || !ctx_len.is_multiple_of(128) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_text_context_len",
+                "`textContextLen` must be a multiple of 128 within 128..=1024",
+            );
+        }
+        gen_cfg.text_context_len = ctx_len;
+    }
 
     let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {
         Ok(id) => id,
@@ -261,7 +312,7 @@ async fn handle_create_video_job(
     };
 
     let keep_alive = parse_keep_alive_header(&headers);
-    let (record, _cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
+    let (record, cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
     let job_id = record.id.clone();
     let title: String = prompt.chars().take(120).collect();
 
@@ -270,11 +321,27 @@ async fn handle_create_video_job(
     let bg_model_id = model_id.clone();
 
     tokio::spawn(async move {
-        let _ = bg_state.jobs.update_progress(
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        let _ = bg_state.jobs.update_progress_with_meta(
             &bg_job_id,
             JobState::LoadingModel,
             0.02,
             format!("loading {bg_model_id}"),
+            Some(serde_json::json!({
+                "stageKey": "loading",
+                "message": format!("Loading {bg_model_id}..."),
+                "stage1Width": gen_cfg.stage1_width,
+                "stage1Height": gen_cfg.stage1_height,
+                "twoStage": gen_cfg.two_stage,
+                "fastStage2": gen_cfg.fast_stage2,
+                "textContextLen": gen_cfg.text_context_len,
+                "numFrames": gen_cfg.num_frames,
+                "frameRate": gen_cfg.frame_rate,
+                "seed": gen_cfg.seed,
+                "enableAudio": gen_cfg.enable_audio,
+            })),
         );
         let opts = AcquireOptions {
             keep_alive,
@@ -287,6 +354,10 @@ async fn handle_create_video_job(
                 return;
             }
         };
+        if cancel_token.is_cancelled() {
+            drop(lease);
+            return;
+        }
         let Some(pipeline) = lease
             .downcast_ref::<LoadedLtx>()
             .and_then(LoadedLtx::pipeline)
@@ -311,39 +382,73 @@ async fn handle_create_video_job(
         let out_mp4_bg = out_mp4.clone();
         let jobs_handle = bg_state.jobs.clone();
         let progress_job_id = bg_job_id.clone();
+        let prompt_for_bg = prompt.clone();
+        let cfg_for_bg = gen_cfg.clone();
 
         let run_res = tokio::task::spawn_blocking(move || {
-            pipeline.generate(&prompt, &gen_cfg, &out_mp4_bg, |ev| {
+            pipeline.generate(&prompt_for_bg, &cfg_for_bg, &out_mp4_bg, |ev| {
                 let frac = (ev.progress_pct / 100.0).clamp(0.03, 0.99);
-                let _ = jobs_handle.update_progress(
+                let _ = jobs_handle.update_progress_with_meta(
                     &progress_job_id,
                     JobState::Running,
                     frac,
                     format!("{}: {}", ev.stage, ev.message),
+                    Some(serde_json::json!({
+                        "stageKey": ev.stage,
+                        "step": ev.step,
+                        "totalSteps": ev.total_steps,
+                        "progressPct": ev.progress_pct,
+                        "message": ev.message,
+                        "gpuAllocatedMib": ev.gpu_allocated_mib,
+                        "elapsedSecs": ev.elapsed_secs,
+                    })),
                 );
             })
         })
         .await;
 
         drop(lease);
+        if cancel_token.is_cancelled() {
+            return;
+        }
 
         match run_res {
-            Ok(Ok(_meta)) => match tokio::fs::read(&out_mp4).await {
+            Ok(Ok(gen_meta)) => match tokio::fs::read(&out_mp4).await {
                 Ok(mp4_bytes) => {
+                    let video_meta = serde_json::json!({
+                        "prompt": prompt,
+                        "width": gen_meta.width,
+                        "height": gen_meta.height,
+                        "numFrames": gen_meta.num_frames,
+                        "frameRate": gen_meta.frame_rate,
+                        "seed": gen_meta.seed,
+                        "twoStage": gen_cfg.two_stage,
+                        "fastStage2": gen_cfg.fast_stage2,
+                        "textContextLen": gen_cfg.text_context_len,
+                        "enableAudio": gen_meta.enable_audio,
+                        "generationSecs": gen_meta.generation_secs,
+                        "deviceName": gen_meta.device_name,
+                        "metal4Nax": gen_meta.metal4_nax,
+                    });
                     match bg_state
                         .artifacts
-                        .put_bytes(
+                        .put_bytes_with_metadata(
                             ModelCapability::Video,
                             &bg_model_id,
                             "video/mp4",
                             "mp4",
                             &title,
                             &mp4_bytes,
+                            Some(video_meta.clone()),
                         )
                         .await
                     {
                         Ok(meta) => {
-                            let _ = bg_state.jobs.complete(&bg_job_id, Some(meta.id));
+                            let _ = bg_state.jobs.complete_with_meta(
+                                &bg_job_id,
+                                Some(meta.id),
+                                Some(serde_json::json!({ "result": video_meta })),
+                            );
                         }
                         Err(err) => {
                             let _ = bg_state

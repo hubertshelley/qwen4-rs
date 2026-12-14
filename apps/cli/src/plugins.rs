@@ -271,7 +271,7 @@ async fn resolve_qwen4_paths(
     {
         Ok(resolved) => Some((
             resolved.model_dir,
-            resolved.tokenizer_path,
+            resolved.tokenizer_path?,
             resolved.chat_template_path,
         )),
         Err(_) => None,
@@ -509,13 +509,37 @@ impl CapabilityPlugin for AceMusicPlugin {
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
         let Some(dir) = self.model_dir.clone().or_else(|| {
-            let home = PathBuf::from(std::env::var_os("HOME")?);
-            let candidates = [
-                home.join("Library/Caches/ace-music/models/ace-music-v1-flash"),
-                home.join(".cache/ace-music/models/ace-music-v1-flash"),
-                home.join("models/ACE-Music-V1-Flash"),
-            ];
-            candidates
+            if let Some(env_dir) = std::env::var_os("ACEMUSIC_MODELS_DIR").filter(|v| !v.is_empty())
+            {
+                let path = PathBuf::from(env_dir);
+                if path.join("config.json").is_file() {
+                    return Some(path);
+                }
+            }
+            if let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+                ace_music_rs_core::DEFAULT_MODEL_REPO,
+                crate::hub::ACE_MUSIC_REQUIRED_FILES,
+            ) {
+                return Some(hf_dir);
+            }
+            let mut legacy_candidates = vec![ace_music_rs_core::default_models_dir()];
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                legacy_candidates.push(home.join(".acemusic/models/ACE-Music-V1-Flash"));
+                legacy_candidates
+                    .push(home.join("Library/Caches/ace-music/models/ace-music-v1-flash"));
+                legacy_candidates.push(home.join(".cache/ace-music/models/ace-music-v1-flash"));
+                legacy_candidates.push(home.join("models/ACE-Music-V1-Flash"));
+            }
+            for legacy in &legacy_candidates {
+                if let Some(migrated) = crate::hub::migrate_legacy_model_dir_to_hf_cache(
+                    legacy,
+                    ace_music_rs_core::DEFAULT_MODEL_REPO,
+                    crate::hub::ACE_MUSIC_REQUIRED_FILES,
+                ) {
+                    return Some(migrated);
+                }
+            }
+            legacy_candidates
                 .into_iter()
                 .find(|p| p.join("config.json").is_file())
         }) else {
@@ -570,10 +594,37 @@ impl CapabilityPlugin for LtxPlugin {
     }
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        let ltx_min_files = [
+            ltx_pipeline::models::GEMMA_REL,
+            ltx_pipeline::models::DIT_DISTILLED_REL,
+            ltx_pipeline::models::VIDEO_VAE_CONV_REL,
+        ];
         let Some(dir) = self.model_dir.clone().or_else(|| {
-            let dir = ltx_pipeline::default_models_dir();
-            if dir.join(ltx_pipeline::models::DIT_DISTILLED_REL).is_file() {
-                Some(dir)
+            if let Some(env_dir) = std::env::var_os("LTX_MODELS_DIR").filter(|v| !v.is_empty()) {
+                let path = PathBuf::from(env_dir);
+                if path.join(ltx_pipeline::models::DIT_DISTILLED_REL).is_file() {
+                    return Some(path);
+                }
+            }
+            if let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+                ltx_pipeline::models::HF_REPO_ID,
+                &ltx_min_files,
+            ) {
+                return Some(hf_dir);
+            }
+            let legacy = ltx_pipeline::default_models_dir();
+            if let Some(migrated) = crate::hub::migrate_legacy_model_dir_to_hf_cache(
+                &legacy,
+                ltx_pipeline::models::HF_REPO_ID,
+                &ltx_min_files,
+            ) {
+                return Some(migrated);
+            }
+            if legacy
+                .join(ltx_pipeline::models::DIT_DISTILLED_REL)
+                .is_file()
+            {
+                Some(legacy)
             } else {
                 None
             }

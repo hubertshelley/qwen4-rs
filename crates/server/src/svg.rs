@@ -5,8 +5,13 @@
 
 use std::{
     any::Any,
+    convert::Infallible,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -14,10 +19,14 @@ use axum::{
     body::Bytes,
     extract::{FromRequest, Multipart, Request, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::post,
 };
 use base64::Engine as _;
+use futures_util::stream;
 use serde::Deserialize;
 use tensa_core::Backend;
 use tensa_runtime::{
@@ -34,6 +43,8 @@ use crate::{
 
 /// Maximum accepted image payload size for SVG vectorization (32 MiB).
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum raw image byte length embedded as `sourceDataUrl` in history metadata (1.5 MiB).
+const MAX_EMBEDDED_SOURCE_BYTES: usize = 1536 * 1024;
 
 /// Resident Unlimited-SVG engine registered inside [`tensa_runtime::ModelManager`].
 ///
@@ -169,10 +180,11 @@ impl ModelLoader for UnlimitedSvgLoader {
     }
 }
 
-/// Builds the `/v1` SVG vectorization sub-router (`/svg/vectorize`).
+/// Builds the `/v1` SVG vectorization sub-router (`/svg/vectorize`, `/svg/trace/stream`).
 pub fn build_svg_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/svg/vectorize", post(handle_vectorize_svg))
+        .route("/svg/trace/stream", post(handle_trace_svg_stream))
         .with_state(state)
 }
 
@@ -193,13 +205,49 @@ struct JsonVectorizeRequest {
     top_p: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default, alias = "stop_on_svg_close")]
+    stop_on_svg_close: Option<bool>,
 }
 
 struct ParsedVectorizeInput {
     model: Option<String>,
     image_bytes: Vec<u8>,
+    image_mime: String,
     title: String,
     options: TraceOptions,
+}
+
+fn sniff_image_mime(bytes: &[u8], filename: Option<&str>) -> String {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        return "image/png".to_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".to_owned();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_owned();
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif".to_owned();
+    }
+    if let Some(name) = filename {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            return "image/jpeg".to_owned();
+        }
+        if lower.ends_with(".webp") {
+            return "image/webp".to_owned();
+        }
+    }
+    "image/png".to_owned()
+}
+
+fn make_source_data_url(bytes: &[u8], mime: &str) -> Option<String> {
+    if bytes.len() > MAX_EMBEDDED_SOURCE_BYTES {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
 }
 
 fn parse_vectorize_json(bytes: &[u8]) -> Result<ParsedVectorizeInput, Response> {
@@ -210,13 +258,20 @@ fn parse_vectorize_json(bytes: &[u8]) -> Result<ParsedVectorizeInput, Response> 
             format!("invalid JSON body: {err}"),
         )
     })?;
-    let trimmed = req
-        .image_base64
-        .trim()
-        .split_once(',')
-        .map_or(req.image_base64.trim(), |(_, rhs)| rhs);
+    let trimmed_raw = req.image_base64.trim();
+    let (data_url_mime, b64_payload) = match trimmed_raw.split_once(',') {
+        Some((prefix, rhs)) => {
+            let mime = prefix
+                .strip_prefix("data:")
+                .and_then(|s| s.split(';').next())
+                .filter(|s| s.starts_with("image/"))
+                .map(str::to_owned);
+            (mime, rhs)
+        }
+        None => (None, trimmed_raw),
+    };
     let image_bytes = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
+        .decode(b64_payload)
         .map_err(|err| {
             api_error(
                 StatusCode::BAD_REQUEST,
@@ -244,9 +299,14 @@ fn parse_vectorize_json(bytes: &[u8]) -> Result<ParsedVectorizeInput, Response> 
     if let Some(s) = req.seed {
         options.seed = Some(s);
     }
+    if let Some(stop) = req.stop_on_svg_close {
+        options.stop_on_svg_close = stop;
+    }
     options
         .validate()
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_options", err.to_string()))?;
+    let image_mime =
+        data_url_mime.unwrap_or_else(|| sniff_image_mime(&image_bytes, req.filename.as_deref()));
     let title = req
         .filename
         .filter(|s| !s.trim().is_empty())
@@ -254,6 +314,7 @@ fn parse_vectorize_json(bytes: &[u8]) -> Result<ParsedVectorizeInput, Response> 
     Ok(ParsedVectorizeInput {
         model: req.model,
         image_bytes,
+        image_mime,
         title,
         options,
     })
@@ -332,6 +393,12 @@ async fn parse_vectorize_multipart(
                     options.seed = Some(val);
                 }
             }
+            "stopOnSvgClose" | "stop_on_svg_close" => {
+                if let Ok(text) = field.text().await {
+                    let t = text.trim().to_ascii_lowercase();
+                    options.stop_on_svg_close = !matches!(t.as_str(), "false" | "0" | "no");
+                }
+            }
             _ => {}
         }
     }
@@ -346,15 +413,67 @@ async fn parse_vectorize_multipart(
     options
         .validate()
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_options", err.to_string()))?;
+    let image_mime = sniff_image_mime(&image_bytes, filename.as_deref());
     let title = filename
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "vectorized-image".to_owned());
     Ok(ParsedVectorizeInput {
         model,
         image_bytes,
+        image_mime,
         title,
         options,
     })
+}
+
+async fn parse_vectorize_request(
+    state: &TensaServerState,
+    headers: &HeaderMap,
+    request: Request,
+) -> Result<ParsedVectorizeInput, Response> {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if content_type.starts_with("multipart/form-data") {
+        let mp = Multipart::from_request(request, state)
+            .await
+            .map_err(|err| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_multipart",
+                    err.to_string(),
+                )
+            })?;
+        parse_vectorize_multipart(mp).await
+    } else {
+        let bytes = Bytes::from_request(request, state)
+            .await
+            .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_body", err.to_string()))?;
+        parse_vectorize_json(&bytes)
+    }
+}
+
+fn build_svg_artifact_metadata(
+    title: &str,
+    trace_result: &unlimited_svg_core::TraceResult,
+    source_data_url: Option<String>,
+) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "filename": title,
+        "width": trace_result.input_dimensions.0,
+        "height": trace_result.input_dimensions.1,
+        "stats": trace_result.stats,
+        "metrics": trace_result.metrics,
+    });
+    if let Some(url) = source_data_url
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("sourceDataUrl".to_owned(), serde_json::Value::String(url));
+    }
+    obj
 }
 
 fn resolve_svg_model_id(
@@ -378,36 +497,9 @@ async fn handle_vectorize_svg(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    let parsed = if content_type.starts_with("multipart/form-data") {
-        match Multipart::from_request(request, &state).await {
-            Ok(mp) => match parse_vectorize_multipart(mp).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            },
-            Err(err) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_multipart",
-                    err.to_string(),
-                );
-            }
-        }
-    } else {
-        match Bytes::from_request(request, &state).await {
-            Ok(bytes) => match parse_vectorize_json(&bytes) {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            },
-            Err(err) => {
-                return api_error(StatusCode::BAD_REQUEST, "invalid_body", err.to_string());
-            }
-        }
+    let parsed = match parse_vectorize_request(&state, &headers, request).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let model_id = match resolve_svg_model_id(&state, parsed.model.as_deref()) {
@@ -423,6 +515,7 @@ async fn handle_vectorize_svg(
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
     let title: String = parsed.title.chars().take(120).collect();
+    let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
 
     tokio::spawn(async move {
         let _ = bg_state.jobs.update_progress(
@@ -471,18 +564,23 @@ async fn handle_vectorize_svg(
                     }
                     match ev {
                         StreamEvent::VisionComplete {
+                            preprocess_ms,
                             vision_ms,
                             prefill_ms,
-                            ..
                         } => {
-                            let _ = jobs_handle.update_progress(
+                            let _ = jobs_handle.update_progress_with_meta(
                                 &progress_job_id,
                                 JobState::Running,
                                 0.12,
                                 format!(
-                                    "vision+prefill complete ({:.0}ms + {:.0}ms); decoding SVG",
-                                    vision_ms, prefill_ms
+                                    "vision+prefill complete ({vision_ms:.0}ms + \
+                                     {prefill_ms:.0}ms); decoding SVG"
                                 ),
+                                Some(serde_json::json!({
+                                    "preprocessMs": preprocess_ms,
+                                    "visionMs": vision_ms,
+                                    "prefillMs": prefill_ms,
+                                })),
                             );
                         }
                         StreamEvent::Token {
@@ -493,13 +591,17 @@ async fn handle_vectorize_svg(
                             if tokens_generated == 1 || tokens_generated.is_multiple_of(32) {
                                 let frac = (0.12 + 0.86 * (tokens_generated as f32 / max_tokens))
                                     .clamp(0.12, 0.98);
-                                let _ = jobs_handle.update_progress(
+                                let _ = jobs_handle.update_progress_with_meta(
                                     &progress_job_id,
                                     JobState::Running,
                                     frac,
                                     format!(
                                         "{tokens_generated} SVG tokens ({tokens_per_sec:.1} tok/s)"
                                     ),
+                                    Some(serde_json::json!({
+                                        "tokensGenerated": tokens_generated,
+                                        "tokensPerSec": tokens_per_sec,
+                                    })),
                                 );
                             }
                         }
@@ -520,21 +622,28 @@ async fn handle_vectorize_svg(
 
         match run_res {
             Ok(Ok(trace_result)) => {
+                let artifact_meta =
+                    build_svg_artifact_metadata(&title, &trace_result, source_data_url);
                 let svg_xml = trace_result.svg.unwrap_or(trace_result.raw_text);
                 match bg_state
                     .artifacts
-                    .put_bytes(
+                    .put_bytes_with_metadata(
                         ModelCapability::Svg,
                         &bg_model_id,
                         "image/svg+xml",
                         "svg",
                         &title,
                         svg_xml.as_bytes(),
+                        Some(artifact_meta.clone()),
                     )
                     .await
                 {
                     Ok(meta) => {
-                        let _ = bg_state.jobs.complete(&bg_job_id, Some(meta.id));
+                        let _ = bg_state.jobs.complete_with_meta(
+                            &bg_job_id,
+                            Some(meta.id),
+                            Some(artifact_meta),
+                        );
                     }
                     Err(err) => {
                         let _ = bg_state
@@ -555,4 +664,239 @@ async fn handle_vectorize_svg(
     });
 
     (StatusCode::ACCEPTED, Json(record)).into_response()
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// `POST /v1/svg/trace/stream` — token-level SSE image-to-SVG stream enabling real-time
+/// progressive vector rendering in Tensa Studio, with immediate GPU decode cancellation on client
+/// disconnect or server shutdown.
+async fn handle_trace_svg_stream(
+    State(state): State<TensaServerState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let parsed = match parse_vectorize_request(&state, &headers, request).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let model_id = match resolve_svg_model_id(&state, parsed.model.as_deref()) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let keep_alive = parse_keep_alive_header(&headers);
+    let title: String = parsed.title.chars().take(120).collect();
+    let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(128);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel_flag);
+    let cancel_guard = CancelOnDrop(cancel_flag);
+    let shutdown_rx = state.shutdown.subscribe();
+
+    let bg_state = state.clone();
+    let bg_model_id = model_id.clone();
+    tokio::spawn(async move {
+        let _ = tx
+            .send(
+                Event::default().event("status").data(
+                    serde_json::json!({
+                        "stage": "loading",
+                        "message": format!("Loading {bg_model_id}..."),
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+
+        let lease = match bg_state
+            .models
+            .acquire(
+                &bg_model_id,
+                AcquireOptions {
+                    keep_alive,
+                    ..AcquireOptions::default()
+                },
+            )
+            .await
+        {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = tx
+                    .send(
+                        Event::default()
+                            .event("error")
+                            .data(serde_json::json!({ "error": err.to_string() }).to_string()),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        if cancel_worker.load(Ordering::Relaxed) {
+            drop(lease);
+            return;
+        }
+
+        let Some(engine_arc) = lease
+            .downcast_ref::<LoadedUnlimitedSvg>()
+            .and_then(LoadedUnlimitedSvg::engine)
+        else {
+            let _ = tx
+                .send(
+                    Event::default().event("error").data(
+                        serde_json::json!({
+                            "error": format!("model `{bg_model_id}` is not an Unlimited-SVG engine")
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+            return;
+        };
+
+        let tx_tokens = tx.clone();
+        let cancel_bg = Arc::clone(&cancel_worker);
+        let image_bytes = parsed.image_bytes;
+        let options = parsed.options;
+
+        let run_res = tokio::task::spawn_blocking(move || {
+            let mut guard = engine_arc
+                .lock()
+                .map_err(|_| "Unlimited-SVG engine mutex poisoned".to_owned())?;
+            guard
+                .trace_stream(&image_bytes, &options, |ev| {
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    match ev {
+                        StreamEvent::VisionComplete {
+                            preprocess_ms,
+                            vision_ms,
+                            prefill_ms,
+                        } => {
+                            let evt = Event::default().event("vision_complete").data(
+                                serde_json::json!({
+                                    "preprocessMs": preprocess_ms,
+                                    "visionMs": vision_ms,
+                                    "prefillMs": prefill_ms,
+                                })
+                                .to_string(),
+                            );
+                            if tx_tokens.blocking_send(evt).is_err() {
+                                cancel_bg.store(true, Ordering::Relaxed);
+                                return false;
+                            }
+                        }
+                        StreamEvent::Token {
+                            text,
+                            tokens_generated,
+                            tokens_per_sec,
+                        } => {
+                            let evt = Event::default().event("token").data(
+                                serde_json::json!({
+                                    "text": text,
+                                    "tokensGenerated": tokens_generated,
+                                    "tokensPerSec": tokens_per_sec,
+                                })
+                                .to_string(),
+                            );
+                            if tx_tokens.blocking_send(evt).is_err() {
+                                cancel_bg.store(true, Ordering::Relaxed);
+                                return false;
+                            }
+                        }
+                        StreamEvent::Done { .. } | _ => {}
+                    }
+                    true
+                })
+                .map_err(|err| err.to_string())
+        })
+        .await;
+
+        drop(lease);
+
+        if cancel_worker.load(Ordering::Relaxed) {
+            return;
+        }
+
+        match run_res {
+            Ok(Ok(trace_result)) => {
+                let artifact_meta =
+                    build_svg_artifact_metadata(&title, &trace_result, source_data_url);
+                let svg_xml = trace_result
+                    .svg
+                    .clone()
+                    .unwrap_or_else(|| trace_result.raw_text.clone());
+                let saved = bg_state
+                    .artifacts
+                    .put_bytes_with_metadata(
+                        ModelCapability::Svg,
+                        &bg_model_id,
+                        "image/svg+xml",
+                        "svg",
+                        &title,
+                        svg_xml.as_bytes(),
+                        Some(artifact_meta),
+                    )
+                    .await
+                    .ok();
+                let artifact_id = saved.as_ref().map(|m| m.id.clone());
+                let payload = serde_json::json!({
+                    "artifactId": artifact_id,
+                    "url": artifact_id.as_ref().map(|id| format!("/v1/artifacts/{id}")),
+                    "svg": trace_result.svg,
+                    "rawText": trace_result.raw_text,
+                    "width": trace_result.input_dimensions.0,
+                    "height": trace_result.input_dimensions.1,
+                    "stats": trace_result.stats,
+                    "metrics": trace_result.metrics,
+                });
+                let _ = tx
+                    .send(Event::default().event("done").data(payload.to_string()))
+                    .await;
+            }
+            Ok(Err(err)) => {
+                let _ = tx
+                    .send(
+                        Event::default()
+                            .event("error")
+                            .data(serde_json::json!({ "error": err }).to_string()),
+                    )
+                    .await;
+            }
+            Err(join_err) => {
+                let _ = tx
+                    .send(
+                        Event::default().event("error").data(
+                            serde_json::json!({ "error": format!("SVG worker panicked: {join_err}") })
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let sse_stream = stream::unfold(
+        (rx, shutdown_rx, cancel_guard),
+        |(mut rx, mut shutdown_rx, guard)| async move {
+            tokio::select! {
+                biased;
+                () = crate::wait_shutdown_rx(&mut shutdown_rx) => None,
+                item = rx.recv() => item.map(|ev| (Ok::<Event, Infallible>(ev), (rx, shutdown_rx, guard))),
+            }
+        },
+    );
+
+    Sse::new(sse_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }

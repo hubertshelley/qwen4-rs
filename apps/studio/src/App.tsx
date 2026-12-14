@@ -6,13 +6,11 @@ import {
   Copy,
   GitFork,
   MessageSquare,
-  Moon,
   PanelLeft,
   Plus,
   RefreshCw,
   SlidersHorizontal,
   Square,
-  Sun,
   Trash2,
   Wrench,
   X,
@@ -33,6 +31,8 @@ import {
 import { copyTextToClipboard } from "./clipboard";
 import { MarkdownView } from "./components/MarkdownView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { TensaLogo } from "./components/TensaLogo";
+import type { RuntimeStatus } from "./runtimeApi";
 import {
   DEFAULT_SETTINGS,
   type ApiMode,
@@ -46,7 +46,14 @@ import {
 
 const STORAGE_KEY_CONVS = "qwen4_rs_conversations_v1";
 const STORAGE_KEY_SETTINGS = "qwen4_rs_settings_v1";
-const STORAGE_KEY_THEME = "qwen4_rs_theme_v1";
+
+function userConvsKey(userId: string): string {
+  return userId === "default" ? STORAGE_KEY_CONVS : `${STORAGE_KEY_CONVS}_${userId}`;
+}
+
+function userSettingsKey(userId: string): string {
+  return userId === "default" ? STORAGE_KEY_SETTINGS : `${STORAGE_KEY_SETTINGS}_${userId}`;
+}
 
 const STARTER_PROMPTS = [
   {
@@ -178,16 +185,21 @@ const ThinkingBlock = memo(function ThinkingBlock({
   );
 });
 
-export function App() {
-  // Default to Anthropic's warm cream light mode unless user toggled dark.
-  const [dark, setDark] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY_THEME);
-      return saved ? saved === "dark" : false;
-    } catch {
-      return false;
-    }
-  });
+export interface ChatAppProps {
+  userId?: string;
+  userName?: string;
+  userAvatarColor?: string;
+  runtimeStatus?: RuntimeStatus | null;
+  onUsersChanged?: () => void;
+}
+
+export function App({
+  userId = "default",
+  userName = "Default",
+  userAvatarColor = "#d97757",
+  runtimeStatus = null,
+  onUsersChanged,
+}: ChatAppProps = {}) {
   const [sidebarOpen, setSidebarOpen] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 1024,
   );
@@ -206,7 +218,7 @@ export function App() {
 
   const [settings, setSettings] = useState<ChatSettings>(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
+      const raw = localStorage.getItem(userSettingsKey(userId));
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<ChatSettings>;
         return {
@@ -228,7 +240,7 @@ export function App() {
 
   const [conversations, setConversations] = useState<Conversation[]>(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_CONVS);
+      const raw = localStorage.getItem(userConvsKey(userId));
       if (raw) {
         const parsed = JSON.parse(raw) as Conversation[];
         if (Array.isArray(parsed) && parsed.length > 0) {
@@ -314,27 +326,21 @@ export function App() {
     };
   }, []);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-    try {
-      localStorage.setItem(STORAGE_KEY_THEME, dark ? "dark" : "light");
-    } catch {
-      // ignore restricted storage
-    }
-  }, [dark]);
-
-  const persistConvsToLocalStorage = useCallback((convs: Conversation[]) => {
-    try {
-      const serializable = convs.slice(0, 40).map((c) => ({
-        ...c,
-        activeStateId: undefined,
-        stateEncodedMessageCount: undefined,
-      }));
-      localStorage.setItem(STORAGE_KEY_CONVS, JSON.stringify(serializable));
-    } catch {
-      // ignore
-    }
-  }, []);
+  const persistConvsToLocalStorage = useCallback(
+    (convs: Conversation[]) => {
+      try {
+        const serializable = convs.slice(0, 40).map((c) => ({
+          ...c,
+          activeStateId: undefined,
+          stateEncodedMessageCount: undefined,
+        }));
+        localStorage.setItem(userConvsKey(userId), JSON.stringify(serializable));
+      } catch {
+        // ignore
+      }
+    },
+    [userId],
+  );
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -355,26 +361,25 @@ export function App() {
     try {
       const { apiKey: _secret, ...persistable } = settings;
       void _secret;
-      localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(persistable));
+      localStorage.setItem(userSettingsKey(userId), JSON.stringify(persistable));
     } catch {
       // ignore
     }
     if (dbHydratedRef.current) {
       const timer = setTimeout(() => {
-        void saveStudioSettingsToDb(settings, settings.apiKey);
+        void saveStudioSettingsToDb(settings, settings.apiKey, userId);
       }, 300);
       return () => clearTimeout(timer);
     }
-  }, [settings]);
+  }, [settings, userId]);
 
-  // Hydrate conversations & studio settings from server-side SQLite so history survives
-  // random-port restarts and browser switches.
+  // Hydrate conversations & studio settings from server-side SQLite scoped to `userId`.
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
       const [dbConvs, dbSettings] = await Promise.all([
-        fetchConversationsFromDb(settings.apiKey),
-        fetchStudioSettingsFromDb(settings.apiKey),
+        fetchConversationsFromDb(settings.apiKey, userId),
+        fetchStudioSettingsFromDb(settings.apiKey, userId),
       ]);
       if (cancelled) return;
       if (dbSettings) {
@@ -407,11 +412,11 @@ export function App() {
             });
           }
         } else {
-          // One-time migration of any existing localStorage chats into SQLite.
+          // One-time migration of any existing localStorage chats into SQLite for this user.
           setConversations((current) => {
             for (const c of current) {
               if (c.messages.length > 0) {
-                void saveConversationToDb(c, settings.apiKey);
+                void saveConversationToDb(c, settings.apiKey, userId);
               }
             }
             return current;
@@ -424,8 +429,8 @@ export function App() {
     return () => {
       cancelled = true;
     };
-    // Re-hydrate when API key is updated (e.g. auth-protected servers).
-  }, [settings.apiKey]);
+    // Re-hydrate when API key or userId changes.
+  }, [settings.apiKey, userId]);
 
   // Persist every mutated conversation to SQLite once its own stream settles,
   // including background conversations finishing while the user works in another tab.
@@ -455,12 +460,14 @@ export function App() {
       const timer = setTimeout(() => {
         saveTimersRef.current.delete(convId);
         if (!deletedConvIdsRef.current.has(convId)) {
-          void saveConversationToDb(conv, apiKey);
+          void saveConversationToDb(conv, apiKey, userId).then(() => {
+            onUsersChanged?.();
+          });
         }
       }, 250);
       saveTimersRef.current.set(convId, timer);
     }
-  }, [conversations, streamingByConv, sqliteEnabled, settings.apiKey]);
+  }, [conversations, streamingByConv, sqliteEnabled, settings.apiKey, userId, onUsersChanged]);
 
   const refreshServerInfo = useCallback(async () => {
     const h = await fetchHealth();
@@ -579,7 +586,9 @@ export function App() {
     setDraftsByConv((prev) => omitKey(prev, id));
     setUnreadDoneIds((prev) => omitKey(prev, id));
     if (sqliteEnabled) {
-      void deleteConversationFromDb(id, settings.apiKey);
+      void deleteConversationFromDb(id, settings.apiKey, userId).then(() => {
+        onUsersChanged?.();
+      });
     }
     const currentActiveId = activeConv?.id;
     const remaining = conversationsRef.current.filter((c) => c.id !== id);
@@ -912,7 +921,9 @@ export function App() {
       setActiveId(branched.id);
       setBannerError(null);
       if (sqliteEnabled) {
-        void saveConversationToDb(branched, settings.apiKey);
+        void saveConversationToDb(branched, settings.apiKey, userId).then(() => {
+          onUsersChanged?.();
+        });
       }
       void fetchStateCount(settings.apiKey).then(setStateCount);
     } catch (err) {
@@ -940,7 +951,7 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#FAF9F5] text-[#141413] dark:bg-[#262624] dark:text-[#F4F3EE]">
+    <div className="flex h-full w-full min-h-0 min-w-0 overflow-hidden bg-[#FAF9F5] text-[#141413] dark:bg-[#1C1C1A] dark:text-[#F4F3EE]">
       {/* Left Warm Sand Sidebar (Claude.ai style; overlay on narrow viewports) */}
       {sidebarOpen && (
         <>
@@ -949,13 +960,24 @@ export function App() {
             onClick={() => setSidebarOpen(false)}
             aria-hidden="true"
           />
-          <aside className="fixed inset-y-0 left-0 z-30 flex h-full w-64 max-w-[82vw] shrink-0 flex-col border-r border-[#E5E2D9] bg-[#F0EEE6] shadow-xl lg:static lg:z-auto lg:shadow-none dark:border-[#3A3935] dark:bg-[#1F1E1C]">
+          <aside className="fixed inset-y-0 left-0 z-30 flex h-full w-64 max-w-[82vw] shrink-0 flex-col border-r border-[#E5E2D9] bg-[#F0EEE6] shadow-xl lg:static lg:z-auto lg:shadow-none dark:border-[#2E2E2B] dark:bg-[#171715]">
             <div className="flex items-center justify-between px-3.5 py-3">
-              <div className="flex items-center gap-2">
-                <WarmSparkMark className="h-5 w-5" />
-                <span className="font-serif-editorial text-[17px] font-semibold tracking-tight">
-                  Qwen4
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-bold text-white shadow-2xs"
+                  style={{ backgroundColor: userAvatarColor }}
+                  title={`Active user: ${userName}`}
+                >
+                  {userName.slice(0, 1).toUpperCase()}
                 </span>
+                <div className="min-w-0">
+                  <div className="truncate font-serif-editorial text-[15px] font-semibold leading-tight tracking-tight">
+                    Qwen4 Chat
+                  </div>
+                  <div className="truncate text-[10px] text-[#6B685E] dark:text-[#A6A39A]">
+                    {userName} · {conversations.length} chats
+                  </div>
+                </div>
               </div>
               <button
                 type="button"
@@ -1152,19 +1174,6 @@ export function App() {
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setDark((d) => !d)}
-              title="Toggle light/dark theme"
-              aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
-              className="rounded-lg p-2 text-[#6B685E] transition hover:bg-black/5 hover:text-[#141413] dark:text-[#A6A39A] dark:hover:bg-white/10 dark:hover:text-[#F4F3EE]"
-            >
-              {dark ? (
-                <Sun className="h-4 w-4" />
-              ) : (
-                <Moon className="h-4 w-4" />
-              )}
-            </button>
-            <button
-              type="button"
               onClick={() => setSettingsOpen((o) => !o)}
               title="Parameters & JSON Schema"
               aria-label="Toggle parameters drawer"
@@ -1202,13 +1211,15 @@ export function App() {
           {!activeConv || activeConv.messages.length === 0 ? (
             <div className="mx-auto flex min-h-full max-w-2xl flex-col items-center justify-center px-6 py-8 text-center">
               <div className="mb-4 flex items-center justify-center">
-                <WarmSparkMark className="h-10 w-10" />
+                <TensaLogo className="h-12 w-12 drop-shadow-md" />
               </div>
               <h1 className="font-serif-editorial text-3xl font-normal tracking-tight text-[#141413] sm:text-4xl dark:text-[#F4F3EE]">
-                {timeGreeting()}
+                {timeGreeting()}, {userName}
               </h1>
               <p className="mt-2 text-sm text-[#6B685E] dark:text-[#A6A39A]">
-                Qwen4-35B-A3B running locally on Apple Silicon Metal 4 NAX
+                Qwen4-35B-A3B running locally on{" "}
+                {runtimeStatus?.deviceName ?? health?.engine?.chipBrand ?? "Tensa GPU"}{" "}
+                {runtimeStatus?.backend ? `(${runtimeStatus.backend})` : ""}
               </p>
 
               <div className="mt-8 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">

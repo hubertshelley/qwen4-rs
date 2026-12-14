@@ -26,6 +26,7 @@ use cohere_transcribe::{
     AlignResult, DualTranscribeResult, EngineConfig, Language, Precision, TranscribeEngine,
     TranscribeOptions, TranscribeResult, TranscriptMode, format_srt, format_vtt,
 };
+use cohere_transcribe_core::is_cjk_or_kana_script;
 use serde::Deserialize;
 use tensa_core::Backend;
 use tensa_runtime::{
@@ -439,6 +440,65 @@ fn parse_language(raw: Option<&str>) -> Result<Language, Response> {
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, "invalid_language", e.to_string()))
 }
 
+fn decode_base64_audio(raw: &str) -> Result<Vec<u8>, Response> {
+    let trimmed = raw.trim();
+    let payload = trimmed
+        .split_once(',')
+        .map_or(trimmed, |(_, rhs)| rhs.trim());
+    BASE64.decode(payload).map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_base64",
+            "audio_base64 is not valid base64",
+        )
+    })
+}
+
+struct AsrHistoryInput<'a> {
+    model_id: &'a str,
+    kind: &'a str,
+    filename: Option<&'a str>,
+    language: &'a str,
+    audio_duration_s: f64,
+    preview: &'a str,
+    filler_count: usize,
+    realtime_factor: f64,
+    payload: serde_json::Value,
+}
+
+async fn save_asr_history(state: &TensaServerState, input: AsrHistoryInput<'_>) -> Option<String> {
+    let title = input
+        .filename
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("audio")
+        .to_owned();
+    let preview_trimmed: String = input.preview.chars().take(180).collect();
+    let bytes = serde_json::to_vec(&input.payload).ok()?;
+    let meta = serde_json::json!({
+        "kind": input.kind,
+        "filename": title,
+        "language": input.language,
+        "audioDurationS": input.audio_duration_s,
+        "preview": preview_trimmed,
+        "fillerCount": input.filler_count,
+        "realtimeFactor": input.realtime_factor,
+    });
+    state
+        .artifacts
+        .put_bytes_with_metadata(
+            ModelCapability::Asr,
+            input.model_id,
+            "application/json",
+            "json",
+            &title,
+            &bytes,
+            Some(meta),
+        )
+        .await
+        .ok()
+        .map(|m| m.id)
+}
+
 /// `POST /v1/audio/transcriptions` — OpenAI-compatible multipart speech-to-text endpoint.
 async fn handle_openai_transcriptions(
     State(state): State<TensaServerState>,
@@ -457,7 +517,7 @@ async fn handle_openai_transcriptions(
         match multipart.next_field().await {
             Ok(Some(field)) => {
                 let name = field.name().unwrap_or_default().to_owned();
-                if name == "file" {
+                if matches!(name.as_str(), "file" | "audio") {
                     filename = field.file_name().map(ToOwned::to_owned);
                     match field.bytes().await {
                         Ok(b) => {
@@ -543,7 +603,34 @@ async fn handle_openai_transcriptions(
         }
     };
 
-    let no_space = matches!(language, Language::Zh | Language::Ja);
+    let no_space = res.language.is_no_space()
+        || (res.language == Language::Auto && is_cjk_or_kana_script(&res.text));
+
+    let payload_val = serde_json::json!({
+        "kind": "transcribe",
+        "text": res.text,
+        "language": res.language,
+        "duration": res.metrics.audio_duration_s,
+        "words": res.words,
+        "metrics": res.metrics,
+        "model": handle.model_id(),
+    });
+    let artifact_id = save_asr_history(
+        &state,
+        AsrHistoryInput {
+            model_id: handle.model_id(),
+            kind: "transcribe",
+            filename: filename.as_deref(),
+            language: &format!("{:?}", res.language).to_ascii_lowercase(),
+            audio_duration_s: res.metrics.audio_duration_s,
+            preview: &res.text,
+            filler_count: 0,
+            realtime_factor: res.metrics.realtime_factor,
+            payload: payload_val,
+        },
+    )
+    .await;
+
     match response_format.as_str() {
         "text" => (
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -562,6 +649,7 @@ async fn handle_openai_transcriptions(
             .into_response(),
         "verbose_json" => Json(serde_json::json!({
             "task": "transcribe",
+            "artifactId": artifact_id,
             "language": res.language,
             "duration": res.metrics.audio_duration_s,
             "text": res.text,
@@ -571,6 +659,7 @@ async fn handle_openai_transcriptions(
         }))
         .into_response(),
         _ => Json(serde_json::json!({
+            "artifactId": artifact_id,
             "text": res.text,
             "language": res.language,
             "duration": res.metrics.audio_duration_s,
@@ -620,12 +709,9 @@ async fn handle_transcribe_dual(
                 "invalid JSON body for /v1/audio/transcribe/dual",
             );
         };
-        let Ok(decoded) = BASE64.decode(req.audio_base64.trim()) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_base64",
-                "audio_base64 is not valid base64",
-            );
+        let decoded = match decode_base64_audio(&req.audio_base64) {
+            Ok(d) => d,
+            Err(resp) => return resp,
         };
         (
             decoded,
@@ -649,7 +735,7 @@ async fn handle_transcribe_dual(
         let mut model: Option<String> = None;
         while let Ok(Some(field)) = multipart.next_field().await {
             let name = field.name().unwrap_or_default().to_owned();
-            if name == "file" {
+            if matches!(name.as_str(), "file" | "audio") {
                 filename = field.file_name().map(ToOwned::to_owned);
                 if let Ok(b) = field.bytes().await {
                     bytes = Some(b.to_vec());
@@ -694,7 +780,31 @@ async fn handle_transcribe_dual(
         .transcribe_dual(bytes, ext_hint, language, timestamps)
         .await
     {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            let mut value = serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
+            let artifact_id = save_asr_history(
+                &state,
+                AsrHistoryInput {
+                    model_id: handle.model_id(),
+                    kind: "dual",
+                    filename: filename.as_deref(),
+                    language: &format!("{:?}", res.language).to_ascii_lowercase(),
+                    audio_duration_s: res.metrics.audio_duration_s,
+                    preview: &res.clean,
+                    filler_count: res.fillers.len(),
+                    realtime_factor: res.metrics.realtime_factor,
+                    payload: serde_json::json!({
+                        "kind": "dual",
+                        "result": &res,
+                    }),
+                },
+            )
+            .await;
+            if let (Some(id), Some(obj)) = (artifact_id, value.as_object_mut()) {
+                obj.insert("artifactId".to_owned(), serde_json::Value::String(id));
+            }
+            Json(value).into_response()
+        }
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "asr_failed", err),
     }
 }
@@ -732,12 +842,9 @@ async fn handle_align(
                 "invalid JSON body for /v1/audio/align",
             );
         };
-        let Ok(decoded) = BASE64.decode(req.audio_base64.trim()) else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_base64",
-                "audio_base64 is not valid base64",
-            );
+        let decoded = match decode_base64_audio(&req.audio_base64) {
+            Ok(d) => d,
+            Err(resp) => return resp,
         };
         (decoded, req.filename, req.text, req.language, req.model)
     } else {
@@ -755,14 +862,14 @@ async fn handle_align(
         let mut model: Option<String> = None;
         while let Ok(Some(field)) = multipart.next_field().await {
             let name = field.name().unwrap_or_default().to_owned();
-            if name == "file" {
+            if matches!(name.as_str(), "file" | "audio") {
                 filename = field.file_name().map(ToOwned::to_owned);
                 if let Ok(b) = field.bytes().await {
                     bytes = Some(b.to_vec());
                 }
             } else if let Ok(val) = field.text().await {
                 match name.as_str() {
-                    "text" | "script" => text = val,
+                    "text" | "script" | "reference_text" => text = val,
                     "language" => language_raw = Some(val),
                     "model" => model = Some(val),
                     _ => {}
@@ -804,7 +911,31 @@ async fn handle_align(
     };
     let ext_hint = file_extension(filename.as_deref());
     match handle.align(bytes, ext_hint, text, language).await {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            let mut value = serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
+            let artifact_id = save_asr_history(
+                &state,
+                AsrHistoryInput {
+                    model_id: handle.model_id(),
+                    kind: "align",
+                    filename: filename.as_deref(),
+                    language: &format!("{language:?}").to_ascii_lowercase(),
+                    audio_duration_s: res.metrics.audio_duration_s,
+                    preview: &res.text,
+                    filler_count: 0,
+                    realtime_factor: res.metrics.realtime_factor,
+                    payload: serde_json::json!({
+                        "kind": "align",
+                        "result": &res,
+                    }),
+                },
+            )
+            .await;
+            if let (Some(id), Some(obj)) = (artifact_id, value.as_object_mut()) {
+                obj.insert("artifactId".to_owned(), serde_json::Value::String(id));
+            }
+            Json(value).into_response()
+        }
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "align_failed", err),
     }
 }

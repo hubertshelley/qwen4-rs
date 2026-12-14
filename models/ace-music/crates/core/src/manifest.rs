@@ -109,8 +109,26 @@ pub struct ModelManifest {
     pub loop_depth: LoopDepth,
 }
 
+/// When `root_canon` is a standard Hugging Face Hub snapshot directory
+/// (`<repo_cache>/snapshots/<rev>`), returns the canonicalized sibling `<repo_cache>/blobs`
+/// directory so content-addressed HF snapshot symlinks (`../../blobs/<hash>`) remain within the
+/// trusted model cache boundary.
+fn hf_snapshot_blobs_root(root_canon: &Path) -> Option<PathBuf> {
+    let snapshots_dir = root_canon.parent()?;
+    if snapshots_dir.file_name().and_then(|n| n.to_str()) != Some("snapshots") {
+        return None;
+    }
+    let repo_dir = snapshots_dir.parent()?;
+    let blobs_dir = repo_dir.join("blobs");
+    if !blobs_dir.is_dir() {
+        return None;
+    }
+    fs::canonicalize(blobs_dir).ok()
+}
+
 /// Safely joins `rel` under `allowed_root`, rejecting absolute paths, NUL bytes, `..` traversal,
-/// and symlinks escaping `allowed_root`.
+/// and symlinks escaping `allowed_root` (while permitting standard Hugging Face Hub snapshot
+/// symlinks into the sibling `blobs/` directory of the same cached repository).
 ///
 /// # Errors
 /// Returns [`CoreError::InvalidPath`] or [`CoreError::Io`].
@@ -148,7 +166,10 @@ pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBu
         path: candidate,
         source,
     })?;
-    if !canon.starts_with(&root_canon) {
+    let within_root = canon.starts_with(&root_canon);
+    let within_hf_blobs =
+        !within_root && hf_snapshot_blobs_root(&root_canon).is_some_and(|b| canon.starts_with(&b));
+    if !within_root && !within_hf_blobs {
         return Err(CoreError::InvalidPath {
             path: rel.to_path_buf(),
             reason: "resolved symlink escapes model root".to_owned(),
@@ -402,6 +423,32 @@ mod tests {
                 let err = ModelManifest::load(root.path(), WeightPrecision::Int4, LoopDepth::Two);
                 assert!(matches!(err, Err(CoreError::InvalidPath { .. })));
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_should_allow_huggingface_hub_blobs_symlinks() {
+        let hub = tempdir();
+        assert!(hub.is_ok());
+        if let Ok(hub) = hub {
+            let repo_dir = hub.path().join("models--ACE-Music--ACE-Music-V1-Flash");
+            let blobs_dir = repo_dir.join("blobs");
+            let snap_dir = repo_dir.join("snapshots/0123456789abcdef");
+            assert!(fs::create_dir_all(&blobs_dir).is_ok());
+            assert!(create_mock_model_tree(&snap_dir).is_ok());
+
+            let blob_file = blobs_dir.join("deadbeef0123456789");
+            assert!(fs::write(&blob_file, b"safetensors-blob").is_ok());
+            let lm_weights = snap_dir.join("lm/model.safetensors");
+            assert!(fs::remove_file(&lm_weights).is_ok());
+            assert!(
+                std::os::unix::fs::symlink("../../../blobs/deadbeef0123456789", &lm_weights)
+                    .is_ok()
+            );
+
+            let manifest = ModelManifest::load(&snap_dir, WeightPrecision::Int4, LoopDepth::Two);
+            assert!(manifest.is_ok());
         }
     }
 }

@@ -18,7 +18,7 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::StreamExt as _;
@@ -30,11 +30,13 @@ use tensa_runtime::{
 };
 use tokio::sync::{mpsc, oneshot};
 use voxcpm_rs_core::{
-    BUILTIN_PRESETS, GenerationStats, SaveVoiceInput, StreamEvent, SynthesisRequest, VoiceName,
-    VoicePrompt, VoiceStore, VoxCpm2Model,
+    BUILTIN_PRESETS, ClipId, DatasetName, DatasetStore, GenerationStats, RecordingStyle,
+    SaveVoiceInput, StreamEvent, SynthesisRequest, VoiceAudioKind, VoiceName, VoicePrompt,
+    VoiceStore, VoxCpm2Model,
     audio::encode_wav_pcm16_bytes,
     model::{MAX_INSTRUCT_BYTES, MAX_TEXT_BYTES},
     presets::find_preset,
+    text::chunk_text,
 };
 
 use crate::{
@@ -309,16 +311,54 @@ impl ModelLoader for VoxCpmLoader {
     }
 }
 
-/// Builds the `/v1` TTS sub-router (`/audio/speech`, `/audio/voices`, `/audio/voices/{name}`).
+/// Builds the `/v1` TTS sub-router (`/audio/speech`, `/audio/voices*`, `/audio/chunk-preview`,
+/// `/audio/datasets*`, `/audio/indextts/stream`, `/audio/annotate`).
 pub fn build_tts_v1_router(state: TensaServerState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/audio/speech", post(handle_audio_speech))
+        .route("/audio/chunk-preview", post(handle_chunk_preview))
         .route(
             "/audio/voices",
             get(handle_list_voices).post(handle_save_voice),
         )
-        .route("/audio/voices/{name}", delete(handle_delete_voice))
-        .with_state(state)
+        .route(
+            "/audio/voices/{name}",
+            get(handle_get_voice).delete(handle_delete_voice),
+        )
+        .route(
+            "/audio/voices/{name}/audio/{kind}",
+            get(handle_get_voice_audio),
+        )
+        .route(
+            "/audio/datasets",
+            get(handle_list_datasets).post(handle_create_dataset),
+        )
+        .route(
+            "/audio/datasets/{name}",
+            get(handle_get_dataset).delete(handle_delete_dataset),
+        )
+        .route(
+            "/audio/datasets/{name}/clips",
+            post(handle_add_dataset_clips),
+        )
+        .route(
+            "/audio/datasets/{name}/clips/{clip_id}",
+            put(handle_update_dataset_clip).delete(handle_delete_dataset_clip),
+        )
+        .route(
+            "/audio/datasets/{name}/clips/{clip_id}/audio",
+            get(handle_get_dataset_clip_audio)
+                .post(handle_save_dataset_clip_audio)
+                .delete(handle_clear_dataset_clip_audio),
+        )
+        .route("/audio/datasets/{name}/export", post(handle_export_dataset));
+
+    #[cfg(feature = "indextts")]
+    let router = router
+        .route("/audio/indextts/stream", post(handle_indextts_stream))
+        .route("/audio/annotate", post(handle_indextts_annotate));
+
+    router.with_state(state)
 }
 
 fn resolve_tts_model_id(
@@ -364,10 +404,14 @@ struct SpeechRequest {
     /// Built-in preset ID or saved voice library name.
     #[serde(default)]
     voice: Option<String>,
+    /// Explicit built-in Voice Design preset ID (optional; merges with `instruct` when both set).
+    #[serde(default)]
+    preset: Option<String>,
     /// Output format: `wav` (default) or `pcm` (48 kHz mono signed 16-bit LE).
     #[serde(default = "default_wav", alias = "response_format")]
     response_format: String,
-    /// Playback speed multiplier (`0.5..=2.0`, default `1.0`).
+    /// Playback speed multiplier (`0.5..=2.0` for VoxCPM2, `0.25..=4.0` for IndexTTS, default
+    /// `1.0`).
     #[serde(default = "default_speed")]
     speed: f32,
     /// Pitch shift in semitones (`-6.0..=+6.0`, default `0.0`).
@@ -380,16 +424,43 @@ struct SpeechRequest {
     #[serde(default)]
     instruct: Option<String>,
     /// Optional CFM guidance scale (`0.5..=6.0`, default `2.0`).
-    #[serde(default, alias = "cfg_value")]
+    #[serde(default, alias = "cfg_value", alias = "cfg")]
     cfg_value: Option<f32>,
     /// Optional CFM ODE steps (`1..=50`, default `10`).
-    #[serde(default, alias = "inference_timesteps")]
+    #[serde(default, alias = "inference_timesteps", alias = "steps")]
     inference_timesteps: Option<usize>,
+    /// Enable CFG-Zero* projection scaling for VoxCPM2 (default `true`).
+    #[serde(default, alias = "use_cfg_zero_star")]
+    use_cfg_zero_star: Option<bool>,
+    /// Optional deterministic RNG seed.
+    #[serde(default)]
+    seed: Option<u64>,
+    /// Optional max audio patches per chunk for VoxCPM2 (`10..=8192`).
+    #[serde(default, alias = "max_tokens")]
+    max_tokens: Option<usize>,
+    /// Enable punctuation auto-chunking for VoxCPM2 (default `true`).
+    #[serde(default, alias = "auto_chunk")]
+    auto_chunk: Option<bool>,
+    /// Weighted length threshold per chunk for VoxCPM2 (`40..=1000`, default `180`).
+    #[serde(default, alias = "chunk_max_units")]
+    chunk_max_units: Option<usize>,
+    /// Streaming chunk patches for VoxCPM2 (`1..=8`, default `2`).
+    #[serde(default, alias = "stream_chunk_patches")]
+    stream_chunk_patches: Option<usize>,
+    /// Normalize Markdown/symbols before VoxCPM2 synthesis (default `true`).
+    #[serde(default, alias = "normalize_text")]
+    normalize_text: Option<bool>,
+    /// Retry badcase segments for VoxCPM2 (default `true`).
+    #[serde(default, alias = "retry_badcase")]
+    retry_badcase: Option<bool>,
+    /// Trim leading/trailing silence on reference audio via VAD (default `true`).
+    #[serde(default, alias = "trim_silence_vad")]
+    trim_silence_vad: Option<bool>,
     /// Optional base64-encoded WAV reference voice for zero-shot cloning.
-    #[serde(default, alias = "ref_audio_base64")]
+    #[serde(default, alias = "ref_audio_base64", alias = "refAudioWavBase64")]
     ref_audio_base64: Option<String>,
     /// Optional base64-encoded WAV prompt audio for continuation ("Ultimate Cloning").
-    #[serde(default, alias = "prompt_audio_base64")]
+    #[serde(default, alias = "prompt_audio_base64", alias = "promptAudioWavBase64")]
     prompt_audio_base64: Option<String>,
     /// Verbatim transcript corresponding to `prompt_audio_base64`.
     #[serde(default, alias = "prompt_text")]
@@ -404,20 +475,36 @@ struct SpeechRequest {
     /// (`[happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]`).
     #[serde(default, alias = "emo_vec", alias = "emo_vector")]
     emo_vector: Option<[f32; 8]>,
+    /// Optional compact emotion spec string for IndexTTS-2.5 (e.g.
+    /// `"melancholic:0.45,calm:0.25"`).
+    #[serde(default)]
+    emo: Option<String>,
     /// Optional emotion blending multiplier for IndexTTS-2.5 (`0.0..=2.0`, default `1.0`).
     #[serde(default, alias = "emo_alpha")]
     emo_alpha: Option<f32>,
     /// Optional base64-encoded emotion reference audio for IndexTTS-2.5.
     #[serde(default, alias = "emo_audio_base64")]
     emo_audio_base64: Option<String>,
-    /// Optional GPT sampling temperature for IndexTTS-2.5 (`0.05..=2.0`).
+    /// Optional paragraph pause in ms for IndexTTS-2.5 (`0..=5000`, default `600`).
+    #[serde(default, alias = "paragraph_pause_ms")]
+    paragraph_pause_ms: Option<u32>,
+    /// Optional output sample rate for IndexTTS-2.5 (`22050` or `48000`).
+    #[serde(default, alias = "sample_rate")]
+    sample_rate: Option<u32>,
+    /// Optional cross-segment prosody continuity for IndexTTS-2.5.
+    #[serde(default)]
+    continuity: bool,
+    /// Optional greedy decoding toggle for IndexTTS-2.5.
+    #[serde(default)]
+    greedy: bool,
+    /// Optional sampling temperature (`0.05..=2.0`).
     #[serde(default)]
     temperature: Option<f32>,
     /// Optional GPT top-k for IndexTTS-2.5 (`0..=8194`, default `3`).
     #[serde(default, alias = "top_k")]
     top_k: Option<u32>,
-    /// Optional explicit language hint (`"zh"` or `"en"`).
-    #[serde(default)]
+    /// Optional explicit language hint (`zh`, `en`, `zh/en`, `yue`, `ja`, `es`, `ar`).
+    #[serde(default, alias = "lang")]
     language: Option<String>,
 }
 
@@ -437,7 +524,8 @@ fn decode_optional_audio_b64(raw: Option<&str>) -> Result<Option<Vec<u8>>, Respo
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let bytes = BASE64.decode(s).map_err(|_| {
+    let payload = s.split_once(',').map_or(s, |(_, rhs)| rhs.trim());
+    let bytes = BASE64.decode(payload).map_err(|_| {
         api_error(
             StatusCode::BAD_REQUEST,
             "invalid_base64",
@@ -488,11 +576,11 @@ async fn handle_audio_speech(
             format!("`instruct` exceeds {MAX_INSTRUCT_BYTES} bytes"),
         );
     }
-    if !(0.5..=2.0).contains(&req.speed) {
+    if !(0.25..=4.0).contains(&req.speed) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_speed",
-            "`speed` must be in 0.5..=2.0",
+            "`speed` must be in 0.25..=4.0",
         );
     }
     if !(-6.0..=6.0).contains(&req.pitch_semitones) {
@@ -533,10 +621,16 @@ async fn handle_audio_speech(
                 ref_wav: ref_wav.as_deref(),
                 emo_wav: emo_wav.as_deref(),
                 emo_vector: req.emo_vector,
+                emo_spec: req.emo.as_deref(),
                 emo_alpha: req.emo_alpha,
                 speed: req.speed,
+                paragraph_pause_ms: req.paragraph_pause_ms,
+                sample_rate: req.sample_rate,
+                continuity: req.continuity,
                 temperature: req.temperature,
                 top_k: req.top_k,
+                seed: req.seed,
+                greedy: req.greedy,
                 language: req.language.as_deref(),
                 format: &format,
             },
@@ -550,15 +644,25 @@ async fn handle_audio_speech(
 
         let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
             let preview: String = text.chars().take(120).collect();
+            let meta_json = serde_json::json!({
+                "engine": "indextts",
+                "voice": req.voice,
+                "language": req.language,
+                "speed": req.speed,
+                "sampleRate": outcome.sample_rate,
+                "durationMs": outcome.duration_ms,
+                "elapsedMs": outcome.elapsed_ms,
+            });
             state
                 .artifacts
-                .put_bytes(
+                .put_bytes_with_metadata(
                     ModelCapability::Tts,
                     &model_id,
                     outcome.content_type,
                     outcome.ext,
                     &preview,
                     &outcome.payload,
+                    Some(meta_json),
                 )
                 .await
                 .ok()
@@ -590,6 +694,13 @@ async fn handle_audio_speech(
     }
 
     let _ = emo_wav;
+    if !(0.5..=2.0).contains(&req.speed) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_speed",
+            "`speed` must be in 0.5..=2.0 for VoxCPM2",
+        );
+    }
     let Some(loaded_vox) = lease.downcast_ref::<LoadedVoxCpm>() else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -599,12 +710,18 @@ async fn handle_audio_speech(
     };
     let handle = loaded_vox.handle();
 
-    let mut resolved_instruct = req.instruct.clone();
+    let mut resolved_instruct = req
+        .instruct
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let trim_vad = req.trim_silence_vad.unwrap_or(true);
     let mut voice_prompt = match VoicePrompt::from_wav_bytes(
         ref_wav.as_deref(),
         prompt_wav.as_deref(),
         req.prompt_text.clone(),
-        true,
+        trim_vad,
     ) {
         Ok(vp) => vp,
         Err(err) => {
@@ -616,6 +733,22 @@ async fn handle_audio_speech(
         }
     };
 
+    // Apply explicit `preset` (merging with additional `instruct` when both are provided).
+    if let Some(preset_id) = req
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(preset) = find_preset(preset_id)
+    {
+        resolved_instruct = match resolved_instruct {
+            Some(extra) if !extra.eq_ignore_ascii_case(preset.instruct) => {
+                Some(format!("{}, {extra}", preset.instruct))
+            }
+            _ => Some(preset.instruct.to_owned()),
+        };
+    }
+
     // Resolve named voice (built-in preset or saved VoiceStore profile) when no inline WAV was
     // supplied.
     if voice_prompt.is_none()
@@ -626,9 +759,12 @@ async fn handle_audio_speech(
             .filter(|v| !v.is_empty())
     {
         if let Some(preset) = find_preset(voice_id) {
-            if resolved_instruct.is_none() {
-                resolved_instruct = Some(preset.instruct.to_owned());
-            }
+            resolved_instruct = match resolved_instruct {
+                Some(extra) if !extra.eq_ignore_ascii_case(preset.instruct) => {
+                    Some(format!("{}, {extra}", preset.instruct))
+                }
+                _ => Some(preset.instruct.to_owned()),
+            };
         } else if let Ok(vname) = VoiceName::parse(voice_id) {
             let store = VoiceStore::open(VoiceStore::default_dir());
             if let Ok(store) = store
@@ -649,9 +785,18 @@ async fn handle_audio_speech(
         .pitch_semitones(req.pitch_semitones)
         .cfg_value(req.cfg_value.unwrap_or(2.0).clamp(0.5, 6.0))
         .inference_timesteps(req.inference_timesteps.unwrap_or(10).clamp(1, 50))
+        .use_cfg_zero_star(req.use_cfg_zero_star.unwrap_or(true))
+        .temperature(req.temperature.unwrap_or(1.0).clamp(0.1, 2.0))
+        .max_tokens(req.max_tokens.unwrap_or(2000).clamp(10, 8192))
+        .auto_chunk(req.auto_chunk.unwrap_or(true))
+        .chunk_max_units(req.chunk_max_units.unwrap_or(180).clamp(40, 1000))
+        .stream_chunk_patches(req.stream_chunk_patches.unwrap_or(2).clamp(1, 8))
+        .normalize_text(req.normalize_text.unwrap_or(true))
+        .retry_badcase(req.retry_badcase.unwrap_or(true))
         .build();
-    synth.instruct = resolved_instruct;
+    synth.instruct = resolved_instruct.clone();
     synth.voice_prompt = voice_prompt;
+    synth.seed = req.seed;
 
     let sample_rate = handle.sample_rate();
 
@@ -668,7 +813,11 @@ async fn handle_audio_speech(
                         let bytes = f32_pcm_to_s16le(&chunk.samples);
                         Some((Ok::<_, std::io::Error>(bytes), (rx, lease_guard)))
                     }
-                    Some(StreamEvent::Done(_) | StreamEvent::Error(_)) | None => {
+                    Some(StreamEvent::Error(err)) => {
+                        drop(lease_guard);
+                        Some((Err(std::io::Error::other(err.to_string())), (rx, None)))
+                    }
+                    Some(StreamEvent::Done(_)) | None => {
                         drop(lease_guard);
                         None
                     }
@@ -678,8 +827,11 @@ async fn handle_audio_speech(
         .boxed();
 
         let mut resp = Response::new(Body::from_stream(byte_stream));
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/pcm"));
+        if let Ok(ct) = HeaderValue::from_str(&format!(
+            "audio/pcm; rate={sample_rate}; channels=1; format=s16le"
+        )) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
         if let Ok(sr) = HeaderValue::from_str(&sample_rate.to_string()) {
             resp.headers_mut().insert("x-audio-sample-rate", sr);
         }
@@ -710,15 +862,32 @@ async fn handle_audio_speech(
 
     let artifact_id = if ext == "wav" && req.save_artifact.unwrap_or(true) {
         let preview: String = text.chars().take(120).collect();
+        let meta_json = serde_json::json!({
+            "engine": "voxcpm2",
+            "voice": req.voice.or(req.preset),
+            "instruct": resolved_instruct,
+            "speed": req.speed,
+            "pitchSemitones": req.pitch_semitones,
+            "preservePitch": req.preserve_pitch,
+            "sampleRate": sample_rate,
+            "durationSecs": stats.audio_duration_secs,
+            "rtf": stats.rtf,
+            "ttfaMs": stats.ttfa.as_millis(),
+            "elapsedMs": stats.elapsed.as_millis(),
+            "patches": stats.audio_patches,
+            "tokens": stats.text_tokens,
+            "promptCacheHit": stats.prompt_cache_hit,
+        });
         state
             .artifacts
-            .put_bytes(
+            .put_bytes_with_metadata(
                 ModelCapability::Tts,
                 handle.model_id(),
                 content_type,
                 ext,
                 &preview,
                 &payload,
+                Some(meta_json),
             )
             .await
             .ok()
@@ -734,11 +903,685 @@ async fn handle_audio_speech(
     if let Ok(dur) = HeaderValue::from_str(&format!("{:.0}", stats.audio_duration_secs * 1000.0)) {
         resp.headers_mut().insert("x-tensa-duration-ms", dur);
     }
+    if let Ok(elapsed) = HeaderValue::from_str(&stats.elapsed.as_millis().to_string()) {
+        resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+    }
+    if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", stats.rtf)) {
+        resp.headers_mut().insert("x-voxcpm-rtf", rtf);
+    }
+    if let Ok(ttfa) = HeaderValue::from_str(&stats.ttfa.as_millis().to_string()) {
+        resp.headers_mut().insert("x-voxcpm-ttfa-ms", ttfa);
+    }
+    if let Ok(dur_s) = HeaderValue::from_str(&format!("{:.2}", stats.audio_duration_secs)) {
+        resp.headers_mut().insert("x-voxcpm-duration-secs", dur_s);
+    }
+    if let Ok(peak) = HeaderValue::from_str(&format!(
+        "{:.1}",
+        stats.peak_memory_bytes as f64 / (1024.0 * 1024.0)
+    )) {
+        resp.headers_mut().insert("x-voxcpm-peak-memory-mb", peak);
+    }
+    if let Ok(patches) = HeaderValue::from_str(&stats.audio_patches.to_string()) {
+        resp.headers_mut().insert("x-voxcpm-patches", patches);
+    }
+    if let Ok(tokens) = HeaderValue::from_str(&stats.text_tokens.to_string()) {
+        resp.headers_mut().insert("x-voxcpm-tokens", tokens);
+    }
+    if let Ok(hit) = HeaderValue::from_str(if stats.prompt_cache_hit {
+        "true"
+    } else {
+        "false"
+    }) {
+        resp.headers_mut().insert("x-voxcpm-prompt-cache-hit", hit);
+    }
     if let Some(id) = artifact_id
         && let Ok(val) = HeaderValue::from_str(&id)
     {
         resp.headers_mut().insert("x-tensa-artifact-id", val);
     }
+    resp
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkPreviewRequest {
+    text: String,
+    #[serde(default, alias = "chunk_max_units")]
+    chunk_max_units: Option<usize>,
+}
+
+/// `POST /v1/audio/chunk-preview` — previews VoxCPM2 punctuation-aware long-text chunking.
+async fn handle_chunk_preview(Json(req): Json<ChunkPreviewRequest>) -> impl IntoResponse {
+    let max_units = req.chunk_max_units.unwrap_or(180).clamp(40, 1000);
+    let chunks = chunk_text(req.text.trim(), max_units);
+    Json(serde_json::json!({ "chunks": chunks, "chunkMaxUnits": max_units }))
+}
+
+/// `GET /v1/audio/voices/{name}` — inspect one saved cloned voice profile.
+async fn handle_get_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
+    let name = match VoiceName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_voice_name",
+                err.to_string(),
+            );
+        }
+    };
+    let store = match VoiceStore::open(VoiceStore::default_dir()) {
+        Ok(s) => s,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "voice_store_error",
+                err.to_string(),
+            );
+        }
+    };
+    match store.get(&name) {
+        Ok(meta) => Json(meta).into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, "voice_not_found", err.to_string()),
+    }
+}
+
+/// `GET /v1/audio/voices/{name}/audio/{kind}` — stream saved `ref` or `prompt` WAV for preview.
+async fn handle_get_voice_audio(
+    AxumPath((raw_name, raw_kind)): AxumPath<(String, String)>,
+) -> Response {
+    let name = match VoiceName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_voice_name",
+                err.to_string(),
+            );
+        }
+    };
+    let kind = match raw_kind.trim().to_ascii_lowercase().as_str() {
+        "ref" | "reference" => VoiceAudioKind::Reference,
+        "prompt" => VoiceAudioKind::Prompt,
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_audio_kind",
+                "audio kind must be `ref` or `prompt`",
+            );
+        }
+    };
+    let store = match VoiceStore::open(VoiceStore::default_dir()) {
+        Ok(s) => s,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "voice_store_error",
+                err.to_string(),
+            );
+        }
+    };
+    match store.read_audio_bytes(&name, kind) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response(),
+        Err(err) => api_error(
+            StatusCode::NOT_FOUND,
+            "voice_audio_not_found",
+            err.to_string(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VoxCPM2 LoRA Recording Studio Dataset endpoints (`/v1/audio/datasets*`)
+// ---------------------------------------------------------------------------
+
+fn open_dataset_store() -> Result<DatasetStore, Response> {
+    DatasetStore::open(DatasetStore::default_dir()).map_err(|err| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset_store_error",
+            err.to_string(),
+        )
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateDatasetRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default = "default_true", alias = "seed_default_prompts")]
+    seed_default_prompts: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddClipsRequest {
+    style: String,
+    text: String,
+    #[serde(default = "default_true", alias = "auto_split")]
+    auto_split: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateClipRequest {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    style: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveClipAudioRequest {
+    #[serde(alias = "audio_wav_base64", alias = "audioBase64")]
+    audio_wav_base64: String,
+}
+
+fn parse_recording_style(raw: &str) -> Result<RecordingStyle, Response> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "natural" | "casual" | "daily" => Ok(RecordingStyle::Natural),
+        "podcast" => Ok(RecordingStyle::Podcast),
+        "energetic" | "expressive" => Ok(RecordingStyle::Energetic),
+        "calm" | "gentle" | "warm" => Ok(RecordingStyle::Calm),
+        other => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_recording_style",
+            format!(
+                "unsupported recording style `{other}` (expected natural|podcast|energetic|calm)"
+            ),
+        )),
+    }
+}
+
+async fn handle_list_datasets() -> Response {
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.list() {
+        Ok(list) => Json(serde_json::json!({ "datasets": list })).into_response(),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset_list_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_create_dataset(Json(req): Json<CreateDatasetRequest>) -> Response {
+    let name = match DatasetName::parse(&req.name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.create(name, req.description, req.seed_default_prompts) {
+        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        Err(err) => api_error(
+            StatusCode::BAD_REQUEST,
+            "dataset_create_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_get_dataset(AxumPath(raw_name): AxumPath<String>) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.get(&name) {
+        Ok(record) => Json(record).into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, "dataset_not_found", err.to_string()),
+    }
+}
+
+async fn handle_delete_dataset(AxumPath(raw_name): AxumPath<String>) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.delete(&name) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, "dataset_not_found", err.to_string()),
+    }
+}
+
+async fn handle_add_dataset_clips(
+    AxumPath(raw_name): AxumPath<String>,
+    Json(req): Json<AddClipsRequest>,
+) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let style = match parse_recording_style(&req.style) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.add_clips(&name, style, &req.text, req.auto_split) {
+        Ok(clips) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "clips": clips })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, "add_clips_failed", err.to_string()),
+    }
+}
+
+async fn handle_update_dataset_clip(
+    AxumPath((raw_name, raw_clip)): AxumPath<(String, String)>,
+    Json(req): Json<UpdateClipRequest>,
+) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let clip_id = match ClipId::parse(&raw_clip) {
+        Ok(c) => c,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
+    };
+    let style = match req.style.as_deref() {
+        Some(s) => match parse_recording_style(s) {
+            Ok(parsed) => Some(parsed),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.update_clip(&name, &clip_id, req.text, style) {
+        Ok(clip) => Json(clip).into_response(),
+        Err(err) => api_error(
+            StatusCode::BAD_REQUEST,
+            "update_clip_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_delete_dataset_clip(
+    AxumPath((raw_name, raw_clip)): AxumPath<(String, String)>,
+) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let clip_id = match ClipId::parse(&raw_clip) {
+        Ok(c) => c,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.delete_clip(&name, &clip_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, "clip_not_found", err.to_string()),
+    }
+}
+
+async fn handle_get_dataset_clip_audio(
+    AxumPath((raw_name, raw_clip)): AxumPath<(String, String)>,
+) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let clip_id = match ClipId::parse(&raw_clip) {
+        Ok(c) => c,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.read_clip_audio(&name, &clip_id) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response(),
+        Err(err) => api_error(
+            StatusCode::NOT_FOUND,
+            "clip_audio_not_found",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_save_dataset_clip_audio(
+    AxumPath((raw_name, raw_clip)): AxumPath<(String, String)>,
+    Json(req): Json<SaveClipAudioRequest>,
+) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let clip_id = match ClipId::parse(&raw_clip) {
+        Ok(c) => c,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
+    };
+    let wav_bytes = match decode_optional_audio_b64(Some(&req.audio_wav_base64)) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "missing_audio",
+                "audioWavBase64 must not be empty",
+            );
+        }
+        Err(resp) => return resp,
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.save_clip_audio(&name, &clip_id, &wav_bytes) {
+        Ok(clip) => Json(clip).into_response(),
+        Err(err) => api_error(
+            StatusCode::BAD_REQUEST,
+            "save_clip_audio_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_clear_dataset_clip_audio(
+    AxumPath((raw_name, raw_clip)): AxumPath<(String, String)>,
+) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let clip_id = match ClipId::parse(&raw_clip) {
+        Ok(c) => c,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, "invalid_clip_id", err.to_string()),
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match store.clear_clip_audio(&name, &clip_id) {
+        Ok(clip) => Json(clip).into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, "clip_not_found", err.to_string()),
+    }
+}
+
+async fn handle_export_dataset(AxumPath(raw_name): AxumPath<String>) -> Response {
+    let name = match DatasetName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_dataset_name",
+                err.to_string(),
+            );
+        }
+    };
+    let store = match open_dataset_store() {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match tokio::task::spawn_blocking(move || store.export_voxcpm2(&name)).await {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err(err)) => api_error(
+            StatusCode::BAD_REQUEST,
+            "dataset_export_failed",
+            err.to_string(),
+        ),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset_export_panicked",
+            err.to_string(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IndexTTS-2.5 NDJSON Streaming & DeepSeek Director Annotation endpoints
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "indextts")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnnotateRequest {
+    input: String,
+    #[serde(default)]
+    poetry: Option<bool>,
+}
+
+/// `POST /v1/audio/annotate` — DeepSeek AI pacing & emotion annotation for IndexTTS-2.5.
+#[cfg(feature = "indextts")]
+async fn handle_indextts_annotate(
+    headers: HeaderMap,
+    Json(req): Json<AnnotateRequest>,
+) -> Response {
+    let api_key = headers
+        .get("x-deepseek-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match crate::indextts::annotate_script(&req.input, req.poetry, api_key).await {
+        Ok(script) => Json(serde_json::json!({ "script": script })).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, "annotate_failed", err),
+    }
+}
+
+/// `POST /v1/audio/indextts/stream` — NDJSON per-utterance streaming synthesis for IndexTTS-2.5.
+#[cfg(feature = "indextts")]
+async fn handle_indextts_stream(
+    State(state): State<TensaServerState>,
+    headers: HeaderMap,
+    Json(req): Json<SpeechRequest>,
+) -> Response {
+    let text = req.input.trim().to_owned();
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            format!("`input` must be non-empty and <= {MAX_TEXT_BYTES} bytes"),
+        );
+    }
+    if !(0.25..=4.0).contains(&req.speed) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_speed",
+            "`speed` must be in 0.25..=4.0",
+        );
+    }
+    let ref_wav = match decode_optional_audio_b64(req.ref_audio_base64.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let emo_wav = match decode_optional_audio_b64(req.emo_audio_base64.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let (model_id, lease) = match acquire_tts_lease(&state, &headers, req.model.as_deref()).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let Some(loaded_itts) = lease.downcast_ref::<crate::indextts::LoadedIndexTts>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "wrong_model_type",
+            format!("model `{model_id}` is not an IndexTTS-2.5 engine"),
+        );
+    };
+    let engine = loaded_itts.engine();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>(16);
+    let bg_state = state.clone();
+    let save_artifact = req.save_artifact.unwrap_or(true);
+
+    tokio::spawn(async move {
+        let tx_chunks = tx.clone();
+        let res = crate::indextts::synthesize_indextts_stream(
+            engine,
+            crate::indextts::IndexTtsSynthParams {
+                text: &text,
+                voice: req.voice.as_deref(),
+                ref_wav: ref_wav.as_deref(),
+                emo_wav: emo_wav.as_deref(),
+                emo_vector: req.emo_vector,
+                emo_spec: req.emo.as_deref(),
+                emo_alpha: req.emo_alpha,
+                speed: req.speed,
+                paragraph_pause_ms: req.paragraph_pause_ms,
+                sample_rate: req.sample_rate,
+                continuity: req.continuity,
+                temperature: req.temperature,
+                top_k: req.top_k,
+                seed: req.seed,
+                greedy: req.greedy,
+                language: req.language.as_deref(),
+                format: "wav",
+            },
+            tx_chunks,
+        )
+        .await;
+        drop(lease);
+
+        match res {
+            Ok((wav_bytes, sample_rate, duration_ms, elapsed_ms)) => {
+                let artifact_id = if save_artifact {
+                    let preview: String = text.chars().take(120).collect();
+                    bg_state
+                        .artifacts
+                        .put_bytes_with_metadata(
+                            ModelCapability::Tts,
+                            &model_id,
+                            "audio/wav",
+                            "wav",
+                            &preview,
+                            &wav_bytes,
+                            Some(serde_json::json!({
+                                "engine": "indextts",
+                                "voice": req.voice,
+                                "language": req.language,
+                                "speed": req.speed,
+                                "sampleRate": sample_rate,
+                                "durationMs": duration_ms,
+                                "elapsedMs": elapsed_ms,
+                            })),
+                        )
+                        .await
+                        .ok()
+                        .map(|m| m.id)
+                } else {
+                    None
+                };
+                let _ = tx
+                    .send(serde_json::json!({
+                        "event": "done",
+                        "sampleRate": sample_rate,
+                        "durationMs": duration_ms,
+                        "elapsedMs": elapsed_ms,
+                        "artifactId": artifact_id,
+                        "url": artifact_id.as_ref().map(|id| format!("/v1/artifacts/{id}")),
+                    }))
+                    .await;
+            }
+            Err(err) => {
+                let _ = tx
+                    .send(serde_json::json!({
+                        "event": "error",
+                        "error": err,
+                    }))
+                    .await;
+            }
+        }
+    });
+
+    let shutdown_rx = state.shutdown.subscribe();
+    let ndjson_stream =
+        futures_util::stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
+            tokio::select! {
+                biased;
+                () = crate::wait_shutdown_rx(&mut shutdown_rx) => None,
+                item = rx.recv() => item.map(|val| {
+                    let mut line = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                    line.push('\n');
+                    (Ok::<_, std::io::Error>(line.into_bytes()), (rx, shutdown_rx))
+                }),
+            }
+        })
+        .boxed();
+
+    let mut resp = Response::new(Body::from_stream(ndjson_stream));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+    );
     resp
 }
 

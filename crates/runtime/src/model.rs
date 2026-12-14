@@ -98,6 +98,13 @@ pub struct ModelSnapshot {
     /// Unix timestamp (seconds) when the model finished loading.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loaded_at_unix_s: Option<u64>,
+    /// Number of completed loads for this model in the current daemon lifetime (`0` indicates the
+    /// next/current load is a first-time cold startup).
+    #[serde(default)]
+    pub load_count: u32,
+    /// Unix timestamp (milliseconds) when the current `Loading` phase started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loading_started_at_unix_ms: Option<u64>,
 }
 
 /// Type-erased handle to a resident GPU model owned by [`crate::ModelManager`].
