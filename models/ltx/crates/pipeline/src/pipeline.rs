@@ -14,11 +14,12 @@ use ltx_core::{
     ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET, AudioLatentShape, DISTILLED_SIGMA_VALUES,
     GenerationConfig, STAGE_2_DISTILLED_SIGMA_VALUES, SpatioTemporalScaleFactors,
     TDP_DISTILLED_SIGMA_VALUES, VideoLatentShape, ancestral_euler_step_f32,
+    apply_frame_conditioning_f32,
 };
 use ltx_dit::LtxDitModel;
 use ltx_gemma::GemmaTextEncoder;
 use ltx_metal_runtime::{MetalContext, MetalOps, VaeMetalOps};
-use ltx_vae::{AudioVaeVocoder, ConvVideoDecoder, SpatialLatentUpsampler};
+use ltx_vae::{AudioVaeVocoder, ConvVideoDecoder, ConvVideoEncoder, SpatialLatentUpsampler};
 use serde::{Deserialize, Serialize};
 
 use crate::{ModelRegistry, PipelineError, StreamingMp4Muxer};
@@ -107,12 +108,14 @@ pub struct CacheStatus {
 
 type VaeChannelStats = (Vec<f32>, Vec<f32>);
 type StageBOutput = (Vec<f32>, VideoLatentShape, Option<Vec<f32>>);
+type EncodedFramePair = (Option<Vec<f32>>, Option<Vec<f32>>);
 
 #[derive(Default)]
 struct ModelCache {
     gemma: Option<GemmaTextEncoder>,
     dit: Option<LtxDitModel>,
     video_vae: Option<ConvVideoDecoder>,
+    video_vae_encoder: Option<ConvVideoEncoder>,
     audio_vae: Option<AudioVaeVocoder>,
     upscaler: Option<SpatialLatentUpsampler>,
     video_vae_stats: Option<VaeChannelStats>,
@@ -342,6 +345,92 @@ impl LtxPipeline {
         };
 
         // --------------------------------------------------------------------
+        // Optional I2V Keyframe Encoding (Video VAE Encoder)
+        // --------------------------------------------------------------------
+        let active_cond = cfg.conditioning.as_ref().filter(|c| c.is_active());
+        if let Some(cond) = active_cond {
+            cond.validate()?;
+        }
+        let (s1_first_lat, s1_last_lat, s2_first_lat, s2_last_lat) = if let Some(cond) = active_cond
+        {
+            emit(
+                &mut on_progress,
+                "stage_a_encode_image",
+                1,
+                1,
+                12.0,
+                "Encoding I2V conditioning keyframe(s) with 3D Video VAE Encoder...".to_owned(),
+            );
+            let encode_pair = |enc: &ConvVideoEncoder,
+                               w: usize,
+                               h: usize|
+             -> Result<EncodedFramePair, PipelineError> {
+                let first = cond
+                    .first_frame
+                    .as_ref()
+                    .map(|img| -> Result<Vec<f32>, PipelineError> {
+                        let resized = img.resize_rgb24(w, h)?;
+                        let (toks, _) = enc.encode_frame_tokens(&resized)?;
+                        Ok(toks)
+                    })
+                    .transpose()?;
+                let last = match (&cond.first_frame, &cond.last_frame) {
+                    (Some(f), Some(l)) if f == l => first.clone(),
+                    (_, Some(img)) => {
+                        let resized = img.resize_rgb24(w, h)?;
+                        let (toks, _) = enc.encode_frame_tokens(&resized)?;
+                        Some(toks)
+                    }
+                    _ => None,
+                };
+                Ok((first, last))
+            };
+
+            let (s1_f, s1_l, s2_f, s2_l) = if cache_dit_vae {
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.video_vae_encoder.is_none() {
+                    guard.video_vae_encoder = Some(ConvVideoEncoder::load(
+                        self.ctx.clone(),
+                        self.ops.clone(),
+                        self.vae_ops.clone(),
+                        &paths.video_vae,
+                    )?);
+                }
+                let Some(enc) = guard.video_vae_encoder.as_ref() else {
+                    unreachable!()
+                };
+                let (s1_f, s1_l) = encode_pair(enc, cfg.stage1_width, cfg.stage1_height)?;
+                let (s2_f, s2_l) = if cfg.two_stage {
+                    encode_pair(enc, cfg.stage1_width * 2, cfg.stage1_height * 2)?
+                } else {
+                    (None, None)
+                };
+                (s1_f, s1_l, s2_f, s2_l)
+            } else {
+                let enc = ConvVideoEncoder::load(
+                    self.ctx.clone(),
+                    self.ops.clone(),
+                    self.vae_ops.clone(),
+                    &paths.video_vae,
+                )?;
+                let (s1_f, s1_l) = encode_pair(&enc, cfg.stage1_width, cfg.stage1_height)?;
+                let (s2_f, s2_l) = if cfg.two_stage {
+                    encode_pair(&enc, cfg.stage1_width * 2, cfg.stage1_height * 2)?
+                } else {
+                    (None, None)
+                };
+                (s1_f, s1_l, s2_f, s2_l)
+            };
+            (s1_f, s1_l, s2_f, s2_l)
+        } else {
+            (None, None, None, None)
+        };
+        let cond_strength = active_cond.map_or(0.0, |c| c.strength);
+
+        // --------------------------------------------------------------------
         // Stage B: 22B Dual-Stream DiT (~19.7 GiB Residency)
         // --------------------------------------------------------------------
         let run_stage_b = |dit: &LtxDitModel,
@@ -357,6 +446,18 @@ impl LtxPipeline {
 
             let mut rng = GaussianRng::new(cfg.seed);
             let mut v_lat = rng.randn_vec(v_shape_s1.num_tokens() * 128);
+            if cond_strength > 0.0 {
+                let init_noise = v_lat.clone();
+                apply_frame_conditioning_f32(
+                    &mut v_lat,
+                    &init_noise,
+                    v_shape_s1,
+                    s1_first_lat.as_deref(),
+                    s1_last_lat.as_deref(),
+                    DISTILLED_SIGMA_VALUES[0],
+                    cond_strength,
+                )?;
+            }
             let mut a_lat = a_shape.map(|s| rng.randn_vec(s.num_tokens() * s.dit_channels()));
 
             let mut s1_noise_rng =
@@ -409,6 +510,17 @@ impl LtxPipeline {
                     ANCESTRAL_S_NOISE,
                     &mut v_next,
                 )?;
+                if cond_strength > 0.0 {
+                    apply_frame_conditioning_f32(
+                        &mut v_next,
+                        &v_eps,
+                        v_shape_s1,
+                        s1_first_lat.as_deref(),
+                        s1_last_lat.as_deref(),
+                        sigma_next,
+                        cond_strength,
+                    )?;
+                }
                 std::mem::swap(&mut v_lat, &mut v_next);
 
                 if let (Some(a_cur), Some(a_vel), Some(a_dst)) = (
@@ -534,6 +646,17 @@ impl LtxPipeline {
                         ANCESTRAL_S_NOISE,
                         &mut v_s2_next,
                     )?;
+                    if cond_strength > 0.0 {
+                        apply_frame_conditioning_f32(
+                            &mut v_s2_next,
+                            &eps,
+                            v_shape_s2,
+                            s2_first_lat.as_deref(),
+                            s2_last_lat.as_deref(),
+                            sigma_next,
+                            cond_strength,
+                        )?;
+                    }
                     std::mem::swap(&mut v_s2, &mut v_s2_next);
                 }
                 Ok((tokens_to_cthw(&v_s2, v_shape_s2), v_shape_s2, a_lat))

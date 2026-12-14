@@ -15,9 +15,10 @@ pub use rope::{
 pub use schedule::{
     ANCESTRAL_ETA, ANCESTRAL_NOISE_SEED_OFFSET, ANCESTRAL_S_NOISE,
     ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET, DISTILLED_SIGMA_VALUES, STAGE_2_DISTILLED_SIGMA_VALUES,
-    TDP_DISTILLED_SIGMA_VALUES, ancestral_euler_step_f32, euler_step_f32,
+    TDP_DISTILLED_SIGMA_VALUES, ancestral_euler_step_f32, apply_frame_conditioning_f32,
+    euler_step_f32,
 };
 pub use types::{
-    AudioLatentShape, DType, GenerationConfig, QualityPreset, QuantFormat,
-    SpatioTemporalScaleFactors, VideoLatentShape,
+    AudioLatentShape, DType, FrameImage, GenerationConfig, ImageConditioning, QualityPreset,
+    QuantFormat, SpatioTemporalScaleFactors, VideoLatentShape,
 };

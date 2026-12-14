@@ -5,11 +5,13 @@
 pub mod audio_decoder;
 pub mod upsampler;
 pub mod video_decoder;
+pub mod video_encoder;
 
 pub use audio_decoder::{AudioOutput, AudioVaeVocoder};
 use thiserror::Error;
 pub use upsampler::SpatialLatentUpsampler;
 pub use video_decoder::{ConvVideoDecoder, DecodedVideoFrames};
+pub use video_encoder::ConvVideoEncoder;
 
 /// Errors raised by `ltx-vae`.
 #[derive(Debug, Error)]

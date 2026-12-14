@@ -12,7 +12,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use ltx_core::QualityPreset;
+use base64::Engine as _;
+use ltx_core::{FrameImage, ImageConditioning, QualityPreset};
 use ltx_metal_runtime::MetalContext as LtxMetalContext;
 use ltx_pipeline::{LtxPipeline, ModelRegistry, ResidencyPolicy};
 use serde::Deserialize;
@@ -198,6 +199,42 @@ struct VideoGenerationApiRequest {
     /// Generate synchronized 48 kHz stereo audio (default `true`).
     #[serde(default = "default_true", alias = "enable_audio")]
     enable_audio: bool,
+    /// Optional first-frame keyframe image (base64 or `data:image/...;base64,...`) for I2V.
+    #[serde(default, alias = "first_image")]
+    image: Option<String>,
+    /// Optional last-frame keyframe image (base64 or data URI) for first-to-last interpolation.
+    #[serde(default, alias = "last_image")]
+    last_image: Option<String>,
+    /// When `true` with `image`, anchors both first and last frames to `image` for a seamless
+    /// loop.
+    #[serde(default, alias = "loop_image")]
+    loop_image: bool,
+    /// Conditioning strength in `(0.0, 1.0]` (default `0.95`).
+    #[serde(default, alias = "conditioning_strength")]
+    conditioning_strength: Option<f32>,
+}
+
+/// Maximum allowed base64 image payload size (16 MiB) to bound request memory.
+const MAX_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
+
+fn decode_base64_frame(raw: &str) -> Result<FrameImage, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IMAGE_BASE64_BYTES {
+        return Err(format!(
+            "image payload must be non-empty and <= {MAX_IMAGE_BASE64_BYTES} bytes"
+        ));
+    }
+    let b64 = trimmed
+        .split_once(";base64,")
+        .map_or(trimmed, |(_, rest)| rest);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("invalid base64 image payload: {e}"))?;
+    let dyn_img =
+        image::load_from_memory(&bytes).map_err(|e| format!("failed to decode image: {e}"))?;
+    let rgb = dyn_img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    FrameImage::new(w as usize, h as usize, rgb.into_raw()).map_err(|e| e.to_string())
 }
 
 fn default_balanced() -> String {
@@ -304,6 +341,42 @@ async fn handle_create_video_job(
             );
         }
         gen_cfg.text_context_len = ctx_len;
+    }
+
+    if req.image.is_some() || req.last_image.is_some() {
+        let strength = req.conditioning_strength.unwrap_or(0.95);
+        if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_conditioning_strength",
+                "`conditioningStrength` must be within (0.0, 1.0]",
+            );
+        }
+        let first_frame = match req.image.as_deref() {
+            Some(raw) => match decode_base64_frame(raw) {
+                Ok(f) => Some(f),
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_image", msg),
+            },
+            None => None,
+        };
+        let last_frame = if req.loop_image {
+            first_frame.clone()
+        } else {
+            match req.last_image.as_deref() {
+                Some(raw) => match decode_base64_frame(raw) {
+                    Ok(f) => Some(f),
+                    Err(msg) => {
+                        return api_error(StatusCode::BAD_REQUEST, "invalid_last_image", msg);
+                    }
+                },
+                None => None,
+            }
+        };
+        gen_cfg.conditioning = Some(ImageConditioning {
+            first_frame,
+            last_frame,
+            strength,
+        });
     }
 
     let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {

@@ -442,6 +442,10 @@ pub struct VideoCliOptions {
     pub fps: f32,
     pub seed: u64,
     pub no_audio: bool,
+    pub image: Option<PathBuf>,
+    pub last_image: Option<PathBuf>,
+    pub loop_image: bool,
+    pub conditioning_strength: Option<f32>,
     pub model: Option<String>,
     pub keep_alive: Option<String>,
     pub output: PathBuf,
@@ -451,7 +455,25 @@ pub struct VideoCliOptions {
 pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
     let client = reqwest::Client::new();
     let base = trim_base(&opts.url);
-    let payload = serde_json::json!({
+    let image_b64 = match opts.image {
+        Some(ref path) => {
+            let bytes = tokio::fs::read(path)
+                .await
+                .with_context(|| format!("failed to read first-frame image {}", path.display()))?;
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        None => None,
+    };
+    let last_image_b64 = match opts.last_image {
+        Some(ref path) => {
+            let bytes = tokio::fs::read(path)
+                .await
+                .with_context(|| format!("failed to read last-frame image {}", path.display()))?;
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        None => None,
+    };
+    let mut payload = serde_json::json!({
         "model": opts.model,
         "prompt": opts.prompt,
         "quality": opts.quality,
@@ -460,6 +482,20 @@ pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
         "seed": opts.seed,
         "enableAudio": !opts.no_audio,
     });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(img) = image_b64 {
+            obj.insert("image".to_owned(), serde_json::Value::String(img));
+        }
+        if let Some(img) = last_image_b64 {
+            obj.insert("lastImage".to_owned(), serde_json::Value::String(img));
+        }
+        if opts.loop_image {
+            obj.insert("loopImage".to_owned(), serde_json::Value::Bool(true));
+        }
+        if let Some(s) = opts.conditioning_strength {
+            obj.insert("conditioningStrength".to_owned(), serde_json::json!(s));
+        }
+    }
     let url = format!("{base}/v1/videos/generations");
     let mut req = client.post(&url).json(&payload);
     if let Some(ref ka) = opts.keep_alive {
