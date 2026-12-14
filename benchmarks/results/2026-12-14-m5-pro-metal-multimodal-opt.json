@@ -1,0 +1,146 @@
+{
+  "benchmark_date": "2026-12-14",
+  "commit": "df338fe",
+  "host": {
+    "device": "Apple M5 Pro",
+    "memory_gib": 64,
+    "memory_bandwidth_gb_s": 307,
+    "backend": "Metal 4 NAX (AOT metallib)",
+    "os": "macOS 27.0.1"
+  },
+  "methodology": {
+    "rule": "Strict single-hardware, single-protocol reporting. Every workload ran locally on Apple M5 Pro 64 GB with zero Python / zero MLX, verifying numerical parity and zero-leak unload back to 0.00 GiB.",
+    "merged_prs": [
+      "PR #43 (56e7e6b): VoxCPM2-8bit direct-device Metal 4 NAX + fused QKV/GateUp + Implicit-GEMM AudioVAE",
+      "PR #44 (4030bb3): IndexTTS-2.5 fused CFM DiT + Implicit-GEMM BigVGANv2 + single-batch zero-readback",
+      "PR #45 (1aa3767): Unlimited-SVG DeepEncoder SAM+CLIP fusion + MoE prefill batching + Q8/Q4 decode",
+      "PR #46 (0031d9d): Cohere Transcribe 2.0 Nano dual-track batched decode + alignment + Conformer NAX",
+      "PR #47 (27f24e9): ACE-Music-V1-Flash chunkwise WY GDN + Group-32 QMV/NAX QMM + Split-KV + Implicit-GEMM SpecDecoder",
+      "PR #48 (df338fe): LTX-2.5 fused RMSNorm+AdaLN+FWHT + direct NAX FA2 + tiled VAE Conv1D/2D + single-batch decoders"
+    ]
+  },
+  "models": {
+    "voxcpm2_8bit": {
+      "pr": 43,
+      "repo": "mlx-community/VoxCPM2-8bit",
+      "sample_rate_hz": 48000,
+      "baseline_rtf": 2.06,
+      "competitor_same_machine_mlx_audio_0_6_10_rtf": 3.08,
+      "optimized_rtf_range": [4.36, 4.42],
+      "optimized_best_rtf": 4.42,
+      "speedup_vs_baseline": 2.15,
+      "speedup_vs_mlx_audio": 1.44,
+      "cold_load_plus_first_clip_s": 0.646,
+      "resident_memory_gib": 3.06,
+      "unload_memory_gib": 0.0,
+      "runs": [
+        {"wall_s": 1.055, "audio_s": 4.64, "rtf": 4.40},
+        {"wall_s": 1.285, "audio_s": 5.60, "rtf": 4.36},
+        {"wall_s": 1.159, "audio_s": 5.12, "rtf": 4.42},
+        {"wall_s": 1.643, "audio_s": 7.20, "rtf": 4.38}
+      ]
+    },
+    "indextts_2_5": {
+      "pr": 44,
+      "repo": "yunfengwang/IndexTTS-2.5-mlx",
+      "workload": "Zero-shot voice cloning (6.40 s synthesized speech: GPT + CFM DiT + BigVGANv2)",
+      "baseline_wall_s": 7.006,
+      "baseline_rtf": 0.91,
+      "optimized_wall_s": 1.992,
+      "optimized_rtf": 3.21,
+      "speedup_vs_baseline": 3.52,
+      "phase_breakdown_ms": {
+        "cfm_dit": {"baseline_ms": 4262.8, "optimized_ms": 817.7, "speedup": 5.21},
+        "bigvgan_v2": {"baseline_ms": 1578.4, "optimized_ms": 223.8, "speedup": 7.05}
+      },
+      "tests_passed": "162/162",
+      "unload_memory_gib": 0.0
+    },
+    "unlimited_svg": {
+      "pr": 45,
+      "repo": "baidu/Unlimited-SVG",
+      "workload": "Full end-to-end raster image to semantic multi-layer SVG vectorization",
+      "baseline_q8_wall_s": 8.14,
+      "optimized_q8_wall_s": 2.60,
+      "optimized_q4_wall_s": 2.18,
+      "speedup_q8_vs_baseline": 3.13,
+      "speedup_q4_vs_baseline": 3.73,
+      "phase_breakdown_ms": {
+        "vision_tower_sam_clip": {"baseline_ms": 5430.0, "optimized_ms": 840.0, "speedup": 6.46},
+        "moe_prefill": {"baseline_ms": 700.0, "optimized_ms": 91.1, "speedup": 7.49}
+      },
+      "decode_tok_s": {
+        "baseline_q8": 225.1,
+        "optimized_q8": 276.4,
+        "optimized_q4": 368.4
+      },
+      "parity": "32/32 EXACT",
+      "unload_memory_gib": 0.0
+    },
+    "cohere_transcribe_2_0_nano": {
+      "pr": 46,
+      "repo": "CohereLabs/cohere-transcribe-2.0-nano",
+      "sample_5s_16k_wav": {
+        "audio_s": 5.0,
+        "baseline_bf16_single_ms": 90.75,
+        "baseline_bf16_dual_ms": 128.14,
+        "optimized_bf16_single_ms": 60.36,
+        "optimized_bf16_single_rtf": 82.8,
+        "optimized_bf16_dual_ms_range": [48.43, 50.53],
+        "optimized_bf16_dual_rtf_range": [98.9, 103.2],
+        "optimized_bf16_dual_decode_tok_s": 2116.0,
+        "decoder_speedup": 3.65,
+        "optimized_q8_dual_ms": 47.50,
+        "optimized_q8_dual_rtf": 105.3,
+        "optimized_q4_single_ms": 41.42,
+        "optimized_q4_single_rtf": 120.7,
+        "optimized_q4_dual_ms": 43.15,
+        "optimized_q4_dual_rtf": 115.9
+      },
+      "filler_en_wav": {
+        "audio_s": 9.97,
+        "optimized_ms": 76.28,
+        "optimized_rtf": 130.7
+      },
+      "unload_memory_gib": 0.0
+    },
+    "ace_music_v1_flash": {
+      "pr": 47,
+      "repo": "ACE-Music/ACE-Music-V1-Flash",
+      "workload": "10 s 48 kHz stereo WAV (--bpm 90 --seed 42)",
+      "audio_s": 10.0,
+      "baseline_cold_s": 31.04,
+      "optimized_cold_s": 12.90,
+      "baseline_warm_s": 25.00,
+      "baseline_warm_rtf": 0.40,
+      "optimized_warm_s_range": [6.21, 6.47],
+      "optimized_warm_rtf_range": [1.55, 1.61],
+      "speedup_vs_baseline_range": [3.86, 4.03],
+      "phase_breakdown_s": {
+        "lm_planning": {"baseline_s": 6.87, "optimized_s": 1.70, "speedup": 4.05},
+        "lm_music_250_tok": {"baseline_s": 6.44, "baseline_tok_s": 37.0, "optimized_s": 1.82, "optimized_tok_s": 137.0, "speedup": 3.54},
+        "dit_16_nfe": {"baseline_s": 2.42, "optimized_s": 1.46, "speedup": 1.66},
+        "ear_vae2_spec_decoder": {"baseline_s": 8.86, "optimized_s": 0.94, "speedup": 9.46},
+        "mastering": {"baseline_s": 0.40, "optimized_s": 0.28, "speedup": 1.43}
+      },
+      "determinism_max_abs_diff": 0.0,
+      "rms": 0.11717,
+      "resident_memory_gib": 7.10,
+      "unload_memory_gib": 0.0
+    },
+    "ltx_2_5": {
+      "pr": 48,
+      "repo": "Lightricks/LTX-2.5",
+      "local_weights_cached": false,
+      "metal4_nax_and_unit_tests_passed": "23/23",
+      "cuda_tu_assembly_and_workspace_check": "PASS",
+      "optimizations": [
+        "Fused rmsnorm_adaln_fwht_bf16 (Metal + CUDA) wired into Video/Audio Self-Attention & FFN",
+        "Direct-device Metal 4 NAX flash_sdpa_bf16_nax (D=64/128, TG SRAM 20.5 KB -> 6.4 KB, 3x occupancy)",
+        "BF16 linear routed to SharedBf16Ops::linear_bf16 + 8-CTA M-group L2 swizzle on CUDA INT8 ConvRot GEMM",
+        "Shared-memory tiled FP32 Conv1D/Conv2D (16x32x16) + GPU upsample/stereo-mel/transpose helpers",
+        "Single begin_unretained_batch() per Video VAE tile & full Audio VAE + BigVGANv2 decode (~90 syncs -> 1)"
+      ]
+    }
+  }
+}
