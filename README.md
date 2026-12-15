@@ -62,7 +62,7 @@ All 7 models ran end-to-end through the single unified Rust binary and verified 
 
 | Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80+) | Resident → Unload VRAM |
 | :--- | :--- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`277.5`** (`B=1`, `2.19×` vLLM; `282.7` 4b) · **`1,985.5`** Distinct (`1.01×` vLLM) · **`2,309.1`** (`2,594.8` 4b) Same (`B=32`) | `32.9 GiB -> 0.00 GiB` |
+| **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`265.9`** (`B=1`, `2.10×` vLLM) · **`2,431.6`** Distinct (`1.23×` vLLM; `2,270.5` `t0.7`) · **`3,503.1`** Same (`1.60×` vLLM; `4,030.0` burst) (`B=32`) | `31.9–32.9 GiB -> 0.00 GiB` |
 | **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`74.8 ms`** dual (`77.0× RT`, `2.09×` `faster-whisper`) · `77.1 ms` single (`5.76 s` WAV) | `1.17–1.57 GiB -> 0.00 GiB` |
 | **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`4.40× RT`** (`1.17 s` / `5.12 s` audio, `+11%` vs prior `3.96×`) | `3.06–3.57 GiB -> 0.00 GiB` |
 | **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`3.65× RT`** (`1.40 s` / `5.12 s` audio, **`3.44×`** speedup vs prior `5.19 s`) | `2.15–3.59 GiB -> 0.00 GiB` |
@@ -78,18 +78,18 @@ Source: [`2026-12-14-a100-80gb-unified-shootout.json`](benchmarks/results/2026-1
 
 #### A1. Full OpenAI HTTP/SSE Matrix (`tensa serve` vs `vllm serve 0.35.0` & `Ollama 0.40.22`)
 
-| Exact Same-Workload Comparison (A100-80GB HTTP/SSE, `256t`) | **`tensa serve`** Lossless 8b + INT8 GDN *(Greedy / `temp=0.7`)* | **`vllm serve 0.35.0`** `AWQ-INT4` *(Greedy / `temp=0.7`)* | Same-Host Speedup |
+| Exact Same-Workload Comparison (A100-80GB HTTP/SSE, `256t`) | **`tensa serve`** 4b Marlin + INT8 GDN *(Greedy / `temp=0.7`)* | **`vllm serve 0.35.0`** `AWQ-INT4` *(Greedy / `temp=0.7`)* | Same-Host Speedup |
 | :--- | ---: | ---: | :--- |
-| **Warm-Cache Startup Time** | **`19.7 s`** (incl. Marlin repack) | `141.1 s` (weights + graph capture) | **`tensa` 7.2× faster** |
-| **Resident VRAM → After Unload** | **`32.9 GiB -> 0.00 GiB`** (`0` alloc) | `70.2 GiB` (permanently locked) | **`tensa` saves 37.3 GiB & frees 100%** |
-| **Solo `B = 1`** *(Ollama `0.40.22`: `98.0 tok/s`)* | **`277.5`** / **`252.4 tok/s`** *(4b dense: `282.7 / 243.5`)* | `126.8` / `124.9 tok/s` | **`tensa` 2.19× / 2.02×** (`2.88×` Ollama) |
-| **Distinct `B = 4`** | **`625.9`** / **`554.4 tok/s`** | `430.1` / `423.4 tok/s` | **`tensa` 1.46× / 1.31×** |
-| **Distinct `B = 8`** | **`935.5`** / **`912.8 tok/s`** *(4b: `958.2 / 854.0`)* | `706.8` / `699.2 tok/s` | **`tensa` 1.32–1.36× / 1.31×** |
-| **Distinct `B = 16`** | **`1,344.7`** / **`1,293.5 tok/s`** *(4b: `1,383.8 / 1,288.9`)* | `1,201.1` / `1,182.1 tok/s` | **`tensa` 1.12–1.15× / 1.09×** |
-| **Distinct `B = 32`** | **`1,985.5`** / `1,844.7 tok/s` *(4b: `1,943.7 / 1,865.4`)* | `1,972.8` / **`1,945.0 tok/s`** | **`tensa` 1.01× Greedy** (`0.95–0.96×` `t0.7`, `94.5%` GPU busy) |
-| **SamePrompt `B = 8`** | **`1,071.2`** / **`990.1 tok/s`** *(4b: `1,279.9 / 1,117.4`)* | `742.4` / `725.7 tok/s` | **`tensa` 1.44–1.72× / 1.36–1.54×** |
-| **SamePrompt `B = 16`** | **`1,706.1`** / **`1,581.4 tok/s`** *(4b: `1,825.1 / 1,700.0`)* | `1,302.8` / `1,258.6 tok/s` | **`tensa` 1.31–1.40× / 1.26–1.35×** |
-| **SamePrompt `B = 32`** | **`2,309.1`** / **`2,299.2 tok/s`** *(4b: `2,594.8 / 2,452.7`)* | `2,195.8` / `2,096.2 tok/s` | **`tensa` 1.05–1.18× / 1.10–1.17×** |
+| **Warm-Cache Startup Time** | **`20.35 s`** (`19.9 s` lossless 8b, incl. repack) | `141.1 s` (weights + graph capture) | **`tensa` 6.9–7.1× faster** |
+| **Resident VRAM → After Unload** | **`31.9 GiB -> 0.00 GiB`** (`32.9` 8b, `0` alloc) | `70.2 GiB` (permanently locked) | **`tensa` saves 38.3 GiB & frees 100%** |
+| **Solo `B = 1`** *(Ollama `0.40.22`: `98.0 tok/s`)* | **`259.5`** / **`242.1 tok/s`** *(8b: `265.9 / 232.4`)* | `126.8` / `124.9 tok/s` | **`tensa` 2.05× / 1.94×** (`2.65×` Ollama) |
+| **Distinct `B = 4`** | **`581.5`** / **`519.6 tok/s`** *(8b: `597.9 / 537.8`)* | `430.1` / `423.4 tok/s` | **`tensa` 1.35× / 1.23×** (`1.39×` 8b) |
+| **Distinct `B = 8`** | **`1,138.0`** / **`1,044.2 tok/s`** *(8b: `1,148.8 / 988.3`)* | `706.8` / `699.2 tok/s` | **`tensa` 1.61× / 1.49×** (`1.63×` 8b) |
+| **Distinct `B = 16`** | **`1,715.7`** / **`1,524.9 tok/s`** *(8b: `1,725.2 / 1,481.6`)* | `1,201.1` / `1,182.1 tok/s` | **`tensa` 1.43× / 1.29×** (`1.44×` 8b) |
+| **Distinct `B = 32`** *(warm burst: `2,573.6 / 2,475.2`)* | **`2,431.6`** / **`2,270.5 tok/s`** *(8b: `2,388.5 / 2,119.4`)* | `1,972.8` / `1,945.0 tok/s` | **`tensa` 1.23× / 1.17×** (`1.30× / 1.27×` burst) |
+| **SamePrompt `B = 8`** | **`1,617.6`** / **`1,290.5 tok/s`** *(8b: `1,455.5 / 1,316.3`)* | `742.4` / `725.7 tok/s` | **`tensa` 2.18× / 1.78×** |
+| **SamePrompt `B = 16`** | **`2,375.6`** / **`2,106.0 tok/s`** *(8b: `2,392.1 / 1,895.7`)* | `1,302.8` / `1,258.6 tok/s` | **`tensa` 1.82× / 1.67×** |
+| **SamePrompt `B = 32`** *(warm burst: `4,030.0`)* | **`3,503.1`** / **`2,885.0 tok/s`** *(8b: `3,487.9 / 2,791.0`)* | `2,195.8` / `2,096.2 tok/s` | **`tensa` 1.60× / 1.38×** (`1.84×` burst) |
 
 #### A2. Pure Engine Decode Ceiling (`m5_batched_decode_bench`, Lossless 8b + INT8 GDN + 1-Step Overlap, `B = 1..128`)
 
@@ -98,7 +98,7 @@ Source: [`2026-12-14-a100-80gb-unified-shootout.json`](benchmarks/results/2026-1
 | **`B = 1 / 2 / 4`** | **`187.4` / `301.5` / `435.4`** | `B=2`: **`389.8`** (`K=2`) · `B=4`: **`639.9`** (`K=2`) | — | `B=1` `5.34 ms/step` (`step1=EXACT`) |
 | **`B = 8`** | **`755.9 tok/s`** (`10.58 ms`) | **`998.8`** (`K=2`, 4b `1,016.7`) / **`913.2`** (`K=1`) | **`1,366.7 tok/s`** (`11.11 ms/cyc`, `EXACT`) | Stochastic `temp=0.7` within 3.5% of greedy |
 | **`B = 16`** | **`1,139.4 tok/s`** (`14.04 ms`) | **`1,479.6`** (`4b: 1,492.6`) / **`1,431.1 tok/s`** | **`1,971.1`** / **`1,766.6 tok/s`** | `81.3%` Distinct / `90.8%` SamePrompt accept |
-| **`B = 32`** | **`1,782.1 tok/s`** (`17.96 ms`) | **`2,228.2`** (`K=2`) / **`2,085.4 tok/s`** (`K=1`) | **`3,049.6`** / **`2,555.7 tok/s`** | Single-Graph `K=2` hits **2,228 tok/s Distinct** (`94.5%` GPU busy) |
+| **`B = 32`** | **`1,782.1 tok/s`** (`17.96 ms`) | **`3,256.8`** (`4b K=2`, `22.95 ms`) / **`2,960.7`** (`8b K=2`) | **`3,049.6`** / **`2,555.7 tok/s`** | RFC-132 `K=2` Distinct hits **3,257 tok/s (`1.65×` vLLM)** (`0` spills) |
 | **`B = 64`** | **`2,699.4 tok/s`** (`23.71 ms`) | **`3,088.5`** (`4b: 3,154.3`) / **`2,935.2 tok/s`** | **`3,912.0`** / **`3,484.9 tok/s`** | Breaks **3,154 tok/s Distinct** (`--dense-bits 4`) |
 | **`B = 128`** | **`3,662.0 tok/s`** (`34.95 ms`) | **`3,794.0`** / **`3,598.0 tok/s`** | **`4,392.2`** / **`4,101.4 tok/s`** | **4,392 tok/s Peak** (`15.23 MiB/session` INT8 GDN) |
 

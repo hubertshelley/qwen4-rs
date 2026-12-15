@@ -139,7 +139,7 @@ fn main() -> Result<()> {
                 .flatten()
         })
         .unwrap_or(1)
-        .clamp(1, 2);
+        .clamp(1, 3);
     let gdn_fp16 = args.iter().any(|a| a == "--gdn-fp16");
     let gdn_int8 = args.iter().any(|a| a == "--gdn-int8");
     let temperature: f32 = args
@@ -321,7 +321,21 @@ fn main() -> Result<()> {
             let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                 warmup_caches.iter_mut().collect();
             let wslots = make_slots(wstep);
-            if use_mtp && b >= 2 && mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
+            if use_mtp && b >= 2 && mtp_k == 3 && model.can_batched_mtp_k3(&refs_mut) {
+                let outcomes = model.step_batched_mtp_k3_decode_sampled(
+                    &warmup_toks,
+                    &[],
+                    &max_accept_all,
+                    Some(&wslots),
+                    &mut refs_mut,
+                    &mut ws,
+                )?;
+                for (dst, out) in warmup_toks.iter_mut().zip(outcomes.iter()) {
+                    if let Some(&last) = out.tokens().last() {
+                        *dst = i32::try_from(last).unwrap_or(0);
+                    }
+                }
+            } else if use_mtp && b >= 2 && mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
                 let outcomes = model.step_batched_mtp_k2_decode_sampled(
                     &warmup_toks,
                     &[],
@@ -371,7 +385,17 @@ fn main() -> Result<()> {
                 let mut refs_mut: Vec<&mut ModelCache<DefaultBackend>> =
                     caches.iter_mut().collect();
                 let step_slots = make_slots(cycles + 10);
-                let outcomes = if mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
+                let outcomes = if mtp_k == 3 && model.can_batched_mtp_k3(&refs_mut) {
+                    active_k = 3;
+                    model.step_batched_mtp_k3_decode_sampled(
+                        &cur_toks,
+                        &[],
+                        &max_accept_all,
+                        Some(&step_slots),
+                        &mut refs_mut,
+                        &mut ws,
+                    )?
+                } else if mtp_k == 2 && model.can_batched_mtp_k2(&refs_mut) {
                     active_k = 2;
                     model.step_batched_mtp_k2_decode_sampled(
                         &cur_toks,

@@ -285,3 +285,337 @@ fn test_should_match_cpu_reference_across_narrow_m1_to_m4_and_tc_buckets()
     );
     Ok(())
 }
+
+#[test]
+fn test_should_match_cpu_reference_on_p0_unified_tc_combine_and_router()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ctx = tensa_cuda::CudaContext::open()?;
+    let pipes = Qwen4Kernels::load(&ctx)?;
+    if !pipes.has_marlin() {
+        return Ok(());
+    }
+
+    // Exercise P0 unified single-kernel TC MoE (`BN_OUT=64`, `BN=128`, L2-hot zero-atomicAdd
+    // `expert_out` + `combine_shared` unrolled `top_k=8`) AND 3-stage `BN=16` TC router at
+    // real Qwen4 `E=256, top_k=8` shape!
+    let e = 256_u32;
+    let d = 512_u32;
+    let i_dim = 192_u32;
+    let top_k = 8_u32;
+    let s = 32_u32;
+    let g = 64_u32;
+    let total_slots = (s * top_k) as usize;
+    let mut seed = 0x1320_0001_dead_beef_u64;
+
+    let x_host = make_bf16((s * d) as usize, &mut seed, 0.35);
+    let gate_w_router_host = make_bf16((e * d) as usize, &mut seed, 0.15);
+    let shared_out_host = make_bf16((s * d) as usize, &mut seed, 0.3);
+    let shared_gate_host = make_bf16(s as usize, &mut seed, 0.4);
+
+    let x_buf = ctx.buffer_from_slice(&x_host)?;
+    let gate_w_router_buf = ctx.buffer_from_slice(&gate_w_router_host)?;
+    let shared_out_buf = ctx.buffer_from_slice(&shared_out_host)?;
+    let shared_gate_buf = ctx.buffer_from_slice(&shared_gate_host)?;
+    let router_logits_buf = ctx.alloc_zeroed_buffer((s * e) as usize * 4, Placement::Host)?;
+    let top_idx_buf = ctx.alloc_zeroed_buffer(total_slots * 4, Placement::Host)?;
+    let top_w_buf = ctx.alloc_zeroed_buffer(total_slots * 4, Placement::Host)?;
+
+    // 1. Verify P0 3-stage `BN=16` TC router (`moe_router_topk`).
+    {
+        let mut batch = ctx.begin_concurrent_batch(false)?;
+        pipes.moe_router_topk(
+            &mut batch,
+            x_buf.view(),
+            gate_w_router_buf.view(),
+            router_logits_buf.view(),
+            top_idx_buf.view(),
+            top_w_buf.view(),
+            MoeParams {
+                s,
+                d,
+                i: i_dim,
+                e,
+                top_k,
+                g,
+            },
+        )?;
+        batch.commit_and_wait()?;
+    }
+    let mut gpu_logits = vec![0.0_f32; (s * e) as usize];
+    router_logits_buf.read_into(&mut gpu_logits)?;
+    let mut max_router_diff = 0.0_f32;
+    for tok in 0..(s as usize) {
+        for ex in 0..(e as usize) {
+            let mut acc = 0.0_f32;
+            for c in 0..(d as usize) {
+                acc += x_host[tok * (d as usize) + c].to_f32()
+                    * gate_w_router_host[ex * (d as usize) + c].to_f32();
+            }
+            let diff = (gpu_logits[tok * (e as usize) + ex] - acc).abs();
+            max_router_diff = max_router_diff.max(diff);
+        }
+    }
+    assert!(
+        max_router_diff < 5e-2,
+        "P0 BN=16 TC router logits mismatch: max_diff={max_router_diff:.5}"
+    );
+
+    // 2. Verify P0 unified TC MoE (`BN_OUT=64` + `BN=128` L2-hot `expert_out` + `combine_shared`).
+    let mut top_idx_host = vec![0_i32; total_slots];
+    let mut top_w_host = vec![0.0_f32; total_slots];
+    top_idx_buf.read_into(&mut top_idx_host)?;
+    top_w_buf.read_into(&mut top_w_host)?;
+
+    let e_small = 32_u32;
+    for id in &mut top_idx_host {
+        *id = (*id).rem_euclid(e_small as i32);
+    }
+    let top_idx_small = ctx.buffer_from_slice(&top_idx_host)?;
+
+    let (gate_w, gate_s, gate_b, gate_f32) = make_4b_experts(
+        e_small as usize,
+        i_dim as usize,
+        d as usize,
+        g as usize,
+        &mut seed,
+    );
+    let (up_w, up_s, up_b, up_f32) = make_4b_experts(
+        e_small as usize,
+        i_dim as usize,
+        d as usize,
+        g as usize,
+        &mut seed,
+    );
+    let (down_w, down_s, down_b, down_f32) = make_4b_experts(
+        e_small as usize,
+        d as usize,
+        i_dim as usize,
+        g as usize,
+        &mut seed,
+    );
+    let gate_w_buf = ctx.buffer_from_slice(&gate_w)?;
+    let gate_s_buf = ctx.buffer_from_slice(&gate_s)?;
+    let gate_b_buf = ctx.buffer_from_slice(&gate_b)?;
+    let up_w_buf = ctx.buffer_from_slice(&up_w)?;
+    let up_s_buf = ctx.buffer_from_slice(&up_s)?;
+    let up_b_buf = ctx.buffer_from_slice(&up_b)?;
+    let down_w_buf = ctx.buffer_from_slice(&down_w)?;
+    let down_s_buf = ctx.buffer_from_slice(&down_s)?;
+    let down_b_buf = ctx.buffer_from_slice(&down_b)?;
+
+    let mut repack_batch = ctx.begin_concurrent_batch(false)?;
+    let gu_marlin = pipes.marlin_repack_gate_up(
+        &ctx,
+        &mut repack_batch,
+        gate_w_buf.view(),
+        gate_s_buf.view(),
+        gate_b_buf.view(),
+        up_w_buf.view(),
+        up_s_buf.view(),
+        up_b_buf.view(),
+        e_small,
+        i_dim,
+        d,
+        4,
+        g,
+    )?;
+    let down_marlin = pipes.marlin_repack_3d(
+        &ctx,
+        &mut repack_batch,
+        down_w_buf.view(),
+        down_s_buf.view(),
+        down_b_buf.view(),
+        e_small,
+        d,
+        i_dim,
+        4,
+        g,
+    )?;
+    repack_batch.commit_and_wait()?;
+
+    let expert_offsets =
+        ctx.alloc_zeroed_buffer(((e_small + 1) * 4) as usize, Placement::Device)?;
+    let sorted_slots = ctx.alloc_zeroed_buffer(total_slots * 4, Placement::Device)?;
+    let inter_buf =
+        ctx.alloc_zeroed_buffer(total_slots * (i_dim as usize) * 2, Placement::Device)?;
+    let expert_out = ctx.alloc_zeroed_buffer(total_slots * (d as usize) * 2, Placement::Device)?;
+    let block_out = ctx.alloc_zeroed_buffer((s * d) as usize * 2, Placement::Host)?;
+
+    let moe_p = MoeParams {
+        s,
+        d,
+        i: i_dim,
+        e: e_small,
+        top_k,
+        g,
+    };
+    let mut batch = ctx.begin_concurrent_batch(false)?;
+    pipes.moe_build_marlin_tasks(
+        &mut batch,
+        top_idx_small.view(),
+        expert_offsets.view(),
+        sorted_slots.view(),
+        moe_p,
+    )?;
+    batch.barrier()?;
+    pipes.moe_marlin_gate_up_f32_4b(
+        &mut batch,
+        x_buf.view(),
+        sorted_slots.view(),
+        gu_marlin.as_view(),
+        inter_buf.view(),
+        moe_p,
+    )?;
+    batch.barrier()?;
+    pipes.moe_marlin_down_and_combine_4b(
+        &mut batch,
+        inter_buf.view(),
+        sorted_slots.view(),
+        top_w_buf.view(),
+        down_marlin.as_view(),
+        expert_out.view(),
+        shared_out_buf.view(),
+        shared_gate_buf.view(),
+        block_out.view(),
+        moe_p,
+    )?;
+    batch.commit_and_wait()?;
+
+    let mut gpu_bf16 = vec![bf16::ZERO; (s * d) as usize];
+    block_out.read_into(&mut gpu_bf16)?;
+
+    let mut cpu_out = vec![0.0_f32; (s * d) as usize];
+    for tok in 0..(s as usize) {
+        let sg = shared_gate_host[tok].to_f32();
+        let sig = 1.0_f32 / (1.0_f32 + (-sg).exp());
+        for col in 0..(d as usize) {
+            cpu_out[tok * (d as usize) + col] =
+                sig * shared_out_host[tok * (d as usize) + col].to_f32();
+        }
+        for k_i in 0..(top_k as usize) {
+            let slot = tok * (top_k as usize) + k_i;
+            let ex = top_idx_host[slot] as usize;
+            let wt = top_w_host[slot];
+            let mut inter = vec![0.0_f32; i_dim as usize];
+            for r in 0..(i_dim as usize) {
+                let mut g_acc = 0.0_f32;
+                let mut u_acc = 0.0_f32;
+                let w_off = (ex * (i_dim as usize) + r) * (d as usize);
+                for c in 0..(d as usize) {
+                    let xv = x_host[tok * (d as usize) + c].to_f32();
+                    g_acc += xv * gate_f32[w_off + c];
+                    u_acc += xv * up_f32[w_off + c];
+                }
+                let silu = g_acc / (1.0_f32 + (-g_acc).exp());
+                inter[r] = bf16::from_f32(silu * u_acc).to_f32();
+            }
+            for col in 0..(d as usize) {
+                let mut acc = 0.0_f32;
+                let w_off = (ex * (d as usize) + col) * (i_dim as usize);
+                for r in 0..(i_dim as usize) {
+                    acc += inter[r] * down_f32[w_off + r];
+                }
+                cpu_out[tok * (d as usize) + col] += bf16::from_f32(wt * acc).to_f32();
+            }
+        }
+    }
+
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (g_v, c_v) in gpu_bf16.iter().zip(cpu_out.iter()) {
+        let gf = g_v.to_f32();
+        assert!(gf.is_finite(), "non-finite GPU output");
+        dot += f64::from(gf) * f64::from(*c_v);
+        na += f64::from(gf) * f64::from(gf);
+        nb += f64::from(*c_v) * f64::from(*c_v);
+    }
+    let cosine = dot / (na.sqrt() * nb.sqrt());
+    assert!(
+        cosine > 0.9999,
+        "P0 unified TC L2-hot combine parity failed: cosine={cosine:.6}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_should_match_cpu_reference_on_p2_bn16_k4_and_bn128_marlin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ctx = tensa_cuda::CudaContext::open()?;
+    let pipes = Qwen4Kernels::load(&ctx)?;
+    if !pipes.has_marlin() {
+        return Ok(());
+    }
+
+    let mut seed = 0x1320_0002_1234_5678_u64;
+    // Case A: Narrow-N Zero-Split-K (`N=260, K=512, M=64` -> dispatches `qmm_marlin_bn16_k4_4b`).
+    // Case B: Wide-N `BN=128, BM=32` (`N=8320, K=256, M=64` -> dispatches
+    // `qmm_marlin_bn128_32_4b`).
+    for (label, m, n, k) in [
+        ("bn16_k4_hc_down", 64_u32, 260_u32, 512_u32),
+        ("bn128_32_wide_n", 64_u32, 8320_u32, 256_u32),
+    ] {
+        let g = 64_u32;
+        let x_host = make_bf16((m * k) as usize, &mut seed, 0.3);
+        let (w_q, w_s, w_b, w_f32) =
+            make_4b_experts(1, n as usize, k as usize, g as usize, &mut seed);
+        let x_buf = ctx.buffer_from_slice(&x_host)?;
+        let wq_buf = ctx.buffer_from_slice(&w_q)?;
+        let ws_buf = ctx.buffer_from_slice(&w_s)?;
+        let wb_buf = ctx.buffer_from_slice(&w_b)?;
+        let y_buf = ctx.alloc_zeroed_buffer((m * n) as usize * 2, Placement::Host)?;
+
+        let mut rb = ctx.begin_concurrent_batch(false)?;
+        let w_marlin = pipes.marlin_repack_3d(
+            &ctx,
+            &mut rb,
+            wq_buf.view(),
+            ws_buf.view(),
+            wb_buf.view(),
+            1,
+            n,
+            k,
+            4,
+            g,
+        )?;
+        rb.commit_and_wait()?;
+
+        let mut batch = ctx.begin_concurrent_batch(false)?;
+        pipes.qmm_marlin(
+            &mut batch,
+            x_buf.view(),
+            w_marlin.as_view(),
+            y_buf.view(),
+            m,
+        )?;
+        batch.commit_and_wait()?;
+
+        let mut gpu_bf16 = vec![bf16::ZERO; (m * n) as usize];
+        y_buf.read_into(&mut gpu_bf16)?;
+
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for row in 0..(m as usize) {
+            for col in 0..(n as usize) {
+                let mut acc = 0.0_f32;
+                let w_off = col * (k as usize);
+                let x_off = row * (k as usize);
+                for kk in 0..(k as usize) {
+                    acc += x_host[x_off + kk].to_f32() * w_f32[w_off + kk];
+                }
+                let gf = gpu_bf16[row * (n as usize) + col].to_f32();
+                assert!(gf.is_finite(), "{label}: non-finite GPU output");
+                dot += f64::from(gf) * f64::from(acc);
+                na += f64::from(gf) * f64::from(gf);
+                nb += f64::from(acc) * f64::from(acc);
+            }
+        }
+        let cosine = dot / (na.sqrt() * nb.sqrt());
+        assert!(
+            cosine > 0.9999,
+            "P2 {label} parity failed: cosine={cosine:.6}"
+        );
+    }
+    Ok(())
+}

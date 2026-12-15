@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use qwen4_rs_backend::{
     Backend, BatchedMtpSampleParams, CommandList, DeviceBuffer, DeviceView, EmbedParams,
-    HcNormParams, MTP_SPARSE_DIST_M, QsaParams, QuantWeight, Qwen4Backend, Qwen4Kernels,
-    Qwen4QuantExt, SafetensorsRepo, SampleParams,
+    HcNormParams, IndexerParams, MTP_SPARSE_DIST_M, QsaParams, QuantWeight, Qwen4Backend,
+    Qwen4Kernels, Qwen4QuantExt, SafetensorsRepo, SampleParams,
 };
 use qwen4_rs_core::{DenseBits, FinishReason, SamplingParams};
 
@@ -1313,6 +1313,219 @@ impl<B: Backend> MtpHead<B> {
         batch.barrier()?;
         Ok(())
     }
+
+    /// Packed multi-prompt MTP prefill prime (`clade:RFC-132`): runs the dense input projections
+    /// (`embedding_tile`, `rms_norm`, `fc_hidden`, `fc_embedding`, `mtp_add_broadcast`, `attn_hc`,
+    /// `qsa.in_proj`) ONCE across all `total_s` packed tokens instead of `B` serial `encode_step`
+    /// passes (eliminating `B`-way redundant MTP weight reads AND skipping thrown-away
+    /// `qsa_dense_gated` + `qsa.o_proj`!), then appends each prompt's `[off .. off + len - 1]`
+    /// shifted keys/values directly into its `mtp_layer` cache.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoder or buffer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_batched_prefill_prime(
+        &self,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        tc: &TextConfig,
+        embed: &QuantWeight<B>,
+        hidden_packed: B::View<'_>,
+        shifted_ids_packed: B::View<'_>,
+        total_s: u32,
+        offsets: &[usize],
+        lens: &[u32],
+        mtp_caches: &mut [Option<&mut LayerCache<B>>],
+        scratch: &Scratch<B>,
+    ) -> Result<()> {
+        if total_s == 0 || !lens.iter().any(|&l| l > 1) {
+            return Ok(());
+        }
+        let d = tc.hidden_size;
+        let hc = tc.hc_count;
+        let lr = tc.hc_lowrank_dim;
+        let a = &scratch.arena;
+
+        let emb_v = a.view(scratch.mtp_emb)?;
+        let emb_norm_v = a.view(scratch.mtp_emb_norm)?;
+        let proj_emb_v = a.view(scratch.mtp_proj_emb)?;
+        let hid_norm_v = a.view(scratch.mtp_hid_norm)?;
+        let proj_hid_v = a.view(scratch.mtp_proj_hid)?;
+        let mut h_view = a.view(scratch.h_stream)?;
+        let mut h_alt_view = a.view(scratch.h_stream_alt)?;
+        let normed_v = a.view(scratch.normed)?;
+        let hc_down_v = a.view(scratch.hc_down)?;
+        let hc_w_v = a.view(scratch.hc_w)?;
+        let hc_up_v = a.view(scratch.hc_up)?;
+        let mixed_v = a.view(scratch.mixed_in)?;
+        let in_proj_v = a.view(scratch.in_proj_all)?;
+        let q_v = a.view(scratch.q_buf)?;
+        let inj_a_v = a.view(scratch.inject_a)?;
+
+        // 1. Packed MTP input fusion across all `total_s` tokens (1x weight read!).
+        pipes.embedding_tile(
+            batch,
+            shifted_ids_packed,
+            embed.w_q.view(),
+            embed.scales.view(),
+            embed.biases.view(),
+            emb_v,
+            EmbedParams {
+                s: total_s,
+                d,
+                hc: 1,
+                bits: embed.bits,
+                g: embed.group_size,
+            },
+        )?;
+        pipes.rms_norm_full(
+            batch,
+            hidden_packed,
+            self.pre_fc_norm_hidden.view(),
+            hid_norm_v,
+            total_s,
+            hc * d,
+            tc.rms_norm_eps,
+        )?;
+        batch.barrier()?;
+
+        pipes.rms_norm_full(
+            batch,
+            emb_v,
+            self.pre_fc_norm_embedding.view(),
+            emb_norm_v,
+            total_s,
+            d,
+            tc.rms_norm_eps,
+        )?;
+        self.fc_hidden
+            .encode_matmul(pipes, batch, hid_norm_v, proj_hid_v, total_s * hc)?;
+        batch.barrier()?;
+
+        self.fc_embedding
+            .encode_matmul(pipes, batch, emb_norm_v, proj_emb_v, total_s)?;
+        batch.barrier()?;
+
+        pipes.mtp_add_broadcast(batch, proj_emb_v, proj_hid_v, h_view, total_s, hc, d)?;
+        batch.barrier()?;
+
+        // 2. Packed Attention HC + QSA `in_proj` across all `total_s` tokens.
+        let norm_p = HcNormParams {
+            s: total_s,
+            hc,
+            d,
+            eps: tc.rms_norm_eps,
+        };
+        let next_h = encode_hc_block(
+            batch,
+            pipes,
+            &self.layer.attn_hc,
+            h_view,
+            h_alt_view,
+            None,
+            normed_v,
+            hc_down_v,
+            hc_w_v,
+            hc_up_v,
+            mixed_v,
+            inj_a_v,
+            norm_p,
+            lr,
+        )?;
+        if next_h == h_alt_view {
+            std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
+
+        if let Mixer::Qsa(qsa) = &self.layer.mixer {
+            qsa.in_proj
+                .encode_matmul(pipes, batch, mixed_v, in_proj_v, total_s)?;
+            batch.barrier()?;
+
+            let in_stride_bytes = (qsa.in_proj.out_dim() as usize) * 2;
+            let q_row_bytes = (tc.num_attention_heads as usize) * (tc.head_dim as usize) * 2;
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_scale = (tc.head_dim as f32).sqrt().recip();
+            let idx_scale = (tc.indexer_head_dim as f32).sqrt().recip();
+            let r_idx = tc.indexer_compress_ratio.max(1);
+
+            // 3. Concurrent per-prompt K/V + indexer append ONLY (zero wasted SDPA or o_proj!).
+            for (pi, mtp_opt) in mtp_caches.iter_mut().enumerate() {
+                let len = lens[pi];
+                if len <= 1 {
+                    continue;
+                }
+                let Some(LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    max_ctx,
+                    offset,
+                }) = mtp_opt.as_deref_mut()
+                else {
+                    continue;
+                };
+                let off = offsets[pi];
+                let prefix_len = len - 1;
+                let prefix_u = prefix_len as usize;
+                let new_off = *offset + prefix_len;
+                let in_slice =
+                    in_proj_v.subslice(off * in_stride_bytes, prefix_u * in_stride_bytes)?;
+                pipes.qsa_indexer_update(
+                    batch,
+                    in_slice,
+                    qsa.idx_k_norm.view(),
+                    pending_k.view(),
+                    block_keys.view(),
+                    IndexerParams {
+                        s: prefix_len,
+                        in_stride: qsa.in_proj.out_dim(),
+                        idx_off: qsa.splits[2],
+                        n_heads: tc.indexer_n_heads,
+                        head_dim: tc.indexer_head_dim,
+                        rotary_dim,
+                        r: r_idx,
+                        prev_offset: *offset,
+                        n_blocks: new_off / r_idx,
+                        block_topk: tc.indexer_budget / r_idx,
+                        eps: tc.rms_norm_eps,
+                        log_theta_inv,
+                        scale: idx_scale,
+                    },
+                )?;
+                pipes.qsa_qk_rope_kv(
+                    batch,
+                    in_slice,
+                    qsa.q_norm.view(),
+                    qsa.k_norm.view(),
+                    q_v.subslice(off * q_row_bytes, prefix_u * q_row_bytes)?,
+                    k_cache.view(),
+                    v_cache.view(),
+                    QsaParams {
+                        s: prefix_len,
+                        hq: tc.num_attention_heads,
+                        hk: tc.num_key_value_heads,
+                        d: tc.head_dim,
+                        in_stride: qsa.in_proj.out_dim(),
+                        k_off: qsa.splits[0],
+                        v_off: qsa.splits[1],
+                        rotary_dim,
+                        offset: *offset,
+                        max_ctx: *max_ctx,
+                        eps: tc.rms_norm_eps,
+                        log_theta_inv,
+                        scale: qsa_scale,
+                    },
+                )?;
+                *offset = new_off;
+            }
+            batch.barrier()?;
+        }
+        Ok(())
+    }
 }
 
 /// Zero-GPU-overhead sliding-window detector for degenerate token repetition loops (e.g. an
@@ -1481,23 +1694,50 @@ mod tests {
         tp.observe_with_cycle_ms(32, 64, 32, 2, 32.0);
         assert_eq!(tp.choose_k(32, true), 1);
 
-        // Explicit override always wins.
+        // Cross-bucket isolation (`clade:RFC-132`): observing lower aggregate tok/s at B=4 must
+        // NEVER poison B=32 into downgrading K=2 -> K=1!
+        let mut cross = AdaptiveMtpController::new(None);
+        for _ in 0..10 {
+            cross.observe_with_cycle_ms(6, 8, 4, 2, 10.0); // ~1000 tok/s aggregate at B=4
+        }
+        assert_eq!(cross.choose_k(32, true), 2);
+        // Switching to B=32 clears B=4's EWMA throughput bucket; one K=1 sample + high K=2 samples
+        // at B=32 must stay at K=2.
+        cross.observe_with_cycle_ms(22, 32, 32, 1, 22.0); // ~2454 tok/s at B=32
+        for _ in 0..10 {
+            cross.observe_with_cycle_ms(42, 64, 32, 2, 23.0); // ~3217 tok/s at B=32
+        }
+        assert_eq!(cross.choose_k(32, true), 2);
+
+        // Explicit override always wins (capped by capability).
         let mut ov = AdaptiveMtpController::new(Some(0));
         assert_eq!(ov.choose_k(4, true), 0);
         ov.observe(8, 8);
         assert_eq!(ov.choose_k(4, true), 0);
+        let mut ov3 = AdaptiveMtpController::new(Some(3));
+        assert_eq!(ov3.choose_k_max(32, 3), 3);
+        assert_eq!(ov3.choose_k_max(32, 2), 2);
+
+        // Automatic mode never promotes K=2 -> K=3 (`clade:RFC-132`): K=3 is opt-in via explicit
+        // `TENSA_BATCHED_MTP_K=3` override so B=8 runs cannot poison subsequent B=16/32 bursts.
+        let mut c3 = AdaptiveMtpController::new(None);
+        for _ in 0..16 {
+            c3.observe_with_cycle_ms(52, 64, 8, 2, 12.0);
+        }
+        assert_eq!(c3.choose_k_max(8, 3), 2);
     }
 }
 
 /// EWMA acceptance-rate & throughput-driven controller with hysteresis that dynamically selects
-/// Batched MTP depth `K in {0, 1, 2}` (`clade:RFC-129` M2, `clade:RFC-131` M3).
+/// Batched MTP depth `K in {0, 1, 2}` (`clade:RFC-129` M2, `clade:RFC-131` M3, `clade:RFC-132`).
 ///
-/// - Respects an explicit `TENSA_BATCHED_MTP_K` override when provided.
+/// - Respects an explicit `TENSA_BATCHED_MTP_K` override (`0..=3`) when provided.
 /// - Unlocks `K = 2` up to `B <= 32` (`S <= 96`), where MoE weight reads grow only `+9.7%` vs `S =
 ///   64` while delivering `+25–30%` more tokens per cycle.
 /// - Enforces a minimum hold window (`>= 8` steps) and hysteresis bands (`0.55 / 0.65` for `B <=
-///   8`, `0.45 / 0.58` for `B in 9..=32`, `0.25 / 0.33` for `K=1 <-> K=0`) plus sustained `tok/s`
-///   comparison so CUDA Graph caches never thrash.
+///   8`, `0.45 / 0.58` for `B in 9..=32`, `0.25 / 0.33` for `K=1 <-> K=0`) plus same-bucket
+///   sustained `tok/s` comparison so CUDA Graph caches never thrash and small-batch throughputs
+///   never poison high-batch bursts.
 /// - Periodically probes `K=1` every 32 steps while in `K=0` so high-entropy bursts automatically
 ///   recover speculative speedups once entropy drops.
 #[derive(Debug, Clone)]
@@ -1506,6 +1746,7 @@ pub struct AdaptiveMtpController {
     ewma_accept: f32,
     ewma_tps_k1: Option<f32>,
     ewma_tps_k2: Option<f32>,
+    last_batch_bucket: usize,
     current_k: usize,
     steps_in_state: usize,
     steps_at_k0: usize,
@@ -1516,10 +1757,21 @@ impl AdaptiveMtpController {
     const MIN_HOLD_STEPS: usize = 8;
     const K0_PROBE_INTERVAL: usize = 32;
     const EWMA_ALPHA: f32 = 0.15;
-    /// Maximum batch size eligible for automatic `K = 2` (`S = 3 * 32 = 96`).
+    /// Maximum batch size eligible for automatic `K = 2` (`S <= 96`).
     const MAX_AUTO_K2_BATCH: usize = 32;
 
-    /// Creates a controller with optional fixed `K` override (`0`, `1`, or `2`).
+    const fn batch_bucket(batch_size: usize) -> usize {
+        match batch_size {
+            0 => 0,
+            1..=4 => 1,
+            5..=8 => 2,
+            9..=16 => 3,
+            17..=32 => 4,
+            _ => 5,
+        }
+    }
+
+    /// Creates a controller with optional fixed `K` override (`0`, `1`, `2`, or `3`).
     #[must_use]
     pub const fn new(override_k: Option<usize>) -> Self {
         Self {
@@ -1527,6 +1779,7 @@ impl AdaptiveMtpController {
             ewma_accept: 0.70,
             ewma_tps_k1: None,
             ewma_tps_k2: None,
+            last_batch_bucket: 0,
             current_k: 2,
             steps_in_state: 0,
             steps_at_k0: 0,
@@ -1542,22 +1795,29 @@ impl AdaptiveMtpController {
 
     /// Chooses speculative depth `K in {0, 1, 2}` for the upcoming step of batch size `batch_size`.
     pub fn choose_k(&mut self, batch_size: usize, can_k2: bool) -> usize {
+        self.choose_k_max(batch_size, if can_k2 { 2 } else { 1 })
+    }
+
+    /// Chooses speculative depth `K in {0..=max_k}` (`max_k <= 3`, `clade:RFC-132` P3) for the
+    /// upcoming step of batch size `batch_size`.
+    pub fn choose_k_max(&mut self, batch_size: usize, max_k: usize) -> usize {
+        let cap_k = max_k.min(3);
         if let Some(k) = self.override_k {
-            return if k == 2 && !can_k2 { 1 } else { k.min(2) };
+            return k.min(cap_k);
         }
         if self.current_k == 0 {
             self.steps_at_k0 = self.steps_at_k0.saturating_add(1);
             if self.steps_at_k0 >= Self::K0_PROBE_INTERVAL {
                 self.steps_at_k0 = 0;
                 self.probing_from_k0 = true;
-                return 1;
+                return 1.min(cap_k);
             }
             return 0;
         }
-        if self.current_k == 2 && (!can_k2 || batch_size > Self::MAX_AUTO_K2_BATCH) {
-            return 1;
+        if self.current_k >= 2 && batch_size > Self::MAX_AUTO_K2_BATCH {
+            return 1.min(cap_k);
         }
-        self.current_k
+        self.current_k.min(cap_k)
     }
 
     /// Updates the controller with `(accepted_drafts, total_drafted)` observed in the last step.
@@ -1567,7 +1827,7 @@ impl AdaptiveMtpController {
 
     /// Updates the controller with `(accepted_drafts, total_drafted, batch_size, k_used, cycle_ms)`
     /// so high-batch workloads (`B in 9..=32`) adapt on both draft acceptance and real sustained
-    /// `tok/s` (`clade:RFC-131` M3).
+    /// `tok/s` within the same batch-size bucket (`clade:RFC-131` M3, `clade:RFC-132`).
     pub fn observe_with_cycle_ms(
         &mut self,
         accepted_drafts: usize,
@@ -1595,6 +1855,12 @@ impl AdaptiveMtpController {
     ) {
         if self.override_k.is_some() || total_drafted == 0 {
             return;
+        }
+        let bucket = Self::batch_bucket(batch_size);
+        if bucket != 0 && bucket != self.last_batch_bucket {
+            self.last_batch_bucket = bucket;
+            self.ewma_tps_k1 = None;
+            self.ewma_tps_k2 = None;
         }
         if let Some(tps) = cycle_tps {
             let slot = match k_used {

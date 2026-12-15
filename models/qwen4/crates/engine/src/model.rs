@@ -20,10 +20,11 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
-    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams, HcMixParams,
-    HcNormParams, IndexerParams, KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams,
-    PendingWork, Placement, PleGateParams, PleHashParams, QsaParams, QuantWeight, Qwen4Backend,
-    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
+    GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
+    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, PendingWork, Placement, PleGateParams,
+    PleHashParams, QsaParams, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt,
+    Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
 };
 use qwen4_rs_core::{DenseBits, PleBits, SamplingParams, VocabFilter};
 
@@ -321,6 +322,11 @@ const GDN_SLOT_DESC_BYTES: usize = 24;
 const GDN_VERIFY2_SLOT_DESC_BYTES: usize = 16;
 /// Byte size of one `GdnVerify3SlotDesc` entry (`rec_state`, `spec1_state`, `spec2_state`).
 const GDN_VERIFY3_SLOT_DESC_BYTES: usize = 24;
+/// Byte size of one `GdnVerify1WriteSlotDesc` entry (`prev_conv`, `new_conv[4]`, `rec_state`,
+/// `spec_state`, `_pad`).
+const GDN_VERIFY_1WRITE_SLOT_DESC_BYTES: usize = 64;
+/// Byte size of one `GdnReplayHead` entry (`q[128]`, `k[128]`, `v[128]`, `g`, `beta`, `_pad[2]`).
+const GDN_REPLAY_HEAD_BYTES: usize = 784;
 /// Byte size of one `QsaSlotDesc` entry (`k_cache`, `v_cache`, `pending_k`, `block_keys`,
 /// `offset`, `max_ctx`, `n_blocks`, `_pad`).
 const QSA_SLOT_DESC_BYTES: usize = 48;
@@ -343,26 +349,26 @@ impl<B: Backend> Clone for PendingInject<'_, B> {
 
 impl<B: Backend> Copy for PendingInject<'_, B> {}
 
-/// Per-slot outcome of one K=1 or K=2 Batched MTP speculative decode cycle (`1..=3` emitted
+/// Per-slot outcome of one K=1, K=2, or K=3 Batched MTP speculative decode cycle (`1..=4` emitted
 /// tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchedMtpSlotOutcome {
     /// Emitted tokens in order (`emitted[..count as usize]`).
-    pub emitted: [u32; 3],
-    /// Number of emitted tokens (`1` on reject / stop boundary, `2` on 1 accept, `3` on 2
-    /// accepts).
+    pub emitted: [u32; 4],
+    /// Number of emitted tokens (`1` on reject / stop boundary, `2` on 1 accept, `3` on 2 accepts,
+    /// `4` on 3 accepts).
     pub count: u8,
-    /// Number of draft tokens proposed in this cycle (`1` for K=1, `2` for K=2).
+    /// Number of draft tokens proposed in this cycle (`1` for K=1, `2` for K=2, `3` for K=3).
     pub drafted: u8,
-    /// Number of draft tokens accepted in this cycle (`0`, `1`, or `2`).
+    /// Number of draft tokens accepted in this cycle (`0`, `1`, `2`, or `3`).
     pub accepted_drafts: u8,
 }
 
 impl BatchedMtpSlotOutcome {
-    /// Slice of emitted tokens (`len` in `1..=3`).
+    /// Slice of emitted tokens (`len` in `1..=4`).
     #[must_use]
     pub fn tokens(&self) -> &[u32] {
-        &self.emitted[..usize::from(self.count).min(3)]
+        &self.emitted[..usize::from(self.count).min(4)]
     }
 }
 
@@ -401,6 +407,18 @@ struct BatchedMtpWorkspace<B: Backend> {
     gdn_pre0_offs: Vec<usize>,
     gdn_pre1_offs: Vec<usize>,
     gdn_ver2_offs: Vec<usize>,
+    /// True when Mega-Fused 1-Write Optimistic GDN Verify + Sparse Reject Replay is active
+    /// (`clade:RFC-132` P1).
+    use_gdn_1write: bool,
+    /// Per-layer replay records `[1, cap, HV]` (`GdnReplayHead`) written by 1-Write Verify and
+    /// consumed by Sparse Reject Replay in Prime.
+    replay_gdn_qkvgb: Vec<Option<B::Buffer>>,
+    /// Host-visible per-slot replay step counts `[cap]` (`0` = accepted, `1` = rejected).
+    replay_steps_buf: Option<B::Buffer>,
+    /// Per-layer byte offset inside `slot_table` for `GdnVerify1WriteSlotDesc`.
+    gdn_ver1w_offs: Vec<usize>,
+    /// Per-layer byte offset inside `prime_slot_table` for `GdnVerify2SlotDesc` `(src, dst)`.
+    gdn_replay_offs: Vec<usize>,
     qsa_ver2_offs: Vec<usize>,
     ple_ver0_offs: Vec<usize>,
     ple_ver1_offs: Vec<usize>,
@@ -477,6 +495,9 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     mtp: Option<BatchedMtpWorkspace<B>>,
     /// Optional lazily allocated K=2 Batched MTP workspace (`max_s = 3 * max_batch`).
     mtp_k2: Option<BatchedMtpK2Workspace<B>>,
+    /// Optional lazily allocated K=3 Batched MTP workspace (`max_s = 4 * max_batch`, backed by
+    /// 1-Write Optimistic GDN Verify + Sparse Reject Replay, `clade:RFC-132` P3).
+    mtp_k3: Option<BatchedMtpK3Workspace<B>>,
     /// In-flight asynchronous MTP Prime batch overlapping with CPU SSE emission & next-step prep
     /// (`clade:RFC-129` M3).
     pending_prime: Option<<B::Batch as CommandList>::Pending>,
@@ -491,6 +512,15 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     prefill_h_save: Option<(usize, B::Buffer)>,
     /// Lazily cached host-visible flat token-ID buffer for packed prefill `(cap_tokens, buf)`.
     prefill_ids_buf: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible flat shifted token-ID buffer for packed MTP prefill priming
+    /// `(cap_tokens, buf)` (`clade:RFC-132`).
+    prefill_mtp_ids_buf: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible per-layer descriptor table for Mega-Fused Varlen Batched GDN
+    /// Prefill `(cap_bytes, buf)` (`clade:RFC-132`).
+    prefill_gdn_descs: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible per-slot sampling descriptors for 1-launch batched prefill
+    /// sampling `(cap_slots, buf)` (`clade:RFC-132`).
+    prefill_sample_descs: Option<(usize, B::Buffer)>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -577,10 +607,70 @@ struct BatchedMtpK2Workspace<B: Backend> {
     gdn_pre1_offs: Vec<usize>,
     gdn_pre2_offs: Vec<usize>,
     gdn_ver3_offs: Vec<usize>,
+    /// True when Mega-Fused 1-Write Optimistic GDN Verify + Sparse Reject Replay is active
+    /// (`clade:RFC-132` P1, also eliminating `spec2_gdn_rec` = saving ~487 MiB VRAM!).
+    use_gdn_1write: bool,
+    /// Per-layer replay records `[2, cap, HV]` (`GdnReplayHead`) for steps `0..2`.
+    replay_gdn_qkvgb: Vec<Option<B::Buffer>>,
+    /// Host-visible per-slot replay step counts `[cap]` (`0` = acc2, `2` = acc1, `1` = acc0).
+    replay_steps_buf: Option<B::Buffer>,
+    /// Per-layer byte offset inside `slot_table` for `GdnVerify1WriteSlotDesc`.
+    gdn_ver1w_offs: Vec<usize>,
+    /// Per-layer byte offset inside `prime_slot_table` for `GdnVerify2SlotDesc` `(src, dst)`.
+    gdn_replay_offs: Vec<usize>,
     qsa_ver3_offs: Vec<usize>,
     ple_ver0_offs: Vec<usize>,
     ple_ver1_offs: Vec<usize>,
     ple_ver2_offs: Vec<usize>,
+}
+
+/// Lazily allocated GPU workspace for Single-Graph `K = 3` Batched MTP (`Draft1(B) -> Draft2(B)
+/// -> Draft3(B) -> Verify(4B)` backed by 1-Write Optimistic GDN Verify + Sparse Reject Replay,
+/// `clade:RFC-132` P3). Requires ONLY ONE speculative GDN recurrent buffer per slot (`487 MiB`
+/// at `B=32`) instead of 3!
+struct BatchedMtpK3Workspace<B: Backend> {
+    cap: u32,
+    verify_scratch: Scratch<B>,
+    draft_h_in: B::Buffer,
+    draft_h1_out: B::Buffer,
+    draft_h2_out: B::Buffer,
+    prime_ids_buf: B::Buffer,
+    verify_ids_buf: B::Buffer,
+    verify_out_buf: B::Buffer,
+    verify_accepted_buf: B::Buffer,
+    sample_slot_descs: B::Buffer,
+    draft_dist_buf: B::Buffer,
+    verify_h_out: B::Buffer,
+    spec_gdn_rec: Vec<Vec<B::Buffer>>,
+    spec1_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec2_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec3_gdn_conv: Vec<Vec<B::Buffer>>,
+    spec1_ple_conv: Vec<Vec<B::Buffer>>,
+    spec2_ple_conv: Vec<Vec<B::Buffer>>,
+    spec3_ple_conv: Vec<Vec<B::Buffer>>,
+    spec1_ple_tail: Vec<Vec<B::Buffer>>,
+    spec2_ple_tail: Vec<Vec<B::Buffer>>,
+    spec3_ple_tail: Vec<Vec<B::Buffer>>,
+    replay_gdn_qkvgb: Vec<Option<B::Buffer>>,
+    replay_steps_buf: B::Buffer,
+    dummy_mtp_qsa: LayerCache<B>,
+    slot_table: B::Buffer,
+    prime_slot_table: B::Buffer,
+    last_h_gather_off: usize,
+    last_h_scatter_off: usize,
+    mtp_draft1_qsa_off: usize,
+    mtp_draft2_qsa_off: usize,
+    mtp_draft3_qsa_off: usize,
+    mtp_prime1_qsa_off: usize,
+    mtp_prime2_qsa_off: usize,
+    mtp_prime3_qsa_off: usize,
+    gdn_ver1w_offs: Vec<usize>,
+    gdn_replay_offs: Vec<usize>,
+    qsa_ver4_offs: Vec<usize>,
+    ple_ver0_offs: Vec<usize>,
+    ple_ver1_offs: Vec<usize>,
+    ple_ver2_offs: Vec<usize>,
+    ple_ver3_offs: Vec<usize>,
 }
 
 impl<B: Backend> std::fmt::Debug for BatchedDecodeWorkspace<B> {
@@ -1031,8 +1121,14 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             None
         };
 
-        // Optional load-time 6-bit -> 4-bit GPU compression on `lm_head` (`clade:DES-399`).
-        if let Some(target_bits) = opts.lm_head_bits.target_bits()
+        // Optional load-time 6-bit -> 4-bit GPU compression on `lm_head` (`clade:DES-399`,
+        // `clade:RFC-132` P2: `--dense-bits 4` also compresses `lm_head` to 4-bit Marlin after
+        // `MtpHead` is loaded from the full-precision source, halving `lm_head` HBM traffic).
+        let lm_head_target = opts
+            .lm_head_bits
+            .target_bits()
+            .or_else(|| (dense_bits == DenseBits::Bits4).then_some(4));
+        if let Some(target_bits) = lm_head_target
             && lm_head.bits > target_bits
         {
             lm_head = lm_head.requantize(&*ctx, &pipes, target_bits)?;
@@ -1137,10 +1233,23 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     )
                 });
 
+        const GIB: u64 = 1024 * 1024 * 1024;
         let requested_gdn_dtype = if opts.gdn_state_dtype.is_compact() {
             opts.gdn_state_dtype
         } else if let Ok(v) = std::env::var("TENSA_GDN_STATE_DTYPE") {
             GdnStateDtype::from_env_str(&v).unwrap_or(GdnStateDtype::Fp32)
+        } else if ctx.caps().is_wide_gpu
+            && ctx.recommended_max_working_set_bytes() >= 36 * GIB
+            && pipes.has_gdn_int8_state()
+        {
+            // Bank-conflict-free INT8 GDN (`clade:RFC-132` R3) is both faster than FP16 on A100
+            // (22.95 vs 23.99 ms/cyc at B=32 K=2) and halves GDN state VRAM.
+            GdnStateDtype::Int8PerRow
+        } else if ctx.caps().is_wide_gpu
+            && ctx.recommended_max_working_set_bytes() >= 60 * GIB
+            && pipes.has_gdn_fp16_state()
+        {
+            GdnStateDtype::Fp16
         } else {
             GdnStateDtype::Fp32
         };
@@ -1352,6 +1461,71 @@ impl<B: Backend> Qwen4Model<B> {
             &self.pipes,
             &self.config.text_config,
             self.eos_token_id,
+        )
+    }
+
+    /// Resets a recycled [`ModelCache`] in place for a new request without reallocating its
+    /// underlying GPU buffers (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_cache(&self, cache: &mut ModelCache<B>, required_ctx: u32) -> Result<()> {
+        cache.reset_in_place(
+            &*self.ctx,
+            &self.pipes,
+            &self.config.text_config,
+            required_ctx,
+            self.eos_token_id,
+        )
+    }
+
+    /// Resets a recycled [`ModelCache`] in place for [`Self::prefill_batched_sampled`], skipping
+    /// all 60 GDN `cuMemsetD8Async` calls when varlen batched GDN prefill (`zero_init = 1`) is
+    /// available (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_cache_for_batched_prefill(
+        &self,
+        cache: &mut ModelCache<B>,
+        required_ctx: u32,
+    ) -> Result<()> {
+        if self.pipes.has_gdn_varlen_prefill()
+            && self.config.text_config.linear_key_head_dim == 128
+            && self.config.text_config.linear_conv_kernel_dim == 4
+        {
+            cache.reset_in_place_lazy(
+                &*self.ctx,
+                &self.pipes,
+                &self.config.text_config,
+                required_ctx,
+                self.eos_token_id,
+            )
+        } else {
+            self.reset_cache(cache, required_ctx)
+        }
+    }
+
+    /// Allocates a fresh 40-layer GPU cache for [`Self::prefill_batched_sampled`], deferring GDN
+    /// zero-initialization to `gdn_varlen_prefill_batched(zero_init=1)` when available
+    /// (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn new_cache_for_batched_prefill(&self, max_ctx: u32) -> Result<ModelCache<B>> {
+        let lazy = self.pipes.has_gdn_varlen_prefill()
+            && self.config.text_config.linear_key_head_dim == 128
+            && self.config.text_config.linear_conv_kernel_dim == 4;
+        ModelCache::new_for_batched_prefill(
+            &*self.ctx,
+            &self.config.text_config,
+            max_ctx,
+            self.eos_token_id,
+            self.gdn_state_dtype,
+            lazy,
         )
     }
 
@@ -1633,11 +1807,15 @@ impl<B: Backend> Qwen4Model<B> {
             ple_slot_offs,
             mtp: None,
             mtp_k2: None,
+            mtp_k3: None,
             pending_prime: None,
             async_prime: false,
             prefill_scratch: None,
             prefill_h_save: None,
             prefill_ids_buf: None,
+            prefill_mtp_ids_buf: None,
+            prefill_gdn_descs: None,
+            prefill_sample_descs: None,
             max_batch: cap,
             max_ctx,
         })
@@ -1908,6 +2086,11 @@ impl<B: Backend> Qwen4Model<B> {
         let mtp_draft_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
 
+        let use_gdn_1write = self.pipes.has_gdn_verify_1write() && tc.linear_conv_kernel_dim == 4;
+        let replay_layer_bytes = cap_usize
+            .saturating_mul(tc.linear_num_value_heads as usize)
+            .saturating_mul(GDN_REPLAY_HEAD_BYTES);
+        let mut prime_cursor = align64(cap_usize * 16) + align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mut spec_gdn_rec = Vec::with_capacity(self.layers.len());
         let mut spec_gdn_conv = Vec::with_capacity(self.layers.len());
         let mut spec_ple_conv = Vec::with_capacity(self.layers.len());
@@ -1915,6 +2098,9 @@ impl<B: Backend> Qwen4Model<B> {
         let mut gdn_pre0_offs = Vec::with_capacity(self.layers.len());
         let mut gdn_pre1_offs = Vec::with_capacity(self.layers.len());
         let mut gdn_ver2_offs = Vec::with_capacity(self.layers.len());
+        let mut replay_gdn_qkvgb = Vec::with_capacity(self.layers.len());
+        let mut gdn_ver1w_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_replay_offs = Vec::with_capacity(self.layers.len());
         let mut qsa_ver2_offs = Vec::with_capacity(self.layers.len());
         let mut ple_ver0_offs = Vec::with_capacity(self.layers.len());
         let mut ple_ver1_offs = Vec::with_capacity(self.layers.len());
@@ -1961,12 +2147,29 @@ impl<B: Backend> Qwen4Model<B> {
                     }
                     spec_gdn_rec.push(recs);
                     spec_gdn_conv.push(convs);
-                    gdn_pre0_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
-                    gdn_pre1_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
-                    gdn_ver2_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                    if use_gdn_1write {
+                        gdn_pre0_offs.push(usize::MAX);
+                        gdn_pre1_offs.push(usize::MAX);
+                        gdn_ver2_offs.push(usize::MAX);
+                        gdn_ver1w_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES);
+                        gdn_replay_offs.push(prime_cursor);
+                        prime_cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                        replay_gdn_qkvgb.push(Some(
+                            self.ctx
+                                .alloc_buffer(replay_layer_bytes.max(64), Placement::Device)?,
+                        ));
+                    } else {
+                        gdn_pre0_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                        gdn_pre1_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                        gdn_ver2_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                        gdn_ver1w_offs.push(usize::MAX);
+                        gdn_replay_offs.push(usize::MAX);
+                        replay_gdn_qkvgb.push(None);
+                    }
                     qsa_ver2_offs.push(usize::MAX);
                 }
                 Mixer::Qsa(_) => {
@@ -1975,6 +2178,9 @@ impl<B: Backend> Qwen4Model<B> {
                     gdn_pre0_offs.push(usize::MAX);
                     gdn_pre1_offs.push(usize::MAX);
                     gdn_ver2_offs.push(usize::MAX);
+                    gdn_ver1w_offs.push(usize::MAX);
+                    gdn_replay_offs.push(usize::MAX);
+                    replay_gdn_qkvgb.push(None);
                     qsa_ver2_offs.push(cursor);
                     cursor += align64(two_cap_usize * QSA_SLOT_DESC_BYTES);
                 }
@@ -1983,10 +2189,14 @@ impl<B: Backend> Qwen4Model<B> {
 
         let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
-        let prime_slot_table = self.ctx.alloc_buffer(
-            (align64(cap_usize * 16) + align64(cap_usize * QSA_SLOT_DESC_BYTES)).max(64),
-            Placement::Host,
-        )?;
+        let prime_slot_table = self
+            .ctx
+            .alloc_buffer(prime_cursor.max(64), Placement::Host)?;
+        let replay_steps_buf = if use_gdn_1write {
+            Some(self.ctx.alloc_zeroed_buffer(io_b, Placement::Host)?)
+        } else {
+            None
+        };
         ws.mtp = Some(BatchedMtpWorkspace {
             verify_scratch,
             draft_h_in,
@@ -2011,6 +2221,11 @@ impl<B: Backend> Qwen4Model<B> {
             gdn_pre0_offs,
             gdn_pre1_offs,
             gdn_ver2_offs,
+            use_gdn_1write,
+            replay_gdn_qkvgb,
+            replay_steps_buf,
+            gdn_ver1w_offs,
+            gdn_replay_offs,
             qsa_ver2_offs,
             ple_ver0_offs,
             ple_ver1_offs,
@@ -2275,18 +2490,31 @@ impl<B: Backend> Qwen4Model<B> {
                                     "missing GPU addresses for batched MTP GDN".to_owned(),
                                 ));
                             };
-                            let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
-                            write_u64(bytes, off0, p_c);
-                            write_u64(bytes, off0 + 8, n_c);
-                            write_u64(bytes, off0 + 16, rec);
-                            let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
-                            write_u64(bytes, off1, n_c);
-                            write_u64(bytes, off1 + 8, s_c);
-                            write_u64(bytes, off1 + 16, spec_rec);
-                            let off2 =
-                                mtp_ws.gdn_ver2_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
-                            write_u64(bytes, off2, rec);
-                            write_u64(bytes, off2 + 8, spec_rec);
+                            if mtp_ws.use_gdn_1write {
+                                let off1w = mtp_ws.gdn_ver1w_offs[li]
+                                    + slot_i * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES;
+                                write_u64(bytes, off1w, p_c);
+                                write_u64(bytes, off1w + 8, n_c);
+                                write_u64(bytes, off1w + 16, s_c);
+                                write_u64(bytes, off1w + 24, 0);
+                                write_u64(bytes, off1w + 32, 0);
+                                write_u64(bytes, off1w + 40, rec);
+                                write_u64(bytes, off1w + 48, spec_rec);
+                                write_u64(bytes, off1w + 56, 0);
+                            } else {
+                                let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                                write_u64(bytes, off0, p_c);
+                                write_u64(bytes, off0 + 8, n_c);
+                                write_u64(bytes, off0 + 16, rec);
+                                let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                                write_u64(bytes, off1, n_c);
+                                write_u64(bytes, off1 + 8, s_c);
+                                write_u64(bytes, off1 + 16, spec_rec);
+                                let off2 =
+                                    mtp_ws.gdn_ver2_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                                write_u64(bytes, off2, rec);
+                                write_u64(bytes, off2 + 8, spec_rec);
+                            }
                         }
                     }
                     Mixer::Qsa(_) => {
@@ -2647,57 +2875,89 @@ impl<B: Backend> Qwen4Model<B> {
                             use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                             eps: tc.rms_norm_eps,
                         };
-                        let pre0_v =
-                            st_v.subslice(mtp_ws.gdn_pre0_offs[li], b * GDN_SLOT_DESC_BYTES)?;
-                        let pre1_v =
-                            st_v.subslice(mtp_ws.gdn_pre1_offs[li], b * GDN_SLOT_DESC_BYTES)?;
-                        let ver2_v = st_v
-                            .subslice(mtp_ws.gdn_ver2_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
-                        self.pipes.gdn_pre_gbeta_batched(
-                            &mut batch,
-                            in_proj_v.subslice(0, b * in_stride_bytes)?,
-                            pre0_v,
-                            gdn.conv_w.view(),
-                            gdn.a_log.view(),
-                            gdn.dt_bias.view(),
-                            q_v.subslice(0, b * gdn_qk_row_bytes)?,
-                            k_v.subslice(0, b * gdn_qk_row_bytes)?,
-                            v_v.subslice(0, b * gdn_v_row_bytes)?,
-                            g_v.subslice(0, b * gdn_hv_f32_bytes)?,
-                            beta_v.subslice(0, b * gdn_hv_f32_bytes)?,
-                            gdn_p,
-                        )?;
-                        batch.barrier()?;
-                        self.pipes.gdn_pre_gbeta_batched(
-                            &mut batch,
-                            in_proj_v.subslice(b * in_stride_bytes, b * in_stride_bytes)?,
-                            pre1_v,
-                            gdn.conv_w.view(),
-                            gdn.a_log.view(),
-                            gdn.dt_bias.view(),
-                            q_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
-                            k_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
-                            v_v.subslice(b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
-                            g_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
-                            beta_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
-                            gdn_p,
-                        )?;
-                        batch.barrier()?;
-                        self.pipes.gdn_step_norm_gated_verify2_batched_typed(
-                            &mut batch,
-                            q_v,
-                            k_v,
-                            v_v,
-                            g_v,
-                            beta_v,
-                            ver2_v,
-                            in_proj_v,
-                            gdn.norm_w.view(),
-                            attn_gated_v,
-                            gdn_p,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                        batch.barrier()?;
+                        if mtp_ws.use_gdn_1write {
+                            let ver1w_v = st_v.subslice(
+                                mtp_ws.gdn_ver1w_offs[li],
+                                b * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES,
+                            )?;
+                            let replay_v = mtp_ws.replay_gdn_qkvgb[li]
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    EngineError::InvalidInput(
+                                        "missing K=1 GDN replay buffer".to_owned(),
+                                    )
+                                })?
+                                .view();
+                            self.pipes.gdn_fused_verify_1write_batched(
+                                &mut batch,
+                                in_proj_v,
+                                ver1w_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                replay_v,
+                                gdn_p,
+                                2,
+                                self.gdn_state_dtype.storage_mode(),
+                            )?;
+                            batch.barrier()?;
+                        } else {
+                            let pre0_v =
+                                st_v.subslice(mtp_ws.gdn_pre0_offs[li], b * GDN_SLOT_DESC_BYTES)?;
+                            let pre1_v =
+                                st_v.subslice(mtp_ws.gdn_pre1_offs[li], b * GDN_SLOT_DESC_BYTES)?;
+                            let ver2_v = st_v.subslice(
+                                mtp_ws.gdn_ver2_offs[li],
+                                b * GDN_VERIFY2_SLOT_DESC_BYTES,
+                            )?;
+                            self.pipes.gdn_pre_gbeta_batched(
+                                &mut batch,
+                                in_proj_v.subslice(0, b * in_stride_bytes)?,
+                                pre0_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                q_v.subslice(0, b * gdn_qk_row_bytes)?,
+                                k_v.subslice(0, b * gdn_qk_row_bytes)?,
+                                v_v.subslice(0, b * gdn_v_row_bytes)?,
+                                g_v.subslice(0, b * gdn_hv_f32_bytes)?,
+                                beta_v.subslice(0, b * gdn_hv_f32_bytes)?,
+                                gdn_p,
+                            )?;
+                            batch.barrier()?;
+                            self.pipes.gdn_pre_gbeta_batched(
+                                &mut batch,
+                                in_proj_v.subslice(b * in_stride_bytes, b * in_stride_bytes)?,
+                                pre1_v,
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                q_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                                k_v.subslice(b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                                v_v.subslice(b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
+                                g_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                beta_v.subslice(b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                gdn_p,
+                            )?;
+                            batch.barrier()?;
+                            self.pipes.gdn_step_norm_gated_verify2_batched_typed(
+                                &mut batch,
+                                q_v,
+                                k_v,
+                                v_v,
+                                g_v,
+                                beta_v,
+                                ver2_v,
+                                in_proj_v,
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                gdn_p,
+                                self.gdn_state_dtype.storage_mode(),
+                            )?;
+                            batch.barrier()?;
+                        }
                         gdn.out_proj.encode_matmul(
                             &self.pipes,
                             &mut batch,
@@ -2908,6 +3168,7 @@ impl<B: Backend> Qwen4Model<B> {
         let mut outcomes = Vec::with_capacity(b);
         let mut accepted_indices: Vec<(usize, i32)> = Vec::with_capacity(b);
         let mut last_h_src_rows: Vec<u32> = Vec::with_capacity(b);
+        let mut gdn_replay_steps: Vec<u32> = vec![0_u32; b];
 
         for slot_i in 0..b {
             let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
@@ -2965,21 +3226,30 @@ impl<B: Backend> Qwen4Model<B> {
                 accepted_indices.push((slot_i, i32::try_from(draft).unwrap_or(0)));
                 last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [draft, pred1, 0],
+                    emitted: [draft, pred1, 0, 0],
                     count: 2,
                     drafted: 1,
                     accepted_drafts: 1,
                 });
             } else {
-                // Rejected (or EOS / 1-token cap): accepted post-tok0 state is ALREADY in-place!
+                // Rejected (or EOS / 1-token cap): conv/PLE post-tok0 state is ALREADY in-place;
+                // under 1-Write Optimistic GDN (`clade:RFC-132` P1), swap untouched S_t into
+                // `spec_gdn_rec` and replay 1 step into `recurrent_state` inside Prime!
                 for (li, layer) in self.layers.iter().enumerate() {
                     match &mut caches[slot_i].layers[li] {
                         LayerCache::DeltaNet {
                             conv_active,
+                            recurrent_state,
                             ple_active,
                             ..
                         } => {
                             *conv_active = 1 - *conv_active;
+                            if mtp_ws.use_gdn_1write {
+                                std::mem::swap(
+                                    recurrent_state,
+                                    &mut mtp_ws.spec_gdn_rec[li][slot_i],
+                                );
+                            }
                             if layer.ple.is_some() {
                                 *ple_active = 1 - *ple_active;
                             }
@@ -2989,10 +3259,13 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                     }
                 }
+                if mtp_ws.use_gdn_1write {
+                    gdn_replay_steps[slot_i] = 1;
+                }
                 caches[slot_i].processed_tokens += 1;
                 last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [pred0, 0, 0],
+                    emitted: [pred0, 0, 0, 0],
                     count: 1,
                     drafted: 1,
                     accepted_drafts: 0,
@@ -3082,6 +3355,38 @@ impl<B: Backend> Qwen4Model<B> {
                 }
             }
         }
+        if mtp_ws.use_gdn_1write {
+            if let Some(ref mut rs_buf) = mtp_ws.replay_steps_buf {
+                rs_buf.write_slice(&gdn_replay_steps)?;
+            }
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                    continue;
+                }
+                for (slot_i, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        recurrent_state, ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "mismatched GDN cache on K=1 replay".to_owned(),
+                        ));
+                    };
+                    let (Some(src_rec), Some(dst_rec)) = (
+                        mtp_ws.spec_gdn_rec[li][slot_i].view().gpu_address(),
+                        recurrent_state.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for K=1 GDN replay".to_owned(),
+                        ));
+                    };
+                    let off = mtp_ws.gdn_replay_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                    write_u64(bytes, off, src_rec);
+                    write_u64(bytes, off + 8, dst_rec);
+                }
+            }
+        }
         {
             let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
@@ -3110,6 +3415,45 @@ impl<B: Backend> Qwen4Model<B> {
                 b_u32,
                 hc_d,
             )?;
+            if mtp_ws.use_gdn_1write
+                && let Some(ref rs_buf) = mtp_ws.replay_steps_buf
+            {
+                let gdn_replay_p = GdnParams {
+                    s: b_u32,
+                    hk: tc.linear_num_key_heads,
+                    hv: tc.linear_num_value_heads,
+                    d: tc.linear_key_head_dim,
+                    conv_k: tc.linear_conv_kernel_dim,
+                    in_stride: 0,
+                    z_off: 0,
+                    b_off: 0,
+                    a_off: 0,
+                    use_sigmoid: 0,
+                    eps: tc.rms_norm_eps,
+                };
+                for (li, layer) in self.layers.iter().enumerate() {
+                    if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                        continue;
+                    }
+                    let rep_slots = mtp_ws
+                        .prime_slot_table
+                        .slice(mtp_ws.gdn_replay_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                    let rep_in = mtp_ws.replay_gdn_qkvgb[li]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            EngineError::InvalidInput("missing K=1 GDN replay buffer".to_owned())
+                        })?
+                        .view();
+                    self.pipes.gdn_reject_replay_batched(
+                        &mut batch,
+                        rep_in,
+                        rep_slots,
+                        rs_buf.view(),
+                        gdn_replay_p,
+                        self.gdn_state_dtype.storage_mode(),
+                    )?;
+                }
+            }
             if n_acc > 0 {
                 // `verify_h_out[0..B]` already holds `[h_0[0], h_0[1], ..., h_0[B-1]]`
                 // contiguously! Zero extra copies needed for `prime_h_in` — pass
@@ -3178,9 +3522,12 @@ impl<B: Backend> Qwen4Model<B> {
                     tc.linear_key_head_dim as usize,
                 )
                 .unwrap_or(0);
+            let spec_copies = usize::from(
+                !(self.pipes.has_gdn_verify_1write() && tc.linear_conv_kernel_dim == 4),
+            ) + 1;
             let est_k2_bytes = gdn_layers
                 .saturating_mul(caches.len())
-                .saturating_mul(2)
+                .saturating_mul(spec_copies)
                 .saturating_mul(gdn_rec_bytes)
                 .saturating_add(320 * 1024 * 1024);
             if u64::try_from(est_k2_bytes).unwrap_or(u64::MAX) > working_set / 4 {
@@ -3210,6 +3557,7 @@ impl<B: Backend> Qwen4Model<B> {
         if ws.mtp_k2.as_ref().is_some_and(|m| m.cap >= min_b) {
             return Ok(());
         }
+        ws.drain_pending()?;
         let tc = &self.config.text_config;
         let cap = min_b.max(8).min(ws.max_batch);
         let cap_usize = cap as usize;
@@ -3285,6 +3633,12 @@ impl<B: Backend> Qwen4Model<B> {
         let mtp_draft2_qsa_off = cursor;
         cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
 
+        let use_gdn_1write = self.pipes.has_gdn_verify_1write() && tc.linear_conv_kernel_dim == 4;
+        let replay_layer_bytes = two_cap_usize
+            .saturating_mul(tc.linear_num_value_heads as usize)
+            .saturating_mul(GDN_REPLAY_HEAD_BYTES);
+        let mut prime_cursor =
+            align64(cap_usize * 16) + 2 * align64(cap_usize * QSA_SLOT_DESC_BYTES);
         let mut spec1_gdn_rec = Vec::with_capacity(self.layers.len());
         let mut spec2_gdn_rec = Vec::with_capacity(self.layers.len());
         let mut spec1_gdn_conv = Vec::with_capacity(self.layers.len());
@@ -3297,6 +3651,9 @@ impl<B: Backend> Qwen4Model<B> {
         let mut gdn_pre1_offs = Vec::with_capacity(self.layers.len());
         let mut gdn_pre2_offs = Vec::with_capacity(self.layers.len());
         let mut gdn_ver3_offs = Vec::with_capacity(self.layers.len());
+        let mut replay_gdn_qkvgb = Vec::with_capacity(self.layers.len());
+        let mut gdn_ver1w_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_replay_offs = Vec::with_capacity(self.layers.len());
         let mut qsa_ver3_offs = Vec::with_capacity(self.layers.len());
         let mut ple_ver0_offs = Vec::with_capacity(self.layers.len());
         let mut ple_ver1_offs = Vec::with_capacity(self.layers.len());
@@ -3348,7 +3705,7 @@ impl<B: Backend> Qwen4Model<B> {
             match layer.mixer {
                 Mixer::Gdn(_) => {
                     let mut r1 = Vec::with_capacity(cap_usize);
-                    let mut r2 = Vec::with_capacity(cap_usize);
+                    let mut r2 = Vec::with_capacity(if use_gdn_1write { 0 } else { cap_usize });
                     let mut c1 = Vec::with_capacity(cap_usize);
                     let mut c2 = Vec::with_capacity(cap_usize);
                     for _ in 0..cap_usize {
@@ -3356,10 +3713,12 @@ impl<B: Backend> Qwen4Model<B> {
                             self.ctx
                                 .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
                         );
-                        r2.push(
-                            self.ctx
-                                .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
-                        );
+                        if !use_gdn_1write {
+                            r2.push(
+                                self.ctx
+                                    .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
+                            );
+                        }
                         c1.push(
                             self.ctx
                                 .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
@@ -3373,14 +3732,32 @@ impl<B: Backend> Qwen4Model<B> {
                     spec2_gdn_rec.push(r2);
                     spec1_gdn_conv.push(c1);
                     spec2_gdn_conv.push(c2);
-                    gdn_pre0_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
-                    gdn_pre1_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
-                    gdn_pre2_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
-                    gdn_ver3_offs.push(cursor);
-                    cursor += align64(cap_usize * GDN_VERIFY3_SLOT_DESC_BYTES);
+                    if use_gdn_1write {
+                        gdn_pre0_offs.push(usize::MAX);
+                        gdn_pre1_offs.push(usize::MAX);
+                        gdn_pre2_offs.push(usize::MAX);
+                        gdn_ver3_offs.push(usize::MAX);
+                        gdn_ver1w_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES);
+                        gdn_replay_offs.push(prime_cursor);
+                        prime_cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                        replay_gdn_qkvgb.push(Some(
+                            self.ctx
+                                .alloc_buffer(replay_layer_bytes.max(64), Placement::Device)?,
+                        ));
+                    } else {
+                        gdn_pre0_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                        gdn_pre1_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                        gdn_pre2_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_SLOT_DESC_BYTES);
+                        gdn_ver3_offs.push(cursor);
+                        cursor += align64(cap_usize * GDN_VERIFY3_SLOT_DESC_BYTES);
+                        gdn_ver1w_offs.push(usize::MAX);
+                        gdn_replay_offs.push(usize::MAX);
+                        replay_gdn_qkvgb.push(None);
+                    }
                     qsa_ver3_offs.push(usize::MAX);
                 }
                 Mixer::Qsa(_) => {
@@ -3392,6 +3769,9 @@ impl<B: Backend> Qwen4Model<B> {
                     gdn_pre1_offs.push(usize::MAX);
                     gdn_pre2_offs.push(usize::MAX);
                     gdn_ver3_offs.push(usize::MAX);
+                    gdn_ver1w_offs.push(usize::MAX);
+                    gdn_replay_offs.push(usize::MAX);
+                    replay_gdn_qkvgb.push(None);
                     qsa_ver3_offs.push(cursor);
                     cursor += align64(three_cap_usize * QSA_SLOT_DESC_BYTES);
                 }
@@ -3400,10 +3780,17 @@ impl<B: Backend> Qwen4Model<B> {
 
         let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
         let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
-        let prime_slot_table = self.ctx.alloc_buffer(
-            (align64(cap_usize * 16) + 2 * align64(cap_usize * QSA_SLOT_DESC_BYTES)).max(64),
-            Placement::Host,
-        )?;
+        let prime_slot_table = self
+            .ctx
+            .alloc_buffer(prime_cursor.max(64), Placement::Host)?;
+        let replay_steps_buf = if use_gdn_1write {
+            Some(
+                self.ctx
+                    .alloc_zeroed_buffer(cap_usize.saturating_mul(4).max(16), Placement::Host)?,
+            )
+        } else {
+            None
+        };
         ws.mtp_k2 = Some(BatchedMtpK2Workspace {
             cap,
             verify_scratch,
@@ -3437,6 +3824,11 @@ impl<B: Backend> Qwen4Model<B> {
             gdn_pre1_offs,
             gdn_pre2_offs,
             gdn_ver3_offs,
+            use_gdn_1write,
+            replay_gdn_qkvgb,
+            replay_steps_buf,
+            gdn_ver1w_offs,
+            gdn_replay_offs,
             qsa_ver3_offs,
             ple_ver0_offs,
             ple_ver1_offs,
@@ -3691,45 +4083,79 @@ impl<B: Backend> Qwen4Model<B> {
                             };
                             let cur_c = *conv_active;
                             let nxt_c = 1 - cur_c;
-                            let (
-                                Some(p_c),
-                                Some(n_c),
-                                Some(s1_c),
-                                Some(s2_c),
-                                Some(rec),
-                                Some(s1_rec),
-                                Some(s2_rec),
-                            ) = (
-                                conv_state[cur_c].view().gpu_address(),
-                                conv_state[nxt_c].view().gpu_address(),
-                                mtp_ws.spec1_gdn_conv[li][slot_i].view().gpu_address(),
-                                mtp_ws.spec2_gdn_conv[li][slot_i].view().gpu_address(),
-                                recurrent_state.view().gpu_address(),
-                                mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
-                                mtp_ws.spec2_gdn_rec[li][slot_i].view().gpu_address(),
-                            )
-                            else {
-                                return Err(EngineError::InvalidInput(
-                                    "missing GPU addresses for batched MTP K=2 GDN".to_owned(),
-                                ));
-                            };
-                            let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
-                            write_u64(bytes, off0, p_c);
-                            write_u64(bytes, off0 + 8, n_c);
-                            write_u64(bytes, off0 + 16, rec);
-                            let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
-                            write_u64(bytes, off1, n_c);
-                            write_u64(bytes, off1 + 8, s1_c);
-                            write_u64(bytes, off1 + 16, s1_rec);
-                            let off2 = mtp_ws.gdn_pre2_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
-                            write_u64(bytes, off2, s1_c);
-                            write_u64(bytes, off2 + 8, s2_c);
-                            write_u64(bytes, off2 + 16, s2_rec);
-                            let off3 =
-                                mtp_ws.gdn_ver3_offs[li] + slot_i * GDN_VERIFY3_SLOT_DESC_BYTES;
-                            write_u64(bytes, off3, rec);
-                            write_u64(bytes, off3 + 8, s1_rec);
-                            write_u64(bytes, off3 + 16, s2_rec);
+                            if mtp_ws.use_gdn_1write {
+                                let (
+                                    Some(p_c),
+                                    Some(n_c),
+                                    Some(s1_c),
+                                    Some(s2_c),
+                                    Some(rec),
+                                    Some(s1_rec),
+                                ) = (
+                                    conv_state[cur_c].view().gpu_address(),
+                                    conv_state[nxt_c].view().gpu_address(),
+                                    mtp_ws.spec1_gdn_conv[li][slot_i].view().gpu_address(),
+                                    mtp_ws.spec2_gdn_conv[li][slot_i].view().gpu_address(),
+                                    recurrent_state.view().gpu_address(),
+                                    mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
+                                )
+                                else {
+                                    return Err(EngineError::InvalidInput(
+                                        "missing GPU addresses for batched MTP K=2 1-write GDN"
+                                            .to_owned(),
+                                    ));
+                                };
+                                let off1w = mtp_ws.gdn_ver1w_offs[li]
+                                    + slot_i * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES;
+                                write_u64(bytes, off1w, p_c);
+                                write_u64(bytes, off1w + 8, n_c);
+                                write_u64(bytes, off1w + 16, s1_c);
+                                write_u64(bytes, off1w + 24, s2_c);
+                                write_u64(bytes, off1w + 32, 0);
+                                write_u64(bytes, off1w + 40, rec);
+                                write_u64(bytes, off1w + 48, s1_rec);
+                                write_u64(bytes, off1w + 56, 0);
+                            } else {
+                                let (
+                                    Some(p_c),
+                                    Some(n_c),
+                                    Some(s1_c),
+                                    Some(s2_c),
+                                    Some(rec),
+                                    Some(s1_rec),
+                                    Some(s2_rec),
+                                ) = (
+                                    conv_state[cur_c].view().gpu_address(),
+                                    conv_state[nxt_c].view().gpu_address(),
+                                    mtp_ws.spec1_gdn_conv[li][slot_i].view().gpu_address(),
+                                    mtp_ws.spec2_gdn_conv[li][slot_i].view().gpu_address(),
+                                    recurrent_state.view().gpu_address(),
+                                    mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
+                                    mtp_ws.spec2_gdn_rec[li][slot_i].view().gpu_address(),
+                                )
+                                else {
+                                    return Err(EngineError::InvalidInput(
+                                        "missing GPU addresses for batched MTP K=2 GDN".to_owned(),
+                                    ));
+                                };
+                                let off0 = mtp_ws.gdn_pre0_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                                write_u64(bytes, off0, p_c);
+                                write_u64(bytes, off0 + 8, n_c);
+                                write_u64(bytes, off0 + 16, rec);
+                                let off1 = mtp_ws.gdn_pre1_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                                write_u64(bytes, off1, n_c);
+                                write_u64(bytes, off1 + 8, s1_c);
+                                write_u64(bytes, off1 + 16, s1_rec);
+                                let off2 = mtp_ws.gdn_pre2_offs[li] + slot_i * GDN_SLOT_DESC_BYTES;
+                                write_u64(bytes, off2, s1_c);
+                                write_u64(bytes, off2 + 8, s2_c);
+                                write_u64(bytes, off2 + 16, s2_rec);
+                                let off3 =
+                                    mtp_ws.gdn_ver3_offs[li] + slot_i * GDN_VERIFY3_SLOT_DESC_BYTES;
+                                write_u64(bytes, off3, rec);
+                                write_u64(bytes, off3 + 8, s1_rec);
+                                write_u64(bytes, off3 + 16, s2_rec);
+                            }
                         }
                     }
                     Mixer::Qsa(_) => {
@@ -3845,24 +4271,6 @@ impl<B: Backend> Qwen4Model<B> {
             let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
             let dist_seg_bytes = b * (MTP_SPARSE_DIST_M as usize) * 8;
             let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
-            if use_stochastic && let Some(sl) = slots {
-                let descs: Vec<BatchedSampleSlotDesc> = sl
-                    .iter()
-                    .map(|s| BatchedSampleSlotDesc {
-                        inv_temp: if s.sampling.is_greedy() {
-                            0.0
-                        } else {
-                            1.0 / s.sampling.temperature
-                        },
-                        top_p: s.sampling.top_p,
-                        min_p: s.sampling.min_p,
-                        top_k: s.sampling.top_k,
-                        rng_seed: s.step_seed,
-                        ..BatchedSampleSlotDesc::default()
-                    })
-                    .collect();
-                mtp_ws.sample_slot_descs.write_slice(&descs)?;
-            }
             let d1_stoch = if use_stochastic {
                 Some((
                     mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
@@ -4120,48 +4528,82 @@ impl<B: Backend> Qwen4Model<B> {
                             use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                             eps: tc.rms_norm_eps,
                         };
-                        let pre_offs = [
-                            mtp_ws.gdn_pre0_offs[li],
-                            mtp_ws.gdn_pre1_offs[li],
-                            mtp_ws.gdn_pre2_offs[li],
-                        ];
-                        for (seg, &goff) in pre_offs.iter().enumerate() {
-                            let pv = st_v.subslice(goff, b * GDN_SLOT_DESC_BYTES)?;
-                            self.pipes.gdn_pre_gbeta_batched(
+                        if mtp_ws.use_gdn_1write {
+                            let ver1w_v = st_v.subslice(
+                                mtp_ws.gdn_ver1w_offs[li],
+                                b * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES,
+                            )?;
+                            let replay_v = mtp_ws.replay_gdn_qkvgb[li]
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    EngineError::InvalidInput(
+                                        "missing K=2 GDN replay buffer".to_owned(),
+                                    )
+                                })?
+                                .view();
+                            self.pipes.gdn_fused_verify_1write_batched(
                                 &mut batch,
-                                in_proj_v
-                                    .subslice(seg * b * in_stride_bytes, b * in_stride_bytes)?,
-                                pv,
+                                in_proj_v,
+                                ver1w_v,
                                 gdn.conv_w.view(),
                                 gdn.a_log.view(),
                                 gdn.dt_bias.view(),
-                                q_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
-                                k_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
-                                v_v.subslice(seg * b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
-                                g_v.subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
-                                beta_v
-                                    .subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                replay_v,
                                 gdn_p,
+                                3,
+                                self.gdn_state_dtype.storage_mode(),
+                            )?;
+                            batch.barrier()?;
+                        } else {
+                            let pre_offs = [
+                                mtp_ws.gdn_pre0_offs[li],
+                                mtp_ws.gdn_pre1_offs[li],
+                                mtp_ws.gdn_pre2_offs[li],
+                            ];
+                            for (seg, &goff) in pre_offs.iter().enumerate() {
+                                let pv = st_v.subslice(goff, b * GDN_SLOT_DESC_BYTES)?;
+                                self.pipes.gdn_pre_gbeta_batched(
+                                    &mut batch,
+                                    in_proj_v
+                                        .subslice(seg * b * in_stride_bytes, b * in_stride_bytes)?,
+                                    pv,
+                                    gdn.conv_w.view(),
+                                    gdn.a_log.view(),
+                                    gdn.dt_bias.view(),
+                                    q_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                                    k_v.subslice(seg * b * gdn_qk_row_bytes, b * gdn_qk_row_bytes)?,
+                                    v_v.subslice(seg * b * gdn_v_row_bytes, b * gdn_v_row_bytes)?,
+                                    g_v.subslice(seg * b * gdn_hv_f32_bytes, b * gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(
+                                        seg * b * gdn_hv_f32_bytes,
+                                        b * gdn_hv_f32_bytes,
+                                    )?,
+                                    gdn_p,
+                                )?;
+                                batch.barrier()?;
+                            }
+                            let ver3_v = st_v.subslice(
+                                mtp_ws.gdn_ver3_offs[li],
+                                b * GDN_VERIFY3_SLOT_DESC_BYTES,
+                            )?;
+                            self.pipes.gdn_step_norm_gated_verify3_batched(
+                                &mut batch,
+                                q_v,
+                                k_v,
+                                v_v,
+                                g_v,
+                                beta_v,
+                                ver3_v,
+                                in_proj_v,
+                                gdn.norm_w.view(),
+                                attn_gated_v,
+                                gdn_p,
+                                self.gdn_state_dtype.storage_mode(),
                             )?;
                             batch.barrier()?;
                         }
-                        let ver3_v = st_v
-                            .subslice(mtp_ws.gdn_ver3_offs[li], b * GDN_VERIFY3_SLOT_DESC_BYTES)?;
-                        self.pipes.gdn_step_norm_gated_verify3_batched(
-                            &mut batch,
-                            q_v,
-                            k_v,
-                            v_v,
-                            g_v,
-                            beta_v,
-                            ver3_v,
-                            in_proj_v,
-                            gdn.norm_w.view(),
-                            attn_gated_v,
-                            gdn_p,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                        batch.barrier()?;
                         gdn.out_proj.encode_matmul(
                             &self.pipes,
                             &mut batch,
@@ -4384,6 +4826,7 @@ impl<B: Backend> Qwen4Model<B> {
         let mut prime1_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
         let mut prime2_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
         let mut last_h_src_rows: Vec<u32> = Vec::with_capacity(b);
+        let mut gdn_replay_steps: Vec<u32> = vec![0_u32; b];
 
         for slot_i in 0..b {
             let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
@@ -4422,7 +4865,17 @@ impl<B: Backend> Qwen4Model<B> {
                                 &mut mtp_ws.spec2_gdn_conv[li][slot_i],
                             );
                             *conv_active = nxt_c;
-                            std::mem::swap(recurrent_state, &mut mtp_ws.spec2_gdn_rec[li][slot_i]);
+                            if mtp_ws.use_gdn_1write {
+                                std::mem::swap(
+                                    recurrent_state,
+                                    &mut mtp_ws.spec1_gdn_rec[li][slot_i],
+                                );
+                            } else {
+                                std::mem::swap(
+                                    recurrent_state,
+                                    &mut mtp_ws.spec2_gdn_rec[li][slot_i],
+                                );
+                            }
                             if layer.ple.is_some()
                                 && let (Some(ple_nt), Some(ple_cs)) =
                                     (ple_ngram_tail.as_mut(), ple_conv_state.as_mut())
@@ -4449,7 +4902,7 @@ impl<B: Backend> Qwen4Model<B> {
                 prime2_slots.push((slot_i, i32::try_from(draft2).unwrap_or(0)));
                 last_h_src_rows.push(u32::try_from(2 * b + slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [draft1, draft2, pred2],
+                    emitted: [draft1, draft2, pred2, 0],
                     count: 3,
                     drafted: 2,
                     accepted_drafts: 2,
@@ -4471,6 +4924,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 &mut mtp_ws.spec1_gdn_conv[li][slot_i],
                             );
                             *conv_active = nxt_c;
+                            // Under 1-write, `spec1_gdn_rec` receives untouched S_t and Prime
+                            // replays 2 steps into `recurrent_state` (`S_{t+2}`).
                             std::mem::swap(recurrent_state, &mut mtp_ws.spec1_gdn_rec[li][slot_i]);
                             if layer.ple.is_some()
                                 && let (Some(ple_nt), Some(ple_cs)) =
@@ -4493,11 +4948,14 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                     }
                 }
+                if mtp_ws.use_gdn_1write {
+                    gdn_replay_steps[slot_i] = 2;
+                }
                 caches[slot_i].processed_tokens += 2;
                 prime1_slots.push((slot_i, i32::try_from(draft1).unwrap_or(0)));
                 last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [draft1, pred1, 0],
+                    emitted: [draft1, pred1, 0, 0],
                     count: 2,
                     drafted: 2,
                     accepted_drafts: 1,
@@ -4507,10 +4965,17 @@ impl<B: Backend> Qwen4Model<B> {
                     match &mut caches[slot_i].layers[li] {
                         LayerCache::DeltaNet {
                             conv_active,
+                            recurrent_state,
                             ple_active,
                             ..
                         } => {
                             *conv_active = 1 - *conv_active;
+                            if mtp_ws.use_gdn_1write {
+                                std::mem::swap(
+                                    recurrent_state,
+                                    &mut mtp_ws.spec1_gdn_rec[li][slot_i],
+                                );
+                            }
                             if layer.ple.is_some() {
                                 *ple_active = 1 - *ple_active;
                             }
@@ -4520,10 +4985,13 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                     }
                 }
+                if mtp_ws.use_gdn_1write {
+                    gdn_replay_steps[slot_i] = 1;
+                }
                 caches[slot_i].processed_tokens += 1;
                 last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
                 outcomes.push(BatchedMtpSlotOutcome {
-                    emitted: [pred0, 0, 0],
+                    emitted: [pred0, 0, 0, 0],
                     count: 1,
                     drafted: 2,
                     accepted_drafts: 0,
@@ -4639,6 +5107,38 @@ impl<B: Backend> Qwen4Model<B> {
                 }
             }
         }
+        if mtp_ws.use_gdn_1write {
+            if let Some(ref mut rs_buf) = mtp_ws.replay_steps_buf {
+                rs_buf.write_slice(&gdn_replay_steps)?;
+            }
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                    continue;
+                }
+                for (slot_i, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        recurrent_state, ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "mismatched GDN cache on K=2 replay".to_owned(),
+                        ));
+                    };
+                    let (Some(src_rec), Some(dst_rec)) = (
+                        mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
+                        recurrent_state.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for K=2 GDN replay".to_owned(),
+                        ));
+                    };
+                    let off = mtp_ws.gdn_replay_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                    write_u64(bytes, off, src_rec);
+                    write_u64(bytes, off + 8, dst_rec);
+                }
+            }
+        }
         {
             let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
             for (slot_i, cache) in caches.iter().enumerate() {
@@ -4667,6 +5167,45 @@ impl<B: Backend> Qwen4Model<B> {
                 b_u32,
                 hc_d,
             )?;
+            if mtp_ws.use_gdn_1write
+                && let Some(ref rs_buf) = mtp_ws.replay_steps_buf
+            {
+                let gdn_replay_p = GdnParams {
+                    s: b_u32,
+                    hk: tc.linear_num_key_heads,
+                    hv: tc.linear_num_value_heads,
+                    d: tc.linear_key_head_dim,
+                    conv_k: tc.linear_conv_kernel_dim,
+                    in_stride: 0,
+                    z_off: 0,
+                    b_off: 0,
+                    a_off: 0,
+                    use_sigmoid: 0,
+                    eps: tc.rms_norm_eps,
+                };
+                for (li, layer) in self.layers.iter().enumerate() {
+                    if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                        continue;
+                    }
+                    let rep_slots = mtp_ws
+                        .prime_slot_table
+                        .slice(mtp_ws.gdn_replay_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                    let rep_in = mtp_ws.replay_gdn_qkvgb[li]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            EngineError::InvalidInput("missing K=2 GDN replay buffer".to_owned())
+                        })?
+                        .view();
+                    self.pipes.gdn_reject_replay_batched(
+                        &mut batch,
+                        rep_in,
+                        rep_slots,
+                        rs_buf.view(),
+                        gdn_replay_p,
+                        self.gdn_state_dtype.storage_mode(),
+                    )?;
+                }
+            }
             if has_p1 {
                 let p1_slots = mtp_ws
                     .prime_slot_table
@@ -4718,6 +5257,1696 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
         for &(slot_i, _) in &prime2_slots {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        Ok(outcomes)
+    }
+
+    /// Returns `true` when Single-Graph `K = 3` Batched MTP (`Draft1(B) -> Draft2(B) ->
+    /// Draft3(B) -> Verify(4B)` backed by 1-Write Optimistic GDN Verify + Sparse Reject Replay,
+    /// `clade:RFC-132` P3) can run on all `caches` within the device VRAM budget.
+    #[must_use]
+    pub fn can_batched_mtp_k3(&self, caches: &[&mut ModelCache<B>]) -> bool {
+        let tc = &self.config.text_config;
+        if !self.supports_batched_mtp_k2()
+            || !self.pipes.has_batched_slot_tables()
+            || !self.pipes.has_gdn_verify_1write()
+            || tc.linear_conv_kernel_dim != 4
+            || caches.len() < 2
+            || caches.len() > 32
+        {
+            return false;
+        }
+        let working_set = self.ctx.recommended_max_working_set_bytes();
+        if working_set > 0 {
+            let gdn_layers = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, Mixer::Gdn(_)))
+                .count();
+            let gdn_rec_bytes = self
+                .gdn_state_dtype
+                .state_bytes(
+                    tc.linear_num_value_heads as usize,
+                    tc.linear_value_head_dim as usize,
+                    tc.linear_key_head_dim as usize,
+                )
+                .unwrap_or(0);
+            // 1-Write GDN only allocates ONE speculative recurrent state copy + 4*B scratch.
+            let est_k3_bytes = gdn_layers
+                .saturating_mul(caches.len())
+                .saturating_mul(gdn_rec_bytes)
+                .saturating_add(512 * 1024 * 1024);
+            if u64::try_from(est_k3_bytes).unwrap_or(u64::MAX) > working_set / 4 {
+                return false;
+            }
+        }
+        caches.iter().all(|c| {
+            let aligned_mtp = match c.mtp_layer.as_ref() {
+                Some(LayerCache::Qsa { offset, .. }) => {
+                    c.processed_tokens > 0 && *offset == c.processed_tokens - 1
+                }
+                _ => false,
+            };
+            aligned_mtp
+                && c.last_h.is_some()
+                && c.processed_tokens.saturating_add(4) <= tc.indexer_budget
+        })
+    }
+
+    /// Lazily allocates `ws.mtp_k3` sized for `min_b.max(8).min(ws.max_batch)` concurrent K=3 MTP
+    /// slots (`B <= 32`, `clade:RFC-132` P3).
+    #[allow(clippy::too_many_lines)]
+    fn ensure_batched_mtp_k3_workspace(
+        &self,
+        ws: &mut BatchedDecodeWorkspace<B>,
+        min_b: u32,
+    ) -> Result<()> {
+        if ws.mtp_k3.as_ref().is_some_and(|m| m.cap >= min_b) {
+            return Ok(());
+        }
+        ws.drain_pending()?;
+        let tc = &self.config.text_config;
+        let cap = min_b.max(8).min(ws.max_batch);
+        let cap_usize = cap as usize;
+        let three_cap_usize = cap_usize.saturating_mul(3);
+        let four_cap = cap.saturating_mul(4);
+        let four_cap_usize = four_cap as usize;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let hc_d_bytes = (hc_d as usize).saturating_mul(2);
+
+        let verify_scratch =
+            Scratch::for_batched_decode(&*self.ctx, tc, four_cap, ws.max_ctx, self.active_vocab())?;
+        let io_3b = three_cap_usize.saturating_mul(4).max(16);
+        let io_4b = four_cap_usize.saturating_mul(4).max(16);
+        let draft_h_in = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let draft_h1_out = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let draft_h2_out = self
+            .ctx
+            .alloc_buffer(cap_usize * hc_d_bytes, Placement::Device)?;
+        let prime_ids_buf = self.ctx.alloc_buffer(io_3b, Placement::Host)?;
+        let verify_ids_buf = self.ctx.alloc_buffer(io_4b, Placement::Host)?;
+        let verify_out_buf = self.ctx.alloc_buffer(io_4b, Placement::Host)?;
+        let verify_accepted_buf = self.ctx.alloc_zeroed_buffer(io_4b, Placement::Host)?;
+        let sample_slot_descs = self.ctx.alloc_zeroed_buffer(
+            cap_usize
+                .saturating_mul(std::mem::size_of::<BatchedSampleSlotDesc>())
+                .max(64),
+            Placement::Host,
+        )?;
+        let draft_dist_buf = self.ctx.alloc_zeroed_buffer(
+            three_cap_usize
+                .saturating_mul(MTP_SPARSE_DIST_M as usize)
+                .saturating_mul(8)
+                .max(64),
+            Placement::Device,
+        )?;
+        let verify_h_out = self
+            .ctx
+            .alloc_buffer(four_cap_usize * hc_d_bytes, Placement::Device)?;
+
+        let conv_dim =
+            (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
+        let gdn_conv_bytes =
+            ((tc.linear_conv_kernel_dim.saturating_sub(1)) as usize) * (conv_dim as usize) * 2;
+        let gdn_rec_bytes = self
+            .gdn_state_dtype
+            .state_bytes(
+                tc.linear_num_value_heads as usize,
+                tc.linear_value_head_dim as usize,
+                tc.linear_key_head_dim as usize,
+            )
+            .ok_or_else(|| {
+                EngineError::InvalidInput("GDN recurrent state size overflow".to_owned())
+            })?;
+        let ple_conv_slots =
+            ((tc.ple_conv_kernel_size.saturating_sub(1)) as usize).saturating_mul(tc.ngram_size);
+        let ple_conv_bytes = ple_conv_slots.saturating_mul(hc_d_bytes).max(64);
+        let ple_tail_bytes = tc.ngram_size.saturating_sub(1).saturating_mul(4).max(16);
+        let replay_layer_bytes = three_cap_usize
+            .saturating_mul(tc.linear_num_value_heads as usize)
+            .saturating_mul(GDN_REPLAY_HEAD_BYTES);
+
+        let align64 = |n: usize| (n + 63) & !63;
+        let mut cursor = 0_usize;
+        let last_h_gather_off = cursor;
+        cursor += align64(cap_usize * 16);
+        let mtp_draft1_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_draft2_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mtp_draft3_qsa_off = cursor;
+        cursor += align64(cap_usize * QSA_SLOT_DESC_BYTES);
+
+        let mut prime_cursor =
+            align64(cap_usize * 16) + 3 * align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        let mut spec_gdn_rec = Vec::with_capacity(self.layers.len());
+        let mut spec1_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec2_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec3_gdn_conv = Vec::with_capacity(self.layers.len());
+        let mut spec1_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec2_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec3_ple_conv = Vec::with_capacity(self.layers.len());
+        let mut spec1_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut spec2_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut spec3_ple_tail = Vec::with_capacity(self.layers.len());
+        let mut replay_gdn_qkvgb = Vec::with_capacity(self.layers.len());
+        let mut gdn_ver1w_offs = Vec::with_capacity(self.layers.len());
+        let mut gdn_replay_offs = Vec::with_capacity(self.layers.len());
+        let mut qsa_ver4_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver0_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver1_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver2_offs = Vec::with_capacity(self.layers.len());
+        let mut ple_ver3_offs = Vec::with_capacity(self.layers.len());
+
+        for layer in &self.layers {
+            if layer.ple.is_some() {
+                let mut pc1 = Vec::with_capacity(cap_usize);
+                let mut pc2 = Vec::with_capacity(cap_usize);
+                let mut pc3 = Vec::with_capacity(cap_usize);
+                let mut pt1 = Vec::with_capacity(cap_usize);
+                let mut pt2 = Vec::with_capacity(cap_usize);
+                let mut pt3 = Vec::with_capacity(cap_usize);
+                for _ in 0..cap_usize {
+                    pc1.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pc2.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pc3.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_conv_bytes, Placement::Device)?,
+                    );
+                    pt1.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                    pt2.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                    pt3.push(
+                        self.ctx
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                    );
+                }
+                spec1_ple_conv.push(pc1);
+                spec2_ple_conv.push(pc2);
+                spec3_ple_conv.push(pc3);
+                spec1_ple_tail.push(pt1);
+                spec2_ple_tail.push(pt2);
+                spec3_ple_tail.push(pt3);
+                ple_ver0_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver1_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver2_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+                ple_ver3_offs.push(cursor);
+                cursor += align64(cap_usize * PLE_SLOT_DESC_BYTES);
+            } else {
+                spec1_ple_conv.push(Vec::new());
+                spec2_ple_conv.push(Vec::new());
+                spec3_ple_conv.push(Vec::new());
+                spec1_ple_tail.push(Vec::new());
+                spec2_ple_tail.push(Vec::new());
+                spec3_ple_tail.push(Vec::new());
+                ple_ver0_offs.push(usize::MAX);
+                ple_ver1_offs.push(usize::MAX);
+                ple_ver2_offs.push(usize::MAX);
+                ple_ver3_offs.push(usize::MAX);
+            }
+            match layer.mixer {
+                Mixer::Gdn(_) => {
+                    let mut r1 = Vec::with_capacity(cap_usize);
+                    let mut c1 = Vec::with_capacity(cap_usize);
+                    let mut c2 = Vec::with_capacity(cap_usize);
+                    let mut c3 = Vec::with_capacity(cap_usize);
+                    for _ in 0..cap_usize {
+                        r1.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_rec_bytes, Placement::Device)?,
+                        );
+                        c1.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                        c2.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                        c3.push(
+                            self.ctx
+                                .alloc_zeroed_buffer(gdn_conv_bytes.max(64), Placement::Device)?,
+                        );
+                    }
+                    spec_gdn_rec.push(r1);
+                    spec1_gdn_conv.push(c1);
+                    spec2_gdn_conv.push(c2);
+                    spec3_gdn_conv.push(c3);
+                    gdn_ver1w_offs.push(cursor);
+                    cursor += align64(cap_usize * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES);
+                    gdn_replay_offs.push(prime_cursor);
+                    prime_cursor += align64(cap_usize * GDN_VERIFY2_SLOT_DESC_BYTES);
+                    replay_gdn_qkvgb.push(Some(
+                        self.ctx
+                            .alloc_buffer(replay_layer_bytes.max(64), Placement::Device)?,
+                    ));
+                    qsa_ver4_offs.push(usize::MAX);
+                }
+                Mixer::Qsa(_) => {
+                    spec_gdn_rec.push(Vec::new());
+                    spec1_gdn_conv.push(Vec::new());
+                    spec2_gdn_conv.push(Vec::new());
+                    spec3_gdn_conv.push(Vec::new());
+                    gdn_ver1w_offs.push(usize::MAX);
+                    gdn_replay_offs.push(usize::MAX);
+                    replay_gdn_qkvgb.push(None);
+                    qsa_ver4_offs.push(cursor);
+                    cursor += align64(four_cap_usize * QSA_SLOT_DESC_BYTES);
+                }
+            }
+        }
+
+        let dummy_mtp_qsa = ModelCache::new_qsa_layer(&*self.ctx, tc, 4)?;
+        let slot_table = self.ctx.alloc_buffer(cursor.max(64), Placement::Host)?;
+        let prime_slot_table = self
+            .ctx
+            .alloc_buffer(prime_cursor.max(64), Placement::Host)?;
+        let replay_steps_buf = self
+            .ctx
+            .alloc_zeroed_buffer(cap_usize.saturating_mul(4).max(16), Placement::Host)?;
+        let p_qsa_stride = align64(cap_usize * QSA_SLOT_DESC_BYTES);
+        ws.mtp_k3 = Some(BatchedMtpK3Workspace {
+            cap,
+            verify_scratch,
+            draft_h_in,
+            draft_h1_out,
+            draft_h2_out,
+            prime_ids_buf,
+            verify_ids_buf,
+            verify_out_buf,
+            verify_accepted_buf,
+            sample_slot_descs,
+            draft_dist_buf,
+            verify_h_out,
+            spec_gdn_rec,
+            spec1_gdn_conv,
+            spec2_gdn_conv,
+            spec3_gdn_conv,
+            spec1_ple_conv,
+            spec2_ple_conv,
+            spec3_ple_conv,
+            spec1_ple_tail,
+            spec2_ple_tail,
+            spec3_ple_tail,
+            replay_gdn_qkvgb,
+            replay_steps_buf,
+            dummy_mtp_qsa,
+            slot_table,
+            prime_slot_table,
+            last_h_gather_off,
+            last_h_scatter_off: 0,
+            mtp_draft1_qsa_off,
+            mtp_draft2_qsa_off,
+            mtp_draft3_qsa_off,
+            mtp_prime1_qsa_off: align64(cap_usize * 16),
+            mtp_prime2_qsa_off: align64(cap_usize * 16) + p_qsa_stride,
+            mtp_prime3_qsa_off: align64(cap_usize * 16) + 2 * p_qsa_stride,
+            gdn_ver1w_offs,
+            gdn_replay_offs,
+            qsa_ver4_offs,
+            ple_ver0_offs,
+            ple_ver1_offs,
+            ple_ver2_offs,
+            ple_ver3_offs,
+        });
+        Ok(())
+    }
+
+    /// Runs ONE lossless Single-Graph `K = 3` Batched MTP speculative decode cycle across `B`
+    /// concurrent greedy sequences (`B >= 2`, up to `4` tokens emitted per slot, `clade:RFC-132`
+    /// P3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    pub fn step_batched_mtp_k3_decode(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_mtp_k3_decode_sampled(cur_toks, eos_ids, max_accept, None, caches, ws)
+    }
+
+    /// Runs ONE lossless Single-Graph `K = 3` Batched MTP speculative decode cycle (`Draft1(B) ->
+    /// Draft2(B) -> Draft3(B) -> Verify(4B)` backed by 1-Write Optimistic GDN Verify + Sparse
+    /// Reject Replay, `clade:RFC-132` P3) supporting both greedy and per-slot stochastic sampling.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn step_batched_mtp_k3_decode_sampled(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        let b = caches.len();
+        if b < 2
+            || cur_toks.len() != b
+            || max_accept.len() != b
+            || slots.is_some_and(|s| s.len() != b)
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "batched MTP K=3 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
+                cur_toks.len(),
+                max_accept.len()
+            )));
+        }
+        let use_stochastic = slots.is_some_and(|sl| sl.iter().any(|s| !s.sampling.is_greedy()));
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(EngineError::InvalidInput(
+                "batched MTP K=3 requested on model without MTP head".to_owned(),
+            ));
+        };
+        let b_u32 = u32::try_from(b)
+            .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
+        let s4_u32 = b_u32.saturating_mul(4);
+        let tc = &self.config.text_config;
+        let hc = tc.hc_count;
+        let d = tc.hidden_size;
+        let hc_d = hc.checked_mul(d).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let d_bytes = (d as usize) * 2;
+        let hc_d_bytes = (hc_d as usize) * 2;
+        let r_idx = tc.indexer_compress_ratio.max(1);
+
+        let mut max_ctx_needed = ws.max_ctx;
+        for cache in caches.iter_mut() {
+            let need = cache.processed_tokens.saturating_add(8);
+            if need > cache.max_ctx {
+                ws.drain_pending()?;
+            }
+            cache.ensure_capacity(&self.ctx, &self.pipes, tc, need)?;
+            max_ctx_needed = max_ctx_needed.max(cache.max_ctx);
+        }
+        self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
+        self.ensure_batched_mtp_k3_workspace(ws, b_u32)?;
+        let async_prime = ws.async_prime;
+        let mut prev_prime = ws.pending_prime.take();
+
+        let Some(mtp_ws) = ws.mtp_k3.as_mut() else {
+            return Err(EngineError::InvalidInput(
+                "failed to initialize batched MTP K=3 workspace".to_owned(),
+            ));
+        };
+
+        let write_u64 = |dst: &mut [u8], off: usize, v: u64| {
+            dst[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let write_u32 = |dst: &mut [u8], off: usize, v: u32| {
+            dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+
+        // 1. Populate unified Draft1(B) + Draft2(B) + Draft3(B) + Verify(4B) slot table.
+        mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        if use_stochastic && let Some(sl) = slots {
+            let descs: Vec<BatchedSampleSlotDesc> = sl
+                .iter()
+                .map(|s| BatchedSampleSlotDesc {
+                    inv_temp: if s.sampling.is_greedy() {
+                        0.0
+                    } else {
+                        1.0 / s.sampling.temperature
+                    },
+                    top_p: s.sampling.top_p,
+                    min_p: s.sampling.min_p,
+                    top_k: s.sampling.top_k,
+                    rng_seed: s.step_seed,
+                    ..BatchedSampleSlotDesc::default()
+                })
+                .collect();
+            mtp_ws.sample_slot_descs.write_slice(&descs)?;
+        }
+        {
+            let bytes = mtp_ws.slot_table.as_mut_bytes()?;
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    offset,
+                    max_ctx,
+                }) = cache.mtp_layer.as_ref()
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing mtp_layer QSA cache on batched MTP K=3 slot".to_owned(),
+                    ));
+                };
+                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                    k_cache.view().gpu_address(),
+                    v_cache.view().gpu_address(),
+                    pending_k.view().gpu_address(),
+                    block_keys.view().gpu_address(),
+                ) else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU addresses for batched MTP K=3 QSA cache".to_owned(),
+                    ));
+                };
+                let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP K=3 last_h".to_owned(),
+                    ));
+                };
+                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                write_u64(bytes, lh_off, lh_addr);
+                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                write_u32(bytes, lh_off + 12, 0);
+                for (base_off, pos_off) in [
+                    (mtp_ws.mtp_draft1_qsa_off, *offset),
+                    (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
+                    (mtp_ws.mtp_draft3_qsa_off, *offset + 2),
+                ] {
+                    let off = base_off + slot_i * QSA_SLOT_DESC_BYTES;
+                    write_u64(bytes, off, kc);
+                    write_u64(bytes, off + 8, vc);
+                    write_u64(bytes, off + 16, pk);
+                    write_u64(bytes, off + 24, bk);
+                    write_u32(bytes, off + 32, pos_off);
+                    write_u32(bytes, off + 36, *max_ctx);
+                    write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                    write_u32(bytes, off + 44, 0);
+                }
+            }
+            for (li, layer) in self.layers.iter().enumerate() {
+                if layer.ple.is_some() && mtp_ws.ple_ver0_offs[li] != usize::MAX {
+                    for (slot_i, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            ple_ngram_tail: Some(ple_nt),
+                            ple_conv_state: Some(ple_cs),
+                            ple_active,
+                            ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing PLE cache on batched MTP K=3 verify".to_owned(),
+                            ));
+                        };
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        let (
+                            Some(p_nt),
+                            Some(n_nt),
+                            Some(s1_nt),
+                            Some(s2_nt),
+                            Some(s3_nt),
+                            Some(p_cs),
+                            Some(n_cs),
+                            Some(s1_cs),
+                            Some(s2_cs),
+                            Some(s3_cs),
+                        ) = (
+                            ple_nt[cur_p].view().gpu_address(),
+                            ple_nt[nxt_p].view().gpu_address(),
+                            mtp_ws.spec1_ple_tail[li][slot_i].view().gpu_address(),
+                            mtp_ws.spec2_ple_tail[li][slot_i].view().gpu_address(),
+                            mtp_ws.spec3_ple_tail[li][slot_i].view().gpu_address(),
+                            ple_cs[cur_p].view().gpu_address(),
+                            ple_cs[nxt_p].view().gpu_address(),
+                            mtp_ws.spec1_ple_conv[li][slot_i].view().gpu_address(),
+                            mtp_ws.spec2_ple_conv[li][slot_i].view().gpu_address(),
+                            mtp_ws.spec3_ple_conv[li][slot_i].view().gpu_address(),
+                        )
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "missing GPU addresses for batched MTP K=3 PLE".to_owned(),
+                            ));
+                        };
+                        for (base, nt_in, nt_out, cs_in, cs_out) in [
+                            (mtp_ws.ple_ver0_offs[li], p_nt, n_nt, p_cs, n_cs),
+                            (mtp_ws.ple_ver1_offs[li], n_nt, s1_nt, n_cs, s1_cs),
+                            (mtp_ws.ple_ver2_offs[li], s1_nt, s2_nt, s1_cs, s2_cs),
+                            (mtp_ws.ple_ver3_offs[li], s2_nt, s3_nt, s2_cs, s3_cs),
+                        ] {
+                            let off = base + slot_i * PLE_SLOT_DESC_BYTES;
+                            write_u64(bytes, off, nt_in);
+                            write_u64(bytes, off + 8, nt_out);
+                            write_u64(bytes, off + 16, cs_in);
+                            write_u64(bytes, off + 24, cs_out);
+                        }
+                    }
+                }
+                match &layer.mixer {
+                    Mixer::Gdn(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on batched MTP K=3 verify".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            let (
+                                Some(p_c),
+                                Some(n_c),
+                                Some(s1_c),
+                                Some(s2_c),
+                                Some(s3_c),
+                                Some(rec),
+                                Some(s_rec),
+                            ) = (
+                                conv_state[cur_c].view().gpu_address(),
+                                conv_state[nxt_c].view().gpu_address(),
+                                mtp_ws.spec1_gdn_conv[li][slot_i].view().gpu_address(),
+                                mtp_ws.spec2_gdn_conv[li][slot_i].view().gpu_address(),
+                                mtp_ws.spec3_gdn_conv[li][slot_i].view().gpu_address(),
+                                recurrent_state.view().gpu_address(),
+                                mtp_ws.spec_gdn_rec[li][slot_i].view().gpu_address(),
+                            )
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP K=3 GDN".to_owned(),
+                                ));
+                            };
+                            let off1w = mtp_ws.gdn_ver1w_offs[li]
+                                + slot_i * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES;
+                            write_u64(bytes, off1w, p_c);
+                            write_u64(bytes, off1w + 8, n_c);
+                            write_u64(bytes, off1w + 16, s1_c);
+                            write_u64(bytes, off1w + 24, s2_c);
+                            write_u64(bytes, off1w + 32, s3_c);
+                            write_u64(bytes, off1w + 40, rec);
+                            write_u64(bytes, off1w + 48, s_rec);
+                            write_u64(bytes, off1w + 56, 0);
+                        }
+                    }
+                    Mixer::Qsa(_) => {
+                        for (slot_i, cache) in caches.iter().enumerate() {
+                            let LayerCache::Qsa {
+                                k_cache,
+                                v_cache,
+                                pending_k,
+                                block_keys,
+                                offset,
+                                max_ctx,
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched QSA cache on batched MTP K=3 verify".to_owned(),
+                                ));
+                            };
+                            let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                                k_cache.view().gpu_address(),
+                                v_cache.view().gpu_address(),
+                                pending_k.view().gpu_address(),
+                                block_keys.view().gpu_address(),
+                            ) else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing GPU addresses for batched MTP K=3 QSA".to_owned(),
+                                ));
+                            };
+                            for (tok_j, pos_off) in [
+                                (slot_i, *offset),
+                                (b + slot_i, *offset + 1),
+                                (2 * b + slot_i, *offset + 2),
+                                (3 * b + slot_i, *offset + 3),
+                            ] {
+                                let off = mtp_ws.qsa_ver4_offs[li] + tok_j * QSA_SLOT_DESC_BYTES;
+                                write_u64(bytes, off, kc);
+                                write_u64(bytes, off + 8, vc);
+                                write_u64(bytes, off + 16, pk);
+                                write_u64(bytes, off + 24, bk);
+                                write_u32(bytes, off + 32, pos_off);
+                                write_u32(bytes, off + 36, *max_ctx);
+                                write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                                write_u32(bytes, off + 44, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Single Fused GPU Graph: Draft1(B) -> Draft2(B) -> Draft3(B) -> 40-Layer Verify(4B)
+        {
+            let scratch = &mtp_ws.verify_scratch;
+            let a = &scratch.arena;
+            let mut h_view = a.view(scratch.h_stream)?;
+            let mut h_alt_view = a.view(scratch.h_stream_alt)?;
+            let normed_v = a.view(scratch.normed)?;
+            let hc_down_v = a.view(scratch.hc_down)?;
+            let hc_w_v = a.view(scratch.hc_w)?;
+            let hc_up_v = a.view(scratch.hc_up)?;
+            let mixed_v = a.view(scratch.mixed_in)?;
+            let in_proj_v = a.view(scratch.in_proj_all)?;
+            let q_v = a.view(scratch.q_buf)?;
+            let attn_gated_v = a.view(scratch.attn_gated)?;
+            let block_out_v = a.view(scratch.block_out)?;
+            let moe_accum_v = a.view(scratch.moe_accum_f32)?;
+            let inj_a_v = a.view(scratch.inject_a)?;
+            let inj_b_v = a.view(scratch.inject_b)?;
+            let logits_v = a.view(scratch.logits)?;
+            let ple_emb_v = a.view(scratch.ple_emb)?;
+            let ple_key_v = a.view(scratch.ple_key)?;
+            let ple_val_v = a.view(scratch.ple_val)?;
+            let ple_gated_v = a.view(scratch.ple_gated)?;
+            let ple_cin_v = a.view(scratch.ple_conv_in)?;
+
+            let lr = tc.hc_lowrank_dim;
+            let norm_p = HcNormParams {
+                s: s4_u32,
+                hc,
+                d,
+                eps: tc.rms_norm_eps,
+            };
+            let rotary_dim = tc.rotary_dim();
+            let log_theta_inv =
+                -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+            let qsa_scale = (tc.head_dim as f32).sqrt().recip();
+            let st_v = mtp_ws.slot_table.view();
+
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_caches_k3(&mut batch, caches, mtp_ws)?;
+            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
+            self.pipes.mtp_gather_bf16_rows_batched(
+                &mut batch,
+                gather_slots_v,
+                mtp_ws.draft_h_in.view(),
+                b_u32,
+                hc_d,
+            )?;
+            batch.barrier()?;
+
+            let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
+            let draft1_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
+            let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
+            let draft3_v = mtp_ws.verify_ids_buf.slice(3 * b * 4, b * 4)?;
+            let dist_seg_bytes = b * (MTP_SPARSE_DIST_M as usize) * 8;
+            let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
+
+            // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1)`
+            let d1_slots = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            let d1_stoch = if use_stochastic {
+                Some((
+                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                    mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?,
+                    0x11_u32,
+                ))
+            } else {
+                None
+            };
+            mtp.encode_batched_step_sampled(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h_in.view(),
+                tok0_v,
+                b_u32,
+                d1_slots,
+                &ws.scratch,
+                Some(draft1_v),
+                Some(mtp_ws.draft_h1_out.view()),
+                d1_stoch,
+            )?;
+            batch.barrier()?;
+
+            // Draft 2: `(draft_h1_out, draft1) -> (draft_h2_out, draft2)`
+            let d2_slots = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            let d2_stoch = if use_stochastic {
+                Some((
+                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                    mtp_ws
+                        .draft_dist_buf
+                        .slice(dist_seg_bytes, dist_seg_bytes)?,
+                    0x22_u32,
+                ))
+            } else {
+                None
+            };
+            mtp.encode_batched_step_sampled(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h1_out.view(),
+                draft1_v,
+                b_u32,
+                d2_slots,
+                &ws.scratch,
+                Some(draft2_v),
+                Some(mtp_ws.draft_h2_out.view()),
+                d2_stoch,
+            )?;
+            batch.barrier()?;
+
+            // Draft 3: `(draft_h2_out, draft2) -> draft3`
+            let d3_slots = mtp_ws
+                .slot_table
+                .slice(mtp_ws.mtp_draft3_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+            let d3_stoch = if use_stochastic {
+                Some((
+                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                    mtp_ws
+                        .draft_dist_buf
+                        .slice(2 * dist_seg_bytes, dist_seg_bytes)?,
+                    0x2B_u32,
+                ))
+            } else {
+                None
+            };
+            mtp.encode_batched_step_sampled(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                mtp_ws.draft_h2_out.view(),
+                draft2_v,
+                b_u32,
+                d3_slots,
+                &ws.scratch,
+                Some(draft3_v),
+                None,
+                d3_stoch,
+            )?;
+            batch.barrier()?;
+
+            // 40-Layer Verify (`S = 4 * B`)
+            self.pipes.embedding_tile(
+                &mut batch,
+                mtp_ws.verify_ids_buf.view(),
+                self.embed.w_q.view(),
+                self.embed.scales.view(),
+                self.embed.biases.view(),
+                h_view,
+                EmbedParams {
+                    s: s4_u32,
+                    d,
+                    hc,
+                    bits: self.embed.bits,
+                    g: self.embed.group_size,
+                },
+            )?;
+            batch.barrier()?;
+
+            let mut pending_inj = inj_a_v;
+            let mut has_pending = false;
+            let mut pending_is_f32 = false;
+
+            for (li, layer) in self.layers.iter().enumerate() {
+                if let Some(ple) = &layer.ple {
+                    if has_pending {
+                        let mix_p = HcMixParams {
+                            s: s4_u32,
+                            hc,
+                            d,
+                            lowrank: lr,
+                            down_dim: lr + hc,
+                            emit_inject: 0,
+                        };
+                        if pending_is_f32 {
+                            self.pipes.hc_inject_add_f32(
+                                &mut batch,
+                                h_view,
+                                moe_accum_v,
+                                pending_inj,
+                                mix_p,
+                            )?;
+                        } else {
+                            self.pipes.hc_inject_add(
+                                &mut batch,
+                                h_view,
+                                block_out_v,
+                                pending_inj,
+                                mix_p,
+                            )?;
+                        }
+                        batch.barrier()?;
+                        has_pending = false;
+                        pending_is_f32 = false;
+                    }
+                    let ple_hash_p = PleHashParams {
+                        s: b_u32,
+                        ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                        num_heads: ple.num_heads,
+                        head_dim: ple.head_dim,
+                        bits: ple.bits,
+                        group_size: ple.group_size,
+                        _pad0: 0,
+                        eos_token_id: i64::from(self.eos_token_id),
+                        weight_scale: 1.0,
+                        _pad1: 0,
+                    };
+                    let ple_offs = [
+                        mtp_ws.ple_ver0_offs[li],
+                        mtp_ws.ple_ver1_offs[li],
+                        mtp_ws.ple_ver2_offs[li],
+                        mtp_ws.ple_ver3_offs[li],
+                    ];
+                    for (seg, &poff) in ple_offs.iter().enumerate() {
+                        let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
+                        self.pipes.ple_hash_lookup_batched(
+                            &mut batch,
+                            pv,
+                            mtp_ws.verify_ids_buf.slice(seg * b * 4, b * 4)?,
+                            ple.mults.view(),
+                            ple.head_sizes.view(),
+                            ple.head_row_offs.view(),
+                            ple.table_w.view(),
+                            ple.table_s.view(),
+                            ple.table_b.view(),
+                            ple_emb_v.subslice(seg * b * d_bytes, b * d_bytes)?,
+                            ple_hash_p,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.key_proj.as_view(),
+                        ple_key_v,
+                        s4_u32,
+                    )?;
+                    self.pipes.qmv_or_qmm(
+                        &mut batch,
+                        ple_emb_v,
+                        ple.value_proj.as_view(),
+                        ple_val_v,
+                        s4_u32,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p4 = PleGateParams {
+                        s: s4_u32,
+                        hc,
+                        d,
+                        conv_k: tc.ple_conv_kernel_size,
+                        dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                        eps: tc.rms_norm_eps,
+                    };
+                    self.pipes.ple_gate_norm(
+                        &mut batch,
+                        ple_key_v,
+                        ple_val_v,
+                        h_view,
+                        ple.norm_key.view(),
+                        ple.norm_query.view(),
+                        ple.norm_conv.view(),
+                        ple_gated_v,
+                        ple_cin_v,
+                        ple_gate_p4,
+                    )?;
+                    batch.barrier()?;
+                    let ple_gate_p1 = PleGateParams {
+                        s: b_u32,
+                        ..ple_gate_p4
+                    };
+                    for (seg, &poff) in ple_offs.iter().enumerate() {
+                        let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
+                        self.pipes.ple_short_conv_add_batched(
+                            &mut batch,
+                            ple_cin_v.subslice(seg * b * hc_d_bytes, b * hc_d_bytes)?,
+                            ple_gated_v.subslice(seg * b * hc_d_bytes, b * hc_d_bytes)?,
+                            pv,
+                            ple.conv_w.view(),
+                            h_view.subslice(seg * b * hc_d_bytes, b * hc_d_bytes)?,
+                            ple_gate_p1,
+                        )?;
+                        batch.barrier()?;
+                    }
+                }
+
+                let next_inj = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.attn_hc,
+                    h_view,
+                    h_alt_view,
+                    if has_pending {
+                        Some(if pending_is_f32 {
+                            PendingInject::F32(moe_accum_v, pending_inj)
+                        } else {
+                            PendingInject::Bf16(block_out_v, pending_inj)
+                        })
+                    } else {
+                        None
+                    },
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj;
+
+                match &layer.mixer {
+                    Mixer::Gdn(gdn) => {
+                        gdn.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s4_u32,
+                        )?;
+                        batch.barrier()?;
+                        let gdn_p = GdnParams {
+                            s: b_u32,
+                            hk: tc.linear_num_key_heads,
+                            hv: tc.linear_num_value_heads,
+                            d: tc.linear_key_head_dim,
+                            conv_k: tc.linear_conv_kernel_dim,
+                            in_stride: gdn.in_proj.out_dim(),
+                            z_off: gdn.splits[0],
+                            b_off: gdn.splits[1],
+                            a_off: gdn.splits[2],
+                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                            eps: tc.rms_norm_eps,
+                        };
+                        let ver1w_v = st_v.subslice(
+                            mtp_ws.gdn_ver1w_offs[li],
+                            b * GDN_VERIFY_1WRITE_SLOT_DESC_BYTES,
+                        )?;
+                        let replay_v = mtp_ws.replay_gdn_qkvgb[li]
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput(
+                                    "missing K=3 GDN replay buffer".to_owned(),
+                                )
+                            })?
+                            .view();
+                        self.pipes.gdn_fused_verify_1write_batched(
+                            &mut batch,
+                            in_proj_v,
+                            ver1w_v,
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            replay_v,
+                            gdn_p,
+                            4,
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
+                        batch.barrier()?;
+                        gdn.out_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s4_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    Mixer::Qsa(qsa) => {
+                        qsa.in_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            mixed_v,
+                            in_proj_v,
+                            s4_u32,
+                        )?;
+                        batch.barrier()?;
+                        let qsa_slots_v =
+                            st_v.subslice(mtp_ws.qsa_ver4_offs[li], 4 * b * QSA_SLOT_DESC_BYTES)?;
+                        let qsa_p = QsaParams {
+                            s: s4_u32,
+                            hq: tc.num_attention_heads,
+                            hk: tc.num_key_value_heads,
+                            d: tc.head_dim,
+                            in_stride: qsa.in_proj.out_dim(),
+                            k_off: qsa.splits[0],
+                            v_off: qsa.splits[1],
+                            rotary_dim,
+                            offset: 0,
+                            max_ctx: 0,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: qsa_scale,
+                        };
+                        self.pipes.qsa_qk_rope_kv_batched(
+                            &mut batch,
+                            in_proj_v,
+                            qsa.q_norm.view(),
+                            qsa.k_norm.view(),
+                            q_v,
+                            qsa_slots_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.qsa_dense_sdpa_gated_batched(
+                            &mut batch,
+                            q_v,
+                            in_proj_v,
+                            qsa_slots_v,
+                            attn_gated_v,
+                            qsa_p,
+                        )?;
+                        batch.barrier()?;
+                        qsa.o_proj.encode_matmul(
+                            &self.pipes,
+                            &mut batch,
+                            attn_gated_v,
+                            block_out_v,
+                            s4_u32,
+                        )?;
+                        batch.barrier()?;
+                    }
+                }
+
+                let next_inj_mlp = if pending_inj == inj_a_v {
+                    inj_b_v
+                } else {
+                    inj_a_v
+                };
+                let next_h = encode_hc_block(
+                    &mut batch,
+                    &self.pipes,
+                    &layer.mlp_hc,
+                    h_view,
+                    h_alt_view,
+                    Some(PendingInject::Bf16(block_out_v, pending_inj)),
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    next_inj_mlp,
+                    norm_p,
+                    lr,
+                )?;
+                if next_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                pending_inj = next_inj_mlp;
+                has_pending = true;
+                pending_is_f32 =
+                    encode_moe_block(&mut batch, &self.pipes, tc, &layer.mlp, scratch, s4_u32)?;
+            }
+
+            let final_h = encode_hc_block(
+                &mut batch,
+                &self.pipes,
+                &self.final_hc,
+                h_view,
+                h_alt_view,
+                Some(if pending_is_f32 {
+                    PendingInject::F32(moe_accum_v, pending_inj)
+                } else {
+                    PendingInject::Bf16(block_out_v, pending_inj)
+                }),
+                normed_v,
+                hc_down_v,
+                hc_w_v,
+                hc_up_v,
+                mixed_v,
+                inj_a_v,
+                norm_p,
+                lr,
+            )?;
+            if final_h == h_alt_view {
+                std::mem::swap(&mut h_view, &mut h_alt_view);
+            }
+            self.pipes.copy_bf16_slice(
+                &mut batch,
+                h_view,
+                mtp_ws.verify_h_out.view(),
+                0,
+                0,
+                s4_u32 * hc_d,
+            )?;
+            self.lm_head
+                .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s4_u32)?;
+            batch.barrier()?;
+            if use_stochastic {
+                let row_bytes = (self.active_vocab() as usize) * 2;
+                let sd_v = mtp_ws.sample_slot_descs.slice(0, sd_bytes)?;
+                let dist0_v = mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?;
+                let dist1_v = mtp_ws
+                    .draft_dist_buf
+                    .slice(dist_seg_bytes, dist_seg_bytes)?;
+                let dist2_v = mtp_ws
+                    .draft_dist_buf
+                    .slice(2 * dist_seg_bytes, dist_seg_bytes)?;
+                for (seg, draft_v, dist_v, salt, mode) in [
+                    (0_usize, draft1_v, dist0_v, 0x33_u32, 1_u32),
+                    (1_usize, draft2_v, dist1_v, 0x44_u32, 1_u32),
+                    (2_usize, draft3_v, dist2_v, 0x4B_u32, 1_u32),
+                    (3_usize, draft3_v, dist2_v, 0x55_u32, 2_u32),
+                ] {
+                    self.pipes.mtp_verify_sample_batched(
+                        &mut batch,
+                        logits_v.subslice(seg * b * row_bytes, b * row_bytes)?,
+                        sd_v,
+                        self.vocab_c2o(),
+                        draft_v,
+                        dist_v,
+                        mtp_ws.verify_out_buf.slice(seg * b * 4, b * 4)?,
+                        mtp_ws.verify_accepted_buf.slice(seg * b * 4, b * 4)?,
+                        BatchedMtpSampleParams {
+                            b: b_u32,
+                            v: self.active_vocab(),
+                            use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                            sparse_m: MTP_SPARSE_DIST_M,
+                            stage_salt: salt,
+                            mode,
+                        },
+                    )?;
+                }
+            } else {
+                self.pipes.argmax_bf16_mapped(
+                    &mut batch,
+                    logits_v,
+                    mtp_ws.verify_out_buf.view(),
+                    self.vocab_c2o(),
+                    s4_u32,
+                    self.active_vocab(),
+                )?;
+            }
+            batch.barrier()?;
+            batch.commit_and_wait()?;
+        }
+
+        if let Some(p) = prev_prime.take() {
+            p.wait()?;
+        }
+        for cache in caches.iter_mut() {
+            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+
+        // 3. 4-Way O(1) Pointer-Swap Commit + Sparse Reject Replay + Fixed-Shape Prime1/2/3
+        let mut outcomes = Vec::with_capacity(b);
+        let mut prime1_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut prime2_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut prime3_slots: Vec<(usize, i32)> = Vec::with_capacity(b);
+        let mut last_h_src_rows: Vec<u32> = Vec::with_capacity(b);
+        let mut gdn_replay_steps: Vec<u32> = vec![0_u32; b];
+
+        for slot_i in 0..b {
+            let pred0 = mtp_ws.verify_out_buf.read_scalar::<u32>(slot_i)?;
+            let pred1 = mtp_ws.verify_out_buf.read_scalar::<u32>(b + slot_i)?;
+            let pred2 = mtp_ws.verify_out_buf.read_scalar::<u32>(2 * b + slot_i)?;
+            let pred3 = mtp_ws.verify_out_buf.read_scalar::<u32>(3 * b + slot_i)?;
+            let draft1 = mtp_ws.verify_ids_buf.read_scalar::<u32>(b + slot_i)?;
+            let draft2 = mtp_ws.verify_ids_buf.read_scalar::<u32>(2 * b + slot_i)?;
+            let draft3 = mtp_ws.verify_ids_buf.read_scalar::<u32>(3 * b + slot_i)?;
+
+            let acc1_gpu = if use_stochastic {
+                mtp_ws.verify_accepted_buf.read_scalar::<u32>(slot_i)? != 0
+            } else {
+                draft1 == pred0
+            };
+            let acc2_gpu = if use_stochastic {
+                mtp_ws.verify_accepted_buf.read_scalar::<u32>(b + slot_i)? != 0
+            } else {
+                draft2 == pred1
+            };
+            let acc3_gpu = if use_stochastic {
+                mtp_ws
+                    .verify_accepted_buf
+                    .read_scalar::<u32>(2 * b + slot_i)?
+                    != 0
+            } else {
+                draft3 == pred2
+            };
+            let acc1 = acc1_gpu && max_accept[slot_i] >= 2 && !eos_ids.contains(&pred0);
+            let acc2 = acc1 && acc2_gpu && max_accept[slot_i] >= 3 && !eos_ids.contains(&pred1);
+            let acc3 = acc2 && acc3_gpu && max_accept[slot_i] >= 4 && !eos_ids.contains(&pred2);
+
+            let accept_level: u32 = if acc3 {
+                3
+            } else if acc2 {
+                2
+            } else if acc1 {
+                1
+            } else {
+                0
+            };
+            for (li, layer) in self.layers.iter().enumerate() {
+                match &mut caches[slot_i].layers[li] {
+                    LayerCache::DeltaNet {
+                        conv_state,
+                        conv_active,
+                        recurrent_state,
+                        ple_ngram_tail,
+                        ple_conv_state,
+                        ple_active,
+                    } => {
+                        let nxt_c = 1 - *conv_active;
+                        match accept_level {
+                            3 => std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec3_gdn_conv[li][slot_i],
+                            ),
+                            2 => std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec2_gdn_conv[li][slot_i],
+                            ),
+                            1 => std::mem::swap(
+                                &mut conv_state[nxt_c],
+                                &mut mtp_ws.spec1_gdn_conv[li][slot_i],
+                            ),
+                            _ => {}
+                        }
+                        *conv_active = nxt_c;
+                        // Unconditional 1-write swap: `acc3` commits `S_{t+4}` directly;
+                        // `acc2`/`acc1`/`acc0` place untouched `S_t` in `spec_gdn_rec` for Prime
+                        // replay of 3/2/1 steps into `recurrent_state`!
+                        std::mem::swap(recurrent_state, &mut mtp_ws.spec_gdn_rec[li][slot_i]);
+                        if layer.ple.is_some()
+                            && let (Some(ple_nt), Some(ple_cs)) =
+                                (ple_ngram_tail.as_mut(), ple_conv_state.as_mut())
+                        {
+                            let nxt_p = 1 - *ple_active;
+                            match accept_level {
+                                3 => {
+                                    std::mem::swap(
+                                        &mut ple_nt[nxt_p],
+                                        &mut mtp_ws.spec3_ple_tail[li][slot_i],
+                                    );
+                                    std::mem::swap(
+                                        &mut ple_cs[nxt_p],
+                                        &mut mtp_ws.spec3_ple_conv[li][slot_i],
+                                    );
+                                }
+                                2 => {
+                                    std::mem::swap(
+                                        &mut ple_nt[nxt_p],
+                                        &mut mtp_ws.spec2_ple_tail[li][slot_i],
+                                    );
+                                    std::mem::swap(
+                                        &mut ple_cs[nxt_p],
+                                        &mut mtp_ws.spec2_ple_conv[li][slot_i],
+                                    );
+                                }
+                                1 => {
+                                    std::mem::swap(
+                                        &mut ple_nt[nxt_p],
+                                        &mut mtp_ws.spec1_ple_tail[li][slot_i],
+                                    );
+                                    std::mem::swap(
+                                        &mut ple_cs[nxt_p],
+                                        &mut mtp_ws.spec1_ple_conv[li][slot_i],
+                                    );
+                                }
+                                _ => {}
+                            }
+                            *ple_active = nxt_p;
+                        }
+                    }
+                    LayerCache::Qsa { offset, .. } => {
+                        *offset += accept_level + 1;
+                    }
+                }
+            }
+            caches[slot_i].processed_tokens += accept_level + 1;
+            match accept_level {
+                3 => {
+                    gdn_replay_steps[slot_i] = 0;
+                    prime1_slots.push((slot_i, i32::try_from(draft1).unwrap_or(0)));
+                    prime2_slots.push((slot_i, i32::try_from(draft2).unwrap_or(0)));
+                    prime3_slots.push((slot_i, i32::try_from(draft3).unwrap_or(0)));
+                    last_h_src_rows.push(u32::try_from(3 * b + slot_i).unwrap_or(0));
+                    outcomes.push(BatchedMtpSlotOutcome {
+                        emitted: [draft1, draft2, draft3, pred3],
+                        count: 4,
+                        drafted: 3,
+                        accepted_drafts: 3,
+                    });
+                }
+                2 => {
+                    gdn_replay_steps[slot_i] = 3;
+                    prime1_slots.push((slot_i, i32::try_from(draft1).unwrap_or(0)));
+                    prime2_slots.push((slot_i, i32::try_from(draft2).unwrap_or(0)));
+                    last_h_src_rows.push(u32::try_from(2 * b + slot_i).unwrap_or(0));
+                    outcomes.push(BatchedMtpSlotOutcome {
+                        emitted: [draft1, draft2, pred2, 0],
+                        count: 3,
+                        drafted: 3,
+                        accepted_drafts: 2,
+                    });
+                }
+                1 => {
+                    gdn_replay_steps[slot_i] = 2;
+                    prime1_slots.push((slot_i, i32::try_from(draft1).unwrap_or(0)));
+                    last_h_src_rows.push(u32::try_from(b + slot_i).unwrap_or(0));
+                    outcomes.push(BatchedMtpSlotOutcome {
+                        emitted: [draft1, pred1, 0, 0],
+                        count: 2,
+                        drafted: 3,
+                        accepted_drafts: 1,
+                    });
+                }
+                _ => {
+                    gdn_replay_steps[slot_i] = 1;
+                    last_h_src_rows.push(u32::try_from(slot_i).unwrap_or(0));
+                    outcomes.push(BatchedMtpSlotOutcome {
+                        emitted: [pred0, 0, 0, 0],
+                        count: 1,
+                        drafted: 3,
+                        accepted_drafts: 0,
+                    });
+                }
+            }
+        }
+
+        let has_p1 = !prime1_slots.is_empty();
+        let has_p2 = !prime2_slots.is_empty();
+        let has_p3 = !prime3_slots.is_empty();
+        if has_p1 {
+            let mut prime_ids = vec![0_i32; 3 * b];
+            let mut is_p1 = vec![false; b];
+            let mut is_p2 = vec![false; b];
+            let mut is_p3 = vec![false; b];
+            for &(slot_i, id) in &prime1_slots {
+                prime_ids[slot_i] = id;
+                is_p1[slot_i] = true;
+            }
+            for &(slot_i, id) in &prime2_slots {
+                prime_ids[b + slot_i] = id;
+                is_p2[slot_i] = true;
+            }
+            for &(slot_i, id) in &prime3_slots {
+                prime_ids[2 * b + slot_i] = id;
+                is_p3[slot_i] = true;
+            }
+            mtp_ws.prime_ids_buf.write_slice(&prime_ids)?;
+            let LayerCache::Qsa {
+                k_cache: dk,
+                v_cache: dv,
+                pending_k: dpk,
+                block_keys: dbk,
+                max_ctx: dmax,
+                ..
+            } = &mtp_ws.dummy_mtp_qsa
+            else {
+                return Err(EngineError::InvalidInput(
+                    "invalid dummy_mtp_qsa cache".to_owned(),
+                ));
+            };
+            let (Some(dk_a), Some(dv_a), Some(dpk_a), Some(dbk_a)) = (
+                dk.view().gpu_address(),
+                dv.view().gpu_address(),
+                dpk.view().gpu_address(),
+                dbk.view().gpu_address(),
+            ) else {
+                return Err(EngineError::InvalidInput(
+                    "missing dummy_mtp_qsa GPU addresses".to_owned(),
+                ));
+            };
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
+            for slot_i in 0..b {
+                let offs = [
+                    (
+                        mtp_ws.mtp_prime1_qsa_off + slot_i * QSA_SLOT_DESC_BYTES,
+                        is_p1[slot_i],
+                        0_u32,
+                    ),
+                    (
+                        mtp_ws.mtp_prime2_qsa_off + slot_i * QSA_SLOT_DESC_BYTES,
+                        is_p2[slot_i],
+                        1_u32,
+                    ),
+                    (
+                        mtp_ws.mtp_prime3_qsa_off + slot_i * QSA_SLOT_DESC_BYTES,
+                        is_p3[slot_i],
+                        2_u32,
+                    ),
+                ];
+                if is_p1[slot_i] {
+                    let Some(LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        offset,
+                        max_ctx,
+                    }) = caches[slot_i].mtp_layer.as_ref()
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing mtp_layer QSA cache on K=3 prime".to_owned(),
+                        ));
+                    };
+                    let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                        k_cache.view().gpu_address(),
+                        v_cache.view().gpu_address(),
+                        pending_k.view().gpu_address(),
+                        block_keys.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses on K=3 prime".to_owned(),
+                        ));
+                    };
+                    for (off, active, delta) in offs {
+                        if active {
+                            let pos = *offset + delta;
+                            write_u64(bytes, off, kc);
+                            write_u64(bytes, off + 8, vc);
+                            write_u64(bytes, off + 16, pk);
+                            write_u64(bytes, off + 24, bk);
+                            write_u32(bytes, off + 32, pos);
+                            write_u32(bytes, off + 36, *max_ctx);
+                            write_u32(bytes, off + 40, (pos + 1) / r_idx);
+                            write_u32(bytes, off + 44, 0);
+                        } else {
+                            write_u64(bytes, off, dk_a);
+                            write_u64(bytes, off + 8, dv_a);
+                            write_u64(bytes, off + 16, dpk_a);
+                            write_u64(bytes, off + 24, dbk_a);
+                            write_u32(bytes, off + 32, 0);
+                            write_u32(bytes, off + 36, *dmax);
+                            write_u32(bytes, off + 40, 0);
+                            write_u32(bytes, off + 44, 0);
+                        }
+                    }
+                } else {
+                    for (off, _, _) in offs {
+                        write_u64(bytes, off, dk_a);
+                        write_u64(bytes, off + 8, dv_a);
+                        write_u64(bytes, off + 16, dpk_a);
+                        write_u64(bytes, off + 24, dbk_a);
+                        write_u32(bytes, off + 32, 0);
+                        write_u32(bytes, off + 36, *dmax);
+                        write_u32(bytes, off + 40, 0);
+                        write_u32(bytes, off + 44, 0);
+                    }
+                }
+            }
+        }
+        mtp_ws.replay_steps_buf.write_slice(&gdn_replay_steps)?;
+        {
+            let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                    continue;
+                }
+                for (slot_i, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        recurrent_state, ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "mismatched GDN cache on K=3 replay".to_owned(),
+                        ));
+                    };
+                    let (Some(src_rec), Some(dst_rec)) = (
+                        mtp_ws.spec_gdn_rec[li][slot_i].view().gpu_address(),
+                        recurrent_state.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for K=3 GDN replay".to_owned(),
+                        ));
+                    };
+                    let off = mtp_ws.gdn_replay_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                    write_u64(bytes, off, src_rec);
+                    write_u64(bytes, off + 8, dst_rec);
+                }
+            }
+            for (slot_i, cache) in caches.iter().enumerate() {
+                let Some(lh_addr) = cache.last_h.as_ref().and_then(|b| b.view().gpu_address())
+                else {
+                    return Err(EngineError::InvalidInput(
+                        "missing GPU address for batched MTP K=3 last_h scatter".to_owned(),
+                    ));
+                };
+                let sc_off = mtp_ws.last_h_scatter_off + slot_i * 16;
+                write_u64(bytes, sc_off, lh_addr);
+                write_u32(bytes, sc_off + 8, last_h_src_rows[slot_i]);
+                write_u32(bytes, sc_off + 12, 0);
+            }
+        }
+
+        let new_pending = {
+            let mut batch = self.ctx.begin_concurrent_batch(false)?;
+            Self::register_indirect_mtp_qsa_k3(&mut batch, caches, mtp_ws)?;
+            let scatter_slots_v = mtp_ws
+                .prime_slot_table
+                .slice(mtp_ws.last_h_scatter_off, b * 16)?;
+            self.pipes.mtp_scatter_bf16_rows_batched(
+                &mut batch,
+                mtp_ws.verify_h_out.view(),
+                scatter_slots_v,
+                b_u32,
+                hc_d,
+            )?;
+            let gdn_replay_p = GdnParams {
+                s: b_u32,
+                hk: tc.linear_num_key_heads,
+                hv: tc.linear_num_value_heads,
+                d: tc.linear_key_head_dim,
+                conv_k: tc.linear_conv_kernel_dim,
+                in_stride: 0,
+                z_off: 0,
+                b_off: 0,
+                a_off: 0,
+                use_sigmoid: 0,
+                eps: tc.rms_norm_eps,
+            };
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                    continue;
+                }
+                let rep_slots = mtp_ws
+                    .prime_slot_table
+                    .slice(mtp_ws.gdn_replay_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                let rep_in = mtp_ws.replay_gdn_qkvgb[li]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("missing K=3 GDN replay buffer".to_owned())
+                    })?
+                    .view();
+                self.pipes.gdn_reject_replay_batched(
+                    &mut batch,
+                    rep_in,
+                    rep_slots,
+                    mtp_ws.replay_steps_buf.view(),
+                    gdn_replay_p,
+                    self.gdn_state_dtype.storage_mode(),
+                )?;
+            }
+            if has_p1 {
+                let p1_slots = mtp_ws
+                    .prime_slot_table
+                    .slice(mtp_ws.mtp_prime1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                mtp.encode_batched_step(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.verify_h_out.slice(0, b * hc_d_bytes)?,
+                    mtp_ws.prime_ids_buf.slice(0, b * 4)?,
+                    b_u32,
+                    p1_slots,
+                    &ws.scratch,
+                    None,
+                    None,
+                )?;
+                if has_p2 {
+                    batch.barrier()?;
+                    let p2_slots = mtp_ws
+                        .prime_slot_table
+                        .slice(mtp_ws.mtp_prime2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                    mtp.encode_batched_step(
+                        &mut batch,
+                        &self.pipes,
+                        tc,
+                        &self.embed,
+                        mtp_ws.verify_h_out.slice(b * hc_d_bytes, b * hc_d_bytes)?,
+                        mtp_ws.prime_ids_buf.slice(b * 4, b * 4)?,
+                        b_u32,
+                        p2_slots,
+                        &ws.scratch,
+                        None,
+                        None,
+                    )?;
+                    if has_p3 {
+                        batch.barrier()?;
+                        let p3_slots = mtp_ws
+                            .prime_slot_table
+                            .slice(mtp_ws.mtp_prime3_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                        mtp.encode_batched_step(
+                            &mut batch,
+                            &self.pipes,
+                            tc,
+                            &self.embed,
+                            mtp_ws
+                                .verify_h_out
+                                .slice(2 * b * hc_d_bytes, b * hc_d_bytes)?,
+                            mtp_ws.prime_ids_buf.slice(2 * b * 4, b * 4)?,
+                            b_u32,
+                            p3_slots,
+                            &ws.scratch,
+                            None,
+                            None,
+                        )?;
+                    }
+                }
+            }
+            if async_prime {
+                Some(batch.commit_async())
+            } else {
+                batch.commit_and_wait()?;
+                None
+            }
+        };
+        ws.pending_prime = new_pending;
+        for &(slot_i, _) in &prime1_slots {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+        for &(slot_i, _) in &prime2_slots {
+            if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
+                *offset += 1;
+            }
+        }
+        for &(slot_i, _) in &prime3_slots {
             if let Some(LayerCache::Qsa { offset, .. }) = caches[slot_i].mtp_layer.as_mut() {
                 *offset += 1;
             }
@@ -4857,9 +7086,135 @@ impl<B: Backend> Qwen4Model<B> {
             let buf = self.ctx.alloc_buffer(cap_bytes, Placement::Device)?;
             ws.prefill_h_save = Some((cap_bytes, buf));
         }
+        if self.mtp.is_some()
+            && ws
+                .prefill_mtp_ids_buf
+                .as_ref()
+                .is_none_or(|(cap, _)| ids_need > *cap)
+        {
+            let cap_ids = ids_need.next_power_of_two().max(512);
+            let buf = self.ctx.alloc_buffer(cap_ids * 4, Placement::Host)?;
+            ws.prefill_mtp_ids_buf = Some((cap_ids, buf));
+        }
+
+        let use_varlen_gdn = self.pipes.has_gdn_varlen_prefill()
+            && tc.linear_key_head_dim == 128
+            && tc.linear_conv_kernel_dim == 4;
+        let gdn_desc_bytes = std::mem::size_of::<GdnVarlenPrefillSlotDesc>();
+        let gdn_table_bytes = self.layers.len() * b * gdn_desc_bytes;
+        if use_varlen_gdn {
+            if ws
+                .prefill_gdn_descs
+                .as_ref()
+                .is_none_or(|(cap, _)| gdn_table_bytes > *cap)
+            {
+                let cap_bytes = gdn_table_bytes.next_power_of_two().max(4096);
+                let buf = self.ctx.alloc_buffer(cap_bytes, Placement::Host)?;
+                ws.prefill_gdn_descs = Some((cap_bytes, buf));
+            }
+            let mut descs = vec![GdnVarlenPrefillSlotDesc::default(); self.layers.len() * b];
+            for (li, layer) in self.layers.iter().enumerate() {
+                if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                    continue;
+                }
+                for (pi, cache) in caches.iter().enumerate() {
+                    let LayerCache::DeltaNet {
+                        conv_state,
+                        conv_active,
+                        recurrent_state,
+                        ..
+                    } = &cache.layers[li]
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "mismatched GDN cache on packed prefill".to_owned(),
+                        ));
+                    };
+                    let cur_c = *conv_active;
+                    let nxt_c = 1 - cur_c;
+                    let (Some(rec_addr), Some(cin_addr), Some(cout_addr)) = (
+                        recurrent_state.view().gpu_address(),
+                        conv_state[cur_c].view().gpu_address(),
+                        conv_state[nxt_c].view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for varlen GDN prefill".to_owned(),
+                        ));
+                    };
+                    descs[li * b + pi] = GdnVarlenPrefillSlotDesc {
+                        rec_state: rec_addr,
+                        conv_in: cin_addr,
+                        conv_out: cout_addr,
+                        tok_off: u32::try_from(offsets[pi]).unwrap_or(0),
+                        tok_len: lens[pi],
+                        zero_init: u32::from(cache.processed_tokens == 0 || cache.gdn_state_dirty),
+                        _pad: 0,
+                    };
+                }
+            }
+            if let Some((_, ref mut gdn_descs_buf)) = ws.prefill_gdn_descs {
+                gdn_descs_buf.write_slice(&descs)?;
+            }
+        } else {
+            for cache in caches.iter_mut() {
+                cache.flush_dirty_gdn(&self.ctx)?;
+            }
+        }
+
+        let use_batched_stochastic_sample = slots.is_some_and(|sl| {
+            sl.iter().any(|s| !s.sampling.is_greedy())
+                && sl.iter().all(|s| {
+                    s.grammar_mask.is_none()
+                        && !(s.sampling.has_penalties()
+                            && s.penalty_bufs.as_ref().is_some_and(|(_, _, n)| *n > 0))
+                })
+        });
+        if use_batched_stochastic_sample && let Some(sl) = slots {
+            if ws
+                .prefill_sample_descs
+                .as_ref()
+                .is_none_or(|(cap, _)| b > *cap)
+            {
+                let cap_slots = b.next_power_of_two().max(32);
+                let buf = self.ctx.alloc_buffer(
+                    cap_slots * std::mem::size_of::<BatchedSampleSlotDesc>(),
+                    Placement::Host,
+                )?;
+                ws.prefill_sample_descs = Some((cap_slots, buf));
+            }
+            let sample_descs: Vec<BatchedSampleSlotDesc> = sl
+                .iter()
+                .map(|s| BatchedSampleSlotDesc {
+                    inv_temp: if s.sampling.is_greedy() {
+                        0.0
+                    } else {
+                        1.0 / s.sampling.temperature
+                    },
+                    top_p: s.sampling.top_p,
+                    min_p: s.sampling.min_p,
+                    top_k: s.sampling.top_k,
+                    rng_seed: s.step_seed,
+                    ..BatchedSampleSlotDesc::default()
+                })
+                .collect();
+            if let Some((_, ref mut sbuf)) = ws.prefill_sample_descs {
+                sbuf.write_slice(&sample_descs)?;
+            }
+        }
 
         if let Some((_, ref mut ids_buf)) = ws.prefill_ids_buf {
             ids_buf.write_slice(&flat_ids)?;
+        }
+        if self.mtp.is_some()
+            && let Some((_, ref mut mtp_ids_buf)) = ws.prefill_mtp_ids_buf
+        {
+            let mut shifted_ids = Vec::with_capacity(ids_need);
+            for p in prompts {
+                if p.len() > 1 {
+                    shifted_ids.extend_from_slice(&p[1..]);
+                }
+                shifted_ids.push(0);
+            }
+            mtp_ids_buf.write_slice(&shifted_ids)?;
         }
         let Some((_, _, ref prefill_scratch)) = ws.prefill_scratch else {
             return Err(EngineError::InvalidInput(
@@ -4873,6 +7228,21 @@ impl<B: Backend> Qwen4Model<B> {
         };
         let h_save = if self.mtp.is_some() {
             ws.prefill_h_save.as_ref().map(|(_, b)| b)
+        } else {
+            None
+        };
+        let mtp_ids_buf = if self.mtp.is_some() {
+            ws.prefill_mtp_ids_buf.as_ref().map(|(_, b)| b)
+        } else {
+            None
+        };
+        let gdn_descs_buf = if use_varlen_gdn {
+            ws.prefill_gdn_descs.as_ref().map(|(_, b)| b)
+        } else {
+            None
+        };
+        let sample_descs_buf = if use_batched_stochastic_sample {
+            ws.prefill_sample_descs.as_ref().map(|(_, b)| b)
         } else {
             None
         };
@@ -5135,38 +7505,145 @@ impl<B: Backend> Qwen4Model<B> {
                         total_s,
                     )?;
                     batch.barrier()?;
-                    // Stage 1: concurrent per-prompt `gdn_pre_gbeta`
-                    for (pi, cache) in caches.iter().enumerate() {
-                        let LayerCache::DeltaNet {
-                            conv_state,
-                            conv_active,
-                            ..
-                        } = &cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched GDN cache on packed prefill".to_owned(),
-                            ));
-                        };
-                        let cur_c = *conv_active;
-                        let nxt_c = 1 - cur_c;
-                        let off = offsets[pi];
-                        let len = lens[pi];
-                        let len_u = len as usize;
-                        self.pipes.gdn_pre_gbeta(
+                    if let Some(gdn_descs) = gdn_descs_buf {
+                        // Mega-Fused Varlen Batched GDN Prefill (`clade:RFC-132`): replaces 2*B
+                        // per-prompt launches + gdn_norm_gated with ONE launch (`grid=(1, HV, B)`),
+                        // keeping 128x128 head state in registers across all prompt tokens and
+                        // skipping initial state reads when `zero_init = 1`!
+                        self.pipes.gdn_varlen_prefill_batched(
                             &mut batch,
-                            in_proj_v.subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
-                            conv_state[cur_c].view(),
-                            conv_state[nxt_c].view(),
+                            in_proj_v,
+                            gdn_descs.slice(li * b * gdn_desc_bytes, b * gdn_desc_bytes)?,
                             gdn.conv_w.view(),
                             gdn.a_log.view(),
                             gdn.dt_bias.view(),
-                            q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                            g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                            beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
                             GdnParams {
+                                s: b_u32,
+                                hk: tc.linear_num_key_heads,
+                                hv: tc.linear_num_value_heads,
+                                d: tc.linear_key_head_dim,
+                                conv_k: tc.linear_conv_kernel_dim,
+                                in_stride: gdn.in_proj.out_dim(),
+                                z_off: gdn.splits[0],
+                                b_off: gdn.splits[1],
+                                a_off: gdn.splits[2],
+                                use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                eps: tc.rms_norm_eps,
+                            },
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
+                        for cache in caches.iter_mut() {
+                            if let LayerCache::DeltaNet { conv_active, .. } = &mut cache.layers[li]
+                            {
+                                *conv_active = 1 - *conv_active;
+                            }
+                        }
+                        batch.barrier()?;
+                    } else {
+                        // Stage 1: concurrent per-prompt `gdn_pre_gbeta`
+                        for (pi, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_state,
+                                conv_active,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on packed prefill".to_owned(),
+                                ));
+                            };
+                            let cur_c = *conv_active;
+                            let nxt_c = 1 - cur_c;
+                            let off = offsets[pi];
+                            let len = lens[pi];
+                            let len_u = len as usize;
+                            self.pipes.gdn_pre_gbeta(
+                                &mut batch,
+                                in_proj_v
+                                    .subslice(off * in_stride_bytes, len_u * in_stride_bytes)?,
+                                conv_state[cur_c].view(),
+                                conv_state[nxt_c].view(),
+                                gdn.conv_w.view(),
+                                gdn.a_log.view(),
+                                gdn.dt_bias.view(),
+                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                GdnParams {
+                                    s: len,
+                                    hk: tc.linear_num_key_heads,
+                                    hv: tc.linear_num_value_heads,
+                                    d: tc.linear_key_head_dim,
+                                    conv_k: tc.linear_conv_kernel_dim,
+                                    in_stride: gdn.in_proj.out_dim(),
+                                    z_off: gdn.splits[0],
+                                    b_off: gdn.splits[1],
+                                    a_off: gdn.splits[2],
+                                    use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                    eps: tc.rms_norm_eps,
+                                },
+                            )?;
+                        }
+                        batch.barrier()?;
+                        // Stage 2: concurrent per-prompt `gdn_step_only`
+                        for (pi, cache) in caches.iter_mut().enumerate() {
+                            let LayerCache::DeltaNet {
+                                conv_active,
+                                recurrent_state,
+                                ..
+                            } = &mut cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "mismatched GDN cache on packed prefill".to_owned(),
+                                ));
+                            };
+                            *conv_active = 1 - *conv_active;
+                            let off = offsets[pi];
+                            let len = lens[pi];
+                            let len_u = len as usize;
+                            let gp = GdnParams {
                                 s: len,
+                                hk: tc.linear_num_key_heads,
+                                hv: tc.linear_num_value_heads,
+                                d: tc.linear_key_head_dim,
+                                conv_k: tc.linear_conv_kernel_dim,
+                                in_stride: gdn.in_proj.out_dim(),
+                                z_off: gdn.splits[0],
+                                b_off: gdn.splits[1],
+                                a_off: gdn.splits[2],
+                                use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                                eps: tc.rms_norm_eps,
+                            };
+                            self.pipes.gdn_step_only_typed(
+                                &mut batch,
+                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                beta_v
+                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                recurrent_state.view(),
+                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                recurrent_state.view(),
+                                gp,
+                                self.gdn_state_dtype.storage_mode(),
+                            )?;
+                        }
+                        batch.barrier()?;
+                        // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
+                        self.pipes.gdn_norm_gated(
+                            &mut batch,
+                            gdn_y_v,
+                            in_proj_v,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            GdnParams {
+                                s: total_s,
                                 hk: tc.linear_num_key_heads,
                                 hv: tc.linear_num_value_heads,
                                 d: tc.linear_key_head_dim,
@@ -5179,74 +7656,8 @@ impl<B: Backend> Qwen4Model<B> {
                                 eps: tc.rms_norm_eps,
                             },
                         )?;
+                        batch.barrier()?;
                     }
-                    batch.barrier()?;
-                    // Stage 2: concurrent per-prompt `gdn_step_only`
-                    for (pi, cache) in caches.iter_mut().enumerate() {
-                        let LayerCache::DeltaNet {
-                            conv_active,
-                            recurrent_state,
-                            ..
-                        } = &mut cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "mismatched GDN cache on packed prefill".to_owned(),
-                            ));
-                        };
-                        *conv_active = 1 - *conv_active;
-                        let off = offsets[pi];
-                        let len = lens[pi];
-                        let len_u = len as usize;
-                        let gp = GdnParams {
-                            s: len,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim(),
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        };
-                        self.pipes.gdn_step_only_typed(
-                            &mut batch,
-                            q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                            v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                            g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                            beta_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                            recurrent_state.view(),
-                            gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                            recurrent_state.view(),
-                            gp,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                    }
-                    batch.barrier()?;
-                    // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
-                    self.pipes.gdn_norm_gated(
-                        &mut batch,
-                        gdn_y_v,
-                        in_proj_v,
-                        gdn.norm_w.view(),
-                        attn_gated_v,
-                        GdnParams {
-                            s: total_s,
-                            hk: tc.linear_num_key_heads,
-                            hv: tc.linear_num_value_heads,
-                            d: tc.linear_key_head_dim,
-                            conv_k: tc.linear_conv_kernel_dim,
-                            in_stride: gdn.in_proj.out_dim(),
-                            z_off: gdn.splits[0],
-                            b_off: gdn.splits[1],
-                            a_off: gdn.splits[2],
-                            use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
-                            eps: tc.rms_norm_eps,
-                        },
-                    )?;
-                    batch.barrier()?;
                     gdn.out_proj.encode_matmul(
                         &self.pipes,
                         &mut batch,
@@ -5436,7 +7847,12 @@ impl<B: Backend> Qwen4Model<B> {
                 hc_d,
             )?;
             if self.mtp.is_some() {
-                let lh = self.ctx.alloc_buffer(hc_d_bytes, Placement::Device)?;
+                let lh = match cache.last_h.take() {
+                    Some(existing) if existing.len_bytes() >= hc_d_bytes => existing,
+                    _ => self
+                        .ctx
+                        .alloc_buffer(hc_d_bytes, Placement::DeviceUntracked)?,
+                };
                 self.pipes.copy_bf16_slice(
                     &mut batch,
                     h_view,
@@ -5448,6 +7864,7 @@ impl<B: Backend> Qwen4Model<B> {
                 cache.last_h = Some(lh);
             }
             cache.processed_tokens = cache.processed_tokens.saturating_add(lens[pi]);
+            cache.gdn_state_dirty = false;
         }
         batch.barrier()?;
 
@@ -5475,7 +7892,31 @@ impl<B: Backend> Qwen4Model<B> {
         self.lm_head
             .encode_matmul(&self.pipes, &mut batch, ws_mixed_v, ws_logits_v, b_u32)?;
         batch.barrier()?;
-        if let Some(slot_views) = slots {
+        if let Some(sbuf) = sample_descs_buf {
+            // 1-launch batched stochastic/mixed Top-P/Top-K/Min-P sampling (`mode = 2`,
+            // `clade:RFC-132`): replaces B serial `sample_top_p_mapped` launches!
+            let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
+            let dummy_acc = wa.view(ws.scratch.sample_probs_dummy)?;
+            self.pipes.mtp_verify_sample_batched(
+                &mut batch,
+                ws_logits_v,
+                sbuf.slice(0, sd_bytes)?,
+                self.vocab_c2o(),
+                ws.out_tok_buf.view(),
+                dummy_acc,
+                ws.out_tok_buf.view(),
+                dummy_acc,
+                BatchedMtpSampleParams {
+                    b: b_u32,
+                    v: self.active_vocab(),
+                    use_vocab_map: u32::from(self.vocab_c2o().is_some()),
+                    sparse_m: MTP_SPARSE_DIST_M,
+                    stage_salt: 0x01,
+                    mode: 2,
+                },
+            )?;
+            batch.barrier()?;
+        } else if let Some(slot_views) = slots {
             self.encode_batched_logits_sampling(
                 &mut batch,
                 &ws.scratch,
@@ -5496,34 +7937,26 @@ impl<B: Backend> Qwen4Model<B> {
             batch.barrier()?;
         }
 
-        // Prime each prompt's 1-layer MTP QSA cache (`prompt_len - 1` tokens) using `h_save`!
-        if let (Some(mtp), Some(hs)) = (self.mtp.as_ref(), h_save.as_ref()) {
-            for (pi, cache) in caches.iter_mut().enumerate() {
-                let len = lens[pi];
-                if len > 1
-                    && let Some(mtp_c) = cache.mtp_layer.as_mut()
-                {
-                    let off = offsets[pi];
-                    let prefix_len = len - 1;
-                    let h_prefix =
-                        hs.slice(off * hc_d_bytes, (prefix_len as usize) * hc_d_bytes)?;
-                    let ids_shift = ids_buf.slice((off + 1) * 4, (prefix_len as usize) * 4)?;
-                    mtp.encode_step(
-                        &mut batch,
-                        &self.pipes,
-                        tc,
-                        &self.embed,
-                        h_prefix,
-                        ids_shift,
-                        prefix_len,
-                        mtp_c,
-                        prefill_scratch,
-                        None,
-                        None,
-                    )?;
-                    batch.barrier()?;
-                }
-            }
+        // Packed multi-prompt MTP prefill prime (`clade:RFC-132`): runs all dense MTP projections
+        // ONCE across `total_s` packed tokens and skips thrown-away `qsa_dense_gated` + `o_proj`!
+        if let (Some(mtp), Some(hs), Some(m_ids)) =
+            (self.mtp.as_ref(), h_save.as_ref(), mtp_ids_buf.as_ref())
+        {
+            let mut mtp_caches: Vec<Option<&mut LayerCache<B>>> =
+                caches.iter_mut().map(|c| c.mtp_layer.as_mut()).collect();
+            mtp.encode_batched_prefill_prime(
+                &mut batch,
+                &self.pipes,
+                tc,
+                &self.embed,
+                hs.view(),
+                m_ids.view(),
+                total_s,
+                &offsets,
+                &lens,
+                &mut mtp_caches,
+                prefill_scratch,
+            )?;
         }
         batch.commit_and_wait()?;
 
@@ -5532,6 +7965,88 @@ impl<B: Backend> Qwen4Model<B> {
             first_toks.push(ws.out_tok_buf.read_scalar::<u32>(i)?);
         }
         Ok(first_toks)
+    }
+
+    /// Declares all K=3 cache and speculative scratch buffers resident on `batch`.
+    fn register_indirect_caches_k3(
+        batch: &mut B::Batch,
+        caches: &[&mut ModelCache<B>],
+        mtp_ws: &BatchedMtpK3Workspace<B>,
+    ) -> Result<()> {
+        Self::register_indirect_caches(batch, caches, None)?;
+        for bufs_2d in [
+            &mtp_ws.spec_gdn_rec,
+            &mtp_ws.spec1_gdn_conv,
+            &mtp_ws.spec2_gdn_conv,
+            &mtp_ws.spec3_gdn_conv,
+            &mtp_ws.spec1_ple_conv,
+            &mtp_ws.spec2_ple_conv,
+            &mtp_ws.spec3_ple_conv,
+            &mtp_ws.spec1_ple_tail,
+            &mtp_ws.spec2_ple_tail,
+            &mtp_ws.spec3_ple_tail,
+        ] {
+            for layer_bufs in bufs_2d {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declares active `mtp_layer`, `dummy_mtp_qsa`, and GDN replay buffers resident for the K=3
+    /// Prime batch.
+    fn register_indirect_mtp_qsa_k3(
+        batch: &mut B::Batch,
+        caches: &[&mut ModelCache<B>],
+        mtp_ws: &BatchedMtpK3Workspace<B>,
+    ) -> Result<()> {
+        for cache in caches {
+            if let Some(last_h) = cache.last_h.as_ref() {
+                batch.use_buffer_rw(last_h.view())?;
+            }
+            if let Some(LayerCache::Qsa {
+                k_cache,
+                v_cache,
+                pending_k,
+                block_keys,
+                ..
+            }) = cache.mtp_layer.as_ref()
+            {
+                batch.use_buffer_rw(k_cache.view())?;
+                batch.use_buffer_rw(v_cache.view())?;
+                batch.use_buffer_rw(pending_k.view())?;
+                batch.use_buffer_rw(block_keys.view())?;
+            }
+            for layer in &cache.layers {
+                if let LayerCache::DeltaNet {
+                    recurrent_state, ..
+                } = layer
+                {
+                    batch.use_buffer_rw(recurrent_state.view())?;
+                }
+            }
+        }
+        if let LayerCache::Qsa {
+            k_cache,
+            v_cache,
+            pending_k,
+            block_keys,
+            ..
+        } = &mtp_ws.dummy_mtp_qsa
+        {
+            batch.use_buffer_rw(k_cache.view())?;
+            batch.use_buffer_rw(v_cache.view())?;
+            batch.use_buffer_rw(pending_k.view())?;
+            batch.use_buffer_rw(block_keys.view())?;
+        }
+        for layer_bufs in &mtp_ws.spec_gdn_rec {
+            for buf in layer_bufs.iter().take(caches.len()) {
+                batch.use_buffer_rw(buf.view())?;
+            }
+        }
+        Ok(())
     }
 
     /// Declares all K=2 cache and speculative scratch buffers resident on `batch`.
@@ -5596,6 +8111,23 @@ impl<B: Backend> Qwen4Model<B> {
             batch.use_buffer_rw(v_cache.view())?;
             batch.use_buffer_rw(pending_k.view())?;
             batch.use_buffer_rw(block_keys.view())?;
+        }
+        if mtp_ws.use_gdn_1write {
+            for cache in caches {
+                for layer in &cache.layers {
+                    if let LayerCache::DeltaNet {
+                        recurrent_state, ..
+                    } = layer
+                    {
+                        batch.use_buffer_rw(recurrent_state.view())?;
+                    }
+                }
+            }
+            for layer_bufs in &mtp_ws.spec1_gdn_rec {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
         }
         Ok(())
     }
@@ -5722,6 +8254,23 @@ impl<B: Backend> Qwen4Model<B> {
             batch.use_buffer_rw(v_cache.view())?;
             batch.use_buffer_rw(pending_k.view())?;
             batch.use_buffer_rw(block_keys.view())?;
+        }
+        if mtp_ws.use_gdn_1write {
+            for cache in caches {
+                for layer in &cache.layers {
+                    if let LayerCache::DeltaNet {
+                        recurrent_state, ..
+                    } = layer
+                    {
+                        batch.use_buffer_rw(recurrent_state.view())?;
+                    }
+                }
+            }
+            for layer_bufs in &mtp_ws.spec_gdn_rec {
+                for buf in layer_bufs.iter().take(caches.len()) {
+                    batch.use_buffer_rw(buf.view())?;
+                }
+            }
         }
         Ok(())
     }
@@ -10182,7 +12731,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
         }
         mlp.shared_down
             .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
-        if s > 2 {
+        if s > 2 && s < 16 {
             batch.barrier()?;
             pipes.moe_seed_accum_f32(batch, sh_out_v, sh_gate_v, moe_accum_v, moe_p)?;
         }
@@ -10198,6 +12747,27 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 down.as_view(),
                 sh_out_v,
                 sh_gate_v,
+                block_out_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            return Ok(false);
+        }
+
+        if s >= 16 {
+            // Unified single-kernel TC Marlin Down (`BN=128`) writing L2-hot BF16 `expert_out`
+            // (zero global FP32 `atomicAdd`!) + vectorized `moe_combine_shared` (`clade:RFC-132`
+            // P0).
+            let expert_out_v = a.view(scratch.moe_expert_out)?;
+            pipes.moe_marlin_down_and_combine_4b(
+                batch,
+                moe_inter_v,
+                sorted_slots_v,
+                moe_w_v,
+                down.as_view(),
+                sh_out_v,
+                sh_gate_v,
+                expert_out_v,
                 block_out_v,
                 moe_p,
             )?;

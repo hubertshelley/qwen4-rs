@@ -187,8 +187,8 @@ pub struct StreamSession<B: Backend> {
     use_mtp: bool,
     k_depth: usize,
     m_verify: u32,
-    tok_out_buf: B::Buffer,
-    prob_out_buf: B::Buffer,
+    tok_out_buf: Option<B::Buffer>,
+    prob_out_buf: Option<B::Buffer>,
     freq_map: HashMap<u32, u32>,
     rng_counter: u64,
     generated_ids: Vec<u32>,
@@ -389,8 +389,8 @@ impl<B: Backend> StreamSession<B> {
             use_mtp,
             k_depth,
             m_verify,
-            tok_out_buf,
-            prob_out_buf,
+            tok_out_buf: Some(tok_out_buf),
+            prob_out_buf: Some(prob_out_buf),
             freq_map,
             rng_counter,
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
@@ -450,14 +450,6 @@ impl<B: Backend> StreamSession<B> {
             .wrapping_add(1)
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let tok_out_buf = model.ctx.alloc_buffer(
-            4_usize.saturating_mul((m_verify as usize).max(2)),
-            Placement::Host,
-        )?;
-        let prob_out_buf = model.ctx.alloc_buffer(
-            4_usize.saturating_mul((m_verify as usize).max(2)),
-            Placement::Host,
-        )?;
         let mut session = Self {
             eos_ids: eos_ids.to_vec(),
             new_prompt_ids: prompt_ids.to_vec(),
@@ -468,8 +460,8 @@ impl<B: Backend> StreamSession<B> {
             use_mtp,
             k_depth,
             m_verify,
-            tok_out_buf,
-            prob_out_buf,
+            tok_out_buf: None,
+            prob_out_buf: None,
             freq_map: HashMap::new(),
             rng_counter,
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
@@ -585,6 +577,14 @@ impl<B: Backend> StreamSession<B> {
         C: FnMut(&ModelCache<B>, usize),
     {
         let budget = max_decode_cycles.max(1);
+        if self.tok_out_buf.is_none() {
+            let out_bytes = 4_usize.saturating_mul((self.m_verify as usize).max(2));
+            self.tok_out_buf = Some(model.ctx.alloc_buffer(out_bytes, Placement::Host)?);
+        }
+        if self.prob_out_buf.is_none() {
+            let out_bytes = 4_usize.saturating_mul((self.m_verify as usize).max(2));
+            self.prob_out_buf = Some(model.ctx.alloc_buffer(out_bytes, Placement::Host)?);
+        }
         let phase = std::mem::replace(&mut self.phase, StreamPhase::Finished);
         match phase {
             StreamPhase::Prefill(mut st) => {
@@ -646,8 +646,18 @@ impl<B: Backend> StreamSession<B> {
                     &st.prefill_scratch,
                     None,
                     st.prefill_h_buf.as_ref().map(B::Buffer::view),
-                    self.tok_out_buf.view(),
-                    Some(self.prob_out_buf.view()),
+                    self.tok_out_buf
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidInput("missing tok_out_buf".to_owned()))?
+                        .view(),
+                    Some(
+                        self.prob_out_buf
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput("missing prob_out_buf".to_owned())
+                            })?
+                            .view(),
+                    ),
                     if is_last_chunk {
                         self.sampling
                     } else {
@@ -745,7 +755,11 @@ impl<B: Backend> StreamSession<B> {
                     )));
                 }
 
-                let first_tok = self.tok_out_buf.read_scalar::<u32>(0)?;
+                let first_tok = self
+                    .tok_out_buf
+                    .as_ref()
+                    .ok_or_else(|| EngineError::InvalidInput("missing tok_out_buf".to_owned()))?
+                    .read_scalar::<u32>(0)?;
                 if self.eos_ids.contains(&first_tok) {
                     cache.last_h = prev_chunk_last_h;
                     return Ok(StreamStepOutcome::Finished(self.make_stats(
@@ -881,7 +895,12 @@ impl<B: Backend> StreamSession<B> {
                         decode_scratch,
                         None,
                         None,
-                        self.tok_out_buf.view(),
+                        self.tok_out_buf
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput("missing tok_out_buf".to_owned())
+                            })?
+                            .view(),
                         None,
                         self.sampling,
                         step_seed,
@@ -895,7 +914,11 @@ impl<B: Backend> StreamSession<B> {
                     self.cached_generated_ids.push(st.last_tok);
                     cycles += 1;
 
-                    let tok = self.tok_out_buf.read_scalar::<u32>(0)?;
+                    let tok = self
+                        .tok_out_buf
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidInput("missing tok_out_buf".to_owned()))?
+                        .read_scalar::<u32>(0)?;
                     if self.eos_ids.contains(&tok) {
                         finish_reason = Some(FinishReason::Stop);
                         break;
@@ -1126,7 +1149,12 @@ impl<B: Backend> StreamSession<B> {
                             &st.verify_scratch,
                             None,
                             Some(st.saved_verify_h.view()),
-                            self.tok_out_buf.view(),
+                            self.tok_out_buf
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    EngineError::InvalidInput("missing tok_out_buf".to_owned())
+                                })?
+                                .view(),
                             None,
                             self.sampling,
                             step_seed,
@@ -1138,7 +1166,13 @@ impl<B: Backend> StreamSession<B> {
                         self.cached_generated_ids.push(st.last_committed_tok);
                         st.last_cycle_unsynced_drafts = 0;
 
-                        let tok = self.tok_out_buf.read_scalar::<u32>(0)?;
+                        let tok = self
+                            .tok_out_buf
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput("missing tok_out_buf".to_owned())
+                            })?
+                            .read_scalar::<u32>(0)?;
                         let reason = if self.eos_ids.contains(&tok) {
                             FinishReason::Stop
                         } else {
@@ -1294,8 +1328,20 @@ impl<B: Backend> StreamSession<B> {
                         &st.verify_scratch,
                         Some(&st.verify_trace),
                         Some(st.saved_verify_h.view()),
-                        self.tok_out_buf.view(),
-                        Some(self.prob_out_buf.view()),
+                        self.tok_out_buf
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput("missing tok_out_buf".to_owned())
+                            })?
+                            .view(),
+                        Some(
+                            self.prob_out_buf
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    EngineError::InvalidInput("missing prob_out_buf".to_owned())
+                                })?
+                                .view(),
+                        ),
                         self.sampling,
                         verify_seed,
                         None,
@@ -1328,6 +1374,8 @@ impl<B: Backend> StreamSession<B> {
                     st.verify_ids_buf
                         .read_into(&mut st.verify_ids_arr[..cur_m_usize])?;
                     self.tok_out_buf
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidInput("missing tok_out_buf".to_owned()))?
                         .read_into(&mut st.target_ids_arr[..cur_m_usize])?;
                     let mut accepted = 0_usize;
 
@@ -1793,7 +1841,7 @@ impl<B: Backend> StreamSession<B> {
         // Exact cache alignment: `st.last_tok` was fed into `cache`, and every accepted draft
         // token (`emitted[..accepted_drafts]`) was ALSO fed into `cache`!
         self.cached_generated_ids.push(st.last_tok);
-        for &tok in &outcome.emitted[..usize::from(outcome.accepted_drafts).min(2)] {
+        for &tok in &outcome.emitted[..usize::from(outcome.accepted_drafts).min(3)] {
             self.cached_generated_ids.push(tok);
         }
 

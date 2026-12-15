@@ -27,6 +27,11 @@ use tensa_core::{BackendError, Result};
 
 /// Batches with fewer launches are cheaper to issue directly.
 const MIN_GRAPH_LAUNCHES: usize = 8;
+/// Batches with more launches than this are variable-length multi-prompt prefill passes (never
+/// fixed-shape decode steps, which stay under ~950 launches even at MTP K=3); capping avoids
+/// 500+ ms `cuGraphInstantiate` stalls and prevents prefill graphs from evicting hot decode graphs
+/// (`clade:RFC-132`).
+const MAX_GRAPH_LAUNCHES: usize = 1_200;
 /// Executable graphs kept (least recently used evicted first).
 const GRAPH_CAPACITY: usize = 128;
 /// Batch signatures remembered after one sighting.
@@ -392,7 +397,10 @@ impl GraphCache {
     /// Launches `rec` on `stream` as a graph when it recurs; returns `false` when the caller
     /// must issue the launches itself. The context must be bound to this thread.
     pub(crate) fn launch(&mut self, rec: &mut Recorded<'_>, stream: sys::CUstream) -> Result<bool> {
-        if !self.enabled || rec.launches.len() < MIN_GRAPH_LAUNCHES {
+        if !self.enabled
+            || rec.launches.len() < MIN_GRAPH_LAUNCHES
+            || rec.launches.len() > MAX_GRAPH_LAUNCHES
+        {
             return Ok(false);
         }
         let key = rec.key();

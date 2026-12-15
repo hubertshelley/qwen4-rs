@@ -666,6 +666,11 @@ pub struct ModelCache<B: Backend> {
     pub max_ctx: u32,
     /// Storage precision of every GDN layer's `recurrent_state`.
     pub gdn_state_dtype: GdnStateDtype,
+    /// When `true`, GDN `recurrent_state` and `conv_state` hold stale/uninitialized bytes from a
+    /// lazy allocation or recycle and MUST either be consumed with `zero_init = 1` in
+    /// `gdn_varlen_prefill_batched` or cleared via [`Self::flush_dirty_gdn`] before reading
+    /// (`clade:RFC-132`).
+    pub gdn_state_dirty: bool,
 }
 
 impl<B: Backend> ModelCache<B> {
@@ -741,6 +746,43 @@ impl<B: Backend> ModelCache<B> {
         eos_token_id: i32,
         gdn_state_dtype: GdnStateDtype,
     ) -> Result<Self> {
+        Self::new_inner(ctx, cfg, max_ctx, eos_token_id, gdn_state_dtype, false)
+    }
+
+    /// Allocates a 40-layer GPU cache for batched prefill; when `lazy_gdn_zero` is `true`, GDN
+    /// `conv_state` and `recurrent_state` buffers are allocated without zeroing (`gdn_state_dirty
+    /// = true`), letting `gdn_varlen_prefill_batched(zero_init=1)` initialize them in registers
+    /// with zero `cuMemsetD8Async` overhead (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU buffer allocation errors.
+    pub fn new_for_batched_prefill(
+        ctx: &B,
+        cfg: &TextConfig,
+        max_ctx: u32,
+        eos_token_id: i32,
+        gdn_state_dtype: GdnStateDtype,
+        lazy_gdn_zero: bool,
+    ) -> Result<Self> {
+        Self::new_inner(
+            ctx,
+            cfg,
+            max_ctx,
+            eos_token_id,
+            gdn_state_dtype,
+            lazy_gdn_zero,
+        )
+    }
+
+    fn new_inner(
+        ctx: &B,
+        cfg: &TextConfig,
+        max_ctx: u32,
+        eos_token_id: i32,
+        gdn_state_dtype: GdnStateDtype,
+        lazy_gdn_zero: bool,
+    ) -> Result<Self> {
         let overflow = || EngineError::InvalidConfig("ModelCache buffer size overflow".to_owned());
         let conv_dim = (cfg.linear_num_key_heads as usize)
             .checked_mul(2)
@@ -777,28 +819,40 @@ impl<B: Backend> ModelCache<B> {
                 layers.push(Self::new_qsa_layer(ctx, cfg, max_ctx)?);
             } else {
                 let (ple_conv_state, ple_ngram_tail) = if cfg.ple_index_for_layer(i).is_some() {
-                    let tail_init = vec![eos_token_id; ngram_keep];
+                    let eos_u32 = u32::from_ne_bytes(eos_token_id.to_ne_bytes());
                     (
                         Some([
                             ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                             ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                         ]),
                         Some([
-                            ctx.buffer_from_slice(&tail_init)?,
-                            ctx.buffer_from_slice(&tail_init)?,
+                            ctx.alloc_filled_u32_buffer(
+                                ngram_keep,
+                                eos_u32,
+                                Placement::DeviceUntracked,
+                            )?,
+                            ctx.alloc_filled_u32_buffer(
+                                ngram_keep,
+                                eos_u32,
+                                Placement::DeviceUntracked,
+                            )?,
                         ]),
                     )
                 } else {
                     (None, None)
                 };
+                let alloc_gdn = |bytes: usize| -> Result<B::Buffer> {
+                    if lazy_gdn_zero {
+                        ctx.alloc_buffer(bytes, Placement::DeviceUntracked)
+                    } else {
+                        ctx.alloc_zeroed_buffer(bytes, Placement::DeviceUntracked)
+                    }
+                    .map_err(Into::into)
+                };
                 layers.push(LayerCache::DeltaNet {
-                    conv_state: [
-                        ctx.alloc_zeroed_buffer(conv_bytes, Placement::DeviceUntracked)?,
-                        ctx.alloc_zeroed_buffer(conv_bytes, Placement::DeviceUntracked)?,
-                    ],
+                    conv_state: [alloc_gdn(conv_bytes)?, alloc_gdn(conv_bytes)?],
                     conv_active: 0,
-                    recurrent_state: ctx
-                        .alloc_zeroed_buffer(rec_bytes, Placement::DeviceUntracked)?,
+                    recurrent_state: alloc_gdn(rec_bytes)?,
                     ple_conv_state,
                     ple_ngram_tail,
                     ple_active: 0,
@@ -813,7 +867,142 @@ impl<B: Backend> ModelCache<B> {
             processed_tokens: 0,
             max_ctx,
             gdn_state_dtype,
+            gdn_state_dirty: lazy_gdn_zero,
         })
+    }
+
+    /// Zeroes any lazily deferred GDN `conv_state` / `recurrent_state` buffers if
+    /// `self.gdn_state_dirty` is set (safety guard for non-varlen prefill paths).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset errors.
+    pub fn flush_dirty_gdn(&mut self, ctx: &B) -> Result<()> {
+        if !self.gdn_state_dirty {
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            if let LayerCache::DeltaNet {
+                conv_state,
+                conv_active,
+                recurrent_state,
+                ..
+            } = layer
+            {
+                ctx.zero_buffer(&mut conv_state[*conv_active])?;
+                ctx.zero_buffer(recurrent_state)?;
+            }
+        }
+        self.gdn_state_dirty = false;
+        Ok(())
+    }
+
+    /// Resets a recycled [`ModelCache`] in place for batched varlen prefill: skips all 60 GDN
+    /// `conv_state` / `recurrent_state` and 11 QSA `pending_k` memsets (2,300+ driver calls at
+    /// `B = 32`!) by marking `gdn_state_dirty = true` for
+    /// `gdn_varlen_prefill_batched(zero_init=1)`, resetting only Layer-1 PLE buffers
+    /// (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_in_place_lazy(
+        &mut self,
+        ctx: &B,
+        pipes: &Qwen4Kernels<B>,
+        cfg: &TextConfig,
+        required_ctx: u32,
+        eos_token_id: i32,
+    ) -> Result<()> {
+        let eos_u32 = u32::from_ne_bytes(eos_token_id.to_ne_bytes());
+        for layer in &mut self.layers {
+            match layer {
+                LayerCache::DeltaNet {
+                    conv_active,
+                    ple_conv_state,
+                    ple_ngram_tail,
+                    ple_active,
+                    ..
+                } => {
+                    *conv_active = 0;
+                    *ple_active = 0;
+                    if let Some(pc) = ple_conv_state {
+                        ctx.zero_buffer(&mut pc[0])?;
+                    }
+                    if let Some(pt) = ple_ngram_tail {
+                        ctx.fill_u32_buffer(&mut pt[0], eos_u32)?;
+                    }
+                }
+                LayerCache::Qsa { offset, .. } => {
+                    *offset = 0;
+                }
+            }
+        }
+        if let Some(LayerCache::Qsa { offset, .. }) = self.mtp_layer.as_mut() {
+            *offset = 0;
+        }
+        self.processed_tokens = 0;
+        self.gdn_state_dirty = true;
+        self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
+        Ok(())
+    }
+
+    /// Resets all recurrent, convolutional, PLE, and QSA offsets in place so a recycled
+    /// [`ModelCache`] can be reused by a new request without `cuMemAllocAsync` / `cuMemFreeAsync`
+    /// pool churn (`clade:RFC-132`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or capacity-growth errors.
+    pub fn reset_in_place(
+        &mut self,
+        ctx: &B,
+        pipes: &Qwen4Kernels<B>,
+        cfg: &TextConfig,
+        required_ctx: u32,
+        eos_token_id: i32,
+    ) -> Result<()> {
+        let eos_u32 = u32::from_ne_bytes(eos_token_id.to_ne_bytes());
+        for layer in &mut self.layers {
+            match layer {
+                LayerCache::DeltaNet {
+                    conv_state,
+                    conv_active,
+                    recurrent_state,
+                    ple_conv_state,
+                    ple_ngram_tail,
+                    ple_active,
+                } => {
+                    *conv_active = 0;
+                    ctx.zero_buffer(&mut conv_state[0])?;
+                    ctx.zero_buffer(recurrent_state)?;
+                    *ple_active = 0;
+                    if let Some(pc) = ple_conv_state {
+                        ctx.zero_buffer(&mut pc[0])?;
+                    }
+                    if let Some(pt) = ple_ngram_tail {
+                        ctx.fill_u32_buffer(&mut pt[0], eos_u32)?;
+                    }
+                }
+                LayerCache::Qsa {
+                    pending_k, offset, ..
+                } => {
+                    *offset = 0;
+                    ctx.zero_buffer(pending_k)?;
+                }
+            }
+        }
+        if let Some(LayerCache::Qsa {
+            pending_k, offset, ..
+        }) = self.mtp_layer.as_mut()
+        {
+            *offset = 0;
+            ctx.zero_buffer(pending_k)?;
+        }
+        self.processed_tokens = 0;
+        self.gdn_state_dirty = false;
+        self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
+        Ok(())
     }
 
     /// Ensures all QSA KV caches (and the embedded MTP QSA layer if present) have capacity for at
@@ -997,7 +1186,11 @@ impl<B: Backend> ModelCache<B> {
                                dmax: u32|
          -> Result<()> {
             if so > 0 {
-                let copy_elems = so * hd;
+                // Quantize copy lengths to coarse buckets (64 tokens / 4 indexer blocks) so
+                // `clone_on_gpu` reuses one cached CUDA graph instead of re-instantiating a
+                // 128-launch graph for every distinct integer `processed_tokens` (`clade:RFC-132`).
+                let copy_toks = so.next_multiple_of(64).min(smax).min(dmax);
+                let copy_elems = copy_toks * hd;
                 for h in 0..hk {
                     let src_off = h * smax * hd;
                     let dst_off = h * dmax * hd;
@@ -1006,7 +1199,9 @@ impl<B: Backend> ModelCache<B> {
                 }
                 let cur_blocks = so / r;
                 if cur_blocks > 0 {
-                    pipes.copy_bf16_slice(b, sbk.view(), dbk.view(), 0, 0, cur_blocks * idx_d)?;
+                    let max_blocks = (smax / r).min(dmax / r);
+                    let copy_blocks = cur_blocks.next_multiple_of(4).min(max_blocks);
+                    pipes.copy_bf16_slice(b, sbk.view(), dbk.view(), 0, 0, copy_blocks * idx_d)?;
                 }
             }
             copy_buf(b, spk, dpk)?;
@@ -1040,8 +1235,7 @@ impl<B: Backend> ModelCache<B> {
                         copy_buf(&mut batch, &sp[*spa], &dp[0])?;
                     }
                     if let (Some(st), Some(dt)) = (spt, dpt) {
-                        let vals = st[*spa].to_vec::<i32>()?;
-                        dt[0] = ctx.buffer_from_slice(&vals)?;
+                        copy_buf(&mut batch, &st[*spa], &dt[0])?;
                     }
                     *dpa = 0;
                 }

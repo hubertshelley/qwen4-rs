@@ -370,3 +370,28 @@ pub struct BatchedMtpSampleParams {
     /// Execution mode: `0` = draft sample, `1` = verify + rejection resample, `2` = bonus sample.
     pub mode: u32,
 }
+
+/// 40-byte slot descriptor for Mega-Fused Variable-Length Batched GDN Prefill (`clade:RFC-132`).
+///
+/// Byte-identical to `gdn_detail::GdnVarlenPrefillSlotDesc` in `gdn_ops.cu`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnVarlenPrefillSlotDesc {
+    /// Device pointer to `recurrent_state` (read if `zero_init == 0`, written once at end).
+    pub rec_state: u64,
+    /// Device pointer to input `conv_state[cur_c]` (read if `zero_init == 0`).
+    pub conv_in: u64,
+    /// Device pointer to output `conv_state[1 - cur_c]` (written once at end).
+    pub conv_out: u64,
+    /// Starting token row in the packed `proj_all` / `out` tensors.
+    pub tok_off: u32,
+    /// Number of tokens in this prompt slice.
+    pub tok_len: u32,
+    /// Non-zero when starting from a fresh or lazily reset cache (skips reading `rec_state` and
+    /// `conv_in`, initializing them to zero in registers).
+    pub zero_init: u32,
+    /// Reserved alignment padding.
+    pub _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GdnVarlenPrefillSlotDesc>() == 40);
