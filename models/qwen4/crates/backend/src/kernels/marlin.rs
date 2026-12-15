@@ -147,12 +147,15 @@ pub(crate) struct MarlinKernels<B: Backend> {
     repack_gu_8b: B::Kernel,
     gemm16_4b: B::Kernel,
     gemm32_4b: B::Kernel,
+    gemm48_4b: B::Kernel,
     gemm16_8b: B::Kernel,
     gemm32_8b: B::Kernel,
     gemm_bn32_16_4b: B::Kernel,
     gemm_bn32_32_4b: B::Kernel,
     gemm_bn32_16_8b: B::Kernel,
     gemm_bn32_32_8b: B::Kernel,
+    gemm_bn16_k4_4b: B::Kernel,
+    gemm_bn16_k4_8b: B::Kernel,
     qmv_4b: B::Kernel,
     qmv_8b: B::Kernel,
     qmv_swiglu_4b: B::Kernel,
@@ -211,12 +214,15 @@ impl<B: Backend> MarlinKernels<B> {
             repack_gu_8b: lib.kernel("marlin_repack_gate_up_8b")?,
             gemm16_4b: lib.kernel("qmm_marlin16_4b")?,
             gemm32_4b: lib.kernel("qmm_marlin32_4b")?,
+            gemm48_4b: lib.kernel("qmm_marlin48_4b")?,
             gemm16_8b: lib.kernel("qmm_marlin16_8b")?,
             gemm32_8b: lib.kernel("qmm_marlin32_8b")?,
             gemm_bn32_16_4b: lib.kernel("qmm_marlin_bn32_16_4b")?,
             gemm_bn32_32_4b: lib.kernel("qmm_marlin_bn32_32_4b")?,
             gemm_bn32_16_8b: lib.kernel("qmm_marlin_bn32_16_8b")?,
             gemm_bn32_32_8b: lib.kernel("qmm_marlin_bn32_32_8b")?,
+            gemm_bn16_k4_4b: lib.kernel("qmm_marlin_bn16_k4_4b")?,
+            gemm_bn16_k4_8b: lib.kernel("qmm_marlin_bn16_k4_8b")?,
             qmv_4b: lib.kernel("qmv_marlin_4b")?,
             qmv_8b: lib.kernel("qmv_marlin_8b")?,
             qmv_swiglu_4b: lib.kernel("qmv_marlin_swiglu_4b")?,
@@ -422,7 +428,9 @@ impl<B: Backend> MarlinKernels<B> {
         // Pick an exact integer split_k (not restricted to powers of 2!) targeting 1–2 full waves
         // of `sm_count` (e.g. `hc.down` 9 tiles * 12 = 108 CTAs -> zero wave-tail!).
         let target_blocks = (self.sm_count as usize).max(108);
-        if total_tiles >= target_blocks {
+        // Avoid Split-K writeback/barrier overhead once the grid already fills >=80% of SMs
+        // (e.g. 96 CTAs on 108 SMs for `out_proj` at `M=96, BM=32`).
+        if total_tiles.saturating_mul(5) >= target_blocks.saturating_mul(4) {
             return 1;
         }
         // Round up when `total_tiles` is below `sm_count` (e.g. 64 CTAs on 108 SMs -> split_k=2
@@ -494,10 +502,38 @@ impl<B: Backend> MarlinKernels<B> {
         }
 
         if w.out_dim <= 512 {
+            // Zero-Split-K narrow-N path (`clade:RFC-132` P2): for `M >= 48` (e.g. `hc.down`
+            // `N=260, K=8192` at `M=64/96/128`), `BN=16, BM=16` spawns 68/102/136 CTAs with 8
+            // warps (4-bit) / 4 warps (8-bit) splitting `K` inside SMEM — eliminating global
+            // `partial` writes, `__threadfence()`, `atomicAdd(done)`, and K-loop CTA barriers!
+            if m >= 48 && k_tiles >= 4 && matches!(w.bits, 4 | 8) {
+                let (kernel, warps) = if w.bits == 4 {
+                    (&self.gemm_bn16_k4_4b, 8_usize)
+                } else {
+                    (&self.gemm_bn16_k4_8b, 4_usize)
+                };
+                let tg_x = (w.out_dim as usize).div_ceil(16);
+                let tg_y = (m as usize).div_ceil(16);
+                let params = MarlinGemmParams {
+                    m,
+                    n: w.out_dim,
+                    k: w.in_dim,
+                    split_k: 1,
+                };
+                batch.set_kernel(kernel)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w.w_marlin)?;
+                batch.set_buffer(2, w.sb_marlin)?;
+                batch.set_buffer(3, y)?;
+                batch.set_buffer(4, self.partial.view())?;
+                batch.set_buffer(5, self.done.view())?;
+                batch.set_bytes(6, &params)?;
+                return batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, warps, 1));
+            }
             // Keep BM=16 up to M<=32 (`clade:RFC-131` M1): for narrow-N projections such as
             // `hc.down` (`N=260, K=8192`) at `M=32`, BM=16 doubles `tg_y` (1->2) so `split_k`
-            // halves (12->6) with higher SM occupancy (8 vs 6 CTAs/SM); at `M>=64`, BM=32 halves
-            // sA staging traffic and beats BM=16 on A100-80GB.
+            // halves (12->6) with higher SM occupancy (8 vs 6 CTAs/SM); at `M in 33..47`, BM=32
+            // halves sA staging traffic.
             let (bm, kernel) = match (m <= 32, w.bits) {
                 (true, 4) => (16_usize, &self.gemm_bn32_16_4b),
                 (false, 4) => (32_usize, &self.gemm_bn32_32_4b),
@@ -532,28 +568,46 @@ impl<B: Backend> MarlinKernels<B> {
         }
 
         let tg_x = (w.out_dim as usize).div_ceil(64);
-        // Prefer lower-register BM=16 (`61` regs -> 6 CTAs/SM, zero split-K atomic overhead!) when
-        // BM=32 would launch fewer CTAs than SMs (e.g. `N=2048 -> tg_x=32` at `M=64`: BM=32 gives
-        // only 64 CTAs leaving 44/108 SMs idle, while BM=16 gives 128 CTAs with full L2 weight
-        // reuse! `clade:RFC-131`).
         let sm_target = (self.sm_count as usize).max(108);
-        let use_bm16 =
-            m <= 16 || (m <= 64 && tg_x.saturating_mul((m as usize).div_ceil(32)) < sm_target);
-        let (bm, kernel) = match (use_bm16, w.bits) {
-            (true, 4) => (16_usize, &self.gemm16_4b),
-            (false, 4) => (32_usize, &self.gemm32_4b),
-            (true, 8) => (16_usize, &self.gemm16_8b),
-            (false, 8) => (32_usize, &self.gemm32_8b),
-            _ => {
-                return Err(BackendError::InvalidArgs {
-                    kernel: "qmm_marlin",
-                    reason: format!("unsupported Marlin bit-width {}", w.bits),
-                });
-            }
+        // For 4-bit wide projections at `M >= 48` where `BM=48` already fills >=80% of SMs
+        // (`gdn.in_proj`, `qsa.in_proj`, `lm_head` at `M=96`), use `BM=48` with `split_k=1` to
+        // cut weight-dequant ALU by 33% and pair with `(tg_y, tg_x)` L2 weight reuse
+        // (`clade:RFC-132`).
+        let use_bm48 = w.bits == 4
+            && m >= 48
+            && tg_x
+                .saturating_mul((m as usize).div_ceil(48))
+                .saturating_mul(5)
+                >= sm_target.saturating_mul(4);
+        let (bm, kernel, split_k) = if use_bm48 {
+            (48_usize, &self.gemm48_4b, 1_u32)
+        } else {
+            // Prefer lower-register BM=16 (`61` regs -> 6 CTAs/SM, zero split-K atomic overhead!)
+            // when BM=32 would leave >20% of SMs idle (`clade:RFC-131`, `clade:RFC-132`).
+            let use_bm16 = m <= 16
+                || (m <= 96
+                    && tg_x
+                        .saturating_mul((m as usize).div_ceil(32))
+                        .saturating_mul(5)
+                        < sm_target.saturating_mul(4));
+            let (bm, kernel) = match (use_bm16, w.bits) {
+                (true, 4) => (16_usize, &self.gemm16_4b),
+                (false, 4) => (32_usize, &self.gemm32_4b),
+                (true, 8) => (16_usize, &self.gemm16_8b),
+                (false, 8) => (32_usize, &self.gemm32_8b),
+                _ => {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "qmm_marlin",
+                        reason: format!("unsupported Marlin bit-width {}", w.bits),
+                    });
+                }
+            };
+            let tg_y = (m as usize).div_ceil(bm);
+            let total_tiles = tg_x.saturating_mul(tg_y);
+            let split_k = self.choose_split_k(total_tiles, k_tiles);
+            (bm, kernel, split_k)
         };
         let tg_y = (m as usize).div_ceil(bm);
-        let total_tiles = tg_x.saturating_mul(tg_y);
-        let split_k = self.choose_split_k(total_tiles, k_tiles);
         let params = MarlinGemmParams {
             m,
             n: w.out_dim,
@@ -568,7 +622,9 @@ impl<B: Backend> MarlinKernels<B> {
         batch.set_buffer(4, self.partial.view())?;
         batch.set_buffer(5, self.done.view())?;
         batch.set_bytes(6, &params)?;
-        batch.dispatch_threadgroups((tg_x, tg_y, split_k as usize), (32, 4, 1))
+        // Dispatch `(tg_y, tg_x, split_k)` so all M-tiles sharing one `n_block` co-schedule
+        // back-to-back on neighboring SMs for 100% L2 cache reuse on `w_marlin` (`clade:RFC-132`).
+        batch.dispatch_threadgroups((tg_y, tg_x, split_k as usize), (32, 4, 1))
     }
 
     /// Encodes fused `y [M, I] = silu(x @ W_gate^T) * (x @ W_up^T)` using paired Marlin weights.
@@ -781,7 +837,7 @@ impl<B: Backend> MarlinKernels<B> {
         let max_tasks = (params.s as usize)
             .saturating_mul(params.top_k as usize)
             .min(MARLIN_MOE_MAX_TASKS / 2);
-        let n_blocks = (params.i as usize).div_ceil(32);
+        let n_blocks = (params.i as usize).div_ceil(64);
         let max_work = max_tasks.saturating_mul(n_blocks);
         let persistent = (self.sm_count as usize).saturating_mul(6);
         let grid_x = max_work.min(persistent).max(1);
@@ -825,7 +881,7 @@ impl<B: Backend> MarlinKernels<B> {
         let max_tasks = (params.s as usize)
             .saturating_mul(params.top_k as usize)
             .min(MARLIN_MOE_MAX_TASKS / 2);
-        let n_blocks = (params.d as usize).div_ceil(64);
+        let n_blocks = (params.d as usize).div_ceil(128);
         let max_work = max_tasks.saturating_mul(n_blocks);
         let persistent = (self.sm_count as usize).saturating_mul(6);
         let grid_x = max_work.min(persistent).max(1);
@@ -957,31 +1013,33 @@ impl<B: Backend> MarlinKernels<B> {
             .saturating_mul(params.top_k as usize)
             .min(MARLIN_MOE_MAX_TASKS / 2);
 
-        let small_gu_warps = max_tasks.saturating_mul((params.i as usize).div_ceil(8));
-        let small_gu_grid = small_gu_warps
-            .div_ceil(4)
-            .min((self.sm_count as usize).saturating_mul(8))
-            .max(1);
-        let small_gu_p = MarlinMoeParams {
-            s: params.s,
-            d: params.d,
-            i: params.i,
-            e: params.e,
-            top_k: params.top_k,
-            grid_x: u32::try_from(small_gu_grid).unwrap_or(u32::MAX),
-        };
-        batch.set_kernel(&self.moe_gate_up_small_4b)?;
-        batch.set_buffer(0, x)?;
-        batch.set_buffer(1, sorted_slots)?;
-        batch.set_buffer(2, self.moe_tasks.view())?;
-        batch.set_buffer(3, self.moe_tasks_meta.view())?;
-        batch.set_buffer(4, gu_marlin.w_marlin)?;
-        batch.set_buffer(5, gu_marlin.sb_marlin)?;
-        batch.set_buffer(6, inter_out)?;
-        batch.set_bytes(7, &small_gu_p)?;
-        batch.dispatch_threadgroups((small_gu_grid, 1, 1), (32, 4, 1))?;
+        if params.s < 16 {
+            let small_gu_warps = max_tasks.saturating_mul((params.i as usize).div_ceil(8));
+            let small_gu_grid = small_gu_warps
+                .div_ceil(4)
+                .min((self.sm_count as usize).saturating_mul(8))
+                .max(1);
+            let small_gu_p = MarlinMoeParams {
+                s: params.s,
+                d: params.d,
+                i: params.i,
+                e: params.e,
+                top_k: params.top_k,
+                grid_x: u32::try_from(small_gu_grid).unwrap_or(u32::MAX),
+            };
+            batch.set_kernel(&self.moe_gate_up_small_4b)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, sorted_slots)?;
+            batch.set_buffer(2, self.moe_tasks.view())?;
+            batch.set_buffer(3, self.moe_tasks_meta.view())?;
+            batch.set_buffer(4, gu_marlin.w_marlin)?;
+            batch.set_buffer(5, gu_marlin.sb_marlin)?;
+            batch.set_buffer(6, inter_out)?;
+            batch.set_bytes(7, &small_gu_p)?;
+            batch.dispatch_threadgroups((small_gu_grid, 1, 1), (32, 4, 1))?;
+        }
 
-        let tc_gu_blocks = (params.i as usize).div_ceil(32);
+        let tc_gu_blocks = (params.i as usize).div_ceil(64);
         let tc_gu_grid = max_tasks
             .saturating_mul(tc_gu_blocks)
             .min((self.sm_count as usize).saturating_mul(6))
@@ -1023,30 +1081,32 @@ impl<B: Backend> MarlinKernels<B> {
             .saturating_mul(params.top_k as usize)
             .min(MARLIN_MOE_MAX_TASKS / 2);
 
-        let small_dn_warps = max_tasks.saturating_mul((params.d as usize).div_ceil(16));
-        let small_dn_grid = small_dn_warps
-            .div_ceil(4)
-            .min((self.sm_count as usize).saturating_mul(8))
-            .max(1);
-        let small_dn_p = MarlinMoeParams {
-            s: params.s,
-            d: params.d,
-            i: params.i,
-            e: params.e,
-            top_k: params.top_k,
-            grid_x: u32::try_from(small_dn_grid).unwrap_or(u32::MAX),
-        };
-        batch.set_kernel(&self.moe_down_small_f32_4b)?;
-        batch.set_buffer(0, inter_out)?;
-        batch.set_buffer(1, sorted_slots)?;
-        batch.set_buffer(2, top_weights)?;
-        batch.set_buffer(3, self.moe_tasks.view())?;
-        batch.set_buffer(4, self.moe_tasks_meta.view())?;
-        batch.set_buffer(5, down_marlin.w_marlin)?;
-        batch.set_buffer(6, down_marlin.sb_marlin)?;
-        batch.set_buffer(7, accum_f32)?;
-        batch.set_bytes(8, &small_dn_p)?;
-        batch.dispatch_threadgroups((small_dn_grid, 1, 1), (32, 4, 1))?;
+        if params.s < 16 {
+            let small_dn_warps = max_tasks.saturating_mul((params.d as usize).div_ceil(16));
+            let small_dn_grid = small_dn_warps
+                .div_ceil(4)
+                .min((self.sm_count as usize).saturating_mul(8))
+                .max(1);
+            let small_dn_p = MarlinMoeParams {
+                s: params.s,
+                d: params.d,
+                i: params.i,
+                e: params.e,
+                top_k: params.top_k,
+                grid_x: u32::try_from(small_dn_grid).unwrap_or(u32::MAX),
+            };
+            batch.set_kernel(&self.moe_down_small_f32_4b)?;
+            batch.set_buffer(0, inter_out)?;
+            batch.set_buffer(1, sorted_slots)?;
+            batch.set_buffer(2, top_weights)?;
+            batch.set_buffer(3, self.moe_tasks.view())?;
+            batch.set_buffer(4, self.moe_tasks_meta.view())?;
+            batch.set_buffer(5, down_marlin.w_marlin)?;
+            batch.set_buffer(6, down_marlin.sb_marlin)?;
+            batch.set_buffer(7, accum_f32)?;
+            batch.set_bytes(8, &small_dn_p)?;
+            batch.dispatch_threadgroups((small_dn_grid, 1, 1), (32, 4, 1))?;
+        }
 
         let tc_dn_blocks = (params.d as usize).div_ceil(64);
         let tc_dn_grid = max_tasks

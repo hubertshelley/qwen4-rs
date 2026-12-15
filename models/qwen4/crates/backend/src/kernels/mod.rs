@@ -51,6 +51,15 @@ struct BatchedSlotKernels<B: Backend> {
     gdn_step_norm_gated_verify3: Option<B::Kernel>,
     gdn_step_norm_gated_verify3_fp16: Option<B::Kernel>,
     gdn_step_norm_gated_verify3_int8: Option<B::Kernel>,
+    /// Mega-fused 1-Write Optimistic GDN Verify `[steps - 2 (0=v2, 1=v3, 2=v4)][fmt (0=fp32,
+    /// 1=fp16, 2=int8)]` (`clade:RFC-132` P1).
+    gdn_fused_verify_1write: Option<[[B::Kernel; 3]; 3]>,
+    /// Sparse reject replay `[fmt (0=fp32, 1=fp16, 2=int8)]` paired with 1-Write Optimistic GDN
+    /// Verify.
+    gdn_reject_replay: Option<[B::Kernel; 3]>,
+    /// Mega-fused variable-length batched GDN prefill `[fmt (0=fp32, 1=fp16, 2=int8)]`
+    /// (`clade:RFC-132`).
+    gdn_varlen_prefill: Option<[B::Kernel; 3]>,
     qsa_indexer_update: B::Kernel,
     qsa_qk_rope_kv: B::Kernel,
     qsa_dense_sdpa_gated: B::Kernel,
@@ -389,6 +398,40 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                     None,
                 )
             };
+            let (gdn_fused_verify_1write, gdn_reject_replay, gdn_varlen_prefill) =
+                if tuning.marlin_sm80 {
+                    (
+                        Some([
+                            [
+                                lib.kernel("gdn_fused_verify2_1write_batched_native")?,
+                                lib.kernel("gdn_fused_verify2_1write_batched_fp16_native")?,
+                                lib.kernel("gdn_fused_verify2_1write_batched_int8_native")?,
+                            ],
+                            [
+                                lib.kernel("gdn_fused_verify3_1write_batched_native")?,
+                                lib.kernel("gdn_fused_verify3_1write_batched_fp16_native")?,
+                                lib.kernel("gdn_fused_verify3_1write_batched_int8_native")?,
+                            ],
+                            [
+                                lib.kernel("gdn_fused_verify4_1write_batched_native")?,
+                                lib.kernel("gdn_fused_verify4_1write_batched_fp16_native")?,
+                                lib.kernel("gdn_fused_verify4_1write_batched_int8_native")?,
+                            ],
+                        ]),
+                        Some([
+                            lib.kernel("gdn_reject_replay_batched_native")?,
+                            lib.kernel("gdn_reject_replay_batched_fp16_native")?,
+                            lib.kernel("gdn_reject_replay_batched_int8_native")?,
+                        ]),
+                        Some([
+                            lib.kernel("gdn_varlen_prefill_batched_native")?,
+                            lib.kernel("gdn_varlen_prefill_batched_fp16_native")?,
+                            lib.kernel("gdn_varlen_prefill_batched_int8_native")?,
+                        ]),
+                    )
+                } else {
+                    (None, None, None)
+                };
             Some(BatchedSlotKernels {
                 gdn_pre_gbeta: lib.kernel("gdn_pre_gbeta_batched_native")?,
                 gdn_step: lib.kernel("gdn_step_batched_native")?,
@@ -405,6 +448,9 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                 gdn_step_norm_gated_verify3,
                 gdn_step_norm_gated_verify3_fp16,
                 gdn_step_norm_gated_verify3_int8,
+                gdn_fused_verify_1write,
+                gdn_reject_replay,
+                gdn_varlen_prefill,
                 qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_batched_native")?,
                 qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_batched_native")?,
                 qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_batched_native")?,
@@ -1883,7 +1929,7 @@ impl<B: Backend> Qwen4Kernels<B> {
             && params.s.div_ceil(16) <= FUSED_ATOMIC_MAX_S
             && let (Some(tc_kernel), Some(done)) = (&self.moe_router_topk_tc, &self.moe_router_done)
         {
-            let blocks_x = (params.e as usize).div_ceil(8);
+            let blocks_x = (params.e as usize).div_ceil(16);
             let blocks_y = (params.s as usize).div_ceil(16);
             batch.set_kernel(tc_kernel)?;
             batch.set_buffer(0, x)?;
@@ -1893,7 +1939,9 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_buffer(4, top_weights_out)?;
             batch.set_buffer(5, done.view())?;
             batch.set_bytes(6, &params)?;
-            return batch.dispatch_threadgroups((blocks_x, blocks_y, 1), (32, 4, 1));
+            batch.dispatch_threadgroups((blocks_x, blocks_y, 1), (32, 2, 1))?;
+            batch.barrier()?;
+            return self.moe_topk8(batch, logits_scratch, top_idx_out, top_weights_out, params);
         }
         if let (Some(kernel), Some(done)) = (&self.moe_router_topk_fused, &self.moe_router_done)
             && self.can_fuse_moe_router_topk(params)
@@ -3982,6 +4030,184 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
     }
 
+    /// Returns `true` when Mega-Fused Variable-Length Batched GDN Prefill is available on this
+    /// backend (`clade:RFC-132`).
+    #[must_use]
+    pub fn has_gdn_varlen_prefill(&self) -> bool {
+        self.batched_slots
+            .as_ref()
+            .is_some_and(|bs| bs.gdn_varlen_prefill.is_some())
+    }
+
+    /// Encodes Mega-Fused Variable-Length Batched GDN Prefill (`clade:RFC-132`): replaces `2 * B`
+    /// per-prompt launches (`gdn_pre_gbeta` + `gdn_step_only_typed`) + `gdn_norm_gated` with ONE
+    /// launch (`grid = (1, HV, B)`, `block = (32, 16, 1)`), keeping the `128x128` head state in
+    /// registers across all prompt tokens and skipping initial state reads when `zero_init != 0`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_varlen_prefill_batched(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        slots: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_varlen_prefill_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let Some(table) = &bs.gdn_varlen_prefill else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_varlen_prefill_batched",
+                reason: "varlen batched GDN prefill kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 || params.conv_k != 4 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_varlen_prefill_batched",
+                reason: format!(
+                    "varlen batched GDN prefill requires D==128 and conv_k==4, got d={}, conv_k={}",
+                    params.d, params.conv_k
+                ),
+            });
+        }
+        let f_idx = usize::from(state_mode.min(2));
+        batch.set_kernel(&table[f_idx])?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, slots)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, norm_w)?;
+        batch.set_buffer(6, out)?;
+        batch.set_bytes(7, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 16, 1))
+    }
+
+    /// Returns `true` when Mega-Fused 1-Write Optimistic GDN Verify (`STEPS in {2, 3, 4}`) and
+    /// Sparse Reject Replay are available on this backend (`clade:RFC-132` P1).
+    #[must_use]
+    pub fn has_gdn_verify_1write(&self) -> bool {
+        self.batched_slots.as_ref().is_some_and(|bs| {
+            bs.gdn_fused_verify_1write.is_some() && bs.gdn_reject_replay.is_some()
+        })
+    }
+
+    /// Encodes Mega-Fused 1-Write Optimistic Batched GDN Verify (`steps in {2, 3, 4}`): fuses
+    /// `Conv1d + SiLU + QK-Norm + (g, beta)` for all `steps`, reads `rec_state` once read-only,
+    /// writes ONLY `spec_state` ($S_{t+\text{steps}}$), and emits compact `replay_out` for steps
+    /// `0..steps-1` (`clade:RFC-132` P1).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_fused_verify_1write_batched(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        slots: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        norm_w: B::View<'_>,
+        out: B::View<'_>,
+        replay_out: B::View<'_>,
+        params: GdnParams,
+        steps: u32,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_fused_verify_1write_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let Some(table) = &bs.gdn_fused_verify_1write else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_fused_verify_1write_batched",
+                reason: "1-write GDN verify kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if !(2..=4).contains(&steps) || params.d != 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_fused_verify_1write_batched",
+                reason: format!(
+                    "1-write GDN verify requires steps in 2..=4 and D==128, got steps={steps}, \
+                     d={}",
+                    params.d
+                ),
+            });
+        }
+        let s_idx = (steps - 2) as usize;
+        let f_idx = usize::from(state_mode.min(2));
+        batch.set_kernel(&table[s_idx][f_idx])?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, slots)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, norm_w)?;
+        batch.set_buffer(6, out)?;
+        batch.set_buffer(7, replay_out)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
+    /// Encodes Sparse Reject Replay for 1-Write Optimistic GDN Verify (`clade:RFC-132` P1):
+    /// immediately exits on accepted slots (`replay_steps[b] == 0`) and replays exact `steps`
+    /// (`1..=3`) from untouched `slots[b].rec_state` into `slots[b].spec_state` for rejected slots.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_reject_replay_batched(
+        &self,
+        batch: &mut B::Batch,
+        replay_in: B::View<'_>,
+        slots: B::View<'_>,
+        replay_steps: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(bs) = &self.batched_slots else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_reject_replay_batched",
+                reason: "batched slot table kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let Some(table) = &bs.gdn_reject_replay else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_reject_replay_batched",
+                reason: "1-write GDN replay kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.d != 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_reject_replay_batched",
+                reason: format!("GDN reject replay requires D==128, got {}", params.d),
+            });
+        }
+        let f_idx = usize::from(state_mode.min(2));
+        batch.set_kernel(&table[f_idx])?;
+        batch.set_buffer(0, replay_in)?;
+        batch.set_buffer(1, slots)?;
+        batch.set_buffer(2, replay_steps)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, params.hv as usize, params.s as usize), (32, 8, 1))
+    }
+
     /// Encodes fused batched K=2 MTP verify3 DeltaNet recurrence + gated RMSNorm (`D == 128`,
     /// `[B tok0 | B draft1 | B draft2]` layout) with single state read and 3-way O(1) swap outputs.
     ///
@@ -4371,6 +4597,53 @@ impl<B: Backend> Qwen4Kernels<B> {
             });
         };
         mk.moe_gate_up_f32_4b(batch, x, sorted_slots, gu_marlin, inter_buf, params)
+    }
+
+    /// Unified single-kernel persistent Marlin MoE Down (`BN=128`, 3-stage `cp.async`, zero
+    /// `atomicAdd`) writing L2-hot BF16 `expert_out [S * top_k, D]` followed by fused
+    /// `moe_combine_shared` (`clade:RFC-132` P0).
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_marlin_down_and_combine_4b(
+        &self,
+        batch: &mut B::Batch,
+        inter_buf: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_marlin: MarlinView<'_, B>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mk) = &self.marlin else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_marlin_down_and_combine_4b",
+                reason: "Marlin SM80+ kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mk.moe_down_4b(
+            batch,
+            inter_buf,
+            sorted_slots,
+            top_weights,
+            down_marlin,
+            expert_out_buf,
+            params,
+        )?;
+        batch.barrier()?;
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
     }
 
     /// Split-queue hybrid persistent Marlin MoE Down + L2-hot FP32 `atomicAdd` into pre-seeded

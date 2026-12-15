@@ -292,6 +292,11 @@ __device__ __forceinline__ uint router_swizzle_c4(uint row, uint c4) {
     return (row << 2) | (c4 ^ (row & 3u));
 }
 
+// 1d. 3-stage cp.async BF16 Tensor Core router GEMM (`clade:RFC-132` P0):
+// BM=16, BN=16, BK=64, 2 warps/CTA (64 threads -> 12 CTAs/SM, 12 KiB SMEM). Both warps share a
+// single `sA[3][2][64]` (4x less `x` traffic vs old BN=8), use `wait1` 3-stage pipelining, and
+// write L2-hot `logits_scratch[S, E]` directly with ZERO `__threadfence()`, ZERO `done` atomic,
+// and ZERO single-CTA serial top-k tail (paired with parallel 1-warp-per-token `moe_topk8`)!
 __device__ __forceinline__ void router_topk_tc_impl(
     const bfloat* __restrict__ x,
     const bfloat* __restrict__ gate_w,
@@ -302,13 +307,15 @@ __device__ __forceinline__ void router_topk_tc_impl(
     const MoeParams& p,
     const uint3 tgid
 ) {
+    (void)top_idx;
+    (void)top_weights;
+    (void)done;
+    constexpr uint STAGES = 3u;
     constexpr uint BM = 16u;
-    constexpr uint BN = 8u;
-    constexpr uint BK_WARP = 32u;
-    __shared__ uint4 sA[2][4][BM * 4u];   // 8 KiB (1 KiB/stage/warp)
-    __shared__ uint4 sB[2][4][BN * 4u];   // 4 KiB (512 B/stage/warp)
-    __shared__ float sC[4][BM * BN];      // 2 KiB reduction scratch
-    __shared__ bool s_is_last;
+    constexpr uint BN = 16u;
+    constexpr uint BK = 64u;
+    __shared__ uint4 sA[STAGES][2][BM * 4u];      // 6 KiB (shared by both warps!)
+    __shared__ uint4 sB[STAGES][2][2][8u * 4u];   // 6 KiB (1 warp per 8 experts)
 
     const uint m_block = tgid.y * BM;
     const uint n_block = tgid.x * BN;
@@ -317,21 +324,28 @@ __device__ __forceinline__ void router_topk_tc_impl(
     }
 
     const uint lane = thread_index_in_simdgroup();
-    const uint sg_id = simdgroup_index_in_threadgroup();
-    const uint tid = sg_id * 32u + lane;
+    const uint sg_id = simdgroup_index_in_threadgroup();  // 0..1
+    const uint tid = sg_id * 32u + lane;                  // 0..63
     const uint K = p.D;
-    const uint k_slices = K >> 5;  // number of 32-element K slices
+    const uint k_tiles = K >> 6;
 
-    const uint r_load = lane >> 2;  // 0..7
-    const uint c4_load = lane & 3u; // 0..3
-    const uint gm0 = m_block + r_load;
+    // 64 threads load 16x64 BF16 = 128 uint4 (2 cp.async/thread: rows a_r0 and a_r0+8).
+    const uint a_r0 = tid >> 3;       // 0..7
+    const uint a_c8 = tid & 7u;       // 0..7
+    const uint a_ks = a_c8 >> 2;      // 0..1
+    const uint a_c4 = a_c8 & 3u;      // 0..3
+    const uint gm0 = m_block + a_r0;
     const uint gm1 = gm0 + 8u;
-    const uint ge_load = n_block + r_load;
     const bool pred_a0 = (gm0 < p.S);
     const bool pred_a1 = (gm1 < p.S);
-    const bool pred_b = (ge_load < p.E);
     const bfloat* a_row0 = pred_a0 ? (x + static_cast<size_t>(gm0) * static_cast<size_t>(K)) : x;
     const bfloat* a_row1 = pred_a1 ? (x + static_cast<size_t>(gm1) * static_cast<size_t>(K)) : x;
+
+    // Each warp (32 lanes) loads its 8x64 BF16 = 64 uint4 (2 cp.async/lane: ks=0 and ks=1).
+    const uint b_r = lane >> 2;       // 0..7
+    const uint b_c4 = lane & 3u;      // 0..3
+    const uint ge_load = n_block + sg_id * 8u + b_r;
+    const bool pred_b = (ge_load < p.E);
     const bfloat* b_row = pred_b ? (gate_w + static_cast<size_t>(ge_load) * static_cast<size_t>(K)) : gate_w;
 
     const uint mat = lane >> 3;
@@ -341,85 +355,63 @@ __device__ __forceinline__ void router_topk_tc_impl(
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    auto issue_slice = [&](uint stage, uint slice_idx) {
-        const uint gk = slice_idx * BK_WARP + (c4_load << 3);
-        q4_cp_async_16(&sA[stage][sg_id][router_swizzle_c4(r_load, c4_load)], pred_a0 ? (a_row0 + gk) : x, pred_a0);
-        q4_cp_async_16(&sA[stage][sg_id][router_swizzle_c4(r_load + 8u, c4_load)], pred_a1 ? (a_row1 + gk) : x, pred_a1);
-        q4_cp_async_16(&sB[stage][sg_id][router_swizzle_c4(r_load, c4_load)], pred_b ? (b_row + gk) : gate_w, pred_b);
+    auto issue_stage = [&](uint stage, uint kt) {
+        const uint gk_a = kt * BK + (a_c8 << 3);
+        q4_cp_async_16(&sA[stage][a_ks][router_swizzle_c4(a_r0, a_c4)], pred_a0 ? (a_row0 + gk_a) : x, pred_a0);
+        q4_cp_async_16(&sA[stage][a_ks][router_swizzle_c4(a_r0 + 8u, a_c4)], pred_a1 ? (a_row1 + gk_a) : x, pred_a1);
+        const uint gk_b0 = kt * BK + (b_c4 << 3);
+        const uint gk_b1 = gk_b0 + 32u;
+        q4_cp_async_16(&sB[stage][sg_id][0][router_swizzle_c4(b_r, b_c4)], pred_b ? (b_row + gk_b0) : gate_w, pred_b);
+        q4_cp_async_16(&sB[stage][sg_id][1][router_swizzle_c4(b_r, b_c4)], pred_b ? (b_row + gk_b1) : gate_w, pred_b);
         q4_cp_async_commit();
     };
 
-    const uint my_slices = (k_slices > sg_id) ? ((k_slices - sg_id + 3u) >> 2) : 0u;
-    if (my_slices > 0u) {
-        issue_slice(0u, sg_id);
-        q4_cp_async_wait0();
-        simdgroup_barrier_all();
-
-        for (uint it = 0u; it < my_slices; ++it) {
-            const uint cur = it & 1u;
-            const uint nxt = cur ^ 1u;
-            if (it + 1u < my_slices) {
-                issue_slice(nxt, sg_id + (it + 1u) * 4u);
-            }
+    const uint pre = min(k_tiles, STAGES - 1u);
+#pragma unroll
+    for (uint i = 0u; i < STAGES - 1u; ++i) {
+        if (i < pre) {
+            issue_stage(i, i);
+        }
+    }
+    for (uint kt = 0u; kt < k_tiles; ++kt) {
+        const uint cur = kt % STAGES;
+        if (kt + 1u < k_tiles) {
+            q4_cp_async_wait1();
+        } else {
+            q4_cp_async_wait0();
+        }
+        threadgroup_barrier_all();
+        if (kt + (STAGES - 1u) < k_tiles) {
+            issue_stage((kt + (STAGES - 1u)) % STAGES, kt + (STAGES - 1u));
+        }
+#pragma unroll
+        for (uint ks = 0u; ks < 2u; ++ks) {
             uint a0[4], a1[4], b_all[4];
-            q4_ldmatrix_x4(a0, sA[cur][sg_id] + router_swizzle_c4(a_row_off, a_c4_off));
-            q4_ldmatrix_x4(a1, sA[cur][sg_id] + router_swizzle_c4(a_row_off, 2u + a_c4_off));
-            q4_ldmatrix_x4(b_all, sB[cur][sg_id] + router_swizzle_c4(lane8, mat));
+            q4_ldmatrix_x4(a0, sA[cur][ks] + router_swizzle_c4(a_row_off, a_c4_off));
+            q4_ldmatrix_x4(a1, sA[cur][ks] + router_swizzle_c4(a_row_off, 2u + a_c4_off));
+            q4_ldmatrix_x4(b_all, sB[cur][sg_id][ks] + router_swizzle_c4(lane8, mat));
             const uint b0[2] = {b_all[0], b_all[1]};
             const uint b1[2] = {b_all[2], b_all[3]};
             q4_mma_m16n8k16_bf16(c, a0, b0, c);
             q4_mma_m16n8k16_bf16(c, a1, b1, c);
-            if (it + 1u < my_slices) {
-                q4_cp_async_wait0();
-                simdgroup_barrier_all();
-            }
         }
     }
 
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
-    sC[sg_id][gid * BN + tid4 * 2u + 0u] = c[0];
-    sC[sg_id][gid * BN + tid4 * 2u + 1u] = c[1];
-    sC[sg_id][(gid + 8u) * BN + tid4 * 2u + 0u] = c[2];
-    sC[sg_id][(gid + 8u) * BN + tid4 * 2u + 1u] = c[3];
-    threadgroup_barrier_all();
-
-    // All 128 threads reduce and store the 16 x 8 = 128 logits (1 logit/thread)!
-    const uint lr = tid >> 3;  // 0..15
-    const uint lc = tid & 7u;  // 0..7
-    const uint gs = m_block + lr;
-    const uint ge = n_block + lc;
-    if (gs < p.S && ge < p.E) {
-        const float sum = (sC[0][tid] + sC[1][tid]) + (sC[2][tid] + sC[3][tid]);
-        logits_scratch[static_cast<size_t>(gs) * p.E + ge] = sum;
-    }
-    threadgroup_barrier_all();
-    __threadfence();
-
-    const uint n_grid_x = (p.E + BN - 1u) / BN;
-    if (tid == 0u) {
-        const uint prev = atomicAdd(&done[tgid.y], 1u);
-        s_is_last = (prev == n_grid_x - 1u);
-        if (s_is_last) {
-            done[tgid.y] = 0u;
+    const uint ge0 = n_block + sg_id * 8u + tid4 * 2u;
+    const uint gs0 = m_block + gid;
+    const uint gs1 = gs0 + 8u;
+    if (ge0 + 1u < p.E) {
+        if (gs0 < p.S) {
+            *reinterpret_cast<float2*>(logits_scratch + static_cast<size_t>(gs0) * p.E + ge0) = make_float2(c[0], c[1]);
         }
-    }
-    threadgroup_barrier_all();
-
-    if (s_is_last) {
-        for (uint tr = sg_id; tr < BM; tr += 4u) {
-            const uint gs_t = m_block + tr;
-            if (gs_t < p.S) {
-                const float* row = logits_scratch + static_cast<size_t>(gs_t) * p.E;
-                int* oi = top_idx + static_cast<size_t>(gs_t) * p.top_k;
-                float* ow = top_weights + static_cast<size_t>(gs_t) * p.top_k;
-                if (p.E <= 256u) {
-                    topk_softmax_regs<8, true>(row, oi, ow, p, lane);
-                } else {
-                    topk_softmax_regs<16, true>(row, oi, ow, p, lane);
-                }
-            }
+        if (gs1 < p.S) {
+            *reinterpret_cast<float2*>(logits_scratch + static_cast<size_t>(gs1) * p.E + ge0) = make_float2(c[2], c[3]);
         }
+    } else if (ge0 < p.E) {
+        if (gs0 < p.S) logits_scratch[static_cast<size_t>(gs0) * p.E + ge0] = c[0];
+        if (gs1 < p.S) logits_scratch[static_cast<size_t>(gs1) * p.E + ge0] = c[2];
     }
 }
 #endif
@@ -1501,12 +1493,24 @@ __device__ __forceinline__ void combine_shared(const bfloat* __restrict__ expert
     }
 
     const size_t base_slot = static_cast<size_t>(s) * p.top_k;
-    for (uint k = 0; k < p.top_k; ++k) {
-        float eo[4];
-        load_bf16x4(expert_out + (base_slot + k) * p.D + static_cast<size_t>(i) * 4, eo);
+    if (p.top_k == 8u) {
 #pragma unroll
-        for (uint c = 0; c < 4; ++c) {
-            acc[c] += eo[c];
+        for (uint k = 0; k < 8u; ++k) {
+            float eo[4];
+            load_bf16x4(expert_out + (base_slot + k) * p.D + static_cast<size_t>(i) * 4, eo);
+#pragma unroll
+            for (uint c = 0; c < 4; ++c) {
+                acc[c] += eo[c];
+            }
+        }
+    } else {
+        for (uint k = 0; k < p.top_k; ++k) {
+            float eo[4];
+            load_bf16x4(expert_out + (base_slot + k) * p.D + static_cast<size_t>(i) * 4, eo);
+#pragma unroll
+            for (uint c = 0; c < 4; ++c) {
+                acc[c] += eo[c];
+            }
         }
     }
 
@@ -1621,7 +1625,7 @@ Q4_KERNEL moe_router_topk_fused_native(Q4_GRID_PARAM, const bfloat* __restrict__
                                   threadgroup_position_in_grid());
 }
 
-Q4_KERNEL_BOUNDS(128, 6) moe_router_topk_tc_native(Q4_GRID_PARAM, const bfloat* __restrict__ x,
+Q4_KERNEL_BOUNDS(64, 12) moe_router_topk_tc_native(Q4_GRID_PARAM, const bfloat* __restrict__ x,
                                                    const bfloat* __restrict__ gate_w,
                                                    float* __restrict__ logits_scratch, int* __restrict__ top_idx,
                                                    float* __restrict__ top_weights, uint* __restrict__ done,

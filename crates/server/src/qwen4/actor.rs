@@ -709,16 +709,35 @@ struct PrefixCache<V = EngineCache> {
     max_tokens: usize,
     entries: VecDeque<PrefixEntry<V>>,
     total_tokens: usize,
+    recycle: Vec<V>,
+    max_recycle: usize,
 }
 
 impl<V> PrefixCache<V> {
+    #[cfg(test)]
     fn new(max_entries: usize, max_tokens: usize) -> Self {
+        Self::with_recycle_pool(max_entries, max_tokens, 0)
+    }
+
+    fn with_recycle_pool(max_entries: usize, max_tokens: usize, max_recycle: usize) -> Self {
         Self {
             max_entries,
             max_tokens: max_tokens.max(MIN_AUTO_PREFIX_HIT),
             entries: VecDeque::new(),
             total_tokens: 0,
+            recycle: Vec::new(),
+            max_recycle,
         }
+    }
+
+    fn recycle_cache(&mut self, cache: V) {
+        if self.recycle.len() < self.max_recycle {
+            self.recycle.push(cache);
+        }
+    }
+
+    fn pop_recycled(&mut self) -> Option<V> {
+        self.recycle.pop()
     }
 
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
@@ -783,6 +802,7 @@ impl<V> PrefixCache<V> {
             .unwrap_or(0);
         if let Some(old) = self.entries.remove(victim_idx) {
             self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+            self.recycle_cache(old.cache);
             true
         } else {
             false
@@ -805,6 +825,7 @@ impl<V> PrefixCache<V> {
             {
                 if let Some(old) = self.entries.remove(idx) {
                     self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                    self.recycle_cache(old.cache);
                 }
             } else {
                 // Keep shared SystemHeaders intact unless another insert explicitly needs room.
@@ -831,26 +852,35 @@ impl<V> PrefixCache<V> {
         if self.max_entries == 0 || new_len < MIN_AUTO_PREFIX_HIT {
             return;
         }
-        // 1. Deduplicate identical prefixes & prune superseded same-session non-header ancestors.
-        self.entries.retain(|e| {
-            if e.token_ids == token_ids {
-                self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
-                return false;
-            }
-            if kind != PrefixKind::SystemHeader
-                && e.kind != PrefixKind::SystemHeader
-                && e.token_ids.len() < new_len
-                && token_ids.starts_with(&e.token_ids)
-            {
-                let preserve_current_pregen = e.kind == PrefixKind::PreGen
-                    && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
-                if !preserve_current_pregen {
-                    self.total_tokens = self.total_tokens.saturating_sub(e.token_ids.len());
-                    return false;
+        // 1. Deduplicate identical prefixes & prune superseded same-session non-header ancestors,
+        //    recycling evicted GPU caches into the free-list instead of freeing & reallocating!
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let remove = {
+                let e = &self.entries[idx];
+                if e.token_ids == token_ids {
+                    true
+                } else if kind != PrefixKind::SystemHeader
+                    && e.kind != PrefixKind::SystemHeader
+                    && e.token_ids.len() < new_len
+                    && token_ids.starts_with(&e.token_ids)
+                {
+                    let preserve_current_pregen = e.kind == PrefixKind::PreGen
+                        && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
+                    !preserve_current_pregen
+                } else {
+                    false
                 }
+            };
+            if remove {
+                if let Some(old) = self.entries.remove(idx) {
+                    self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                    self.recycle_cache(old.cache);
+                }
+            } else {
+                idx += 1;
             }
-            true
-        });
+        }
 
         // 2. Enforce entry-count and total-token ceilings, protecting shared SystemHeaders.
         while self.entries.len() >= self.max_entries
@@ -1012,9 +1042,10 @@ fn run_gpu_thread(
         default_max_active_sessions(working_set_bytes)
     };
     let max_active_sessions = base_active_sessions.min(cfg.max_concurrency.max(1));
-    let max_prefix_cache = cfg
-        .max_prefix_cache
-        .max(max_active_sessions.saturating_mul(2));
+    // Keep prefix cache bounded (`<= 32` entries by default) so live CUDA async pool blocks stay
+    // compact while a dedicated recycle pool reuses `ModelCache` allocations across bursts
+    // (`clade:RFC-132`).
+    let max_prefix_cache = cfg.max_prefix_cache.min(32);
 
     tracing::info!(
         device = model.device_name(),
@@ -1060,7 +1091,8 @@ fn run_gpu_thread(
     }
 
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
-    let mut prefix_cache = PrefixCache::new(max_prefix_cache, prefix_token_budget);
+    let mut prefix_cache =
+        PrefixCache::with_recycle_pool(max_prefix_cache, prefix_token_budget, max_active_sessions);
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
     let mut active_sessions: Vec<ActiveSession> = Vec::new();
     let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
@@ -1075,13 +1107,15 @@ fn run_gpu_thread(
     let batched_mtp_k_override: Option<usize> = std::env::var("TENSA_BATCHED_MTP_K")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&k| k <= 2);
+        .filter(|&k| k <= 3);
     let mut adaptive_mtp = qwen4_rs_engine::AdaptiveMtpController::new(batched_mtp_k_override);
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
             if !pad_caches.is_empty() {
-                pad_caches.clear();
+                for c in pad_caches.drain(..) {
+                    prefix_cache.recycle_cache(c);
+                }
                 pad_bucket = 0;
             }
             let Ok(first) = rx.recv() else {
@@ -1115,22 +1149,66 @@ fn run_gpu_thread(
                 &mut pending_gens,
             );
         }
-        // Adaptive micro-window burst coalescing (`clade:RFC-131` M0):
-        // - Solo B=1 (`pending_gens.len() == 1`): ZERO wait (0.00 ms TTFT impact).
-        // - Concurrent burst (`pending_gens.len() >= 2` while idle): coalesce simultaneous HTTP
-        //   arrivals for up to 1.5 ms (exiting early once `max_active_sessions` are queued or after
-        //   300 us of quiet) so all peers enter ONE Packed Prefill & full-B CUDA Graph.
+        // Adaptive micro-window burst coalescing (`clade:RFC-131` M0, `clade:RFC-132`):
+        // - When idle and the first request arrives (`pending_gens.len() == 1`), wait a tiny 500 us
+        //   micro-probe so concurrent HTTP burst peers join BEFORE Request #1 triggers a ~25 ms
+        //   solo prefill bubble (adds only 0.5 ms to solo B=1 TTFT!).
+        // - Once `pending_gens.len() >= 2`, coalesce simultaneous arrivals for up to 8 ms (exiting
+        //   early once `max_active_sessions` are queued or after 1.5 ms of quiet) so all peers
+        //   enter ONE Packed Prefill & full-B CUDA Graph in lockstep instead of splitting into 2–3
+        //   staggered prefills.
+        if active_sessions.is_empty()
+            && pending_gens.len() == 1
+            && max_active_sessions > 1
+            && !shutdown.load(Ordering::Acquire)
+        {
+            match rx.recv_timeout(Duration::from_micros(500)) {
+                Ok(ActorCommand::Shutdown) => {
+                    shutdown.store(true, Ordering::Release);
+                }
+                Ok(cmd) => {
+                    dispatch_or_enqueue(
+                        cmd,
+                        &model,
+                        &metrics,
+                        &mut peak_gpu_bytes,
+                        &mut state_pool,
+                        &mut prefix_cache,
+                        &mut pending_gens,
+                    );
+                    while let Ok(more) = rx.try_recv() {
+                        if matches!(more, ActorCommand::Shutdown) {
+                            shutdown.store(true, Ordering::Release);
+                            break;
+                        }
+                        dispatch_or_enqueue(
+                            more,
+                            &model,
+                            &metrics,
+                            &mut peak_gpu_bytes,
+                            &mut state_pool,
+                            &mut prefix_cache,
+                            &mut pending_gens,
+                        );
+                    }
+                }
+                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    shutdown.store(true, Ordering::Release);
+                }
+            }
+        }
         if active_sessions.is_empty()
             && pending_gens.len() >= 2
             && pending_gens.len() < max_active_sessions
             && !shutdown.load(Ordering::Acquire)
         {
-            let coalesce_deadline = Instant::now() + Duration::from_micros(1_500);
+            let coalesce_deadline = Instant::now() + Duration::from_millis(8);
             while pending_gens.len() < max_active_sessions {
                 let Some(rem) = coalesce_deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
-                let step_wait = rem.min(Duration::from_micros(300));
+                let step_wait = rem.min(Duration::from_micros(1_500));
                 match rx.recv_timeout(step_wait) {
                     Ok(ActorCommand::Shutdown) => {
                         shutdown.store(true, Ordering::Release);
@@ -1197,13 +1275,13 @@ fn run_gpu_thread(
                 .saturating_sub(active_sessions.len())
                 .min(PACKED_PREFILL_MAX_PROMPTS);
             let is_packable = |req: &GenerateCommand, pc: &PrefixCache| -> bool {
-                // Only defer to prefix-cache cloning when a substantial prefix (>= 64 tokens or
-                // >= 75% of the prompt) is already cached; a tiny chat-template system header
-                // (~19 tokens) is ~14x faster via one Packed Prefill than 32 serial prefills
-                // (`clade:RFC-131` M0).
+                // Only defer to prefix-cache cloning when a genuinely long prefix (>= 128 tokens)
+                // is already cached; for short prompts (< 128 tokens), one Packed Prefill across
+                // the entire burst is ~5–15x faster than N serial cache clones + 1-token prefills
+                // (`clade:RFC-131`, `clade:RFC-132`).
+                const MIN_PACK_SKIP_PREFIX_HIT: usize = 128;
                 let hit_len = pc.longest_match_len(&req.prompt_ids);
-                let major_cache_hit = hit_len >= 64
-                    || hit_len.saturating_mul(4) >= req.prompt_ids.len().saturating_mul(3);
+                let major_cache_hit = hit_len >= MIN_PACK_SKIP_PREFIX_HIT;
                 !req.cancel.load(Ordering::Relaxed)
                     && req.base_state_id.is_none()
                     && req.matcher.is_none()
@@ -1213,23 +1291,23 @@ fn run_gpu_thread(
                     && !qwen4_rs_engine::SamplingConfig::from_sampling_params(&req.params)
                         .has_penalties()
             };
-            let shares_prefix_with_other =
-                |idx: usize, queue: &VecDeque<GenerateCommand>| -> bool {
-                    let p = &queue[idx].prompt_ids;
-                    // Require a substantial shared prefix (>= 64 tokens or >= 75% of prompt length)
-                    // so distinct chat prompts sharing only a ~19-token template header still pack!
-                    let thresh = 64_usize
-                        .min(p.len().saturating_mul(3) / 4)
-                        .max(MIN_AUTO_PREFIX_HIT);
-                    if p.len() < thresh {
-                        return false;
-                    }
-                    let head = &p[..thresh];
-                    queue
-                        .iter()
-                        .enumerate()
-                        .any(|(j, other)| j != idx && other.prompt_ids.get(..thresh) == Some(head))
-                };
+            let shares_prefix_with_other = |idx: usize,
+                                            queue: &VecDeque<GenerateCommand>|
+             -> bool {
+                let p = &queue[idx].prompt_ids;
+                // Only split out into serial prefix-cache cloning when sibling requests share
+                // a genuinely long prefix (>= 128 tokens); short bursts (Distinct or SamePrompt
+                // < 128 tokens) are ~5–10x faster via ONE Packed Multi-Prompt Prefill!
+                const MIN_SHARED_PREFIX_FOR_SERIAL_CLONE: usize = 128;
+                if p.len() < MIN_SHARED_PREFIX_FOR_SERIAL_CLONE {
+                    return false;
+                }
+                let head = &p[..MIN_SHARED_PREFIX_FOR_SERIAL_CLONE];
+                queue.iter().enumerate().any(|(j, other)| {
+                    j != idx
+                        && other.prompt_ids.get(..MIN_SHARED_PREFIX_FOR_SERIAL_CLONE) == Some(head)
+                })
+            };
 
             let mut pack_count = 0_usize;
             let mut pack_tokens = 0_usize;
@@ -1263,7 +1341,13 @@ fn run_gpu_thread(
                             .unwrap_or(1024)
                             .next_power_of_two()
                             .max(512);
-                    match model.new_cache(init_ctx) {
+                    let cache_res = match prefix_cache.pop_recycled() {
+                        Some(mut c) => model
+                            .reset_cache_for_batched_prefill(&mut c, init_ctx)
+                            .map(|()| c),
+                        None => model.new_cache_for_batched_prefill(init_ctx),
+                    };
+                    match cache_res {
                         Ok(c) => {
                             let p_i32: Vec<i32> = req
                                 .prompt_ids
@@ -1331,6 +1415,12 @@ fn run_gpu_thread(
                             ) {
                                 Ok(first_toks) => {
                                     let ttft_secs = prefill_t0.elapsed().as_secs_f64();
+                                    tracing::debug!(
+                                        pack_count = batch_reqs.len(),
+                                        pack_tokens,
+                                        prefill_ms = format_args!("{:.1}", ttft_secs * 1e3),
+                                        "packed batched prefill complete"
+                                    );
                                     for ((req, cache), first_tok) in
                                         batch_reqs.into_iter().zip(batch_caches).zip(first_toks)
                                     {
@@ -1651,28 +1741,60 @@ fn run_gpu_thread(
                             Vec::with_capacity(cur_sessions.len());
                         let mut quantum_step = 0_usize;
 
-                        // Track high-batch steady-state bucket for zero-allocation ramp-down
-                        // padding (`clade:RFC-131` M0).
-                        if cur_sessions.len() >= 8 && cur_sessions.len() >= pad_bucket {
+                        // Track high-batch steady-state bucket `{32, 24, 16, 8, 4}` for
+                        // zero-recapture ramp-down padding (`clade:RFC-131`, `clade:RFC-132`).
+                        if cur_sessions.len() >= 4 && cur_sessions.len() >= pad_bucket {
                             pad_bucket = cur_sessions.len();
-                            pad_caches.clear();
+                            for c in pad_caches.drain(..) {
+                                prefix_cache.recycle_cache(c);
+                            }
                         }
 
                         loop {
                             let real_b = cur_sessions.len();
-                            // Evict any stale pad caches that are approaching `max_ctx`.
-                            pad_caches
-                                .retain(|c| c.processed_tokens.saturating_add(32) < c.max_ctx);
-                            let pad_count = if pad_bucket >= 8
-                                && real_b >= (pad_bucket * 3) / 4
-                                && real_b < pad_bucket
-                            {
+                            // Recycle any stale pad caches that are approaching `max_ctx`.
+                            let mut keep_pads = Vec::with_capacity(pad_caches.len());
+                            for c in pad_caches.drain(..) {
+                                if c.processed_tokens.saturating_add(32) < c.max_ctx {
+                                    keep_pads.push(c);
+                                } else {
+                                    prefix_cache.recycle_cache(c);
+                                }
+                            }
+                            pad_caches = keep_pads;
+                            // Coarse ramp-down buckets `{32 -> 24 -> 16 -> 8 -> 4}`: drop down a
+                            // tier cleanly once `real_b` fits in the next smaller bucket, saving
+                            // compute on stragglers while keeping CUDA Graph hits at 100%!
+                            let target_bucket = if pad_bucket >= 4 {
+                                let step_down = if real_b <= 1 {
+                                    0
+                                } else if real_b <= 4 {
+                                    4
+                                } else if real_b <= 8 {
+                                    8
+                                } else if real_b <= 16 {
+                                    16
+                                } else if real_b <= 24 {
+                                    24
+                                } else {
+                                    pad_bucket
+                                };
+                                step_down.min(pad_bucket)
+                            } else {
+                                0
+                            };
+                            if target_bucket < pad_bucket {
+                                pad_bucket = target_bucket;
+                                let want = pad_bucket.saturating_sub(real_b);
+                                while pad_caches.len() > want {
+                                    if let Some(extra) = pad_caches.pop() {
+                                        prefix_cache.recycle_cache(extra);
+                                    }
+                                }
+                            }
+                            let pad_count = if pad_bucket >= 4 && real_b < pad_bucket {
                                 (pad_bucket - real_b).min(pad_caches.len())
                             } else {
-                                if real_b < (pad_bucket * 3) / 4 {
-                                    pad_caches.clear();
-                                    pad_bucket = if real_b >= 8 { real_b } else { 0 };
-                                }
                                 0
                             };
 
@@ -1685,7 +1807,7 @@ fn run_gpu_thread(
                                     } => penalty_bufs.is_none() && grammar_mask.is_none(),
                                     BatchedSlotPrep::Finished(_) => false,
                                 });
-                            let (can_k1, can_k2) = if all_mtp_eligible {
+                            let (can_k1, can_k2, can_k3) = if all_mtp_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
                                     Vec::with_capacity(real_b + pad_count);
                                 for s in &mut cur_sessions {
@@ -1696,6 +1818,7 @@ fn run_gpu_thread(
                                 }
                                 let k1 = model.can_batched_mtp(&cache_refs);
                                 let k2 = k1 && model.can_batched_mtp_k2(&cache_refs);
+                                let k3 = k2 && model.can_batched_mtp_k3(&cache_refs);
                                 if !k1 {
                                     tracing::debug!(
                                         batch = cache_refs.len(),
@@ -1703,12 +1826,21 @@ fn run_gpu_thread(
                                          lacks aligned MTP cache"
                                     );
                                 }
-                                (k1, k2)
+                                (k1, k2, k3)
                             } else {
-                                (false, false)
+                                (false, false, false)
                             };
-                            let chosen_k = if can_k1 {
-                                adaptive_mtp.choose_k(real_b + pad_count, can_k2)
+                            let max_k = if can_k3 {
+                                3
+                            } else if can_k2 {
+                                2
+                            } else if can_k1 {
+                                1
+                            } else {
+                                0
+                            };
+                            let chosen_k = if max_k >= 1 {
+                                adaptive_mtp.choose_k_max(real_b + pad_count, max_k)
                             } else {
                                 0
                             };
@@ -1717,6 +1849,9 @@ fn run_gpu_thread(
                             let mut any_finished = false;
 
                             if chosen_k >= 1 {
+                                let all_unbounded = cur_sessions
+                                    .iter()
+                                    .all(|s| s.session.remaining_tokens() > chosen_k);
                                 scratch_max_accept.clear();
                                 scratch_max_accept.extend(
                                     cur_sessions.iter().map(|s| s.session.remaining_tokens()),
@@ -1755,7 +1890,16 @@ fn run_gpu_thread(
                                     } else {
                                         &cur_inputs
                                     };
-                                    let res = if chosen_k == 2 && can_k2 {
+                                    let res = if chosen_k == 3 && can_k3 {
+                                        model.step_batched_mtp_k3_decode_sampled(
+                                            inputs_slice,
+                                            &eos_ids,
+                                            &scratch_max_accept,
+                                            Some(&slot_views),
+                                            &mut cache_refs,
+                                            ws,
+                                        )
+                                    } else if chosen_k == 2 && can_k2 {
                                         model.step_batched_mtp_k2_decode_sampled(
                                             inputs_slice,
                                             &eos_ids,
@@ -1817,7 +1961,8 @@ fn run_gpu_thread(
                                                 // slot while peer sessions still have >= 2 tokens
                                                 // left to decode, avoiding B-1/B-2 graph
                                                 // recaptures!
-                                                let keep_as_pad = pad_bucket >= 8
+                                                let keep_as_pad = pad_bucket >= 4
+                                                    && next_sessions.len() >= 2
                                                     && next_sessions
                                                         .iter()
                                                         .any(|s| s.session.remaining_tokens() >= 2)
@@ -1830,6 +1975,27 @@ fn run_gpu_thread(
                                                     && pad_caches.len()
                                                         < pad_bucket
                                                             .saturating_sub(next_sessions.len());
+                                                if keep_as_pad
+                                                    && active.req.prompt_ids.len() < 128
+                                                    && let Ok(StreamStepOutcome::Finished(stats)) =
+                                                        outcome
+                                                {
+                                                    // Move retired short-prompt cache directly into
+                                                    // `pad_caches` with ZERO `clone_cache` GPU copy
+                                                    // or graph capture (`clade:RFC-132`)!
+                                                    metrics.record_generation(&stats);
+                                                    update_gpu_metrics(
+                                                        &model,
+                                                        &metrics,
+                                                        &mut peak_gpu_bytes,
+                                                    );
+                                                    let _ = active.req.tx.send(TokenEvent::Done {
+                                                        stats,
+                                                        saved_state_id: None,
+                                                    });
+                                                    pad_caches.push(active.cache);
+                                                    continue;
+                                                }
                                                 if keep_as_pad
                                                     && let Ok(cloned_pad) =
                                                         model.clone_cache(&active.cache)
@@ -1849,13 +2015,24 @@ fn run_gpu_thread(
                                                 );
                                             }
                                         }
-                                        adaptive_mtp.observe_with_cycle_ms(
-                                            step_acc,
-                                            step_drafted,
-                                            real_b,
-                                            chosen_k,
-                                            mtp_t0.elapsed().as_secs_f32() * 1e3,
-                                        );
+                                        // Only feed steady-state, full-batch, unclipped cycles into
+                                        // `adaptive_mtp` so ramp-down truncation (`remaining <= K`)
+                                        // and one-time CUDA Graph instantiation spikes never poison
+                                        // `ewma_accept` or `ewma_tps_k2` (`clade:RFC-132`).
+                                        let cycle_ms = mtp_t0.elapsed().as_secs_f32() * 1e3;
+                                        if !any_finished
+                                            && pad_count == 0
+                                            && all_unbounded
+                                            && cycle_ms < 60.0
+                                        {
+                                            adaptive_mtp.observe_with_cycle_ms(
+                                                step_acc,
+                                                step_drafted,
+                                                real_b,
+                                                chosen_k,
+                                                cycle_ms,
+                                            );
+                                        }
                                     }
                                     Err(e) => {
                                         let _ = ws.drain_pending();
@@ -2502,7 +2679,11 @@ fn resolve_initial_cache(
                         .unwrap_or(4096)
                         .next_power_of_two()
                         .clamp(512, 131_072);
-                match model.new_cache(init_ctx) {
+                let cache_res = match prefix_cache.pop_recycled() {
+                    Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
+                    None => model.new_cache(init_ctx),
+                };
+                match cache_res {
                     Ok(c) => Some((c, 0, 0)),
                     Err(e) => {
                         metrics.record_failure();

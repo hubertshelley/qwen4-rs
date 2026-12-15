@@ -249,6 +249,50 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
     /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<Self::Buffer>;
 
+    /// Allocates a buffer of `count` 32-bit words filled with `value` using `placement`
+    /// (on CUDA, uses `cuMemAllocAsync` + `cuMemsetD32Async` for device placements so per-session
+    /// GPU state avoids `cuMemAllocManaged` UVM VMA overhead).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
+    fn alloc_filled_u32_buffer(
+        &self,
+        count: usize,
+        value: u32,
+        placement: Placement,
+    ) -> Result<Self::Buffer> {
+        let _ = placement;
+        let data = vec![value; count];
+        self.buffer_from_slice(&data)
+    }
+
+    /// Zero-initializes an existing buffer in place without reallocating (stream-ordered
+    /// `cuMemsetD8Async` on CUDA device buffers, direct fill on unified/host memory).
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver or mapping errors.
+    fn zero_buffer(&self, buf: &mut Self::Buffer) -> Result<()> {
+        buf.as_mut_bytes()?.fill(0);
+        Ok(())
+    }
+
+    /// Fills an existing 32-bit-aligned buffer in place with repeated `value` words without
+    /// reallocating (stream-ordered `cuMemsetD32Async` on CUDA device buffers).
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver or mapping errors.
+    fn fill_u32_buffer(&self, buf: &mut Self::Buffer, value: u32) -> Result<()> {
+        let pattern = value.to_ne_bytes();
+        let bytes = buf.as_mut_bytes()?;
+        for chunk in bytes.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&pattern);
+        }
+        Ok(())
+    }
+
     /// Starts recording a batch of kernel launches.
     ///
     /// # Errors
