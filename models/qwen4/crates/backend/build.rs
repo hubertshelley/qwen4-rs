@@ -1,9 +1,10 @@
-//! AOT-compiles Qwen4 Metal compute shaders via `tensa-metal-build` (`clade:RFC-109`).
+//! AOT-compiles Qwen4 Metal 3.1+ and Metal 4.0 NAX compute shaders via `tensa-metal-build`
+//! (`clade:RFC-109`).
 #![allow(clippy::expect_used)]
 
 use tensa_metal_build::{MetalBuildConfig, ShaderTiers, compile_shaders};
 
 fn main() {
-    let config = MetalBuildConfig::new("qwen4", ShaderTiers::LatestSingle);
+    let config = MetalBuildConfig::new("qwen4", ShaderTiers::Metal3And4);
     compile_shaders(&config).expect("failed to compile Qwen4 Metal shaders");
 }

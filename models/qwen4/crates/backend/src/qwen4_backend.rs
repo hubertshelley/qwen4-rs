@@ -162,7 +162,7 @@ mod metal_impl {
             grouped_moe_compact_experts: true,
             compact_moe_qmv_max_s: 16,
             small_m_fused_max_s: 16,
-            nax_cb_qmm: profile.has_nax,
+            nax_cb_qmm: profile.has_nax && cfg!(has_metal4_metallib),
             tc_cb_qmm: false,
             batched_slot_tables: true,
             marlin_sm80: false,
@@ -182,9 +182,10 @@ mod metal_impl {
 
     #[cfg(test)]
     mod tests {
-        use tensa_metal::GpuProfile;
+        use tensa_core::MetalTier;
+        use tensa_metal::{GpuProfile, MetalContext};
 
-        use super::metal_launch_tuning;
+        use super::{Qwen4Backend, metal_launch_tuning};
 
         #[test]
         fn test_should_derive_qwen4_metal_launch_tuning_from_gpu_profile() {
@@ -205,6 +206,19 @@ mod metal_impl {
             assert_eq!(t5.narrow_qmv_max_n, 512);
             assert!(t5.prefer_narrow_qmv(260, 8192));
             assert!(!t5.prefer_narrow_qmv(512, 2048));
+        }
+
+        #[test]
+        fn test_should_load_qwen4_metal3_library_on_host() {
+            let Ok(ctx) = MetalContext::new_metal3() else {
+                return;
+            };
+            let lib = ctx
+                .load_qwen4_library()
+                .expect("portable Metal 3 Qwen4 library must load on macOS 14+");
+            assert_eq!(lib.tier(), MetalTier::Metal3);
+            assert!(lib.has_function("qmm_tiled_4b"));
+            assert!(lib.has_function("moe_grouped_gate_up_swiglu_4b"));
         }
     }
 }
