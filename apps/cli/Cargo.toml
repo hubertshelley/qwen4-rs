@@ -47,6 +47,7 @@ video = [
     "tensa-server/video",
 ]
 image = [
+    "dep:flux-schnell-core",
     "tensa-server/image",
 ]
 kids = [
@@ -77,6 +78,7 @@ axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 cohere-transcribe = { workspace = true, optional = true }
+flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true

@@ -4871,6 +4871,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "cohere-transcribe",
+ "flux-schnell-core",
  "futures-util",
  "index-tts-rs-core",
  "indicatif",

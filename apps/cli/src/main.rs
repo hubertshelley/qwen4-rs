@@ -138,6 +138,12 @@ struct ServeArgs {
     /// Model ID exposed in `/v1/runtime/models` for LTX-2.5 video generation.
     #[arg(long, default_value = "ltx-2.5")]
     video_model_id: String,
+    /// Optional FLUX.1-schnell local checkpoint directory (auto-detects `FLUX_MODELS_DIR`).
+    #[arg(long, env = "FLUX_MODELS_DIR")]
+    image_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for FLUX.1-schnell image generation.
+    #[arg(long, default_value = "flux-schnell")]
+    image_model_id: String,
     /// Optional Unlimited-SVG local snapshot directory (auto-detects cached
     /// `baidu/Unlimited-SVG`).
     #[arg(long, env = "UNLIMITED_SVG_MODEL_DIR")]
@@ -935,6 +941,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             music_model_id: args.music_model_id,
             video_model_dir: args.video_model_dir,
             video_model_id: args.video_model_id,
+            image_model_dir: args.image_model_dir,
+            image_model_id: args.image_model_id,
             svg_model_dir: args.svg_model_dir,
             svg_model_id: args.svg_model_id,
             svg_precision: args.svg_precision,

@@ -189,6 +189,15 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         description: "Video (LTX-2.5 22B Distilled INT8-ConvRot + Gemma 4 + Audio/Video VAE)",
     },
     ModelPreset {
+        name: "flux-schnell",
+        repo_id: "black-forest-labs/FLUX.1-schnell",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~24.0 GB",
+        description: "Image (FLUX.1-schnell Apache 2.0 4-step text-to-image + runtime LoRA)",
+    },
+    ModelPreset {
         name: "unlimited-svg",
         repo_id: "baidu/Unlimited-SVG",
         companion_tokenizer_repo: None,

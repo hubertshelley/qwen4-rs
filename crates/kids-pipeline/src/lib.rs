@@ -19,12 +19,13 @@ pub use audio::{
 pub use error::{KidsPipelineError, Result};
 pub use orchestrator::{
     RenderOptions, RenderSummary, StoryboardPrompt, TensaClient, render_episode_offline,
+    render_episode_with_clips,
 };
 pub use schema::{
     CharacterVoice, ContentCategory, DialogueCue, EpisodeStoryboard, KenBurnsMotion,
     SceneRenderMode, SceneSpec, SubtitleCue, TtsEngine, WordTiming,
 };
 pub use video::{
-    RgbFrame, StreamingMp4Writer, burn_subtitle_bar, crossfade_frames, render_ken_burns_frame,
-    write_srt,
+    RgbFrame, StreamingMp4Writer, burn_subtitle_bar, crossfade_frames, decode_mp4_to_frames,
+    render_ken_burns_frame, write_srt,
 };
