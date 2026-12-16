@@ -16,7 +16,6 @@ import {
   Power,
   Radio,
   Shapes,
-  Sparkles,
   Sun,
   Trash2,
   UserPlus,
@@ -25,7 +24,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App as ChatPage } from "./App";
 import { TensaLogo } from "./components/TensaLogo";
-import { KidsPage } from "./pages/KidsPage";
 import { MusicPage } from "./pages/MusicPage";
 import { RealtimePage } from "./pages/RealtimePage";
 import { RuntimePage } from "./pages/RuntimePage";
@@ -77,7 +75,6 @@ type StudioTab =
   | "music"
   | "video"
   | "svg"
-  | "kids"
   | "runtime";
 
 interface NavItem {
@@ -94,7 +91,6 @@ const NAV_ITEMS: NavItem[] = [
   { id: "music", label: "Music", icon: Music },
   { id: "video", label: "Video", icon: Film },
   { id: "svg", label: "SVG", icon: Shapes },
-  { id: "kids", label: "Kids", icon: Sparkles },
   { id: "runtime", label: "Runtime", icon: Cpu },
 ];
 
@@ -149,7 +145,6 @@ export function StudioShell() {
     music: false,
     video: false,
     svg: false,
-    kids: false,
     runtime: false,
   });
 
@@ -1033,11 +1028,6 @@ export function StudioShell() {
           {mountedTabs.svg && (
             <div className={tab === "svg" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
               <SvgPage status={status} onModelActivity={() => void refresh()} />
-            </div>
-          )}
-          {mountedTabs.kids && (
-            <div className={tab === "kids" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
-              <KidsPage onModelActivity={() => void refresh()} />
             </div>
           )}
           {mountedTabs.runtime && (
