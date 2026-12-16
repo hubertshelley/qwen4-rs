@@ -1,12 +1,15 @@
 //! Real-checkpoint golden parity & latency verification for `fishaudio/realtime1-mini-atd`
 //! against official `examples/sample_speech.wav` + `examples/reference_chunks_preroll4.jsonl`
-//! (`clade:RFC-134`).
+//! (`clade:RFC-134`). Works on both Apple Silicon (Metal) and NVIDIA GPUs (`--features cuda`).
 //!
 //! Run serially (`--test-threads=1`) in `--release`:
 //! ```bash
+//! # Metal
 //! cargo test --release -p fish-atd --test golden_real_atd -- --ignored --nocapture --test-threads=1
+//! # CUDA
+//! cargo test --release -p fish-atd --features cuda --test golden_real_atd -- --ignored --nocapture --test-threads=1
 //! ```
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", feature = "cuda"))]
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::print_stdout)]
 
@@ -15,7 +18,10 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use fish_atd::{ALL_TURN_TOKENS, AtdSessionOptions, AtdStreamingSession, FishAtdModel};
 use fish_audio_encoder::{CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES};
 use serde::Deserialize;
-use tensa_metal::MetalContext;
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+use tensa_cuda::CudaContext as ActiveBackend;
+#[cfg(target_os = "macos")]
+use tensa_metal::MetalContext as ActiveBackend;
 
 #[derive(Debug, Deserialize)]
 struct RefChunk {
@@ -63,11 +69,14 @@ fn load_wav_16k_f32(path: &std::path::Path) -> Vec<f32> {
 
 #[test]
 #[ignore = "loads real ~9.7 GB fishaudio/realtime1-mini-atd weights; run with --test-threads=1"]
-fn test_should_match_official_atd_reference_chunks_on_metal() {
+fn test_should_match_official_atd_reference_chunks_on_gpu() {
     let model_dir = resolve_atd_dir();
     println!("Loading ATD from {}", model_dir.display());
     let t_load = std::time::Instant::now();
-    let dev = Arc::new(MetalContext::new().unwrap_or_else(|e| panic!("metal init: {e}")));
+    #[cfg(target_os = "macos")]
+    let dev = Arc::new(ActiveBackend::new().unwrap_or_else(|e| panic!("metal init: {e}")));
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    let dev = Arc::new(ActiveBackend::new(0).unwrap_or_else(|e| panic!("cuda init: {e}")));
     let model = Arc::new(
         FishAtdModel::load(dev, &model_dir).unwrap_or_else(|e| panic!("FishAtdModel::load: {e}")),
     );
@@ -159,11 +168,18 @@ fn test_should_match_official_atd_reference_chunks_on_metal() {
         );
     }
 
-    step_times.sort_by(f64::total_cmp);
-    let median_ms = step_times[step_times.len() / 2];
+    let warm_steps = if step_times.len() > 2 {
+        &step_times[2..]
+    } else {
+        &step_times[..]
+    };
+    let warm_mean_ms = warm_steps.iter().sum::<f64>() / warm_steps.len().max(1) as f64;
+    let mut sorted = step_times.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median_ms = sorted[sorted.len() / 2];
     println!(
         "\nSUMMARY: raw_match={}/{} decoded_match={}/{} max_logit_diff={:.4} max_prob_diff={:.5} \
-         median_step_ms={:.2} ms",
+         median_step_ms={:.2} ms warm_mean_ms={:.2} ms ({:.2}x RT)",
         raw_matches,
         refs.len(),
         decoded_matches,
@@ -171,6 +187,8 @@ fn test_should_match_official_atd_reference_chunks_on_metal() {
         max_logit_diff,
         max_prob_diff,
         median_ms,
+        warm_mean_ms,
+        320.0 / warm_mean_ms.max(1e-6),
     );
 
     assert_eq!(

@@ -1,7 +1,31 @@
 // CUDA C++ twin of shaders/fish_audio.metal compiled via NVRTC (`clade:RFC-134`).
 // Uses tensa-cuda's Q4_GRID_PARAM / Q4_KERNEL ABI (shared with qwen4-rs-backend common.cuh).
 
+#define q4_gid() thread_position_in_grid()
+#define q4_tgid() threadgroup_position_in_grid()
+#define q4_lane() thread_index_in_simdgroup()
+#define q4_sg_id() simdgroup_index_in_threadgroup()
+
 namespace fish_audio_detail {
+
+__device__ __forceinline__ uint pack_bf16x2(bfloat a, bfloat b) {
+    return static_cast<uint>(a.bits) | (static_cast<uint>(b.bits) << 16);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float (&d)[4], const uint (&a)[4], const uint (&b)[2], const float (&c)[4]
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+}
+#endif
 
 struct Conv2dParams {
     uint batch;
@@ -177,7 +201,7 @@ Q4_KERNEL bf16_gemm_bias_sg(
     bfloat* __restrict__ out,
     const fish_audio_detail::LinearParams p
 ) {
-    // 32x32x32 shared-memory tiled GEMM (128 threads = 16x8 output threads, 2x4 sub-tile/thread).
+    // 32x32x32 tiled GEMM (128 threads = 4 warps; SM80+ uses mma.sync.aligned.m16n8k16 Tensor Cores).
     constexpr uint BM = 32u;
     constexpr uint BN = 32u;
     constexpr uint BK = 32u;
@@ -187,7 +211,100 @@ Q4_KERNEL bf16_gemm_bias_sg(
     if (row0 >= p.m || col0 >= p.n) {
         return;
     }
-    uint tid = threadIdx.x;
+    uint tid = thread_index_in_threadgroup();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint gid = lane >> 2;
+    uint tid4 = lane & 3u;
+    uint wm = (warp_id >> 1) * 16u;
+    uint wn = (warp_id & 1u) * 16u;
+
+    __shared__ bfloat sA[BM * BK];
+    __shared__ bfloat sB[BN * BK];
+
+    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        #pragma unroll
+        for (uint step = 0u; step < 8u; ++step) {
+            uint idx = tid + step * 128u;
+            uint r = idx >> 5;
+            uint c = idx & 31u;
+            uint gr = row0 + r;
+            uint gc = col0 + r;
+            uint gk = k0 + c;
+            sA[idx] = (gr < p.m && gk < p.k) ? x[size_t(gr) * size_t(p.k) + gk] : bfloat(0.0f);
+            sB[idx] = (gc < p.n && gk < p.k) ? w[size_t(gc) * size_t(p.k) + gk] : bfloat(0.0f);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            uint k_off = kt * 16u + tid4 * 2u;
+            uint a_frag[4];
+            a_frag[0] = fish_audio_detail::pack_bf16x2(
+                sA[(wm + gid) * BK + k_off], sA[(wm + gid) * BK + k_off + 1u]
+            );
+            a_frag[1] = fish_audio_detail::pack_bf16x2(
+                sA[(wm + gid + 8u) * BK + k_off], sA[(wm + gid + 8u) * BK + k_off + 1u]
+            );
+            a_frag[2] = fish_audio_detail::pack_bf16x2(
+                sA[(wm + gid) * BK + k_off + 8u], sA[(wm + gid) * BK + k_off + 9u]
+            );
+            a_frag[3] = fish_audio_detail::pack_bf16x2(
+                sA[(wm + gid + 8u) * BK + k_off + 8u], sA[(wm + gid + 8u) * BK + k_off + 9u]
+            );
+            #pragma unroll
+            for (uint nt = 0u; nt < 2u; ++nt) {
+                uint nr = wn + nt * 8u + gid;
+                uint b_frag[2];
+                b_frag[0] = fish_audio_detail::pack_bf16x2(
+                    sB[nr * BK + k_off], sB[nr * BK + k_off + 1u]
+                );
+                b_frag[1] = fish_audio_detail::pack_bf16x2(
+                    sB[nr * BK + k_off + 8u], sB[nr * BK + k_off + 9u]
+                );
+                fish_audio_detail::mma_m16n8k16_bf16(acc[nt], a_frag, b_frag, acc[nt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    uint gr0 = row0 + wm + gid;
+    uint gr1 = gr0 + 8u;
+    #pragma unroll
+    for (uint nt = 0u; nt < 2u; ++nt) {
+        uint gc0 = col0 + wn + nt * 8u + tid4 * 2u;
+        uint gc1 = gc0 + 1u;
+        float b0 = (p.has_bias != 0u && gc0 < p.n) ? float(bias[gc0]) : 0.0f;
+        float b1 = (p.has_bias != 0u && gc1 < p.n) ? float(bias[gc1]) : 0.0f;
+        if (gr0 < p.m) {
+            if (gc0 < p.n) {
+                float v = acc[nt][0] + b0;
+                if (p.apply_gelu != 0u) v = fish_audio_detail::fish_gelu(v);
+                out[size_t(gr0) * size_t(p.n) + size_t(gc0)] = bfloat(v);
+            }
+            if (gc1 < p.n) {
+                float v = acc[nt][1] + b1;
+                if (p.apply_gelu != 0u) v = fish_audio_detail::fish_gelu(v);
+                out[size_t(gr0) * size_t(p.n) + size_t(gc1)] = bfloat(v);
+            }
+        }
+        if (gr1 < p.m) {
+            if (gc0 < p.n) {
+                float v = acc[nt][2] + b0;
+                if (p.apply_gelu != 0u) v = fish_audio_detail::fish_gelu(v);
+                out[size_t(gr1) * size_t(p.n) + size_t(gc0)] = bfloat(v);
+            }
+            if (gc1 < p.n) {
+                float v = acc[nt][3] + b1;
+                if (p.apply_gelu != 0u) v = fish_audio_detail::fish_gelu(v);
+                out[size_t(gr1) * size_t(p.n) + size_t(gc1)] = bfloat(v);
+            }
+        }
+    }
+#else
     __shared__ float sA[BM * (BK + 4u)];
     __shared__ float sB[BN * (BK + 4u)];
 
@@ -231,6 +348,7 @@ Q4_KERNEL bf16_gemm_bias_sg(
             out[size_t(gr) * size_t(p.n) + size_t(gc)] = bfloat(v);
         }
     }
+#endif
 }
 
 Q4_KERNEL conv2d_permute_pack_bf16(
@@ -282,20 +400,24 @@ Q4_KERNEL bf16_linear_bias(
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     uint k4 = p.k >> 2;
-    const bfloat4* w4 = reinterpret_cast<const bfloat4*>(w_row);
+    const uint2* w4 = reinterpret_cast<const uint2*>(w_row);
     for (uint i = lane; i < k4; i += 32u) {
-        float4 wv = float4(w4[i]);
+        uint2 wp = __ldg(w4 + i);
+        float w0 = q4_bf16_to_f32(static_cast<ushort>(wp.x & 0xFFFFu));
+        float w1 = q4_bf16_to_f32(static_cast<ushort>(wp.x >> 16));
+        float w2 = q4_bf16_to_f32(static_cast<ushort>(wp.y & 0xFFFFu));
+        float w3 = q4_bf16_to_f32(static_cast<ushort>(wp.y >> 16));
         #pragma unroll
         for (uint r = 0; r < 8u; ++r) {
             if (r < bm) {
-                const bfloat4* x4 = reinterpret_cast<const bfloat4*>(
+                const uint2* x4 = reinterpret_cast<const uint2*>(
                     x + size_t(m0 + r) * size_t(p.k)
                 );
-                float4 xv = float4(x4[i]);
-                acc[r] = fmaf(xv.x, wv.x, acc[r]);
-                acc[r] = fmaf(xv.y, wv.y, acc[r]);
-                acc[r] = fmaf(xv.z, wv.z, acc[r]);
-                acc[r] = fmaf(xv.w, wv.w, acc[r]);
+                uint2 xp = __ldg(x4 + i);
+                acc[r] = fmaf(q4_bf16_to_f32(static_cast<ushort>(xp.x & 0xFFFFu)), w0, acc[r]);
+                acc[r] = fmaf(q4_bf16_to_f32(static_cast<ushort>(xp.x >> 16)), w1, acc[r]);
+                acc[r] = fmaf(q4_bf16_to_f32(static_cast<ushort>(xp.y & 0xFFFFu)), w2, acc[r]);
+                acc[r] = fmaf(q4_bf16_to_f32(static_cast<ushort>(xp.y >> 16)), w3, acc[r]);
             }
         }
     }
@@ -557,3 +679,8 @@ Q4_KERNEL splice_rows_bf16(
     uint sr = src_rows[s];
     dst[size_t(dr) * size_t(p.d) + size_t(d)] = src[size_t(sr) * size_t(p.d) + size_t(d)];
 }
+
+#undef q4_gid
+#undef q4_tgid
+#undef q4_lane
+#undef q4_sg_id

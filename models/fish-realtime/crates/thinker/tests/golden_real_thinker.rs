@@ -1,11 +1,14 @@
-//! Real-checkpoint Metal 4 verification for `pratikgx/realtime1-mini-thinker-mlx-4bit`
+//! Real-checkpoint Metal 4 / CUDA verification for `pratikgx/realtime1-mini-thinker-mlx-4bit`
 //! (`0.6B AudioEncoder + 40L 35B-A3B Hybrid GDN/GQA + 256E/Top-8 MoE`).
 //!
-//! Run serially on a 64 GB Mac (`--test-threads=1`):
+//! Run serially (`--test-threads=1`):
 //! ```bash
+//! # Metal
 //! cargo test --release -p fish-thinker --test golden_real_thinker -- --ignored --nocapture --test-threads=1
+//! # CUDA
+//! cargo test --release -p fish-thinker --features cuda --test golden_real_thinker -- --ignored --nocapture --test-threads=1
 //! ```
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", feature = "cuda"))]
 #![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -18,7 +21,10 @@ use fish_thinker::{
     FishThinkerModel, GenerateOptions, ThinkerMessage, ThinkerStreamEvent, render_thinker_prompt,
 };
 use serde_json::json;
-use tensa_metal::MetalContext;
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+use tensa_cuda::CudaContext as ActiveBackend;
+#[cfg(target_os = "macos")]
+use tensa_metal::MetalContext as ActiveBackend;
 
 fn find_hf_snapshot(repo_slug: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -51,9 +57,9 @@ fn load_wav_16k_mono(path: &Path) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "loads real 20 GB Fish Thinker 4-bit checkpoint on Metal; run with --ignored \
+#[ignore = "loads real 20 GB Fish Thinker 4-bit checkpoint on Metal/CUDA; run with --ignored \
             --test-threads=1"]
-fn test_should_verify_real_thinker_4bit_speech_in_on_metal() {
+fn test_should_verify_real_thinker_4bit_speech_in_on_gpu() {
     let thinker_dir = std::env::var("FISH_THINKER_DIR")
         .map(PathBuf::from)
         .ok()
@@ -76,7 +82,10 @@ fn test_should_verify_real_thinker_4bit_speech_in_on_metal() {
     let pcm_16k = load_wav_16k_mono(&wav_path);
     let audio_secs = pcm_16k.len() as f64 / 16_000.0;
 
-    let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+    #[cfg(target_os = "macos")]
+    let dev = Arc::new(ActiveBackend::new().expect("MetalContext"));
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    let dev = Arc::new(ActiveBackend::new(0).expect("CudaContext"));
 
     let t_load = Instant::now();
     let model = FishThinkerModel::load(dev.clone(), &thinker_dir).expect("load FishThinkerModel");
@@ -296,5 +305,40 @@ fn test_should_verify_real_thinker_4bit_speech_in_on_metal() {
             .iter()
             .any(|c| c.name == "get_weather" && c.arguments["city"] == "Tokyo"),
         "expected get_weather(city=Tokyo) tool call, got {tool_calls:?} (spoken={tool_spoken:?})"
+    );
+
+    // -----------------------------------------------------------------------
+    // Case 4: Warm steady-state speech-in TTFT + decode throughput (3 repeats)
+    // -----------------------------------------------------------------------
+    let mut warm_ttfts = Vec::with_capacity(3);
+    let mut warm_tok_s = Vec::with_capacity(3);
+    for _ in 0..3 {
+        cache.reset(dev.as_ref()).expect("reset cache");
+        let t_p = Instant::now();
+        let first = model
+            .prefill_multimodal(&mut cache, &rendered_asr.token_ids, &clip_refs_asr)
+            .expect("warm prefill ASR");
+        warm_ttfts.push(t_p.elapsed().as_secs_f64() * 1000.0);
+
+        let t_d = Instant::now();
+        let mut cur = first;
+        let mut n_dec = 0_usize;
+        while n_dec < 64 {
+            if cur == eos || cur == im_end {
+                break;
+            }
+            cur = model.decode_step(&mut cache, cur).expect("warm decode");
+            n_dec += 1;
+        }
+        let d_s = t_d.elapsed().as_secs_f64();
+        warm_tok_s.push(n_dec as f64 / d_s.max(1e-6));
+    }
+    let mean_ttft = warm_ttfts.iter().sum::<f64>() / warm_ttfts.len() as f64;
+    let min_ttft = warm_ttfts.iter().copied().fold(f64::INFINITY, f64::min);
+    let mean_tps = warm_tok_s.iter().sum::<f64>() / warm_tok_s.len() as f64;
+    let max_tps = warm_tok_s.iter().copied().fold(0.0_f64, f64::max);
+    println!(
+        "[Case 4: Warm Speech-in Steady-State (3x)] TTFT={mean_ttft:.1} ms (min={min_ttft:.1} \
+         ms), decode={mean_tps:.1} tok/s (peak={max_tps:.1} tok/s)"
     );
 }

@@ -1,5 +1,5 @@
-import { CheckCircle2, Gauge, Play, Plus, Scale, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { CheckCircle2, Gauge, ImagePlus, Play, Plus, Scale, Trash2, X } from "lucide-react";
+import { type ChangeEvent, useMemo, useRef, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
 
 interface DecidePageProps {
@@ -81,10 +81,31 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
 
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [stateText, setStateText] = useState<string>(DEFAULT_STATE);
+  const [images, setImages] = useState<Array<{ id: string; name: string; dataUri: string }>>([]);
   const [questions, setQuestions] = useState<DraftQuestion[]>(DEFAULT_QUESTIONS);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DecideResponse | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const onSelectImages = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    for (const file of Array.from(files)) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUri = typeof reader.result === "string" ? reader.result : "";
+        if (dataUri) {
+          setImages((prev) => [
+            ...prev,
+            { id: `img_${Date.now()}_${Math.random()}`, name: file.name, dataUri },
+          ]);
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+    e.target.value = "";
+  };
 
   const activeModelId =
     selectedModel || decideModels[0]?.descriptor.id || "strands-decider-e2b";
@@ -176,6 +197,7 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
         body: JSON.stringify({
           model: activeModelId,
           state: parsedState,
+          ...(images.length > 0 ? { images: images.map((im) => im.dataUri) } : {}),
           questions: qPayload,
         }),
       });
@@ -236,9 +258,53 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-6 lg:grid-cols-12">
         <div className="flex flex-col gap-4 lg:col-span-7">
           <section className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
-            <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-[#6B6A64] dark:text-[#9E9C94]">
-              Shared State (Text or JSON)
-            </label>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <label className="text-xs font-semibold uppercase tracking-wider text-[#6B6A64] dark:text-[#9E9C94]">
+                Shared State (Text, JSON &amp; Images)
+              </label>
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  multiple
+                  className="hidden"
+                  onChange={onSelectImages}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#E5E2D9] px-2.5 py-1 text-[11px] font-medium transition hover:border-[#D97757] hover:text-[#D97757] dark:border-[#2E2E2B]"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  Attach Image
+                </button>
+              </div>
+            </div>
+            {images.length > 0 && (
+              <div className="mb-3 flex flex-wrap gap-2">
+                {images.map((im) => (
+                  <div
+                    key={im.id}
+                    className="group relative overflow-hidden rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    <img
+                      src={im.dataUri}
+                      alt={im.name}
+                      className="h-16 w-20 object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setImages((prev) => prev.filter((x) => x.id !== im.id))}
+                      className="absolute right-1 top-1 rounded-full bg-black/70 p-0.5 text-white opacity-90 hover:bg-black"
+                      title={`Remove ${im.name}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <textarea
               value={stateText}
               onChange={(e) => setStateText(e.target.value)}

@@ -483,6 +483,9 @@ enum Command {
         /// Text state evaluated by all questions.
         #[arg(long, short)]
         state: Option<String>,
+        /// Image file path(s) attached to the state (PNG/JPEG/WEBP/GIF, repeatable).
+        #[arg(long = "image", short = 'i')]
+        images: Vec<PathBuf>,
         /// Binary yes/no (`noul`) question (repeatable).
         #[arg(long = "noul")]
         nouls: Vec<String>,
@@ -835,6 +838,7 @@ async fn main() -> Result<()> {
         }
         Command::Decide {
             state,
+            images,
             nouls,
             choices,
             scores,
@@ -846,6 +850,7 @@ async fn main() -> Result<()> {
             run_decide(DecideCliOptions {
                 url: cli.url,
                 state,
+                images,
                 nouls,
                 choices,
                 scores,

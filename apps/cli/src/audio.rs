@@ -836,6 +836,7 @@ pub async fn run_realtime(opts: RealtimeCliOptions) -> Result<()> {
 pub struct DecideCliOptions {
     pub url: String,
     pub state: Option<String>,
+    pub images: Vec<PathBuf>,
     pub nouls: Vec<String>,
     pub choices: Vec<String>,
     pub scores: Vec<String>,
@@ -926,6 +927,18 @@ pub async fn run_decide(opts: DecideCliOptions) -> Result<()> {
             "state".to_owned(),
             serde_json::Value::String(opts.state.unwrap_or_default()),
         );
+        if !opts.images.is_empty() {
+            let mut encoded_imgs = Vec::with_capacity(opts.images.len());
+            for img_path in &opts.images {
+                let bytes = tokio::fs::read(img_path)
+                    .await
+                    .with_context(|| format!("failed to read image {}", img_path.display()))?;
+                encoded_imgs.push(serde_json::Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                ));
+            }
+            obj.insert("images".to_owned(), serde_json::Value::Array(encoded_imgs));
+        }
         obj.insert("questions".to_owned(), serde_json::Value::Object(questions));
         if let Some(m) = opts.model {
             obj.insert("model".to_owned(), serde_json::Value::String(m));

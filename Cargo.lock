@@ -4423,7 +4423,9 @@ dependencies = [
 name = "strands-decider"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "half",
+ "image",
  "safetensors",
  "serde",
  "serde_json",
@@ -4431,6 +4433,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-ops",
  "thiserror",
  "tokenizers 0.23.2",
  "tracing",

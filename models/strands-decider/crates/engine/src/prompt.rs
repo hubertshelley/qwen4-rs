@@ -8,10 +8,21 @@ use serde_json::Value;
 use tokenizers::Tokenizer;
 
 use crate::{
-    codes::{BOS_TOKEN_ID, CODES, TURN_CLOSE_TOKEN_ID, TURN_OPEN_TOKEN_ID},
+    codes::{
+        BOS_TOKEN_ID, CODES, IMAGE_CLOSE_TOKEN_ID, IMAGE_OPEN_TOKEN_ID, IMAGE_SOFT_TOKEN_ID,
+        TURN_CLOSE_TOKEN_ID, TURN_OPEN_TOKEN_ID,
+    },
     error::{Result, StrandsDeciderError},
     request::{DecideRequest, QuestionKind},
+    vision::{PreparedImage, decode_and_prepare_image},
 };
+
+/// Default Gemma 4 image patch edge (`16` px).
+const GEMMA4_PATCH_SIZE: usize = 16;
+/// Default Gemma 4 vision pooling kernel (`3x3` patches per soft token).
+const GEMMA4_POOLING_KERNEL_SIZE: usize = 3;
+/// Default Gemma 4 maximum soft tokens per image (`280`).
+const GEMMA4_MAX_SOFT_TOKENS: usize = 280;
 
 /// One rendered question ready for GPU evaluation over the shared state prefix.
 #[derive(Debug, Clone)]
@@ -35,6 +46,8 @@ pub struct RenderedQuestion {
 pub struct RenderedRequest {
     /// Shared state prefix token IDs (`<bos><|turn>user\n<state>\n...\n</state>\n`).
     pub state_ids: Vec<u32>,
+    /// Decoded & patchified images aligned to `<|image|>` placeholder spans inside `state_ids`.
+    pub images: Vec<PreparedImage>,
     /// Ordered rendered questions.
     pub questions: Vec<RenderedQuestion>,
 }
@@ -123,30 +136,35 @@ fn encode_parts(tokenizer: &Tokenizer, parts: &[Part]) -> Result<Vec<u32>> {
     Ok(ids)
 }
 
-/// Renders `request` into `state_ids` + per-question `question_ids` using `strands-chat`, enforcing
-/// `max_length` (never silently truncating).
+/// Renders `request` into `state_ids`, optional prepared images, and per-question `question_ids`
+/// using `strands-chat`, enforcing `max_length` (never silently truncating).
 ///
 /// `tokenizer` MUST have `set_encode_special_tokens(true)` configured (done automatically by
 /// [`crate::StrandsDeciderModel::load`]) so special-token strings inside user text stay plain text.
 ///
 /// # Errors
 ///
-/// Returns [`StrandsDeciderError`] if the request is empty, uses unsupported images in Phase 1,
-/// exceeds `max_length`, or fails tokenization.
+/// Returns [`StrandsDeciderError`] if the request is empty, has invalid images, exceeds
+/// `max_length`, or fails tokenization.
 pub fn render_request(
     request: &DecideRequest,
     tokenizer: &Tokenizer,
     max_length: usize,
 ) -> Result<RenderedRequest> {
-    if !request.images.is_empty() {
-        return Err(StrandsDeciderError::InvalidRequest(
-            "image inputs are not yet enabled in Phase 1 (text-only E2B/E4B/12B)".to_owned(),
-        ));
-    }
     if request.questions.is_empty() {
         return Err(StrandsDeciderError::InvalidRequest(
             "request must contain at least one question".to_owned(),
         ));
+    }
+
+    let mut prepared_images = Vec::with_capacity(request.images.len());
+    for img_b64 in &request.images {
+        prepared_images.push(decode_and_prepare_image(
+            img_b64,
+            GEMMA4_PATCH_SIZE,
+            GEMMA4_POOLING_KERNEL_SIZE,
+            GEMMA4_MAX_SOFT_TOKENS,
+        )?);
     }
 
     let state_str = render_content(&request.state);
@@ -155,11 +173,36 @@ pub fn render_request(
         Part::Control(TURN_OPEN_TOKEN_ID),
         Part::Text("user\n<state>\n".to_owned()),
     ];
+    for img in &prepared_images {
+        state_parts.push(Part::Control(IMAGE_OPEN_TOKEN_ID));
+        for _ in 0..img.num_soft_tokens {
+            state_parts.push(Part::Control(IMAGE_SOFT_TOKEN_ID));
+        }
+        state_parts.push(Part::Control(IMAGE_CLOSE_TOKEN_ID));
+        state_parts.push(Part::Text("\n".to_owned()));
+    }
     if !state_str.is_empty() {
         state_parts.push(Part::Text(format!("{state_str}\n")));
     }
     state_parts.push(Part::Text("</state>\n".to_owned()));
     let state_ids = encode_parts(tokenizer, &state_parts)?;
+
+    // Record each image's exact soft-token placeholder start index inside `state_ids`.
+    let mut img_idx = 0_usize;
+    for (pos, &tok) in state_ids.iter().enumerate() {
+        if tok == IMAGE_OPEN_TOKEN_ID {
+            if let Some(im) = prepared_images.get_mut(img_idx) {
+                im.span_start = pos + 1;
+            }
+            img_idx += 1;
+        }
+    }
+    if img_idx != prepared_images.len() {
+        return Err(StrandsDeciderError::InvalidRequest(format!(
+            "internal image placeholder count mismatch: expected {}, found {img_idx}",
+            prepared_images.len()
+        )));
+    }
 
     let mut questions = Vec::with_capacity(request.questions.len());
     for (name, spec) in request.questions.iter() {
@@ -212,6 +255,7 @@ pub fn render_request(
 
     Ok(RenderedRequest {
         state_ids,
+        images: prepared_images,
         questions,
     })
 }

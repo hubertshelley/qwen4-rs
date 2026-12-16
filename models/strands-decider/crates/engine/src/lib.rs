@@ -11,9 +11,11 @@ pub mod params;
 pub mod prompt;
 pub mod readout;
 pub mod request;
+pub mod vision;
 
 pub use config::{
-    DecisionConfig, Gemma4DeciderTextConfig, LayerAttentionType, StrandsDeciderConfig,
+    DecisionConfig, Gemma4DeciderTextConfig, Gemma4VisionConfig, LayerAttentionType,
+    StrandsDeciderConfig,
 };
 pub use error::{Result, StrandsDeciderError};
 pub use kernels::{Gemma4DeciderKernels, StrandsDeciderBackend};
@@ -24,3 +26,4 @@ pub use request::{
     CriteriaValue, DecideRequest, DecideResponse, DecideUsage, DecisionAnswer, NormalisedQuestion,
     OrderedMap, QuestionKind, QuestionSpec,
 };
+pub use vision::{PreparedImage, decode_and_prepare_image, resized_size, soft_tokens};

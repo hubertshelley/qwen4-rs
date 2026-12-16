@@ -223,6 +223,49 @@ impl Gemma4DeciderTextConfig {
     }
 }
 
+/// Vision encoder configuration from `config.json`'s `vision_config` (Gemma 4 ViT).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gemma4VisionConfig {
+    /// Vision transformer hidden width (`768` E2B/E4B, `1152` 12B/31B).
+    pub hidden_size: usize,
+    /// Vision MLP intermediate width (`3072` E2B/E4B, `4304` 12B/31B).
+    pub intermediate_size: usize,
+    /// Number of ViT encoder layers (`16` E2B/E4B, `27` 12B/31B).
+    pub num_hidden_layers: usize,
+    /// Vision attention heads (`12` E2B/E4B, `16` 12B/31B).
+    pub num_attention_heads: usize,
+    /// Vision KV attention heads (`12` E2B/E4B, `16` 12B/31B).
+    #[serde(default = "default_vision_kv_heads")]
+    pub num_key_value_heads: usize,
+    /// Vision per-head dimension (`64` E2B/E4B, `72` 12B/31B).
+    #[serde(default = "default_vision_head_dim")]
+    pub head_dim: usize,
+    /// Patch edge size in pixels (`16`).
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
+    /// Spatial pooling kernel size (`3`, reducing 3x3 patches -> 1 soft token).
+    #[serde(default = "default_pooling_kernel_size")]
+    pub pooling_kernel_size: usize,
+    /// Learned 2D position embedding table length per axis (`10240`).
+    #[serde(default = "default_position_embedding_size")]
+    pub position_embedding_size: usize,
+    /// Vision RMSNorm epsilon (`1e-6`).
+    #[serde(default = "default_rms_eps")]
+    pub rms_norm_eps: f32,
+    /// 2D axial RoPE parameters (`rope_theta = 100.0`).
+    #[serde(default = "default_vision_rope_params")]
+    pub rope_parameters: RopeParams,
+    /// Whether pooled vision features are standardized with `std_bias` / `std_scale`.
+    #[serde(default)]
+    pub standardize: bool,
+    /// Whether ViT linears apply trained `input_{min,max}` / `output_{min,max}` clamps.
+    #[serde(default)]
+    pub use_clipped_linears: bool,
+    /// Default maximum soft tokens per image (`280`).
+    #[serde(default = "default_max_soft_tokens")]
+    pub default_output_length: usize,
+}
+
 /// Top-level `config.json` wrapper (`Gemma4ForConditionalGeneration` /
 /// `Gemma4UnifiedForConditionalGeneration`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,8 +273,23 @@ pub struct TopLevelModelConfig {
     /// Model type (`"gemma4"` or `"gemma4_unified"`).
     #[serde(default)]
     pub model_type: String,
+    /// Gemma 4 `<|image|>` soft-token ID (`258880`).
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: u32,
+    /// Gemma 4 `<|image>` open token ID (`255999`).
+    #[serde(default = "default_boi_token_id")]
+    pub boi_token_id: u32,
+    /// Gemma 4 `<image|>` close token ID (`258882`).
+    #[serde(default = "default_eoi_token_id")]
+    pub eoi_token_id: u32,
+    /// Maximum vision soft tokens per image (`280`).
+    #[serde(default = "default_max_soft_tokens")]
+    pub vision_soft_tokens_per_image: usize,
     /// Nested Gemma 4 text backbone config.
     pub text_config: Gemma4DeciderTextConfig,
+    /// Optional Gemma 4 vision encoder config.
+    #[serde(default)]
+    pub vision_config: Option<Gemma4VisionConfig>,
 }
 
 /// Strands Decider v2 `decision_config.json`.
@@ -272,8 +330,18 @@ pub struct DecisionConfig {
 pub struct StrandsDeciderConfig {
     /// Model type (`"gemma4"` or `"gemma4_unified"`).
     pub model_type: String,
+    /// Gemma 4 `<|image|>` placeholder token ID (`258880`).
+    pub image_token_id: u32,
+    /// Gemma 4 `<|image>` open token ID (`255999`).
+    pub boi_token_id: u32,
+    /// Gemma 4 `<image|>` close token ID (`258882`).
+    pub eoi_token_id: u32,
+    /// Maximum soft tokens per image (`280`).
+    pub vision_soft_tokens_per_image: usize,
     /// Gemma 4 text backbone configuration.
     pub text: Gemma4DeciderTextConfig,
+    /// Optional Gemma 4 vision encoder configuration.
+    pub vision: Option<Gemma4VisionConfig>,
     /// Strands Decider calibration & readout configuration.
     pub decision: DecisionConfig,
 }
@@ -293,11 +361,22 @@ impl StrandsDeciderConfig {
 
         let cfg = Self {
             model_type: top.model_type,
+            image_token_id: top.image_token_id,
+            boi_token_id: top.boi_token_id,
+            eoi_token_id: top.eoi_token_id,
+            vision_soft_tokens_per_image: top.vision_soft_tokens_per_image,
             text: top.text_config,
+            vision: top.vision_config,
             decision,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Returns `true` when this checkpoint declares image input support and has a `vision_config`.
+    #[must_use]
+    pub fn supports_images(&self) -> bool {
+        self.vision.is_some() && self.decision.inputs.iter().any(|m| m == "image")
     }
 
     /// Validates cross-file architectural invariants.
@@ -380,4 +459,38 @@ fn default_pooling() -> String {
 }
 const fn default_max_len() -> usize {
     32_768
+}
+const fn default_vision_kv_heads() -> usize {
+    12
+}
+const fn default_vision_head_dim() -> usize {
+    64
+}
+const fn default_patch_size() -> usize {
+    16
+}
+const fn default_pooling_kernel_size() -> usize {
+    3
+}
+const fn default_position_embedding_size() -> usize {
+    10_240
+}
+const fn default_max_soft_tokens() -> usize {
+    280
+}
+const fn default_image_token_id() -> u32 {
+    crate::codes::IMAGE_SOFT_TOKEN_ID
+}
+const fn default_boi_token_id() -> u32 {
+    crate::codes::IMAGE_OPEN_TOKEN_ID
+}
+const fn default_eoi_token_id() -> u32 {
+    crate::codes::IMAGE_CLOSE_TOKEN_ID
+}
+fn default_vision_rope_params() -> RopeParams {
+    RopeParams {
+        rope_theta: 100.0,
+        partial_rotary_factor: 1.0,
+        rope_type: "axial".to_owned(),
+    }
 }
