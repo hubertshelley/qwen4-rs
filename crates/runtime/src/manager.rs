@@ -742,6 +742,75 @@ impl ModelManager {
         }
     }
 
+    /// Acquires a co-resident set of [`ModelLease`]s atomically (for multi-model pipelines such as
+    /// full-duplex Realtime `ATD + Thinker + VoxCPM2`, `clade:RFC-134`).
+    ///
+    /// Pre-checks that the combined footprint of all currently unloaded models in `model_ids` plus
+    /// non-evictable busy/pinned models fits within `memory_budget_bytes` before triggering any
+    /// cold load, avoiding half-loaded states or mutual LRU eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ModelNotFound`], [`RuntimeError::MemoryBudgetExceeded`], or
+    /// [`RuntimeError::LoadFailed`].
+    pub async fn acquire_composite(
+        &self,
+        model_ids: &[&str],
+        opts: AcquireOptions,
+    ) -> Result<Vec<ModelLease>> {
+        if model_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pre-validate all model IDs and combined budget before starting any load.
+        {
+            let guard = lock_or_recover(&self.inner.slots);
+            let mut extra_needed = 0_u64;
+            let mut seen = std::collections::HashSet::with_capacity(model_ids.len());
+            for &id in model_ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(slot) = guard.get(id) else {
+                    return Err(RuntimeError::ModelNotFound(id.to_owned()));
+                };
+                if slot.state == ModelState::Unloaded {
+                    extra_needed = extra_needed.saturating_add(slot.descriptor.estimated_bytes);
+                }
+            }
+
+            // Compute non-evictable bytes (busy or pinned models + already-ready requested models).
+            let mut non_evictable = 0_u64;
+            for (id, slot) in guard.iter() {
+                let bytes = match slot.state {
+                    ModelState::Ready => slot.allocated_bytes.max(slot.descriptor.estimated_bytes),
+                    ModelState::Loading => slot.descriptor.estimated_bytes,
+                    ModelState::Unloaded | ModelState::Unloading => 0,
+                };
+                let is_requested = seen.contains(id.as_str());
+                if bytes > 0 && (slot.active_leases > 0 || slot.pinned || is_requested) {
+                    non_evictable = non_evictable.saturating_add(bytes);
+                }
+            }
+            if non_evictable.saturating_add(extra_needed) > self.inner.memory_budget_bytes {
+                return Err(RuntimeError::MemoryBudgetExceeded {
+                    needed_bytes: extra_needed,
+                    used_bytes: non_evictable,
+                    budget_bytes: self.inner.memory_budget_bytes,
+                    retry_after_s: 5,
+                });
+            }
+        }
+
+        // Acquire sequentially while holding earlier leases (active_leases > 0 prevents eviction!).
+        let mut leases = Vec::with_capacity(model_ids.len());
+        for &id in model_ids {
+            let lease = self.acquire(id, opts.clone()).await?;
+            leases.push(lease);
+        }
+        Ok(leases)
+    }
+
     /// Borrows a [`ModelLease`] ONLY if `model_id` is already resident in GPU memory, returning
     /// `None` without triggering a cold load otherwise (useful for read-only inspection endpoints
     /// such as `GET /v1/state`).
@@ -1255,6 +1324,46 @@ mod tests {
                 first_load: false,
                 ..
             } if model_id == "cold_model"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_acquire_composite_models_atomically_and_reject_over_budget()
+    -> anyhow::Result<()> {
+        let driver = Arc::new(MockDriver::new());
+        let loader = Arc::new(FakeLoader {
+            allocated: Arc::clone(&driver.allocated),
+            load_calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let manager = ModelManager::new(
+            driver.clone(),
+            RuntimeConfig {
+                memory_budget_bytes: Some(3_000),
+                ..RuntimeConfig::default()
+            },
+        );
+        manager.register_model(desc("atd", 1_000), loader.clone());
+        manager.register_model(desc("thinker", 1_500), loader.clone());
+        manager.register_model(desc("tts", 500), loader.clone());
+        manager.register_model(desc("huge", 2_000), loader);
+
+        // 1000 + 1500 + 500 = 3000 fits exactly -> all 3 loaded and co-resident.
+        let leases = manager
+            .acquire_composite(&["atd", "thinker", "tts"], AcquireOptions::default())
+            .await?;
+        assert_eq!(leases.len(), 3);
+        assert_eq!(driver.current_allocated_bytes(), 3_000);
+        drop(leases);
+
+        // 1500 + 2000 = 3500 > 3000 -> rejected BEFORE loading `huge`!
+        let err = manager
+            .acquire_composite(&["thinker", "huge"], AcquireOptions::default())
+            .await;
+        assert!(matches!(
+            err,
+            Err(RuntimeError::MemoryBudgetExceeded { .. })
         ));
         Ok(())
     }

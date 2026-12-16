@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "kids", "svg"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "kids", "svg", "realtime"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -75,6 +75,15 @@ svg = [
     "dep:unlimited-svg",
     "dep:unlimited-svg-core",
 ]
+realtime = [
+    "tts",
+    "dep:fish-atd",
+    "dep:fish-audio-encoder",
+    "dep:fish-duplex",
+    "dep:fish-thinker",
+    "dep:tensa",
+    "dep:uuid",
+]
 cuda = [
     "tensa?/cuda",
     "qwen4-rs-engine?/cuda",
@@ -88,6 +97,9 @@ cuda = [
     "ltx-pipeline?/cuda",
     "flux-schnell-core?/cuda",
     "unlimited-svg?/cuda",
+    "fish-audio-encoder?/cuda",
+    "fish-atd?/cuda",
+    "fish-thinker?/cuda",
 ]
 
 [dependencies]
@@ -100,6 +112,10 @@ axum.workspace = true
 base64 = { workspace = true, optional = true }
 cohere-transcribe = { workspace = true, optional = true }
 cohere-transcribe-core = { workspace = true, optional = true }
+fish-atd = { workspace = true, optional = true }
+fish-audio-encoder = { workspace = true, optional = true }
+fish-duplex = { workspace = true, optional = true }
+fish-thinker = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true

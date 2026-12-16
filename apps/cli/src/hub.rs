@@ -197,6 +197,26 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         approx_size: "~6.7 GB",
         description: "SVG (DeepEncoder SAM+CLIP + 12-layer MoE image-to-SVG vectorization)",
     },
+    ModelPreset {
+        name: "fish-atd",
+        repo_id: "fishaudio/realtime1-mini-atd",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~9.7 GB",
+        description: "Realtime Turn Detection (Fish Audio 320 ms 4B GDN + 0.6B causal audio \
+                      encoder)",
+    },
+    ModelPreset {
+        name: "fish-thinker",
+        repo_id: "pratikgx/realtime1-mini-thinker-mlx-4bit",
+        companion_tokenizer_repo: Some("fishaudio/realtime1-mini-thinker"),
+        required_files: None,
+        requires_root_tokenizer: true,
+        approx_size: "~19.5 GB",
+        description: "Realtime Voice Agent Brain (Fish Audio 35B-A3B 4-bit speech-in reasoning + \
+                      tools)",
+    },
 ];
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in

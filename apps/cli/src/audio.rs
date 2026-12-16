@@ -731,3 +731,102 @@ pub async fn poll_job_and_download(
     )?;
     Ok(())
 }
+
+/// Options for `tensa realtime` multimodal speech-in chat via `POST /v1/realtime/chat`.
+#[derive(Debug)]
+pub struct RealtimeCliOptions {
+    pub url: String,
+    pub wav: Option<PathBuf>,
+    pub prompt: Option<String>,
+    pub system: String,
+    pub enable_thinking: bool,
+    pub max_tokens: usize,
+    pub keep_alive: Option<String>,
+}
+
+/// Runs `tensa realtime` against `POST /v1/realtime/chat` (`clade:RFC-134`).
+pub async fn run_realtime(opts: RealtimeCliOptions) -> Result<()> {
+    if opts.wav.is_none() && opts.prompt.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        bail!("provide either `--wav <audio.wav>` or a text prompt");
+    }
+
+    let mut content_parts = Vec::new();
+    if let Some(wav_path) = &opts.wav {
+        let bytes = tokio::fs::read(wav_path)
+            .await
+            .with_context(|| format!("failed to read WAV file {}", wav_path.display()))?;
+        content_parts.push(serde_json::json!({
+            "type": "input_audio",
+            "input_audio": {
+                "data": BASE64.encode(&bytes),
+                "format": "wav",
+            }
+        }));
+    }
+    if let Some(text) = &opts.prompt
+        && !text.trim().is_empty()
+    {
+        content_parts.push(serde_json::json!({
+            "type": "text",
+            "text": text.trim(),
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "messages": [
+            { "role": "system", "content": opts.system },
+            { "role": "user", "content": content_parts },
+        ],
+        "enable_thinking": opts.enable_thinking,
+        "max_tokens": opts.max_tokens,
+    });
+
+    let endpoint = format!("{}/v1/realtime/chat", trim_base(&opts.url));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .context("failed to initialize HTTP client")?;
+    let mut req = client.post(&endpoint).json(&payload);
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("X-Tensa-Keep-Alive", ka);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to contact {endpoint} (is `tensa serve` running?)"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .context("failed to parse /v1/realtime/chat response JSON")?;
+    if !status.is_success() {
+        let err = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request failed");
+        bail!("POST /v1/realtime/chat failed ({status}): {err}");
+    }
+
+    if let Some(reasoning) = body.get("reasoning_content").and_then(|v| v.as_str())
+        && !reasoning.trim().is_empty()
+    {
+        let mut err_out = io::stderr().lock();
+        writeln!(err_out, "<think>\n{}\n</think>\n", reasoning.trim())?;
+    }
+
+    let mut out = io::stdout().lock();
+    if let Some(content) = body.get("content").and_then(|v| v.as_str())
+        && !content.trim().is_empty()
+    {
+        writeln!(out, "{}", content.trim())?;
+    }
+    if let Some(calls) = body.get("tool_calls").and_then(|v| v.as_array())
+        && !calls.is_empty()
+    {
+        for call in calls {
+            writeln!(out, "[tool_call] {call}")?;
+        }
+    }
+    Ok(())
+}

@@ -61,6 +61,8 @@ pub struct ModelServeOptions {
     pub svg_model_dir: Option<PathBuf>,
     pub svg_model_id: String,
     pub svg_precision: String,
+    pub fish_atd_model_dir: Option<PathBuf>,
+    pub fish_thinker_model_dir: Option<PathBuf>,
 }
 
 /// Builds the default [`PluginRegistry`] containing every model family enabled at compile time.
@@ -99,7 +101,7 @@ pub async fn build_default_registry(
         registry.push(Box::new(VoxCpmPlugin {
             backend: Arc::clone(&backend),
             model_spec: opts.tts_model,
-            model_id: opts.tts_model_id,
+            model_id: opts.tts_model_id.clone(),
             lora: opts.tts_lora,
         }));
     }
@@ -134,11 +136,21 @@ pub async fn build_default_registry(
     #[cfg(feature = "svg")]
     {
         registry.push(Box::new(UnlimitedSvgPlugin {
-            backend,
+            backend: Arc::clone(&backend),
             model_dir: opts.svg_model_dir,
             model_id: opts.svg_model_id,
             precision: opts.svg_precision,
         }));
+    }
+
+    #[cfg(feature = "realtime")]
+    {
+        registry.push(Box::new(tensa_server::realtime::FishRealtimePlugin::new(
+            backend,
+            opts.fish_atd_model_dir,
+            opts.fish_thinker_model_dir,
+            opts.tts_model_id,
+        )));
     }
 
     registry

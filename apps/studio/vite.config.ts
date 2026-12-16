@@ -9,7 +9,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/v1": { target: apiTarget, changeOrigin: false },
+      "/v1": { target: apiTarget, changeOrigin: false, ws: true },
       "/health": { target: apiTarget, changeOrigin: false },
       "/metrics": { target: apiTarget, changeOrigin: false },
     },

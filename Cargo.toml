@@ -9,6 +9,7 @@ members = [
     "models/ltx/crates/*",
     "models/flux-schnell/crates/*",
     "models/unlimited-svg/crates/*",
+    "models/fish-realtime/crates/*",
     "apps/*",
 ]
 exclude = ["vendors", "apps/studio"]
@@ -29,7 +30,7 @@ readme = "README.md"
 anyhow = "1.0.105"
 approx = "0.5"
 arc-swap = "1.9.5"
-axum = { version = "0.8.9", features = ["macros", "multipart"] }
+axum = { version = "0.8.9", features = ["macros", "multipart", "ws"] }
 base64 = "0.22.1"
 blake3 = "1.8"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -151,6 +152,12 @@ unlimited-svg = { version = "0.1.0", path = "models/unlimited-svg/crates/unlimit
 flux-schnell-core = { version = "0.1.0", path = "models/flux-schnell/crates/core" }
 unlimited-svg-core = { version = "0.1.0", path = "models/unlimited-svg/crates/core" }
 unlimited-svg-metal-runtime = { version = "0.1.1", path = "models/unlimited-svg/crates/metal-runtime" }
+
+# fish-realtime model crates (clade:RFC-134)
+fish-audio-encoder = { version = "0.1.0", path = "models/fish-realtime/crates/audio-encoder" }
+fish-atd = { version = "0.1.0", path = "models/fish-realtime/crates/atd" }
+fish-thinker = { version = "0.1.0", path = "models/fish-realtime/crates/thinker" }
+fish-duplex = { version = "0.1.0", path = "models/fish-realtime/crates/duplex" }
 
 [profile.release]
 opt-level = 3
