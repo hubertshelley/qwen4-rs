@@ -1,0 +1,42 @@
+{
+  "benchmark_date": "2026-12-16",
+  "rfc": "clade:RFC-134",
+  "report": "clade:RES-205",
+  "hardware": {
+    "device": "Apple M5 Pro",
+    "unified_memory_gib": 64,
+    "backend": "Metal 4 NAX (native_bf16=true, matrix_units=true)"
+  },
+  "atd": {
+    "repo": "fishaudio/realtime1-mini-atd",
+    "gpu_weights_gib": 9.06,
+    "cold_load_s": 0.94,
+    "chunks_total": 26,
+    "chunk_audio_ms": 320.0,
+    "raw_match": "26/26",
+    "aggregated_match": "26/26",
+    "decoded_match": "26/26",
+    "max_logit_diff": 0.125,
+    "max_prob_diff": 0.01251,
+    "r0_naive_ms": 127.13,
+    "r1_sg_gemm_ms": 108.38,
+    "r2_im2col_sg_gemm_median_ms": 63.34,
+    "r2_im2col_sg_gemm_warm_mean_ms": 63.31,
+    "realtime_factor": 5.05,
+    "speedup_vs_r0": 2.01
+  },
+  "thinker_4bit": {
+    "repo": "pratikgx/realtime1-mini-thinker-mlx-4bit",
+    "gpu_weights_gib": 19.40,
+    "cold_load_s": 2.79,
+    "audio_duration_s": 8.58,
+    "prompt_tokens": 145,
+    "warm_3x_mean_ttft_ms": 336.4,
+    "warm_3x_min_ttft_ms": 333.0,
+    "warm_3x_decode_tok_s": 107.2,
+    "case2_thinking_total_s": 0.92,
+    "case2_first_spoken_ms": 798.5,
+    "case3_xml_tool_call_s": 0.69
+  },
+  "duplex_composite_vram_gib": 30.3
+}

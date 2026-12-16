@@ -10,24 +10,27 @@
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-SM80%2B%20Tensor%20Cores-76B900)](https://tyrchen.github.io/tensa/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
-**One pure-Rust, zero-Python, zero-MLX native GPU inference platform for 7 multimodal model families — running on Apple Silicon (Metal 2/3/4 NAX) and NVIDIA GPUs (CUDA SM80+ Tensor Cores), unified behind a single `tensa` CLI, on-demand GPU memory manager, OpenAI/Anthropic/Media API server, and embedded 7-tab Tensa Studio UI.**
+**One pure-Rust, zero-Python, zero-MLX native GPU inference platform for 10 multimodal model families — running on Apple Silicon (Metal 2/3/4 NAX) and NVIDIA GPUs (CUDA SM80+ Tensor Cores), unified behind a single `tensa` CLI, on-demand GPU memory manager, OpenAI/Anthropic/Realtime/Decide API server, and embedded 9-tab Tensa Studio UI.**
 
-`tensa` boots at **0.00 GiB GPU memory**, loads any of its **7 multimodal model families on demand**, shares one GPU device context (`MetalContext` on macOS, `CudaContext` on Linux) and one shared operator kernel library (`tensa-ops`), evicts idle models automatically by TTL or LRU memory budget (reclaiming GPU memory back to `0.00 GiB`), and serves every modality over standard HTTP/SSE endpoints (`http://127.0.0.1:8420`) and an embedded React 19 Studio UI.
+`tensa` boots at **0.00 GiB GPU memory**, loads any of its **10 multimodal model families on demand**, shares one GPU device context (`MetalContext` on macOS, `CudaContext` on Linux) and one shared operator kernel library (`tensa-ops`), evicts idle models automatically by TTL or LRU memory budget (reclaiming GPU memory back to `0.00 GiB`), and serves every modality over standard HTTP/SSE/WebSocket endpoints (`http://127.0.0.1:8420`) and an embedded React 19 Studio UI.
 
 ---
 
 ## Supported Model Families
 
-All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and **NVIDIA CUDA (NVRTC + SM80+ Tensor Cores + CUDA Graphs)** with `#![forbid(unsafe_code)]` across every model, runtime, server, and CLI crate.
+All 10 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and **NVIDIA CUDA (NVRTC + SM80+ Tensor Cores + CUDA Graphs)** with `#![forbid(unsafe_code)]` across every model, runtime, server, and CLI crate.
 
 | Model Family | Capability | Default Checkpoint | Key Features |
 | :--- | :--- | :--- | :--- |
 | **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, lossless greedy & stochastic (`temp>0`) single-graph Batched MTP (`K∈{0,1,2}`), Per-Row INT8 GDN state (`-74.6%`), Fork/Join dual-branch MoE CUDA Graph, 1-step CPU-GPU overlap, packed prefill, `llguidance` GPU JSON Schema, 6.51 ms `/v1/state/fork` |
+| **`fish-realtime`** | **Full-Duplex Realtime Voice** | `realtime1-mini-atd` + `thinker-mlx-4bit` + `VoxCPM2` | End-to-end speech-to-speech voice agent skipping ASR: 320 ms streaming Audio Turn Detection (`ATD`, 26/26 100% parity), 35B-A3B speech-in reasoning + native XML tool calling (`Thinker`), duplex barge-in + `VoxCPM2` 48 kHz streaming TTS, OpenAI Realtime GA WebSocket (`/v1/realtime`) |
+| **`strands-decider`** | **System-1 Decision & Routing** | `strands-decider-E2B-gemma4-v2-2611` | Native Gemma 4 E2B/E4B/12B/31B structured decision, routing, guardrails & scoring (`noul`/`choice`/`score`) with Gemma 4 `vision_tower` multimodal image input, KV-Shared exact tail slicing, zero-copy multi-question shared-prefix SDPA, Metal 4 NAX & CUDA SM80 FlashAttention-2 (490/490 golden parity) |
 | **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, single-encode dual-track verbatim/clean filler diff |
 | **`voxcpm`** | **Zero-Shot TTS (48 kHz)** | `mlx-community/VoxCPM2-8bit` | Streaming 48 kHz neural speech synthesis, natural-language voice design (`--instruct`), zero-shot & continuation voice cloning |
 | **`index-tts`** | **Expressive TTS + Cloning** | `yunfengwang/IndexTTS-2.5-mlx` | 8-class emotion control (`[[emo=...]]` director scripts), `.itts_voice` profiles, GPT + CFM DiT + implicit-GEMM BigVGANv2 vocoder |
 | **`ace-music`** | **Music & Lyrics Generation** | `ACE-Music-V1-Flash` | Full-song 48 kHz stereo music generation from prompt/lyrics, curated style presets, LM + DiT + Stereo Audio VAE |
 | **`ltx`** | **Joint Audio-Video Generation** | `LTX-2.5` (`22B` INT8) | Synchronized video + 48 kHz stereo AAC diffusion, Gemma text encoder, INT8-ConvRot + FWHT + Tensor Core FlashAttention-2 + 3D VAE |
+| **`flux-schnell`** | **Text-to-Image + LoRA** | `black-forest-labs/FLUX.1-schnell` | 4-step rectified-flow text-to-image generation with runtime LoRA loading and OpenAI `/v1/images/generations` endpoint |
 | **`unlimited-svg`** | **Image-to-SVG Vectorization** | `baidu/Unlimited-SVG` (`Q8`) | DeepEncoder (SAM-ViT-B + CLIP-L-14) + 64-expert top-6 MoE LLM producing clean semantic multi-layer `<svg>` with live SSE streaming |
 
 ---
@@ -39,11 +42,11 @@ All 7 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and 
   - **Apple Silicon**: AOT-compiled Metal 4.0 NAX (`mpp::tensor_ops::matmul2d`) + Metal 3.2 portable fallback, tight `BM=8/16` batched kernels, `MTLResidencySet` weight wiring, direct-`pread` safetensors loading.
   - **NVIDIA CUDA**: Runtime NVRTC compilation (zero CUDA toolkit needed to build), **249+ CUDA kernels** across `tensa-ops` and all 7 models featuring SM80+ `lop3.b32 + fma.rn.bf16x2` vectorized 4-bit dequant, split-queue hybrid persistent Marlin MoE + Fork/Join dual-branch CUDA Graph (**90.2% A100-80GB HBM2e peak** on `bf16_gemv`, up to **4,392 tok/s** pure engine at `B=128`), 3-stage `cp.async` pipelining, `ldmatrix.x4` double buffering, `mma.sync.aligned.m16n8k16`, implicit-GEMM tiled `Conv1d`/`ConvTranspose1d`, and 100% constant indirect slot-table **CUDA Graph DAG replay**.
 - **Open-Closed Plugin Architecture**: Every modality registers as a self-contained `CapabilityPlugin` (`crates/server/src/plugin.rs`) on top of the backend-neutral `ModelRuntime<B>` (`crates/core/src/model_runtime.rs`), so adding a new model family requires zero changes to `tensa-core`, `tensa-runtime`, or `tensa-server`.
-- **Embedded 7-Tab Tensa Studio UI**: Single-binary React 19 + Tailwind CSS v4 studio (`apps/studio`, embedded via `rust-embed`) with dedicated workspaces for **Chat**, **Speech (TTS)**, **Transcribe (ASR)**, **Music**, **Video**, **SVG**, and **Models** (live GPU residency & unload controls), plus light/dark theme toggle.
+- **Embedded 9-Tab Tensa Studio UI**: Single-binary React 19 + Tailwind CSS v4 studio (`apps/studio`, embedded via `rust-embed`) with dedicated workspaces for **Chat**, **Realtime** (full-duplex voice agent), **Decide** (text + multi-image System-1 probability bars), **Speech (TTS)**, **Transcribe (ASR)**, **Music**, **Video**, **SVG**, and **Runtime** (live GPU residency & unload controls), plus light/dark theme toggle.
 - **Drop-In API Compatibility** (default bind `127.0.0.1:8420`):
-  - **OpenAI**: `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`
+  - **OpenAI**: `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/generations`, `/v1/realtime` (OpenAI Realtime GA WebSocket), `/v1/models`
   - **Anthropic (Claude Code ready)**: `/v1/messages` (`thinking`, `redacted_thinking`, `signature_delta`), `/v1/messages/count_tokens`
-  - **Multimodal Media & Runtime**: `/v1/music/generations`, `/v1/videos/generations`, `/v1/svg/vectorize`, `/v1/svg/trace/stream`, `/v1/jobs/{id}` (SSE progress + cancel), `/v1/artifacts/{id}` (zero-copy async file streaming), `/v1/state/fork`, `/v1/runtime/status`, `/v1/runtime/models`, `/v1/runtime/models/load`, `/v1/runtime/models/unload`.
+  - **Agent & Multimodal Media**: `/v1/decide` (Strands System-1 text + image), `/v1/realtime/chat`, `/v1/atd/session` (WS), `/v1/music/generations`, `/v1/videos/generations`, `/v1/svg/vectorize`, `/v1/svg/trace/stream`, `/v1/jobs/{id}` (SSE progress + cancel), `/v1/artifacts/{id}` (zero-copy async file streaming), `/v1/state/fork`, `/v1/runtime/status`, `/v1/runtime/models`, `/v1/runtime/models/load`, `/v1/runtime/models/unload`.
 
 ---
 
@@ -56,13 +59,15 @@ Browse per-model interactive charts and usage guides on the **[Multi-Tab Tensa G
 > - **Protocol never mixes:** End-to-end **HTTP/SSE** (`tensa serve`, including tokenization, prefill, scheduling, and streaming) is always kept separate from **Pure Engine** (128-step decode-loop ceiling).
 > - **Workload never mixes:** **Distinct** means `B` independent prompts hitting diverse MoE experts (realistic multi-user serving); **SamePrompt** means `B` concurrent copies of one prompt (shared-prefix burst). Competitor baselines use the exact same 32 prompts and workload type.
 
-### 1. All 7 Model Families — Verified End-to-End Real-Hardware Overview
+### 1. All Model Families — Verified End-to-End Real-Hardware Overview
 
-All 7 models ran end-to-end through the single unified Rust binary and verified zero-leak GPU memory reclamation (`-> 0.00 GiB`) via `tensa unload --all`:
+All verified models ran end-to-end through the single unified Rust binary with zero-leak GPU memory reclamation (`-> 0.00 GiB`) via `tensa unload --all`:
 
 | Model Family | Warm Workload | Apple M5 Pro 64 GB (Metal 4 NAX) | NVIDIA A100-SXM4-80GB (CUDA SM80+) | Resident → Unload VRAM |
 | :--- | :--- | ---: | ---: | ---: |
 | **`Qwen4-35B-A3B`** | HTTP/SSE `B=1` / Concurrent | **`132.2`** (`B=1` MTP) · **`258.9`** (`B=8` HTTP, `254.4` `temp=0.7`) | **`265.9`** (`B=1`, `2.10×` vLLM) · **`2,431.6`** Distinct (`1.23×` vLLM; `2,270.5` `t0.7`) · **`3,503.1`** Same (`1.60×` vLLM; `4,030.0` burst) (`B=32`) | `31.9–32.9 GiB -> 0.00 GiB` |
+| **`Fish Realtime1-Mini`** | ATD 320 ms chunks + Thinker 4-bit speech-in | ATD **`63.31 ms`** (**`5.05× RT`**, 26/26 100%) · Thinker TTFT **`336.4 ms`**, **`107.2 tok/s`** | CUDA SM80+ Tensor Core kernels ready *(A100 bench pending)* | `9.06` / `19.40 GiB -> 0.00 GiB` |
+| **`Strands Decider v2`** (`E2B`) | Text + Vision Tower structured routing | Text **`32.80 ms`** (1q) · **`256.28 ms`** (30q, `8.54 ms/q`) · Image **`125.85 ms`** (1q, **2.30×**) · **`217.99 ms`** (10q) | CUDA SM80+ FlashAttention-2 kernels ready *(A100 bench pending)* | `8.94 GiB -> 0.00 GiB` |
 | **`Cohere Transcribe 2.0 Nano`** | Dual-track verbatim + clean ASR | **`48.4–50.5 ms`** (`99–103× RT`, BF16 eng) · **`43.2 ms`** (`116×`, Q4) · `130.7×` (9.97 s) | **`74.8 ms`** dual (`77.0× RT`, `2.09×` `faster-whisper`) · `77.1 ms` single (`5.76 s` WAV) | `1.17–1.57 GiB -> 0.00 GiB` |
 | **`VoxCPM2-8bit`** | 48 kHz TTS synthesis (4.6–7.2 s) | **`1.06–1.64 s`** (**`4.36–4.42× RT`**, `1.44×` vs `mlx-audio`) | **`4.40× RT`** (`1.17 s` / `5.12 s` audio, `+11%` vs prior `3.96×`) | `3.06–3.57 GiB -> 0.00 GiB` |
 | **`IndexTTS-2.5`** | Zero-shot voice clone + BigVGANv2 | **`1.99 s`** / `6.40 s` audio (**`3.21× RT`**, `3.52×` speedup) | **`3.65× RT`** (`1.40 s` / `5.12 s` audio, **`3.44×`** speedup vs prior `5.19 s`) | `2.15–3.59 GiB -> 0.00 GiB` |
@@ -152,7 +157,7 @@ Prerequisites: Apple Silicon Mac (Xcode CLI tools for `xcrun metal`), Rust stabl
 git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# Build the embedded 7-tab Tensa Studio UI and install `tensa` to ~/.cargo/bin
+# Build the embedded 9-tab Tensa Studio UI and install `tensa` to ~/.cargo/bin
 make install
 
 # Verify hardware & Metal 4 NAX backend (clean output, zero INFO noise)
@@ -223,6 +228,17 @@ tensa video "A golden retriever running through sunlit autumn leaves" --frames 9
 
 # 6. Semantic Image-to-SVG Vectorization (Unlimited-SVG)
 tensa svg icon.png --max-tokens 1024 -o icon.svg
+
+# 7. Speech-In Realtime Voice Reasoning (Fish Audio Realtime1-Mini)
+tensa realtime --wav speech.wav "Answer concisely in spoken English."
+tensa realtime --wav speech.wav --no-think "Transcribe the audio verbatim."
+
+# 8. System-1 Structured Decision, Routing & Multimodal Vision Scoring (Strands Decider v2)
+tensa decide -s "Refund requested for damaged item" --noul "Needs human escalation?" --choice "Route=billing,support,shipping"
+tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total over 50 USD?" --score "Image clarity=blurry,readable,crisp"
+
+# 9. Text-to-Image Generation (FLUX.1-schnell)
+tensa image "A minimalist ceramic teapot in morning sunlight" -o teapot.png
 
 # Async job monitoring
 tensa jobs                                 # List & inspect long-running media jobs
@@ -311,16 +327,19 @@ tensa/
 │   ├── server/        # Unified Axum HTTP/SSE server + OCP CapabilityPlugin & PluginRegistry
 │   └── tensa/         # Unified facade crate & DefaultBackend selector (Metal on macOS, CUDA with --features cuda)
 ├── models/
-│   ├── qwen4/         # Qwen4-35B-A3B LLM (GDN + QSA + HC + PLE + 256-expert MoE + Lightning MTP)
-│   ├── cohere-asr/    # Cohere Transcribe 2.0 Nano ASR (Conformer + alignment + dual-track diff)
-│   ├── voxcpm/        # VoxCPM2 48 kHz TTS (LM + DiT + AudioVAE + cross-platform WSOLA time-pitch)
-│   ├── index-tts/     # IndexTTS-2.5 expressive TTS (GPT + CFM DiT + BigVGANv2 + director DSL)
-│   ├── ace-music/     # ACE-Music-V1-Flash stereo music generation (LM + DiT + Audio VAE)
-│   ├── ltx/           # LTX-2.5 joint audio-video generation (Gemma + INT8-ConvRot DiT + 3D VAE)
-│   └── unlimited-svg/ # Unlimited-SVG image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
+│   ├── qwen4/           # Qwen4-35B-A3B LLM (GDN + QSA + HC + PLE + 256-expert MoE + Lightning MTP)
+│   ├── fish-realtime/   # Fish Audio Realtime1-Mini (0.6B AudioEncoder + ATD + 35B-A3B Thinker + Duplex)
+│   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B/E4B/12B/31B + Vision Tower + NAX/SM80 FA2)
+│   ├── cohere-asr/      # Cohere Transcribe 2.0 Nano ASR (Conformer + alignment + dual-track diff)
+│   ├── voxcpm/          # VoxCPM2 48 kHz TTS (LM + DiT + AudioVAE + cross-platform WSOLA time-pitch)
+│   ├── index-tts/       # IndexTTS-2.5 expressive TTS (GPT + CFM DiT + BigVGANv2 + director DSL)
+│   ├── ace-music/       # ACE-Music-V1-Flash stereo music generation (LM + DiT + Audio VAE)
+│   ├── ltx/             # LTX-2.5 joint audio-video generation (Gemma + INT8-ConvRot DiT + 3D VAE)
+│   ├── flux-schnell/    # FLUX.1-schnell 4-step text-to-image + runtime LoRA
+│   └── unlimited-svg/   # Unlimited-SVG image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
 └── apps/
-    ├── cli/           # Single `tensa` binary (serve, ps, models, load/unload, chat, tts, asr, music, video, svg)
-    └── studio/        # Unified 7-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed)
+    ├── cli/             # Single `tensa` binary (serve, ps, models, chat, realtime, decide, tts, asr, music, video, image, svg)
+    └── studio/          # Unified 9-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed)
 ```
 
 ---

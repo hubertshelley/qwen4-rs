@@ -10,24 +10,27 @@
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-SM80%2B%20Tensor%20Cores-76B900)](https://tyrchen.github.io/tensa/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
 
-**纯 Rust、零 Python、零 MLX 的原生多模态 GPU 推理平台——原生支持 Apple Silicon（Metal 2/3/4 NAX）与 NVIDIA GPU（CUDA SM80+ Tensor Cores），将 7 大多模态模型家族统一收敛到单个 `tensa` CLI、按需显存调度引擎、OpenAI/Anthropic/多模态统一 API 服务与内嵌 7 标签页 Tensa Studio 前端中。**
+**纯 Rust、零 Python、零 MLX 的原生多模态 GPU 推理平台——原生支持 Apple Silicon（Metal 2/3/4 NAX）与 NVIDIA GPU（CUDA SM80+ Tensor Cores），将 10 大多模态模型家族统一收敛到单个 `tensa` CLI、按需显存调度引擎、OpenAI/Anthropic/Realtime/Decide 统一 API 服务与内嵌 9 标签页 Tensa Studio 前端中。**
 
 `tensa` 冷启动仅占 **0.00 GiB GPU 显存**，在首次请求时按需拉起任意模型家族，全仓共享同一套 GPU 设备上下文（macOS 上为 `MetalContext`，Linux 上为 `CudaContext`）与共享算子库（`tensa-ops`），默认监听 `http://127.0.0.1:8420`，支持按空闲 TTL、显存预算 LRU 自动驱逐或 `tensa unload --all` 即时释放显存至 `0.00 GiB`。
 
 ---
 
-## 支持的 7 大多模态模型家族
+## 支持的 10 大多模态模型家族
 
-全部 7 个模型家族均原生支持 **Apple Metal（Metal 2/3/4 NAX）** 与 **NVIDIA CUDA（NVRTC + SM80+ Tensor Cores + CUDA Graph）**，所有模型、运行时、服务端与 CLI crate 均强制开启 `#![forbid(unsafe_code)]`。
+全部 10 个模型家族均原生支持 **Apple Metal（Metal 2/3/4 NAX）** 与 **NVIDIA CUDA（NVRTC + SM80+ Tensor Cores + CUDA Graph）**，所有模型、运行时、服务端与 CLI crate 均强制开启 `#![forbid(unsafe_code)]`。
 
 | 模型家族 | 核心能力 | 默认权重 | 关键特性 |
 | :--- | :--- | :--- | :--- |
 | **`qwen4`** | **大语言模型 / 推理 / 编程** | `Qwen4-35B-A3B-oQ4e-mtp` | 40 层 GDN+QSA+HC+PLE+MoE 混合架构、贪心与非贪心（`temp>0`）无损单图 Batched MTP（`K∈{0,1,2}`）、Per-Row INT8 GDN 状态（`-74.6%`）、Fork/Join 双分支 MoE CUDA 图、1-Step CPU-GPU 异步重叠、打包预填充、`llguidance` GPU 语法约束、6.51 ms `/v1/state/fork` |
+| **`fish-realtime`** | **全双工实时语音对话** | `realtime1-mini-atd` + `thinker-mlx-4bit` + `VoxCPM2` | 跳过 ASR 的端到端全双工语音 Agent：320 ms 流式轮次检测（`ATD`，26/26 100% 对齐）、35B-A3B 语音直入思考与原生 XML 工具调用（`Thinker`）、抢断打断与 `VoxCPM2` 48 kHz 流式合成，兼容 OpenAI Realtime GA WebSocket（`/v1/realtime`） |
+| **`strands-decider`** | **System-1 结构化决策与路由** | `strands-decider-E2B-gemma4-v2-2611` | 原生 Gemma 4 E2B/E4B/12B/31B 结构化路由/护栏/评分（`noul`/`choice`/`score`），支持 Gemma 4 `vision_tower` 多模态图像输入、KV-Shared 无损末位切片、零拷贝多题共享前缀 SDPA、Metal 4 NAX 与 CUDA SM80 FlashAttention-2（490/490 黄金向量对齐） |
 | **`cohere-asr`** | **语音识别与精准对齐（ASR）** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer 编码器 + 自回归解码器、10 ms 词级强制对齐、单次编码双轨逐字/净化对比与口癖提取 |
 | **`voxcpm`** | **零样本高保真语音合成（48 kHz）** | `mlx-community/VoxCPM2-8bit` | 48 kHz 流式神经语音合成、自然语言音色设计（`--instruct`）、零样本与续写克隆 |
 | **`index-tts`** | **情感导演语音合成（TTS）** | `yunfengwang/IndexTTS-2.5-mlx` | 8 类情绪向量控制与 `[[emo=...]]` 导演脚本、`.itts_voice` 音色库、GPT + CFM DiT + Implicit-GEMM BigVGANv2 声码器 |
 | **`ace-music`** | **全曲立体声音乐生成** | `ACE-Music-V1-Flash` | 提示词与歌词驱动 48 kHz 立体声完整音乐生成、精选风格预设、LM + DiT + 立体声 Audio VAE |
 | **`ltx`** | **音视频联合生成** | `LTX-2.5`（`22B` INT8） | 同步视频与 48 kHz 立体声 AAC 扩散生成、Gemma 文本编码器、INT8-ConvRot + FWHT + Tensor Core FlashAttention-2 + 3D VAE |
+| **`flux-schnell`** | **文生图 + 运行期 LoRA** | `black-forest-labs/FLUX.1-schnell` | 4 步流匹配文生图与运行期 LoRA 加载，兼容 OpenAI `/v1/images/generations` 接口 |
 | **`unlimited-svg`** | **图像语义矢量化（Image-to-SVG）** | `baidu/Unlimited-SVG`（`Q8`） | DeepEncoder（SAM-ViT-B + CLIP-L-14）+ 64 专家 Top-6 MoE 解码器，直接输出语义分层 `<svg>` 并支持 SSE 实时流式绘制 |
 
 ---
@@ -39,11 +42,11 @@
   - **Apple Silicon**：AOT 编译 Metal 4.0 NAX（`mpp::tensor_ops::matmul2d`）+ Metal 3.2 便携回退、紧凑 `BM=8/16` 批处理内核、`MTLResidencySet` 权重锁定、直接 `pread` 并行加载。
   - **NVIDIA CUDA**：运行期 NVRTC 即时编译（编译期无需安装 CUDA Toolkit），全仓覆盖 **249+ 个 CUDA 内核**，集成 SM80+ `lop3.b32 + fma.rn.bf16x2` 向量化 4-bit 反量化、Split-Queue 混合持久 Marlin MoE 与 Fork/Join 双分支 CUDA 图（`bf16_gemv` 触达 **90.2% A100-80GB HBM2e 带宽上限**，`B=128` 纯引擎达 **4,392 tok/s**）、3 级 `cp.async` 流水线、`ldmatrix.x4` 寄存器双缓冲、`mma.sync.aligned.m16n8k16`、Implicit-GEMM 分块 `Conv1d`/`ConvTranspose1d` 以及 100% 恒定槽表间接 **CUDA Graph DAG 捕获与回放**。
 - **面向开闭原则（OCP）的可扩展插件架构**：通过后端无关的泛型 `ModelRuntime<B>`（`crates/core/src/model_runtime.rs`）与 `CapabilityPlugin` / `PluginRegistry`（`crates/server/src/plugin.rs`）注册新模型家族，无需修改核心运行时与服务端路由。
-- **内嵌 7 标签页 Tensa Studio 工作台**：React 19 + Tailwind CSS v4 统一底座（`apps/studio`，经 `rust-embed` 内嵌进单一二进制），一处集成 **Chat / Speech / Transcribe / Music / Video / SVG / Models** 七大页面与浅色/深色主题切换。
+- **内嵌 9 标签页 Tensa Studio 工作台**：React 19 + Tailwind CSS v4 统一底座（`apps/studio`，经 `rust-embed` 内嵌进单一二进制），一处集成 **Chat / Realtime（全双工实时通话）/ Decide（文本+多图决策概率可视化）/ Speech / Transcribe / Music / Video / SVG / Runtime** 九大页面与浅色/深色主题切换。
 - **开箱即用的标准协议兼容**（默认监听 `127.0.0.1:8420`）：
-  - **OpenAI**：`/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/models`
+  - **OpenAI**：`/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/images/generations`、`/v1/realtime`（OpenAI Realtime GA WebSocket）、`/v1/models`
   - **Anthropic（直连 Claude Code）**：`/v1/messages`（原生 `thinking` / `redacted_thinking`）、`/v1/messages/count_tokens`
-  - **多模态媒体与运行时**：`/v1/music/generations`、`/v1/videos/generations`、`/v1/svg/vectorize`、`/v1/svg/trace/stream`、`/v1/jobs/{id}`（SSE 进度流与取消）、`/v1/artifacts/{id}`（异步流式文件传输）、`/v1/state/fork`、`/v1/runtime/status`、`/v1/runtime/models`、`/v1/runtime/models/load`、`/v1/runtime/models/unload`。
+  - **Agent 与多模态媒体**：`/v1/decide`（Strands 文本 + 图像结构化决策）、`/v1/realtime/chat`、`/v1/atd/session`（WS）、`/v1/music/generations`、`/v1/videos/generations`、`/v1/svg/vectorize`、`/v1/svg/trace/stream`、`/v1/jobs/{id}`（SSE 进度流与取消）、`/v1/artifacts/{id}`（异步流式文件传输）、`/v1/state/fork`、`/v1/runtime/status`、`/v1/runtime/models`、`/v1/runtime/models/load`、`/v1/runtime/models/unload`。
 
 ---
 
@@ -56,13 +59,15 @@
 > - **协议层绝不混排**：端到端 **HTTP/SSE**（`tensa serve`，含分词、Prefill、调度与流式传输）始终与 **纯引擎解码循环**（128 步微基准上限）分开制表。
 > - **并发负载绝不交叉对比**：**异构（Distinct）**指 `B` 个不同用户的独立 Prompt（MoE 专家高度分散，贴近真实多租户服务）；**同题（SamePrompt）**指 `B` 路相同 Prompt 的突发流量。竞品基线严格使用完全一致的 32 条提示词与负载类型。
 
-### 1. 全部 7 大模型家族端到端真机总览
+### 1. 各大模型家族端到端真机总览
 
-全部 7 个模型均已通过单一纯 Rust 二进制端到端跑通，并验证 `tensa unload --all` 彻底归零显存（`-> 0.00 GiB`）：
+以下所有已测模型均通过单一纯 Rust 二进制端到端跑通，并验证 `tensa unload --all` 彻底归零显存（`-> 0.00 GiB`）：
 
 | 模型家族 | 温态实测负载 | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-80GB（CUDA SM80+） | 常驻 → 卸载显存 |
 | :--- | :--- | ---: | ---: | ---: |
 | **`Qwen4-35B-A3B`** | HTTP/SSE 单路与高并发 | **`132.2`**（`B=1` MTP）· **`258.9`**（`B=8` HTTP，`254.4` `temp=0.7`） | **`265.9`**（`B=1`，`2.10×` vLLM）· **`2,431.6`** 异构（`1.23×` vLLM；`2,270.5` `t0.7`）· **`3,503.1`** 同题（`1.60×` vLLM；突发 `4,030.0`）（`B=32`） | `31.9–32.9 GiB -> 0.00 GiB` |
+| **`Fish Realtime1-Mini`** | ATD 320 ms 分块 + Thinker 4-bit 语音直入 | ATD **`63.31 ms`**（**`5.05×` 实时**，26/26 100%）· Thinker TTFT **`336.4 ms`**，**`107.2 tok/s`** | SM80+ Tensor Core 内核就绪 *（待 A100 容量恢复补测）* | `9.06` / `19.40 GiB -> 0.00 GiB` |
+| **`Strands Decider v2`**（`E2B`） | 文本 + Vision Tower 多模态结构化路由 | 文本 **`32.80 ms`**（1 题）· **`256.28 ms`**（30 题，`8.54 ms/题`）· 图像 **`125.85 ms`**（1 题，**2.30×**）· **`217.99 ms`**（10 题） | SM80+ FlashAttention-2 内核就绪 *（待 A100 容量恢复补测）* | `8.94 GiB -> 0.00 GiB` |
 | **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`48.4–50.5 ms`**（`99–103×`，BF16 引擎）· **`43.2 ms`**（`116×`，Q4）· `130.7×`（9.97 s） | **`74.8 ms`** 双轨（`77.0×` 实时，`2.09×` `faster-whisper`）· `77.1 ms` 单轨（5.76 s） | `1.17–1.57 GiB -> 0.00 GiB` |
 | **`VoxCPM2-8bit`** | 48 kHz 语音合成（4.6–7.2 s） | **`1.06–1.64 s`**（**`4.36–4.42×` 实时**，快于 `mlx-audio` `1.44×`） | **`4.40×` 实时**（`1.17 s` / `5.12 s` 音频，较前版 `3.96×` +11%） | `3.06–3.57 GiB -> 0.00 GiB` |
 | **`IndexTTS-2.5`** | 零样本音色克隆 + BigVGANv2 | **`1.99 s`** / `6.40 s` 音频（**`3.21×` 实时**，提速 `3.52×`） | **`3.65×` 实时**（`1.40 s` / `5.12 s` 音频，较前版 `5.19 s` 提速 **`3.44×`**） | `2.15–3.59 GiB -> 0.00 GiB` |
@@ -152,7 +157,7 @@
 git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# 构建内嵌 7 标签页 Tensa Studio 前端并安装 `tensa` 到 ~/.cargo/bin
+# 构建内嵌 9 标签页 Tensa Studio 前端并安装 `tensa` 到 ~/.cargo/bin
 make install
 
 # 查看本机硬件与 Metal 4 NAX 状态（干净输出，无 INFO 刷屏）
@@ -223,6 +228,17 @@ tensa video "A golden retriever running through sunlit autumn leaves" --frames 9
 
 # 6. 图像语义矢量化（Unlimited-SVG）
 tensa svg icon.png --max-tokens 1024 -o icon.svg
+
+# 7. 语音直入实时对话推理（Fish Audio Realtime1-Mini）
+tensa realtime --wav speech.wav "Answer concisely in spoken English."
+tensa realtime --wav speech.wav --no-think "Transcribe the audio verbatim."
+
+# 8. System-1 结构化决策、路由与多模态图像打分（Strands Decider v2）
+tensa decide -s "Refund requested for damaged item" --noul "Needs human escalation?" --choice "Route=billing,support,shipping"
+tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total over 50 USD?" --score "Image clarity=blurry,readable,crisp"
+
+# 9. 文生图（FLUX.1-schnell）
+tensa image "A minimalist ceramic teapot in morning sunlight" -o teapot.png
 
 # 异步媒体任务查看
 tensa jobs                                 # 列出与检查长时间运行的媒体生成任务
@@ -311,16 +327,19 @@ tensa/
 │   ├── server/        # 统一 Axum HTTP/SSE 服务端 + 遵循 OCP 的 CapabilityPlugin 与 PluginRegistry
 │   └── tensa/         # 统一 Facade 与 DefaultBackend 自动选择器
 ├── models/
-│   ├── qwen4/         # Qwen4-35B-A3B 大语言模型（GDN + QSA + HC + PLE + 256 专家 MoE + Lightning MTP）
-│   ├── cohere-asr/    # Cohere Transcribe 2.0 Nano 语音识别（Conformer + 对齐 + 双轨对比）
-│   ├── voxcpm/        # VoxCPM2 48 kHz 语音合成（LM + DiT + AudioVAE + 跨平台 WSOLA）
-│   ├── index-tts/     # IndexTTS-2.5 情感语音克隆（GPT + CFM DiT + BigVGANv2 + 导演脚本 DSL）
-│   ├── ace-music/     # ACE-Music-V1-Flash 立体声音乐生成（LM + DiT + Audio VAE）
-│   ├── ltx/           # LTX-2.5 音视频联合生成（Gemma + INT8-ConvRot DiT + 3D VAE）
-│   └── unlimited-svg/ # Unlimited-SVG 图像转 SVG（SAM-ViT-B + CLIP-L-14 + 64 专家 MoE）
+│   ├── qwen4/           # Qwen4-35B-A3B 大语言模型（GDN + QSA + HC + PLE + 256 专家 MoE + Lightning MTP）
+│   ├── fish-realtime/   # Fish Audio Realtime1-Mini（0.6B 音频编码器 + ATD + 35B-A3B Thinker + 全双工状态机）
+│   ├── strands-decider/ # Strands Decider v2（Gemma 4 E2B/E4B/12B/31B + Vision Tower + NAX/SM80 FA2）
+│   ├── cohere-asr/      # Cohere Transcribe 2.0 Nano 语音识别（Conformer + 对齐 + 双轨对比）
+│   ├── voxcpm/          # VoxCPM2 48 kHz 语音合成（LM + DiT + AudioVAE + 跨平台 WSOLA）
+│   ├── index-tts/       # IndexTTS-2.5 情感语音克隆（GPT + CFM DiT + BigVGANv2 + 导演脚本 DSL）
+│   ├── ace-music/       # ACE-Music-V1-Flash 立体声音乐生成（LM + DiT + Audio VAE）
+│   ├── ltx/             # LTX-2.5 音视频联合生成（Gemma + INT8-ConvRot DiT + 3D VAE）
+│   ├── flux-schnell/    # FLUX.1-schnell 4 步文生图与运行期 LoRA
+│   └── unlimited-svg/   # Unlimited-SVG 图像转 SVG（SAM-ViT-B + CLIP-L-14 + 64 专家 MoE）
 └── apps/
-    ├── cli/           # 单一 `tensa` 可执行文件（serve/ps/models/load/unload/chat/tts/asr/music/video/svg）
-    └── studio/        # 内嵌 7 标签页 React 19 + Tailwind CSS v4 Tensa Studio 前端
+    ├── cli/             # 单一 `tensa` 可执行文件（serve/ps/models/chat/realtime/decide/tts/asr/music/video/image/svg）
+    └── studio/          # 内嵌 9 标签页 React 19 + Tailwind CSS v4 Tensa Studio 前端
 ```
 
 ---

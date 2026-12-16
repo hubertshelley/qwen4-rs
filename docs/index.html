@@ -540,12 +540,12 @@
       <!-- Hero -->
       <div class="container hero">
         <div class="badge" data-i18n="hero_badge">Pure Rust · Zero Python · Zero MLX · Apple Metal 4 NAX + NVIDIA CUDA SM80+</div>
-        <h1 class="serif" data-i18n="hero_title">One native GPU runtime for 7 multimodal model families.</h1>
+        <h1 class="serif" data-i18n="hero_title">One native GPU runtime for 10 multimodal model families.</h1>
         <p class="lead" data-i18n="hero_lead">
-          LLM, ASR, 48 kHz TTS, expressive voice cloning, stereo music, joint audio-video diffusion, and semantic SVG vectorization — unified in one Rust CLI, one embedded 7-tab Studio UI, and one on-demand GPU memory engine that boots and unloads to 0.00 GiB.
+          LLM, full-duplex realtime voice agent, System-1 text &amp; vision decision routing, ASR, 48 kHz TTS, expressive voice cloning, stereo music, joint audio-video diffusion, text-to-image, and semantic SVG — unified in one Rust CLI, one embedded 9-tab Studio UI, and one on-demand GPU engine that boots and unloads to 0.00 GiB.
         </p>
         <div class="cta-row">
-          <a class="btn-primary" href="#models-hub" data-i18n="cta_hub">Explore All 7 Models &amp; Benchmarks</a>
+          <a class="btn-primary" href="#models-hub" data-i18n="cta_hub">Explore All Models &amp; Benchmarks</a>
           <a class="btn-secondary" href="#quickstart" data-i18n="cta_start">Quick Start</a>
           <a class="btn-secondary" href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub ↗</a>
         </div>
@@ -567,9 +567,9 @@
             <div class="kpi-sub" data-i18n="kpi3_s">3.86× faster than mlx-vlm at B=1; B=8 lossless 8b hits 315 tok/s (259 / 254 HTTP temp=0.7)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val"><span class="accent">7</span> Models · <span class="cuda">0.00</span> GiB</div>
+            <div class="kpi-val"><span class="accent">10</span> Models · <span class="cuda">0.00</span> GiB</div>
             <div class="kpi-label" data-i18n="kpi4_l">Verified Zero-Leak On-Demand Lifecycle</div>
-            <div class="kpi-sub" data-i18n="kpi4_s">Single Rust binary + embedded 7-tab Studio UI; all 7 models unload back to 0.00 GiB</div>
+            <div class="kpi-sub" data-i18n="kpi4_s">Single Rust binary + embedded 9-tab Studio UI (incl. Realtime &amp; Decide); unloads to 0.00 GiB</div>
           </div>
         </div>
       </div>
@@ -592,11 +592,19 @@
             <div class="hub-tabs" role="tablist" aria-label="Model Tabs">
               <button class="hub-tab active" role="tab" aria-selected="true" data-tab="overview">
                 <span data-i18n="tab_overview">Overview</span>
-                <span class="tab-sub">7 Models</span>
+                <span class="tab-sub">9 Tabs</span>
               </button>
               <button class="hub-tab" role="tab" aria-selected="false" data-tab="qwen4">
                 <span>Qwen4-35B-A3B</span>
                 <span class="tab-sub">LLM</span>
+              </button>
+              <button class="hub-tab" role="tab" aria-selected="false" data-tab="fish">
+                <span>Fish Realtime</span>
+                <span class="tab-sub">Voice Agent</span>
+              </button>
+              <button class="hub-tab" role="tab" aria-selected="false" data-tab="decider">
+                <span>Strands Decider v2</span>
+                <span class="tab-sub">Text + Vision</span>
               </button>
               <button class="hub-tab" role="tab" aria-selected="false" data-tab="asr">
                 <span>Cohere ASR</span>
@@ -657,6 +665,22 @@
                     <td class="num"><strong>265.9 tok/s</strong> (B=1 HTTP · 2.10× vLLM)<br /><span style="color:var(--muted)">2,432 / 3,503 HTTP · 3,257 B=32 Eng</span></td>
                     <td class="num">31.9 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="qwen4" data-i18n="btn_inspect">Inspect →</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Fish Realtime1-Mini</strong></td>
+                    <td><span data-i18n="cap_fish">Full-Duplex Voice Agent (ATD + Thinker)</span><br /><code class="mono">realtime1-mini-atd + thinker-4bit</code></td>
+                    <td class="num"><strong>63.31 ms</strong> ATD (5.05× RT, 26/26)<br /><span style="color:var(--muted)">Thinker 107.2 tok/s · TTFT 336 ms</span></td>
+                    <td class="num"><span style="color:var(--muted)" data-i18n="cuda_ready_pending">SM80+ TC ready (A100 bench pending)</span></td>
+                    <td class="num">9.06 / 19.4 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num"><button class="jump-btn" type="button" data-jump="fish" data-i18n="btn_inspect">Inspect →</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Strands Decider v2</strong></td>
+                    <td><span data-i18n="cap_decider">System-1 Decision &amp; Vision Routing</span><br /><code class="mono">strands-decider-E2B-gemma4-v2-2611</code></td>
+                    <td class="num"><strong>32.8 ms</strong> 1q · <strong>256.3 ms</strong> 30q (8.5 ms/q)<br /><span style="color:var(--muted)">Image 125.9 ms (2.30×) · 490/490</span></td>
+                    <td class="num"><span style="color:var(--muted)" data-i18n="cuda_ready_pending">SM80+ FA2 ready (A100 bench pending)</span></td>
+                    <td class="num">8.94 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num"><button class="jump-btn" type="button" data-jump="decider" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
                   <tr>
                     <td><strong>Cohere ASR</strong></td>
@@ -1952,6 +1976,246 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
               </div>
             </div>
           </div>
+
+          <!-- ==================== TAB 8: FISH REALTIME ==================== -->
+          <div class="tab-panel" id="panel-fish" role="tabpanel">
+            <div class="model-hero">
+              <div>
+                <h3>Fish Audio Realtime1-Mini <span style="color:var(--muted);font-weight:400;font-size:0.72em;">· Full-Duplex Speech-to-Speech Voice Agent</span></h3>
+                <p data-i18n="fish_desc">
+                  End-to-end full-duplex voice agent skipping ASR: pairs a 0.6B causal audio encoder + 32-layer 4B GDN/GQA streaming Audio Turn Detector (<code>ATD</code>, 320 ms chunks, 26/26 100% golden parity) with a 40-layer 35B-A3B speech-in reasoning &amp; native XML tool-calling brain (<code>Thinker</code>) and <code>VoxCPM2</code> 48 kHz streaming TTS. Exposes OpenAI Realtime GA WebSocket (<code>/v1/realtime</code>) and Studio <code>Realtime</code> call workspace.
+                </p>
+                <div class="pill-row">
+                  <span class="pill metal">ATD 63.31 ms (5.05× RT)</span>
+                  <span class="pill accent">Thinker 107.2 tok/s · TTFT 336 ms</span>
+                  <span class="pill cuda">26/26 100% Golden Parity</span>
+                  <span class="pill purple">OpenAI Realtime GA WebSocket</span>
+                </div>
+              </div>
+              <div class="spec-grid">
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_ckpt">Default Checkpoints</div>
+                  <div class="spec-v mono">realtime1-mini-atd + thinker-4bit</div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_pipe">Duplex Composite</div>
+                  <div class="spec-v">ATD (9.06) + Thinker (19.4) + VoxCPM2</div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_vram">Composite → Unload</div>
+                  <div class="spec-v">30.3 GiB → <span class="yes">0.00 GiB</span></div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_proto">API Endpoints</div>
+                  <div class="spec-v mono">WS /v1/realtime · /v1/realtime/chat</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="chart-grid-2">
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="fish_c1_t">Fish ATD Streaming 320 ms Chunk Latency (Apple M5 Pro Metal 4 NAX)</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
+                  <span class="scope-tag mode">fishaudio/realtime1-mini-atd (9.06 GiB BF16 · 26/26 Match)</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa Round 2 (im2col SG GEMM Conv2d + BM=8 Linear, 0.94 s load)</span><span class="bar-val metal">63.31 ms (5.05× RT · 2.01× speedup)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:49.8%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa Round 1 (BM=8 Register Linear + 32×32 SG GEMM)</span><span class="bar-val accent">108.38 ms (2.95× RT)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:85.3%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa Initial Naive Conv2d + Scalar Linear Baseline</span><span class="bar-val other">127.13 ms (2.52× RT)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="fish_c1_f">
+                  On a single laptop Apple M5 Pro, <code>fish-atd</code> hits <strong>63.31 ms</strong> per 320 ms chunk (<strong>5.05× realtime</strong>, approaching the 56 ms H200 PyTorch reference) with <strong>26/26 (100%)</strong> raw/aggregated/decoded parity and <code>max_logit_diff = 0.1250</code>.
+                </div>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="fish_c2_t">Fish Thinker 4-bit (35B-A3B + 0.6B AudioEncoder) Speech-In Steady-State</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
+                  <span class="scope-tag mode">8.58 s WAV Direct Audio-In (19.40 GiB · 2.79 s load)</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Warm Speech-In Decode Throughput (3× steady-state)</span><span class="bar-val metal">107.2 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Warm Speech-In TTFT (8.58 s audio → 145 tokens → 1st token)</span><span class="bar-val accent">336.4 ms (min 333.0 ms)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:33.6%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Speech-In &lt;think&gt; QA (60 toks) / Native XML Tool Calling (26 toks)</span><span class="bar-val cuda">0.92 s (798 ms 1st spoken) / 0.69 s</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:79.8%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="fish_c2_f">
+                  Archive: <code>benchmarks/results/2026-12-16-m5-pro-fish-realtime.json</code>. Full duplex composite (ATD + Thinker + VoxCPM2) fits in <strong>30.3 GiB</strong> inside 64 GB unified memory; SM80+ Tensor Core CUDA kernels are implemented and ready for A100 benchmarking.
+                </div>
+              </div>
+            </div>
+
+            <div class="usage-grid">
+              <div class="code-card">
+                <div class="code-head">
+                  <span data-i18n="u_cli">CLI Usage</span>
+                  <button class="copy-btn" type="button" data-copy="fish-cli" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="fish-cli"># Direct speech-in reasoning or verbatim transcription
+tensa realtime --wav speech.wav "Answer concisely in spoken English."
+tensa realtime --wav speech.wav --no-think "Transcribe the audio verbatim."
+</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head">
+                  <span data-i18n="u_api_fish">OpenAI Realtime GA WebSocket &amp; Studio</span>
+                  <button class="copy-btn" type="button" data-copy="fish-api" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="fish-api"># Full-duplex WebSocket (OpenAI Realtime GA protocol)
+ws://127.0.0.1:8420/v1/realtime?model=fish-realtime-duplex
+# Or open Tensa Studio → Realtime tab for browser mic duplex calls
+tensa serve --open
+</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== TAB 9: STRANDS DECIDER V2 ==================== -->
+          <div class="tab-panel" id="panel-decider" role="tabpanel">
+            <div class="model-hero">
+              <div>
+                <h3>Strands Decider v2 <span style="color:var(--muted);font-weight:400;font-size:0.72em;">· Gemma 4 System-1 Text &amp; Vision Decision Engine</span></h3>
+                <p data-i18n="dec_desc">
+                  Pure-Rust Gemma 4 (E2B / E4B / 12B / 31B) calibrated decision, routing, guardrail, and scoring engine (<code>noul</code> / <code>choice</code> / <code>score</code>) with native Gemma 4 <code>vision_tower</code> + <code>embed_vision</code> multimodal image support. Combines KV-Shared exact tail slicing (zero-approximation 3× FLOP cut), zero-copy multi-question shared-prefix SDPA, and hardware FlashAttention-2 (Metal 4 NAX direct <code>BK=64</code> + CUDA SM80 <code>m16n8k16</code>).
+                </p>
+                <div class="pill-row">
+                  <span class="pill metal">Text 1q 32.8 ms · 30q 8.54 ms/q</span>
+                  <span class="pill accent">Image 1q 125.9 ms (2.30× Opt)</span>
+                  <span class="pill cuda">490/490 Official Golden Parity</span>
+                  <span class="pill purple">Zero-Copy Shared Prefix (0.000000 diff)</span>
+                </div>
+              </div>
+              <div class="spec-grid">
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_ckpt">Default Checkpoint</div>
+                  <div class="spec-v mono">strands-decider-E2B-gemma4-v2</div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_pipe">Modalities</div>
+                  <div class="spec-v">Text + Multi-Image (ViT 16L)</div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_vram">Resident → Unload</div>
+                  <div class="spec-v">8.94 GiB (1.31 s) → <span class="yes">0.00 GiB</span></div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_proto">API Endpoint</div>
+                  <div class="spec-v mono">POST /v1/decide</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="chart-grid-2">
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="dec_c1_t">Multimodal Vision Optimization Journey — Image 1q (2,394 Patches + 368 tok)</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
+                  <span class="scope-tag mode">60/60 Image Vectors · 184/184 Decisive (100%)</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Final: Direct NAX BK=64 + Reg cO_acc + Vectorized Bicubic &amp; BF16 LUT</span><span class="bar-val metal">125.85 ms (min 125.68 ms · 2.30×)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:43.5%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Round 2: Direct-Device NAX BK=64 + Register-Resident cO_acc</span><span class="bar-val accent">158.40 ms (min 147.24 ms · 1.83×)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:54.8%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Round 1: Staged NAX BK=32 FlashAttention-2 + Fused QKV/GeGLU ViT</span><span class="bar-val cuda">167.24 ms (1.73×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:57.8%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Round 0: Initial Tiled Scalar Vision SDPA</span><span class="bar-val other">289.14 ms (1.00×)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="dec_c1_f">
+                  <strong>2.30× end-to-end multimodal speedup:</strong> Image 1q drops from 289.14 ms to <strong>125.85 ms</strong> (min 125.68 ms) and Image 10q drops from 383.94 ms to <strong>217.99 ms (21.80 ms/q)</strong> with <strong>490/490</strong> tokenization &amp; image-span parity.
+                </div>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="dec_c2_t">Text Routing &amp; Shared-Prefix Batch Scaling (Apple M5 Pro Metal 4 NAX)</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
+                  <span class="scope-tag mode">Text 75/75 (100%) · single_vs_shared_diff = 0.000000</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Text 1 Question (173 tokens — Metal 4 NAX vs Metal 3 67.36 ms)</span><span class="bar-val metal">32.80 ms (min 32.73 ms · 2.05×)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:12.8%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Text 30 Questions Shared State (2,695 tokens — Metal 4 NAX)</span><span class="bar-val accent">256.28 ms (8.54 ms/q · 10,516 tok/s)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:36.0%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Image 10 Questions Shared State (2,394 patches + 1,087 tokens)</span><span class="bar-val cuda">217.99 ms (21.80 ms/q · 1.76×)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:30.6%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Text 30 Questions Shared State — Metal 3 Fallback Baseline</span><span class="bar-val other">712.08 ms (23.74 ms/q)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="dec_c2_f">
+                  Archive: <code>benchmarks/results/2026-12-16-m5-pro-strands-decider-p2.json</code>. Text 1q on a laptop M5 Pro (<strong>32.8 ms</strong>) runs ~1.9× faster than the official H100 PyTorch reference (~62 ms); SM80+ Tensor Core CUDA kernels are ready for A100 benchmarking.
+                </div>
+              </div>
+            </div>
+
+            <div class="usage-grid">
+              <div class="code-card">
+                <div class="code-head">
+                  <span data-i18n="u_cli">CLI Usage</span>
+                  <button class="copy-btn" type="button" data-copy="dec-cli" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="dec-cli"># Text routing &amp; multimodal image decision
+tensa decide -s "Refund requested for damaged item" --noul "Needs human escalation?" --choice "Route=billing,support,shipping"
+tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total over 50 USD?"
+</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head">
+                  <span data-i18n="u_api_dec">Structured Decision HTTP API</span>
+                  <button class="copy-btn" type="button" data-copy="dec-api" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="dec-api"># Evaluate multiple calibrated questions sharing one state prefix
+curl -s http://127.0.0.1:8420/v1/decide -H "Content-Type: application/json" -d '{
+  "state": "Refund requested for damaged item",
+  "questions": [{"id":"esc","type":"noul","question":"Needs human escalation?"}]
+}' | jq</code></pre>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -2014,16 +2278,19 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
 │   ├── server/      # Unified Axum HTTP/SSE + OCP CapabilityPlugin Registry
 │   └── tensa/       # Unified facade &amp; DefaultBackend selector
 ├── models/
-│   ├── qwen4/       # Qwen4-35B-A3B (GDN + QSA + HC + PLE + 256-MoE + MTP)
-│   ├── cohere-asr/  # Cohere Transcribe 2.0 Nano (Conformer + dual diff)
-│   ├── voxcpm/      # VoxCPM2 48 kHz TTS (LM + DiT + AudioVAE + WSOLA)
-│   ├── index-tts/   # IndexTTS-2.5 (GPT + CFM DiT + BigVGANv2 + DSL)
-│   ├── ace-music/   # ACE-Music-V1-Flash (LM + DiT + Stereo Audio VAE)
-│   ├── ltx/         # LTX-2.5 (22B INT8-ConvRot DiT + 3D VAE + AAC)
-│   └── unlimited-svg/ # DeepEncoder (SAM+CLIP) + 64-expert MoE SVG
+│   ├── qwen4/           # Qwen4-35B-A3B (GDN + QSA + HC + PLE + 256-MoE + MTP)
+│   ├── fish-realtime/   # Fish Audio Realtime1-Mini (ATD + 35B-A3B Thinker + Duplex)
+│   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B..31B + Vision Tower)
+│   ├── cohere-asr/      # Cohere Transcribe 2.0 Nano (Conformer + dual diff)
+│   ├── voxcpm/          # VoxCPM2 48 kHz TTS (LM + DiT + AudioVAE + WSOLA)
+│   ├── index-tts/       # IndexTTS-2.5 (GPT + CFM DiT + BigVGANv2 + DSL)
+│   ├── ace-music/       # ACE-Music-V1-Flash (LM + DiT + Stereo Audio VAE)
+│   ├── ltx/             # LTX-2.5 (22B INT8-ConvRot DiT + 3D VAE + AAC)
+│   ├── flux-schnell/    # FLUX.1-schnell (4-step text-to-image + runtime LoRA)
+│   └── unlimited-svg/   # DeepEncoder (SAM+CLIP) + 64-expert MoE SVG
 └── apps/
-    ├── cli/         # Single `tensa` binary (clap-verified docs)
-    └── studio/      # Embedded 7-tab React 19 + Tailwind CSS v4 Studio UI</code></pre>
+    ├── cli/             # Single `tensa` binary (clap-verified docs)
+    └── studio/          # Embedded 9-tab React 19 + Tailwind CSS v4 Studio UI</code></pre>
             </div>
 
             <div class="pillar-grid">
@@ -2033,15 +2300,15 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
               </div>
               <div class="card">
                 <h3 data-i18n="p2_t">Shared <code>tensa-ops</code> Kernels</h3>
-                <p data-i18n="p2_d">249+ CUDA kernels (SM80 <code>cp.async</code>, <code>ldmatrix.x4</code>, <code>lop3.b32</code> Marlin, implicit-GEMM Conv1d) and AOT Metal 4 NAX kernels reused across all 7 models.</p>
+                <p data-i18n="p2_d">260+ CUDA kernels (SM80 <code>cp.async</code>, <code>ldmatrix.x4</code>, <code>lop3.b32</code> Marlin, FlashAttention-2, implicit-GEMM Conv1d) and AOT Metal 4 NAX kernels reused across all 10 model families.</p>
               </div>
               <div class="card">
                 <h3 data-i18n="p3_t">Zero-Allocation Hot Paths</h3>
                 <p data-i18n="p3_d">Indirect slot-table CUDA Graphs stay 100% constant across dynamic continuous-batching sessions; async artifact streaming &amp; <code>spawn_blocking</code> I/O keep Tokio latency flat.</p>
               </div>
               <div class="card">
-                <h3 data-i18n="p4_t">Embedded 7-Tab Studio UI</h3>
-                <p data-i18n="p4_d">Single binary embeds React 19 workspaces for Chat, Speech, Transcribe, Music, Video, SVG, and live GPU Models control — open immediately via <code>tensa serve --open</code>.</p>
+                <h3 data-i18n="p4_t">Embedded 9-Tab Studio UI</h3>
+                <p data-i18n="p4_d">Single binary embeds React 19 workspaces for Chat, Realtime, Decide (text + multi-image), Speech, Transcribe, Music, Video, SVG, and live GPU Runtime control — open immediately via <code>tensa serve --open</code>.</p>
               </div>
             </div>
           </div>
@@ -2071,7 +2338,7 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
           code: `git clone https://github.com/tyrchen/tensa.git
 cd tensa
 
-# Build embedded 7-tab Tensa Studio UI and install \`tensa\` to ~/.cargo/bin
+# Build embedded 9-tab Tensa Studio UI and install \`tensa\` to ~/.cargo/bin
 make install
 
 # Verify Metal 4 NAX backend (clean output, zero INFO noise)
@@ -2099,8 +2366,8 @@ cargo run --release -p tensa-ops --features cuda --example cuda_bench
 ./target/release/tensa serve --bind 0.0.0.0:8420`,
         },
         cli: {
-          en: "Unified On-Demand Model Lifecycle & All 7 Modalities",
-          zh: "统一按需显存生命周期与 7 大模态 CLI",
+          en: "Unified On-Demand Model Lifecycle & All Modalities",
+          zh: "统一按需显存生命周期与全模态 CLI",
           code: `# GPU & Model residency management
 tensa hardware
 tensa --verbose hardware
@@ -2112,16 +2379,20 @@ tensa unload --all
 
 # Multimodal one-liners (models load on demand automatically)
 tensa chat "Explain Rust's borrow checker in two sentences."
+tensa realtime --wav speech.wav "Answer concisely in spoken English."
+tensa decide -s "Refund requested for damaged item" --noul "Needs human escalation?"
+tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total over 50 USD?"
 tensa tts --model voxcpm2-8bit "Hello from Tensa native GPU inference." -o hello.wav
 tensa asr hello.wav --dual
 tensa music --preset lofi-rain --duration 30 -o track.wav
 tensa video "A golden retriever running through sunlit autumn leaves" --frames 97 -o clip.mp4
+tensa image "A minimalist ceramic teapot in morning sunlight" -o teapot.png
 tensa svg icon.png --max-tokens 1024 -o icon.svg`,
         },
         claude: {
           en: "Claude Code + OpenAI + Zero-Prefill State Forking",
           zh: "直连 Claude Code、OpenAI 协议与 6.51 ms 状态分叉",
-          code: `# 1. Launch server + embedded 7-tab Studio UI
+          code: `# 1. Launch server + embedded 9-tab Studio UI
 tensa serve --open
 
 # 2. Point Claude Code directly at local tensa (Anthropic /v1/messages)
@@ -2142,8 +2413,8 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         nav_arch: "系统架构",
         nav_data: "原始 JSON",
         hero_badge: "纯 Rust · 零 Python · 零 MLX · Apple Metal 4 NAX + NVIDIA CUDA SM80+",
-        hero_title: "一套原生 GPU 推理平台，统一驾驭 7 大多模态模型家族。",
-        hero_lead: "大语言模型、双轨语音识别、48 kHz 高保真语音合成、情感音色克隆、立体声音乐、音视频联合生成与图像语义矢量化——全部收敛到单个 Rust CLI、内嵌 7 标签页 Studio 工作台与冷启动/卸载均归零 0.00 GiB 的按需显存调度引擎。",
+        hero_title: "一套原生 GPU 推理平台，统一驾驭 10 大多模态模型家族。",
+        hero_lead: "大语言模型、全双工实时语音对话、System-1 文本与多图结构化决策、双轨语音识别、48 kHz 语音合成、情感音色克隆、立体声音乐、音视频联合生成、文生图与图像矢量化——全部收敛到单个 Rust CLI、内嵌 9 标签页 Studio 工作台与冷启动/卸载均归零 0.00 GiB 的按需显存引擎。",
         cta_hub: "按模型切换查看架构与评测",
         cta_start: "快速开始",
         kpi1_l: "同机 A100-80GB HTTP/SSE 横评",
@@ -2152,8 +2423,8 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         kpi2_s: "HTTP B=32：异构 2,432 / 同题 3,503（突发 4,030）· 引擎 B=32 K=2：异构 3,257 / 峰值 4,392 tok/s",
         kpi3_l: "Apple M5 Pro 64 GB（Metal 4 NAX）",
         kpi3_s: "同权重单路较 mlx-vlm 快 3.86×；B=8 无损 8b 达 315 tok/s（HTTP 259 / temp=0.7 254）",
-        kpi4_l: "全 7 大模型验证零泄漏卸载",
-        kpi4_s: "单二进制内嵌 7 标签页 Studio；所有模型卸载后 GPU 占用严格归零",
+        kpi4_l: "全 10 大模型零泄漏按需调度",
+        kpi4_s: "单二进制内嵌 9 标签页 Studio（含 Realtime 与 Decide）；所有模型卸载严格归零",
         hub_eyebrow: "多标签交互式模型与评测中心",
         hub_title: "切换 Tab 查看每个模型的架构特性、严格同口径实测图表与 CLI / API 用法。",
         hub_desc: "每一张图表都强制遵循单一口径：同一块 GPU、同一协议层（端到端 HTTP/SSE 绝不与纯引擎微基准混排）、同一并发分布（异构 Distinct 多用户请求绝不与同题 SamePrompt 突发混比）。所有原始测试数据归档于 <code>benchmarks/results/</code>。",
@@ -2169,6 +2440,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         th_vram: "常驻 → 卸载显存",
         btn_inspect: "查看详情 →",
         cap_qwen4: "大语言模型 / 深度推理 / 编程",
+        cap_fish: "全双工实时语音对话（ATD + Thinker）",
+        cap_decider: "System-1 文本与多图结构化决策路由",
+        cuda_ready_pending: "SM80+ 内核已就绪（待 A100 补测）",
         cap_asr: "双轨语音识别 + 10 ms 词级对齐",
         cap_vox: "48 kHz 零样本 TTS + 音色设计",
         cap_itts: "8 类情感导演 TTS + 零样本克隆",
@@ -2239,6 +2513,16 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         svg_c1_f: "Apple M5 Pro 上优化后的 64 专家 MoE 解码从 225.1 提升至 <strong>276.4 tok/s（Q8）</strong>与 <strong>368.4 tok/s（Q4）</strong>，32/32 逐词元 EXACT 一致。",
         svg_c2_t: "端到端矢量化总耗时（整图 Trace，越低越快）",
         svg_c2_f: "DeepEncoder SAM+CLIP 视觉塔融合（<strong>6.46×</strong>）与批处理 MoE Prefill（<strong>7.49×</strong>）将 A100-80GB Q8 端到端由 3.22 s 压至 <strong>1.66 s（1.94×）</strong>，M5 Pro 由 8.14 s 压至 <strong>2.60 s（Q8）</strong> / <strong>2.18 s（Q4）</strong>。",
+        fish_desc: "跳过 ASR 的端到端全双工语音对话 Agent：组合 0.6B 因果音频编码器 + 32 层 4B GDN/GQA 流式轮次检测（<code>ATD</code>，320 ms 分块，26/26 100% 黄金对齐）、40 层 35B-A3B 语音直入思考与原生 XML 工具调用大脑（<code>Thinker</code>）及 <code>VoxCPM2</code> 48 kHz 流式语音合成，提供 OpenAI Realtime GA WebSocket（<code>/v1/realtime</code>）与 Studio <code>Realtime</code> 通话页。",
+        fish_c1_t: "Fish ATD 320 ms 流式分块延迟演进（Apple M5 Pro Metal 4 NAX）",
+        fish_c1_f: "单颗笔记本端 Apple M5 Pro 上，<code>fish-atd</code> 每 320 ms 分块仅需 <strong>63.31 ms</strong>（<strong>5.05× 实时</strong>，逼近 H200 PyTorch 56 ms 参考值），全部 <strong>26/26（100%）</strong> 原始/聚合/状态机输出完全一致，<code>max_logit_diff = 0.1250</code>。",
+        fish_c2_t: "Fish Thinker 4-bit（35B-A3B + 0.6B 音频编码器）语音直入稳态实测",
+        fish_c2_f: "归档：<code>benchmarks/results/2026-12-16-m5-pro-fish-realtime.json</code>。全双工三模型组合（ATD + Thinker + VoxCPM2）总占用 <strong>30.3 GiB</strong>，稳落 64 GB 统一内存预算内；SM80+ Tensor Core CUDA 内核已就绪，待 A100 容量恢复补测。",
+        dec_desc: "纯 Rust Gemma 4（E2B / E4B / 12B / 31B）校准结构化决策、路由、护栏与评分引擎（<code>noul</code> / <code>choice</code> / <code>score</code>），完整内置 Gemma 4 <code>vision_tower</code> + <code>embed_vision</code> 多模态图像支持。集成 KV-Shared 无损末位切片（3× FLOP 削减）、零拷贝多题共享前缀 SDPA 及硬件 FlashAttention-2（Metal 4 NAX 直接 <code>BK=64</code> + CUDA SM80 <code>m16n8k16</code>）。",
+        dec_c1_t: "多模态视觉优化演进 — 单图 1 题（2,394 Patches + 368 tok）",
+        dec_c1_f: "<strong>端到端多模态提速 2.30×：</strong>单图 1 题耗时由 289.14 ms 降至 <strong>125.85 ms</strong>（min 125.68 ms），单图 10 题由 383.94 ms 降至 <strong>217.99 ms（21.80 ms/题）</strong>，官方 <strong>490/490</strong> 词元与图像 Span 100% 对齐。",
+        dec_c2_t: "纯文本路由与共享前缀批处理扩展（Apple M5 Pro Metal 4 NAX）",
+        dec_c2_f: "归档：<code>benchmarks/results/2026-12-16-m5-pro-strands-decider-p2.json</code>。单题纯文本在笔记本 M5 Pro 上仅 <strong>32.8 ms</strong>（约为官方 H100 PyTorch ~62 ms 的 1.9× 速度）；SM80+ Tensor Core CUDA 内核已就绪，待 A100 容量恢复补测。",
         u_cli: "CLI 命令行用法",
         u_api: "Claude Code 与 HTTP API",
         u_api_std: "OpenAI 兼容语音转写 API",
@@ -2246,6 +2530,8 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         u_api_itts: "HTTP 语音合成与音色库 API",
         u_api_job: "异步任务提交与 SSE 进度流",
         u_api_svg: "异步任务与实时 SVG 流式 API",
+        u_api_fish: "OpenAI Realtime GA WebSocket 与 Studio",
+        u_api_dec: "结构化决策 HTTP API",
         copy: "复制",
         qs_eyebrow: "快速开始与统一 CLI",
         qs_title: "零 Python，单二进制，安静清爽的 CLI。",
@@ -2260,11 +2546,11 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         p1_t: "零泄漏 GPU 显存治理",
         p1_d: "冷启动 0.00 GiB，并发首请求自动 singleflight 合并，支持 TTL/LRU 驱逐，并通过 <code>cuMemPoolTrimTo(0)</code> 与 Metal 常驻集回收严格归零。",
         p2_t: "全仓复用 <code>tensa-ops</code> 内核",
-        p2_d: "249+ CUDA 内核（SM80 <code>cp.async</code>、<code>ldmatrix.x4</code>、<code>lop3.b32</code> Marlin、Implicit-GEMM Conv1d）与 AOT Metal 4 NAX 算子在 7 大模型间深度复用。",
+        p2_d: "260+ CUDA 内核（SM80 <code>cp.async</code>、<code>ldmatrix.x4</code>、<code>lop3.b32</code> Marlin、FlashAttention-2、Implicit-GEMM Conv1d）与 AOT Metal 4 NAX 算子在全部 10 大模型家族间深度复用。",
         p3_t: "热路径零分配与恒定图",
         p3_d: "槽表间接寻址使动态连续批处理下的 CUDA Graph 保持 100% 恒定；异步文件流与 <code>spawn_blocking</code> I/O 保持 Tokio 零阻塞。",
-        p4_t: "单二进制内嵌 7 标签页 Studio",
-        p4_d: "内置 React 19 工作台，涵盖 Chat、Speech、Transcribe、Music、Video、SVG 与 Models 实时显存面板，执行 <code>tensa serve --open</code> 即开即用。",
+        p4_t: "单二进制内嵌 9 标签页 Studio",
+        p4_d: "内置 React 19 工作台，涵盖 Chat、Realtime、Decide（文本 + 多图）、Speech、Transcribe、Music、Video、SVG 与 Runtime 实时显存面板，执行 <code>tensa serve --open</code> 即开即用。",
         foot_desc: "MIT 开源许可 · 纯 Rust 多模态 GPU 推理平台 · Copyright © 2025–2026 Tyr Chen"
       };
 
