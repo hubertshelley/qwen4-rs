@@ -406,6 +406,50 @@ impl Backend for CudaContext {
         Ok(buf)
     }
 
+    fn device_buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<CudaBuffer> {
+        let mut buf = self.alloc_buffer(size_of_val(data), Placement::Device)?;
+        self.write_device_slice(&mut buf, data)?;
+        Ok(buf)
+    }
+
+    fn write_device_slice<T: Copy>(&self, buf: &mut CudaBuffer, data: &[T]) -> Result<()> {
+        let len_bytes = size_of_val(data);
+        if len_bytes == 0 {
+            return Ok(());
+        }
+        if len_bytes > buf.len_bytes() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaContext::write_device_slice",
+                reason: format!(
+                    "write of {len_bytes} bytes exceeds buffer capacity {} bytes",
+                    buf.len_bytes()
+                ),
+            });
+        }
+        if buf.allocation().placement() == Placement::Host {
+            return buf.write_slice(data);
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let ptr = buf.view().device_ptr();
+        // SAFETY: `buf` owns a live device range of at least `len_bytes`; `data` is a valid host
+        // slice of `len_bytes` bytes; CUDA copies pageable host memory into its staging buffer
+        // before `cuMemcpyHtoDAsync` returns, while ordering the device write on `self.stream`.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                ptr,
+                data.as_ptr().cast::<std::ffi::c_void>(),
+                len_bytes,
+                self.stream.cu_stream(),
+            )
+        }
+        .result()
+        .map_err(|err| BackendError::Execution(format!("cuMemcpyHtoDAsync failed: {err}")))?;
+        Ok(())
+    }
+
     fn alloc_filled_u32_buffer(
         &self,
         count: usize,

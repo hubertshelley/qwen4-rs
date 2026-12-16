@@ -55,7 +55,7 @@
 完整多 Tab 交互式可视化图表与各模型用法指南请查看 **[Tensa GitHub Pages](https://tyrchen.github.io/tensa/#models-hub)**。下文所有数据均在**真实硬件直接实测**并归档于 [`benchmarks/results/`](benchmarks/README.md)。
 
 > **同口径阅读原则（绝不混用口径）：**
-> - **单一统一硬件口径**：全部 7 大模型及全部竞品（`vLLM`、`Ollama`、`faster-whisper`、`PyTorch Whisper`）的 CUDA 实测统一运行于 **NVIDIA A100-SXM4-80GB（`2,039 GB/s`）**；Apple Silicon 实测统一运行于 **Apple M5 Pro 64 GB（`307 GB/s`）**，全站零混用。
+> - **严格标注硬件口径**：前 7 大核心模型及全部竞品（`vLLM`、`Ollama`、`faster-whisper`、`PyTorch Whisper`）统一运行于 **NVIDIA A100-SXM4-80GB（`2,039 GB/s`）**；最新接入的 **`Fish Realtime1-Mini`** 与 **`Strands Decider v2`** 运行于 **NVIDIA RTX PRO 6000 Blackwell（G4 96 GB，SM 12.0）** 并显式标注 `[G4 Blackwell]`；Apple Silicon 实测统一运行于 **Apple M5 Pro 64 GB（`307 GB/s`）**，全站零隐式混用。
 > - **协议层绝不混排**：端到端 **HTTP/SSE**（`tensa serve`，含分词、Prefill、调度与流式传输）始终与 **纯引擎解码循环**（128 步微基准上限）分开制表。
 > - **并发负载绝不交叉对比**：**异构（Distinct）**指 `B` 个不同用户的独立 Prompt（MoE 专家高度分散，贴近真实多租户服务）；**同题（SamePrompt）**指 `B` 路相同 Prompt 的突发流量。竞品基线严格使用完全一致的 32 条提示词与负载类型。
 
@@ -63,11 +63,11 @@
 
 以下所有已测模型均通过单一纯 Rust 二进制端到端跑通，并验证 `tensa unload --all` 彻底归零显存（`-> 0.00 GiB`）：
 
-| 模型家族 | 温态实测负载 | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA A100-SXM4-80GB（CUDA SM80+） | 常驻 → 卸载显存 |
+| 模型家族 | 温态实测负载 | Apple M5 Pro 64 GB（Metal 4 NAX） | NVIDIA CUDA（`A100-80GB` / `G4 Blackwell`） | 常驻 → 卸载显存 |
 | :--- | :--- | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与高并发 | **`132.2`**（`B=1` MTP）· **`258.9`**（`B=8` HTTP，`254.4` `temp=0.7`） | **`265.9`**（`B=1`，`2.10×` vLLM）· **`2,431.6`** 异构（`1.23×` vLLM；`2,270.5` `t0.7`）· **`3,503.1`** 同题（`1.60×` vLLM；突发 `4,030.0`）（`B=32`） | `31.9–32.9 GiB -> 0.00 GiB` |
-| **`Fish Realtime1-Mini`** | ATD 320 ms 分块 + Thinker 4-bit 语音直入 | ATD **`63.31 ms`**（**`5.05×` 实时**，26/26 100%）· Thinker TTFT **`336.4 ms`**，**`107.2 tok/s`** | SM80+ Tensor Core 内核就绪 *（待 A100 容量恢复补测）* | `9.06` / `19.40 GiB -> 0.00 GiB` |
-| **`Strands Decider v2`**（`E2B`） | 文本 + Vision Tower 多模态结构化路由 | 文本 **`32.80 ms`**（1 题）· **`256.28 ms`**（30 题，`8.54 ms/题`）· 图像 **`125.85 ms`**（1 题，**2.30×**）· **`217.99 ms`**（10 题） | SM80+ FlashAttention-2 内核就绪 *（待 A100 容量恢复补测）* | `8.94 GiB -> 0.00 GiB` |
+| **`Qwen4-35B-A3B`** | HTTP/SSE 单路与高并发 | **`132.2`**（`B=1` MTP）· **`258.9`**（`B=8` HTTP，`254.4` `temp=0.7`） | **`265.9`**（`B=1`，`2.10×` vLLM）· **`2,431.6`** 异构（`1.23×` vLLM；`2,270.5` `t0.7`）· **`3,503.1`** 同题（`1.60×` vLLM；突发 `4,030.0`）（`B=32`，A100） | `31.9–32.9 GiB -> 0.00 GiB` |
+| **`Fish Realtime1-Mini`** | ATD 320 ms 分块 + Thinker 4-bit 语音直入 | ATD **`63.31 ms`**（**`5.05×` 实时**，26/26 100%）· Thinker TTFT **`336.4 ms`**，**`107.2 tok/s`** | `[G4 Blackwell]` ATD **`14.15 ms`**（**`22.61×` 实时**，快于 H200 PyTorch 56 ms **`3.96×`**，26/26）· Thinker TTFT **`134.7 ms`**，**`296.9 tok/s`** | `9.06` / `19.40 GiB -> 0.00 GiB` |
+| **`Strands Decider v2`**（`E2B`） | 文本 + Vision Tower 多模态结构化路由 | 文本 **`32.80 ms`**（1 题）· **`256.28 ms`**（30 题，`8.54 ms/题`）· 图像 **`125.85 ms`**（1 题，**2.30×**）· **`217.99 ms`**（10 题） | `[G4 Blackwell]` 文本 **`9.03 ms`**（1 题，较 R0 **13.6×**）· **`39.54 ms`**（30 题，**`1.32 ms/题`**，`68.2k tok/s`）· 图像 **`29.98 ms`**（1 题）· **`44.98 ms`**（10 题，490/490） | `8.94 GiB -> 0.00 GiB` |
 | **`Cohere Transcribe 2.0 Nano`** | 单次编码双轨逐字+净化 ASR | **`48.4–50.5 ms`**（`99–103×`，BF16 引擎）· **`43.2 ms`**（`116×`，Q4）· `130.7×`（9.97 s） | **`74.8 ms`** 双轨（`77.0×` 实时，`2.09×` `faster-whisper`）· `77.1 ms` 单轨（5.76 s） | `1.17–1.57 GiB -> 0.00 GiB` |
 | **`VoxCPM2-8bit`** | 48 kHz 语音合成（4.6–7.2 s） | **`1.06–1.64 s`**（**`4.36–4.42×` 实时**，快于 `mlx-audio` `1.44×`） | **`4.40×` 实时**（`1.17 s` / `5.12 s` 音频，较前版 `3.96×` +11%） | `3.06–3.57 GiB -> 0.00 GiB` |
 | **`IndexTTS-2.5`** | 零样本音色克隆 + BigVGANv2 | **`1.99 s`** / `6.40 s` 音频（**`3.21×` 实时**，提速 `3.52×`） | **`3.65×` 实时**（`1.40 s` / `5.12 s` 音频，较前版 `5.19 s` 提速 **`3.44×`**） | `2.15–3.59 GiB -> 0.00 GiB` |

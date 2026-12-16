@@ -85,7 +85,7 @@ fn test_should_verify_real_thinker_4bit_speech_in_on_gpu() {
     #[cfg(target_os = "macos")]
     let dev = Arc::new(ActiveBackend::new().expect("MetalContext"));
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-    let dev = Arc::new(ActiveBackend::new(0).expect("CudaContext"));
+    let dev = Arc::new(ActiveBackend::with_ordinal(0).expect("CudaContext"));
 
     let t_load = Instant::now();
     let model = FishThinkerModel::load(dev.clone(), &thinker_dir).expect("load FishThinkerModel");

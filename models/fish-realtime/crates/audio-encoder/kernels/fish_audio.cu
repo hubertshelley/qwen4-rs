@@ -224,18 +224,35 @@ Q4_KERNEL bf16_gemm_bias_sg(
     __shared__ bfloat sB[BN * BK];
 
     float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    bool k_aligned8 = ((p.k & 7u) == 0u);
 
     for (uint k0 = 0u; k0 < p.k; k0 += BK) {
-        #pragma unroll
-        for (uint step = 0u; step < 8u; ++step) {
-            uint idx = tid + step * 128u;
-            uint r = idx >> 5;
-            uint c = idx & 31u;
+        if (k_aligned8 && (k0 + BK <= p.k)) {
+            // 128 threads x 8 bf16 (uint4) = 1024 bf16 = full 32x32 tile in 1 load!
+            uint r = tid >> 2;         // 0..31
+            uint c8 = (tid & 3u) << 3; // 0, 8, 16, 24
             uint gr = row0 + r;
             uint gc = col0 + r;
-            uint gk = k0 + c;
-            sA[idx] = (gr < p.m && gk < p.k) ? x[size_t(gr) * size_t(p.k) + gk] : bfloat(0.0f);
-            sB[idx] = (gc < p.n && gk < p.k) ? w[size_t(gc) * size_t(p.k) + gk] : bfloat(0.0f);
+            uint4 va = (gr < p.m)
+                ? __ldg(reinterpret_cast<const uint4*>(x + size_t(gr) * size_t(p.k) + k0 + c8))
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint4 vb = (gc < p.n)
+                ? __ldg(reinterpret_cast<const uint4*>(w + size_t(gc) * size_t(p.k) + k0 + c8))
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(sA + r * BK + c8) = va;
+            *reinterpret_cast<uint4*>(sB + r * BK + c8) = vb;
+        } else {
+            #pragma unroll
+            for (uint step = 0u; step < 8u; ++step) {
+                uint idx = tid + step * 128u;
+                uint r = idx >> 5;
+                uint c = idx & 31u;
+                uint gr = row0 + r;
+                uint gc = col0 + r;
+                uint gk = k0 + c;
+                sA[idx] = (gr < p.m && gk < p.k) ? x[size_t(gr) * size_t(p.k) + gk] : bfloat(0.0f);
+                sB[idx] = (gc < p.n && gk < p.k) ? w[size_t(gc) * size_t(p.k) + gk] : bfloat(0.0f);
+            }
         }
         __syncthreads();
 
@@ -679,6 +696,169 @@ Q4_KERNEL splice_rows_bf16(
     uint sr = src_rows[s];
     dst[size_t(dr) * size_t(p.d) + size_t(d)] = src[size_t(sr) * size_t(p.d) + size_t(d)];
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// SM80+ Zero-Barrier 4-Warp Split-K Tensor Core BF16 GEMM (`BM=16, BN=16, BK=32`).
+// Launches `ceil(N / 16) * ceil(M / 16)` blocks (160..1152 CTAs, saturating all 108..188 SMs!),
+// splits K across 4 warps with ZERO __syncthreads() inside the K-loop, and does 1 final 4 KiB
+// SMEM reduction. Crushes small/medium-M (M=2..64) ATD (M=8) and AudioEncoder (M=39) workloads!
+// Grid: (ceil(N / 16), ceil(M / 16), 1), Block: (128, 1, 1).
+Q4_KERNEL_BOUNDS(128, 4) bf16_gemm_m16n16_splitk_tc(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ x,
+    const bfloat* __restrict__ w,
+    const bfloat* __restrict__ bias,
+    bfloat* __restrict__ out,
+    const fish_audio_detail::LinearParams p
+) {
+    constexpr uint BM = 16u;
+    constexpr uint BN = 16u;
+    constexpr uint BK = 32u;
+    uint3 tgid = q4_tgid();
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) {
+        return;
+    }
+    uint tid = thread_index_in_threadgroup();
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint gid = lane >> 2;  // 0..7
+    uint tid4 = lane & 3u; // 0..3
+
+    uint r0 = row0 + gid;
+    uint r1 = r0 + 8u;
+    uint c0 = col0 + gid;
+    uint c1 = c0 + 8u;
+
+    const bfloat* x0 = (r0 < p.m) ? (x + size_t(r0) * size_t(p.k)) : nullptr;
+    const bfloat* x1 = (r1 < p.m) ? (x + size_t(r1) * size_t(p.k)) : nullptr;
+    const bfloat* w0 = (c0 < p.n) ? (w + size_t(c0) * size_t(p.k)) : nullptr;
+    const bfloat* w1 = (c1 < p.n) ? (w + size_t(c1) * size_t(p.k)) : nullptr;
+
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // Per-warp 1 KiB weight SMEM (4 KiB total) so each warp streams W via 128-bit coalesced
+    // `uint4` loads (2 loads/lane = full 16x32 tile) with ZERO cross-warp `__syncthreads()`!
+    __shared__ bfloat sW[4][BN * BK];
+    bfloat* my_sW = sW[warp_id];
+
+    if ((p.k & 15u) == 0u) {
+        uint w_r0 = lane >> 2;         // 0..7
+        uint w_r1 = w_r0 + 8u;         // 8..15
+        uint w_c8 = (lane & 3u) << 3;  // 0, 8, 16, 24
+        uint gc_a = col0 + w_r0;
+        uint gc_b = col0 + w_r1;
+        const bfloat* wa_ptr = (gc_a < p.n) ? (w + size_t(gc_a) * size_t(p.k)) : nullptr;
+        const bfloat* wb_ptr = (gc_b < p.n) ? (w + size_t(gc_b) * size_t(p.k)) : nullptr;
+
+        for (uint k0 = warp_id * BK; k0 < p.k; k0 += 4u * BK) {
+            uint4 va = (wa_ptr != nullptr && (k0 + w_c8 + 8u <= p.k))
+                ? __ldg(reinterpret_cast<const uint4*>(wa_ptr + k0 + w_c8))
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint4 vb = (wb_ptr != nullptr && (k0 + w_c8 + 8u <= p.k))
+                ? __ldg(reinterpret_cast<const uint4*>(wb_ptr + k0 + w_c8))
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(my_sW + w_r0 * BK + w_c8) = va;
+            *reinterpret_cast<uint4*>(my_sW + w_r1 * BK + w_c8) = vb;
+            __syncwarp();
+
+            #pragma unroll
+            for (uint kt = 0u; kt < 2u; ++kt) {
+                uint kk = k0 + kt * 16u;
+                if (kk >= p.k) break;
+                uint k_lo = kk + tid4 * 2u;
+                uint k_hi = k_lo + 8u;
+                uint sk_lo = kt * 16u + tid4 * 2u;
+                uint sk_hi = sk_lo + 8u;
+
+                uint a_frag[4];
+                if (x0 != nullptr) {
+                    a_frag[0] = __ldg(reinterpret_cast<const uint*>(x0 + k_lo));
+                    a_frag[2] = __ldg(reinterpret_cast<const uint*>(x0 + k_hi));
+                } else {
+                    a_frag[0] = 0u;
+                    a_frag[2] = 0u;
+                }
+                if (x1 != nullptr) {
+                    a_frag[1] = __ldg(reinterpret_cast<const uint*>(x1 + k_lo));
+                    a_frag[3] = __ldg(reinterpret_cast<const uint*>(x1 + k_hi));
+                } else {
+                    a_frag[1] = 0u;
+                    a_frag[3] = 0u;
+                }
+
+                uint b0[2];
+                b0[0] = *reinterpret_cast<const uint*>(my_sW + gid * BK + sk_lo);
+                b0[1] = *reinterpret_cast<const uint*>(my_sW + gid * BK + sk_hi);
+                fish_audio_detail::mma_m16n8k16_bf16(acc0, a_frag, b0, acc0);
+
+                uint b1[2];
+                b1[0] = *reinterpret_cast<const uint*>(my_sW + (gid + 8u) * BK + sk_lo);
+                b1[1] = *reinterpret_cast<const uint*>(my_sW + (gid + 8u) * BK + sk_hi);
+                fish_audio_detail::mma_m16n8k16_bf16(acc1, a_frag, b1, acc1);
+            }
+            __syncwarp();
+        }
+    } else {
+        auto load_pair = [&](const bfloat* ptr, uint off) -> uint {
+            if (ptr == nullptr || off >= p.k) return 0u;
+            bfloat v0 = ptr[off];
+            bfloat v1 = (off + 1u < p.k) ? ptr[off + 1u] : bfloat(0.0f);
+            return fish_audio_detail::pack_bf16x2(v0, v1);
+        };
+        for (uint k0 = warp_id * BK; k0 < p.k; k0 += 4u * BK) {
+            #pragma unroll
+            for (uint kt = 0u; kt < 2u; ++kt) {
+                uint kk = k0 + kt * 16u;
+                if (kk >= p.k) break;
+                uint k_lo = kk + tid4 * 2u;
+                uint k_hi = k_lo + 8u;
+                uint a_frag[4] = {
+                    load_pair(x0, k_lo), load_pair(x1, k_lo),
+                    load_pair(x0, k_hi), load_pair(x1, k_hi)
+                };
+                uint b0[2] = {load_pair(w0, k_lo), load_pair(w0, k_hi)};
+                fish_audio_detail::mma_m16n8k16_bf16(acc0, a_frag, b0, acc0);
+                uint b1[2] = {load_pair(w1, k_lo), load_pair(w1, k_hi)};
+                fish_audio_detail::mma_m16n8k16_bf16(acc1, a_frag, b1, acc1);
+            }
+        }
+    }
+
+    // Single 4 KiB SMEM reduction across the 4 K-split warps
+    __shared__ float partial[4][256];
+    float* wp = partial[warp_id];
+    uint lc0 = tid4 * 2u;
+    uint lc1 = 8u + tid4 * 2u;
+    wp[gid * 16u + lc0] = acc0[0];
+    wp[gid * 16u + lc0 + 1u] = acc0[1];
+    wp[(gid + 8u) * 16u + lc0] = acc0[2];
+    wp[(gid + 8u) * 16u + lc0 + 1u] = acc0[3];
+    wp[gid * 16u + lc1] = acc1[0];
+    wp[gid * 16u + lc1 + 1u] = acc1[1];
+    wp[(gid + 8u) * 16u + lc1] = acc1[2];
+    wp[(gid + 8u) * 16u + lc1 + 1u] = acc1[3];
+    __syncthreads();
+
+    // 128 threads x 2 elements = 256 outputs
+    #pragma unroll
+    for (uint step = 0u; step < 2u; ++step) {
+        uint idx = tid + step * 128u;
+        uint lm = idx >> 4;
+        uint ln = idx & 15u;
+        uint gr = row0 + lm;
+        uint gc = col0 + ln;
+        if (gr < p.m && gc < p.n) {
+            float v = partial[0][idx] + partial[1][idx] + partial[2][idx] + partial[3][idx];
+            if (p.has_bias != 0u) v += float(bias[gc]);
+            if (p.apply_gelu != 0u) v = fish_audio_detail::fish_gelu(v);
+            out[size_t(gr) * size_t(p.n) + size_t(gc)] = bfloat(v);
+        }
+    }
+}
+#endif
 
 #undef q4_gid
 #undef q4_tgid

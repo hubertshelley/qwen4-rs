@@ -155,6 +155,7 @@ pub struct ThinkerCache<B: Backend> {
     final_norm_last: B::Buffer,
     logits_last: B::Buffer,
     argmax_out: B::Buffer,
+    token_ids_buf: B::Buffer,
 }
 
 impl<B: Backend> ThinkerCache<B> {
@@ -245,6 +246,7 @@ impl<B: Backend> ThinkerCache<B> {
             final_norm_last: dev.alloc_buffer(d * 2, Placement::Device)?,
             logits_last: dev.alloc_buffer(tc.vocab_size * 2, Placement::Device)?,
             argmax_out: dev.alloc_buffer(4, Placement::Host)?,
+            token_ids_buf: dev.device_buffer_from_slice(&vec![0u32; s])?,
         })
     }
 
@@ -308,6 +310,7 @@ pub struct FishThinkerModel<B: Backend> {
     lm_head: FishLinear<B>,
     tokenizer: Option<Tokenizer>,
     memory_bytes: usize,
+    _residency: B::Residency,
 }
 
 impl<B: Backend> std::fmt::Debug for FishThinkerModel<B> {
@@ -572,6 +575,46 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
             };
         }
 
+        let mut weight_bufs: Vec<&B::Buffer> = Vec::with_capacity(1024);
+        audio_encoder.collect_weight_buffers(&mut weight_bufs);
+        embed_tokens.collect_buffers(&mut weight_bufs);
+        weight_bufs.push(&final_norm);
+        lm_head.collect_buffers(&mut weight_bufs);
+        for l in &layers {
+            weight_bufs.push(&l.input_ln);
+            weight_bufs.push(&l.post_attn_ln);
+            match &l.mixer {
+                ThinkerMixer::Gdn(g) => {
+                    g.in_proj.collect_buffers(&mut weight_bufs);
+                    weight_bufs.push(&g.conv_w);
+                    weight_bufs.push(&g.a_log);
+                    weight_bufs.push(&g.dt_bias);
+                    weight_bufs.push(&g.norm_w);
+                    g.out_proj.collect_buffers(&mut weight_bufs);
+                }
+                ThinkerMixer::Gqa(q) => {
+                    q.in_proj.collect_buffers(&mut weight_bufs);
+                    weight_bufs.push(&q.q_norm);
+                    weight_bufs.push(&q.k_norm);
+                    q.o_proj.collect_buffers(&mut weight_bufs);
+                }
+            }
+            weight_bufs.push(&l.moe.router_w);
+            weight_bufs.push(&l.moe.routed.gate_w);
+            weight_bufs.push(&l.moe.routed.gate_s);
+            weight_bufs.push(&l.moe.routed.gate_b);
+            weight_bufs.push(&l.moe.routed.up_w);
+            weight_bufs.push(&l.moe.routed.up_s);
+            weight_bufs.push(&l.moe.routed.up_b);
+            weight_bufs.push(&l.moe.routed.down_w);
+            weight_bufs.push(&l.moe.routed.down_s);
+            weight_bufs.push(&l.moe.routed.down_b);
+            l.moe.shared_gate_up.collect_buffers(&mut weight_bufs);
+            l.moe.shared_down.collect_buffers(&mut weight_bufs);
+            l.moe.shared_gate.collect_buffers(&mut weight_bufs);
+        }
+        let residency = dev.wire_buffers(&weight_bufs)?;
+
         Ok(Self {
             dev,
             config,
@@ -585,6 +628,7 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
             lm_head,
             tokenizer,
             memory_bytes,
+            _residency: residency,
         })
     }
 
@@ -880,14 +924,15 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
         };
         let sh_i = tc.shared_expert_intermediate_size as u32;
 
-        let ids_buf = self.dev.buffer_from_slice(token_ids)?;
+        self.dev
+            .write_device_slice(&mut cache.token_ids_buf, token_ids)?;
         let splice_bufs = match audio_splice {
             Some((audio_buf, dst_rows, src_rows)) => {
                 let count = dst_rows.len() as u32;
                 Some((
                     audio_buf,
-                    self.dev.buffer_from_slice(&dst_rows)?,
-                    self.dev.buffer_from_slice(&src_rows)?,
+                    self.dev.device_buffer_from_slice(&dst_rows)?,
+                    self.dev.device_buffer_from_slice(&src_rows)?,
                     count,
                 ))
             }
@@ -902,7 +947,7 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
                 self.audio_kernels.gather_rows(
                     &mut batch,
                     weight.view(),
-                    ids_buf.view(),
+                    cache.token_ids_buf.view(),
                     cache.hidden.view(),
                     s,
                     d,
@@ -911,7 +956,7 @@ impl<B: FishAudioBackend> FishThinkerModel<B> {
             FishLinear::Quant { weight, .. } => {
                 self.qwen_kernels.embedding_tile(
                     &mut batch,
-                    ids_buf.view(),
+                    cache.token_ids_buf.view(),
                     weight.w_q.view(),
                     weight.scales.view(),
                     weight.biases.view(),

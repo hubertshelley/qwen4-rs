@@ -1405,3 +1405,338 @@ TENSA_KERNEL vision_pool_scale_bf16(
     }
     out[static_cast<ulong>(soft_idx) * p.hidden_size + d] = f32_to_bf16(pooled);
 }
+
+// ---------------------------------------------------------------------------
+// 12. MQA-8 SM80+ Tensor Core FlashAttention-2 for Text Decider SDPA (D=256/512)
+// Processes ALL 8 query heads of 1 query simultaneously per CTA (128 threads = 4 warps
+// splitting D), sharing a single cp.async K/V load (8x less K/V VRAM traffic + full TC MMA!).
+// ---------------------------------------------------------------------------
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <uint D>
+__device__ __forceinline__ void mqa8_tc_sdpa_range(
+    const uint (&q_frag)[D / 64][4],
+    const bf16_t* __restrict__ k_src,
+    const bf16_t* __restrict__ v_src,
+    uint range_start,
+    uint range_end,
+    float scale,
+    bf16_t* sK,
+    bf16_t* sV,
+    float (&sS)[4][128],
+    float (&o_acc)[D / 32][4],
+    float& m_row,
+    float& l_row,
+    bool& has_any,
+    uint tid,
+    uint warp_id,
+    uint gid,
+    uint tid4
+) {
+    constexpr uint BK = 16u;
+    constexpr uint D_PER_WARP = D / 4u;
+    constexpr uint KT_STEPS = D_PER_WARP / 16u;
+    constexpr uint O_TILES = D_PER_WARP / 8u;
+    constexpr uint VEC8_PER_ROW = D / 8u;
+    constexpr uint TOTAL_VEC8 = BK * VEC8_PER_ROW;
+    constexpr uint CP_STEPS = TOTAL_VEC8 / 128u;
+    uint d_base = warp_id * D_PER_WARP;
+
+    for (uint k0 = range_start; k0 < range_end; k0 += BK) {
+        uint tile_len = min(BK, range_end - k0);
+#pragma unroll
+        for (uint step = 0u; step < CP_STEPS; ++step) {
+            uint idx = tid + step * 128u;
+            uint row = idx / VEC8_PER_ROW;
+            uint col8 = (idx % VEC8_PER_ROW) * 8u;
+            bool pred = (row < tile_len);
+            ulong kv_off = static_cast<ulong>(k0 + (pred ? row : 0u)) * D + col8;
+            tensa_cp_async_16_z(sK + row * D + col8, k_src + kv_off, pred);
+            tensa_cp_async_16_z(sV + row * D + col8, v_src + kv_off, pred);
+        }
+        tensa_cp_async_commit();
+        tensa_cp_async_wait_all();
+        __syncthreads();
+
+        // 1. Partial S[8, 16] = Q[8, D/4] @ K[16, D/4]^T on SM80 Tensor Cores
+        float s_part[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+        for (uint kt = 0u; kt < KT_STEPS; ++kt) {
+            uint kc0 = d_base + kt * 16u + tid4 * 2u;
+            uint kc1 = kc0 + 8u;
+#pragma unroll
+            for (uint nt = 0u; nt < 2u; ++nt) {
+                uint kr = nt * 8u + gid;
+                uint b_frag[2];
+                b_frag[0] = *reinterpret_cast<const uint*>(sK + kr * D + kc0);
+                b_frag[1] = *reinterpret_cast<const uint*>(sK + kr * D + kc1);
+                tensa_mma_m16n8k16_bf16(s_part[nt], q_frag[kt], b_frag, s_part[nt]);
+            }
+        }
+        uint col0 = tid4 * 2u;
+        uint col1 = col0 + 1u;
+        uint col2 = 8u + col0;
+        uint col3 = 8u + col1;
+        sS[warp_id][gid * 16u + col0] = s_part[0][0];
+        sS[warp_id][gid * 16u + col1] = s_part[0][1];
+        sS[warp_id][gid * 16u + col2] = s_part[1][0];
+        sS[warp_id][gid * 16u + col3] = s_part[1][1];
+        __syncthreads();
+
+        // 2. Reduce partial S across the 4 D-split warps + register-local online softmax
+        float sc0 = (col0 < tile_len)
+            ? ((sS[0][gid * 16u + col0] + sS[1][gid * 16u + col0] + sS[2][gid * 16u + col0] + sS[3][gid * 16u + col0]) * scale)
+            : -1e30f;
+        float sc1 = (col1 < tile_len)
+            ? ((sS[0][gid * 16u + col1] + sS[1][gid * 16u + col1] + sS[2][gid * 16u + col1] + sS[3][gid * 16u + col1]) * scale)
+            : -1e30f;
+        float sc2 = (col2 < tile_len)
+            ? ((sS[0][gid * 16u + col2] + sS[1][gid * 16u + col2] + sS[2][gid * 16u + col2] + sS[3][gid * 16u + col2]) * scale)
+            : -1e30f;
+        float sc3 = (col3 < tile_len)
+            ? ((sS[0][gid * 16u + col3] + sS[1][gid * 16u + col3] + sS[2][gid * 16u + col3] + sS[3][gid * 16u + col3]) * scale)
+            : -1e30f;
+
+        float tmax = fmaxf(fmaxf(sc0, sc1), fmaxf(sc2, sc3));
+        tmax = fmaxf(tmax, __shfl_xor_sync(TENSA_FULL_MASK, tmax, 1));
+        tmax = fmaxf(tmax, __shfl_xor_sync(TENSA_FULL_MASK, tmax, 2));
+
+        float m_new = has_any ? fmaxf(m_row, tmax) : tmax;
+        float alpha = has_any ? expf(m_row - m_new) : 0.0f;
+        m_row = m_new;
+        has_any = true;
+
+        float p0 = (col0 < tile_len) ? expf(sc0 - m_new) : 0.0f;
+        float p1 = (col1 < tile_len) ? expf(sc1 - m_new) : 0.0f;
+        float p2 = (col2 < tile_len) ? expf(sc2 - m_new) : 0.0f;
+        float p3 = (col3 < tile_len) ? expf(sc3 - m_new) : 0.0f;
+        float tsum = (p0 + p1) + (p2 + p3);
+        tsum += __shfl_xor_sync(TENSA_FULL_MASK, tsum, 1);
+        tsum += __shfl_xor_sync(TENSA_FULL_MASK, tsum, 2);
+        l_row = fmaf(l_row, alpha, tsum);
+
+        uint p_frag[4] = {
+            tensa_f32x2_to_bf16x2(p0, p1),
+            0u,
+            tensa_f32x2_to_bf16x2(p2, p3),
+            0u
+        };
+
+#pragma unroll
+        for (uint nt = 0u; nt < O_TILES; ++nt) {
+            o_acc[nt][0] *= alpha;
+            o_acc[nt][1] *= alpha;
+        }
+
+        // 3. Tensor Core O_acc[8, D/4] += P[8, 16] @ V[16, D/4]
+        uint vk0 = tid4 * 2u;
+        uint vk1 = vk0 + 8u;
+#pragma unroll
+        for (uint nt = 0u; nt < O_TILES; ++nt) {
+            uint vc = d_base + nt * 8u + gid;
+            uint b_frag[2];
+            b_frag[0] = tensa_pack_bf16x2(sV[vk0 * D + vc], sV[(vk0 + 1u) * D + vc]);
+            b_frag[1] = tensa_pack_bf16x2(sV[vk1 * D + vc], sV[(vk1 + 1u) * D + vc]);
+            tensa_mma_m16n8k16_bf16(o_acc[nt], p_frag, b_frag, o_acc[nt]);
+        }
+        __syncthreads();
+    }
+}
+
+template <uint D>
+__device__ __forceinline__ void prefix_bidir_sdpa_mqa8_impl(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    bf16_t* __restrict__ out,
+    PrefixBidirSdpaParams p,
+    uint q_idx
+) {
+    if (q_idx >= p.q_len) return;
+    constexpr uint D_PER_WARP = D / 4u;
+    constexpr uint KT_STEPS = D_PER_WARP / 16u;
+    constexpr uint O_TILES = D_PER_WARP / 8u;
+    uint tid = thread_index_in_threadgroup();
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint gid = lane >> 2;
+    uint tid4 = lane & 3u;
+    uint d_base = warp_id * D_PER_WARP;
+
+    const bf16_t* q_row = q + (static_cast<ulong>(q_idx) * 8ull + gid) * D + d_base;
+    uint q_frag[KT_STEPS][4];
+#pragma unroll
+    for (uint kt = 0u; kt < KT_STEPS; ++kt) {
+        uint c0 = kt * 16u + tid4 * 2u;
+        q_frag[kt][0] = __ldg(reinterpret_cast<const uint*>(q_row + c0));
+        q_frag[kt][1] = 0u;
+        q_frag[kt][2] = __ldg(reinterpret_cast<const uint*>(q_row + c0 + 8u));
+        q_frag[kt][3] = 0u;
+    }
+
+    float o_acc[O_TILES][4];
+#pragma unroll
+    for (uint nt = 0u; nt < O_TILES; ++nt) {
+        o_acc[nt][0] = 0.0f;
+        o_acc[nt][1] = 0.0f;
+        o_acc[nt][2] = 0.0f;
+        o_acc[nt][3] = 0.0f;
+    }
+    float m_row = -1e30f;
+    float l_row = 0.0f;
+    bool has_any = false;
+
+    __shared__ bf16_t sK[16u * D];
+    __shared__ bf16_t sV[16u * D];
+    __shared__ float sS[4][128];
+
+    uint k_limit = (p.split > 0u && q_idx < p.split) ? p.split : p.kv_len;
+    mqa8_tc_sdpa_range<D>(
+        q_frag, k, v, 0u, k_limit, p.scale, sK, sV, sS, o_acc, m_row, l_row, has_any,
+        tid, warp_id, gid, tid4
+    );
+
+    float inv_l = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+    bf16_t* o_row = out + (static_cast<ulong>(q_idx) * 8ull + gid) * D + d_base;
+#pragma unroll
+    for (uint nt = 0u; nt < O_TILES; ++nt) {
+        uint col = nt * 8u + tid4 * 2u;
+        *reinterpret_cast<uint*>(o_row + col) =
+            tensa_f32x2_to_bf16x2(o_acc[nt][0] * inv_l, o_acc[nt][1] * inv_l);
+    }
+}
+
+template <uint D>
+__device__ __forceinline__ void shared_prefix_sdpa_mqa8_impl(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k_state,
+    const bf16_t* __restrict__ v_state,
+    const bf16_t* __restrict__ k_q,
+    const bf16_t* __restrict__ v_q,
+    const uint* __restrict__ q_owner,
+    const uint* __restrict__ q_starts,
+    const uint* __restrict__ q_lens,
+    bf16_t* __restrict__ out,
+    SharedPrefixSdpaParams p,
+    uint q_idx
+) {
+    if (q_idx >= p.total_q_tokens) return;
+    constexpr uint D_PER_WARP = D / 4u;
+    constexpr uint KT_STEPS = D_PER_WARP / 16u;
+    constexpr uint O_TILES = D_PER_WARP / 8u;
+    uint tid = thread_index_in_threadgroup();
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint gid = lane >> 2;
+    uint tid4 = lane & 3u;
+    uint d_base = warp_id * D_PER_WARP;
+
+    const bf16_t* q_row = q + (static_cast<ulong>(q_idx) * 8ull + gid) * D + d_base;
+    uint q_frag[KT_STEPS][4];
+#pragma unroll
+    for (uint kt = 0u; kt < KT_STEPS; ++kt) {
+        uint c0 = kt * 16u + tid4 * 2u;
+        q_frag[kt][0] = __ldg(reinterpret_cast<const uint*>(q_row + c0));
+        q_frag[kt][1] = 0u;
+        q_frag[kt][2] = __ldg(reinterpret_cast<const uint*>(q_row + c0 + 8u));
+        q_frag[kt][3] = 0u;
+    }
+
+    float o_acc[O_TILES][4];
+#pragma unroll
+    for (uint nt = 0u; nt < O_TILES; ++nt) {
+        o_acc[nt][0] = 0.0f;
+        o_acc[nt][1] = 0.0f;
+        o_acc[nt][2] = 0.0f;
+        o_acc[nt][3] = 0.0f;
+    }
+    float m_row = -1e30f;
+    float l_row = 0.0f;
+    bool has_any = false;
+
+    __shared__ bf16_t sK[16u * D];
+    __shared__ bf16_t sV[16u * D];
+    __shared__ float sS[4][128];
+
+    mqa8_tc_sdpa_range<D>(
+        q_frag, k_state, v_state, 0u, p.state_len, p.scale, sK, sV, sS, o_acc, m_row, l_row, has_any,
+        tid, warp_id, gid, tid4
+    );
+
+    uint owner = __ldg(q_owner + q_idx);
+    uint q_start = __ldg(q_starts + owner);
+    uint q_end = q_start + __ldg(q_lens + owner);
+    mqa8_tc_sdpa_range<D>(
+        q_frag, k_q, v_q, q_start, q_end, p.scale, sK, sV, sS, o_acc, m_row, l_row, has_any,
+        tid, warp_id, gid, tid4
+    );
+
+    float inv_l = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+    bf16_t* o_row = out + (static_cast<ulong>(q_idx) * 8ull + gid) * D + d_base;
+#pragma unroll
+    for (uint nt = 0u; nt < O_TILES; ++nt) {
+        uint col = nt * 8u + tid4 * 2u;
+        *reinterpret_cast<uint*>(o_row + col) =
+            tensa_f32x2_to_bf16x2(o_acc[nt][0] * inv_l, o_acc[nt][1] * inv_l);
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) prefix_bidir_sdpa_mqa8_d256_tc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    bf16_t* __restrict__ out,
+    PrefixBidirSdpaParams p
+) {
+    prefix_bidir_sdpa_mqa8_impl<256u>(q, k, v, out, p, threadgroup_position_in_grid().y);
+}
+
+TENSA_KERNEL_BOUNDS(128, 1) prefix_bidir_sdpa_mqa8_d512_tc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    bf16_t* __restrict__ out,
+    PrefixBidirSdpaParams p
+) {
+    prefix_bidir_sdpa_mqa8_impl<512u>(q, k, v, out, p, threadgroup_position_in_grid().y);
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) shared_prefix_sdpa_mqa8_d256_tc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k_state,
+    const bf16_t* __restrict__ v_state,
+    const bf16_t* __restrict__ k_q,
+    const bf16_t* __restrict__ v_q,
+    const uint* __restrict__ q_owner,
+    const uint* __restrict__ q_starts,
+    const uint* __restrict__ q_lens,
+    bf16_t* __restrict__ out,
+    SharedPrefixSdpaParams p
+) {
+    shared_prefix_sdpa_mqa8_impl<256u>(
+        q, k_state, v_state, k_q, v_q, q_owner, q_starts, q_lens, out, p,
+        threadgroup_position_in_grid().y
+    );
+}
+
+TENSA_KERNEL_BOUNDS(128, 1) shared_prefix_sdpa_mqa8_d512_tc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k_state,
+    const bf16_t* __restrict__ v_state,
+    const bf16_t* __restrict__ k_q,
+    const bf16_t* __restrict__ v_q,
+    const uint* __restrict__ q_owner,
+    const uint* __restrict__ q_starts,
+    const uint* __restrict__ q_lens,
+    bf16_t* __restrict__ out,
+    SharedPrefixSdpaParams p
+) {
+    shared_prefix_sdpa_mqa8_impl<512u>(
+        q, k_state, v_state, k_q, v_q, q_owner, q_starts, q_lens, out, p,
+        threadgroup_position_in_grid().y
+    );
+}
+#endif

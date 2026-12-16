@@ -652,7 +652,7 @@
                     <th data-i18n="th_model">Model Family</th>
                     <th data-i18n="th_cap">Modality &amp; Default Checkpoint</th>
                     <th class="num" data-i18n="th_m5">Apple M5 Pro 64 GB (Metal 4 NAX)</th>
-                    <th class="num" data-i18n="th_a100">NVIDIA A100-SXM4-80GB (CUDA SM80+)</th>
+                    <th class="num" data-i18n="th_a100">NVIDIA CUDA (A100-80GB / G4 Blackwell)</th>
                     <th class="num" data-i18n="th_vram">Loaded → Unload</th>
                     <th></th>
                   </tr>
@@ -670,7 +670,7 @@
                     <td><strong>Fish Realtime1-Mini</strong></td>
                     <td><span data-i18n="cap_fish">Full-Duplex Voice Agent (ATD + Thinker)</span><br /><code class="mono">realtime1-mini-atd + thinker-4bit</code></td>
                     <td class="num"><strong>63.31 ms</strong> ATD (5.05× RT, 26/26)<br /><span style="color:var(--muted)">Thinker 107.2 tok/s · TTFT 336 ms</span></td>
-                    <td class="num"><span style="color:var(--muted)" data-i18n="cuda_ready_pending">SM80+ TC ready (A100 bench pending)</span></td>
+                    <td class="num"><strong>14.15 ms</strong> ATD (22.6× RT · G4 Blackwell)<br /><span style="color:var(--muted)">Thinker 296.9 tok/s · TTFT 134.7 ms</span></td>
                     <td class="num">9.06 / 19.4 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="fish" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
@@ -678,7 +678,7 @@
                     <td><strong>Strands Decider v2</strong></td>
                     <td><span data-i18n="cap_decider">System-1 Decision &amp; Vision Routing</span><br /><code class="mono">strands-decider-E2B-gemma4-v2-2611</code></td>
                     <td class="num"><strong>32.8 ms</strong> 1q · <strong>256.3 ms</strong> 30q (8.5 ms/q)<br /><span style="color:var(--muted)">Image 125.9 ms (2.30×) · 490/490</span></td>
-                    <td class="num"><span style="color:var(--muted)" data-i18n="cuda_ready_pending">SM80+ FA2 ready (A100 bench pending)</span></td>
+                    <td class="num"><strong>9.03 ms</strong> 1q · <strong>39.5 ms</strong> 30q (68.2k tok/s)<br /><span style="color:var(--muted)">Image 30.0 ms · 490/490 · G4 Blackwell</span></td>
                     <td class="num">8.94 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="decider" data-i18n="btn_inspect">Inspect →</button></td>
                   </tr>
@@ -1987,9 +1987,11 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
                 </p>
                 <div class="pill-row">
                   <span class="pill metal">ATD 63.31 ms (5.05× RT)</span>
-                  <span class="pill accent">Thinker 107.2 tok/s · TTFT 336 ms</span>
-                  <span class="pill cuda">26/26 100% Golden Parity</span>
-                  <span class="pill purple">OpenAI Realtime GA WebSocket</span>
+                  <span class="pill cuda">G4 CUDA ATD 14.15 ms (22.6× RT)</span>
+                  <span class="pill cuda">G4 Thinker 296.9 tok/s · TTFT 134.7 ms</span>
+                  <span class="pill metal">M5 Pro ATD 63.31 ms (5.05× RT)</span>
+                  <span class="pill accent">M5 Pro Thinker 107.2 tok/s</span>
+                  <span class="pill purple">26/26 100% Golden · OpenAI Realtime GA</span>
                 </div>
               </div>
               <div class="spec-grid">
@@ -2015,55 +2017,65 @@ curl -N "http://127.0.0.1:8420/v1/jobs/${JOB_ID}/events"</code></pre>
             <div class="chart-grid-2">
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="fish_c1_t">Fish ATD Streaming 320 ms Chunk Latency (Apple M5 Pro Metal 4 NAX)</h4>
+                  <h4 data-i18n="fish_c1_t">Fish ATD Streaming 320 ms Chunk Latency — G4 Blackwell CUDA &amp; M5 Pro Metal</h4>
                 </div>
                 <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">RTX PRO 6000 Blackwell (G4 96 GB · SM120)</span>
                   <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
-                  <span class="scope-tag mode">fishaudio/realtime1-mini-atd (9.06 GiB BF16 · 26/26 Match)</span>
+                  <span class="scope-tag mode">26/26 Exact Parity</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa Round 2 (im2col SG GEMM Conv2d + BM=8 Linear, 0.94 s load)</span><span class="bar-val metal">63.31 ms (5.05× RT · 2.01× speedup)</span></div>
+                    <div class="bar-meta"><span class="bar-name">tensa CUDA R3 (G4 Blackwell · uint4 Split-K TC GEMM + Device H2D)</span><span class="bar-val cuda">14.15 ms (22.61× RT · 3.96× vs H200)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:11.1%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Official Reference (NVIDIA H200 PyTorch BF16)</span><span class="bar-val other">56.00 ms (5.71× RT)</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:44.0%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">tensa Metal R2 (M5 Pro · im2col SG GEMM Conv2d + BM=8 Linear)</span><span class="bar-val metal">63.31 ms (5.05× RT · 2.01× speedup)</span></div>
                     <div class="bar-track"><div class="bar-fill metal" style="width:49.8%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa Round 1 (BM=8 Register Linear + 32×32 SG GEMM)</span><span class="bar-val accent">108.38 ms (2.95× RT)</span></div>
-                    <div class="bar-track"><div class="bar-fill" style="width:85.3%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">tensa Initial Naive Conv2d + Scalar Linear Baseline</span><span class="bar-val other">127.13 ms (2.52× RT)</span></div>
+                    <div class="bar-meta"><span class="bar-name">tensa CUDA R0 (G4 Unwired UVM) / Metal R0 (M5 Pro Naive)</span><span class="bar-val other">65.44 ms (G4 R0) · 127.13 ms (M5 R0)</span></div>
                     <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="fish_c1_f">
-                  On a single laptop Apple M5 Pro, <code>fish-atd</code> hits <strong>63.31 ms</strong> per 320 ms chunk (<strong>5.05× realtime</strong>, approaching the 56 ms H200 PyTorch reference) with <strong>26/26 (100%)</strong> raw/aggregated/decoded parity and <code>max_logit_diff = 0.1250</code>.
+                  On <strong>NVIDIA RTX PRO 6000 Blackwell (G4 96 GB)</strong>, <code>fish-atd</code> drops 4.62× from 65.44 ms to <strong>14.15 ms</strong> (<strong>22.61× realtime</strong> — <strong>3.96× faster than the official H200 PyTorch 56 ms reference</strong>); on laptop M5 Pro it runs at <strong>63.31 ms (5.05× RT)</strong> with <strong>26/26 (100%)</strong> parity.
                 </div>
               </div>
 
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="fish_c2_t">Fish Thinker 4-bit (35B-A3B + 0.6B AudioEncoder) Speech-In Steady-State</h4>
+                  <h4 data-i18n="fish_c2_t">Fish Thinker 4-bit (35B-A3B + 0.6B AudioEncoder) — G4 Blackwell &amp; M5 Pro</h4>
                 </div>
                 <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">RTX PRO 6000 Blackwell (G4 96 GB · SM120)</span>
                   <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
-                  <span class="scope-tag mode">8.58 s WAV Direct Audio-In (19.40 GiB · 2.79 s load)</span>
+                  <span class="scope-tag mode">8.58 s WAV Direct Audio-In (19.40 GiB)</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Warm Speech-In Decode Throughput (3× steady-state)</span><span class="bar-val metal">107.2 tok/s</span></div>
-                    <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA — Warm Speech-In Decode (3× steady-state)</span><span class="bar-val cuda">296.9 tok/s (peak 297.0 · 2.35× vs R0)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:100%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Warm Speech-In TTFT (8.58 s audio → 145 tokens → 1st token)</span><span class="bar-val accent">336.4 ms (min 333.0 ms)</span></div>
-                    <div class="bar-track"><div class="bar-fill" style="width:33.6%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA — Warm Speech-In TTFT / &lt;think&gt; First Spoken</span><span class="bar-val cuda">134.7 ms (min 133.8 ms) / 281.5 ms</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:45.4%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Speech-In &lt;think&gt; QA (60 toks) / Native XML Tool Calling (26 toks)</span><span class="bar-val cuda">0.92 s (798 ms 1st spoken) / 0.69 s</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:79.8%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">Apple M5 Pro Metal 4 NAX — Warm Speech-In Decode (3× steady-state)</span><span class="bar-val metal">107.2 tok/s (TTFT 336.4 ms)</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:36.1%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA — Speech-In &lt;think&gt; QA (54t) / XML Tool Call (26t)</span><span class="bar-val accent">0.33 s / 0.22 s (vs M5 Pro 0.92 s / 0.69 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:28.0%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="fish_c2_f">
-                  Archive: <code>benchmarks/results/2026-12-16-m5-pro-fish-realtime.json</code>. Full duplex composite (ATD + Thinker + VoxCPM2) fits in <strong>30.3 GiB</strong> inside 64 GB unified memory; SM80+ Tensor Core CUDA kernels are implemented and ready for A100 benchmarking.
+                  Archives: <code>2026-12-16-g4-blackwell-cuda-decider-fish.json</code> &amp; <code>2026-12-16-m5-pro-fish-realtime.json</code>. Full duplex composite (ATD + Thinker + VoxCPM2) fits in <strong>30.3 GiB</strong> inside 64 GB unified memory or 96 GB G4 VRAM with <code>0.00 GiB</code> unload.
                 </div>
               </div>
             </div>
@@ -2102,10 +2114,10 @@ tensa serve --open
                   Pure-Rust Gemma 4 (E2B / E4B / 12B / 31B) calibrated decision, routing, guardrail, and scoring engine (<code>noul</code> / <code>choice</code> / <code>score</code>) with native Gemma 4 <code>vision_tower</code> + <code>embed_vision</code> multimodal image support. Combines KV-Shared exact tail slicing (zero-approximation 3× FLOP cut), zero-copy multi-question shared-prefix SDPA, and hardware FlashAttention-2 (Metal 4 NAX direct <code>BK=64</code> + CUDA SM80 <code>m16n8k16</code>).
                 </p>
                 <div class="pill-row">
-                  <span class="pill metal">Text 1q 32.8 ms · 30q 8.54 ms/q</span>
-                  <span class="pill accent">Image 1q 125.9 ms (2.30× Opt)</span>
-                  <span class="pill cuda">490/490 Official Golden Parity</span>
-                  <span class="pill purple">Zero-Copy Shared Prefix (0.000000 diff)</span>
+                  <span class="pill cuda">G4 CUDA Text 1q 9.03 ms · 30q 68.2k tok/s</span>
+                  <span class="pill cuda">G4 Image 1q 30.0 ms · 10q 45.0 ms</span>
+                  <span class="pill metal">M5 Pro Text 32.8 ms · Image 125.9 ms</span>
+                  <span class="pill purple">490/490 Official Golden Parity</span>
                 </div>
               </div>
               <div class="spec-grid">
@@ -2131,63 +2143,65 @@ tensa serve --open
             <div class="chart-grid-2">
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="dec_c1_t">Multimodal Vision Optimization Journey — Image 1q (2,394 Patches + 368 tok)</h4>
+                  <h4 data-i18n="dec_c1_t">Multimodal Vision Latency — Image 1q &amp; 10q (G4 Blackwell CUDA vs M5 Pro Metal)</h4>
                 </div>
                 <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">RTX PRO 6000 Blackwell (G4 96 GB · SM120)</span>
                   <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
-                  <span class="scope-tag mode">60/60 Image Vectors · 184/184 Decisive (100%)</span>
+                  <span class="scope-tag mode">60/60 Vectors · 184/184 Decisive</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Final: Direct NAX BK=64 + Reg cO_acc + Vectorized Bicubic &amp; BF16 LUT</span><span class="bar-val metal">125.85 ms (min 125.68 ms · 2.30×)</span></div>
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA R3 — Image 1q (MQA-8 TC FA2 + Wired VRAM + H2D)</span><span class="bar-val cuda">29.98 ms (min 29.92 ms · 7.45× vs R0)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:10.4%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA R3 — Image 10q Shared Prefix (1,087 tokens)</span><span class="bar-val cuda">44.98 ms (4.50 ms/q · 8.36× vs R0)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:15.6%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Apple M5 Pro Metal 4 NAX Final — Image 1q (Direct BK=64 + Vec Bicubic)</span><span class="bar-val metal">125.85 ms (min 125.68 ms · 2.30× vs R0)</span></div>
                     <div class="bar-track"><div class="bar-fill metal" style="width:43.5%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Round 2: Direct-Device NAX BK=64 + Register-Resident cO_acc</span><span class="bar-val accent">158.40 ms (min 147.24 ms · 1.83×)</span></div>
-                    <div class="bar-track"><div class="bar-fill" style="width:54.8%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Round 1: Staged NAX BK=32 FlashAttention-2 + Fused QKV/GeGLU ViT</span><span class="bar-val cuda">167.24 ms (1.73×)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:57.8%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Round 0: Initial Tiled Scalar Vision SDPA</span><span class="bar-val other">289.14 ms (1.00×)</span></div>
+                    <div class="bar-meta"><span class="bar-name">Apple M5 Pro Metal 4 NAX Final — Image 10q / M5 R0 Image 1q Baseline</span><span class="bar-val other">217.99 ms (10q) · 289.14 ms (M5 R0 1q)</span></div>
                     <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="dec_c1_f">
-                  <strong>2.30× end-to-end multimodal speedup:</strong> Image 1q drops from 289.14 ms to <strong>125.85 ms</strong> (min 125.68 ms) and Image 10q drops from 383.94 ms to <strong>217.99 ms (21.80 ms/q)</strong> with <strong>490/490</strong> tokenization &amp; image-span parity.
+                  <strong>7.45–8.36× CUDA speedup &amp; 2.30× Metal speedup:</strong> Image 1q hits <strong>29.98 ms</strong> on G4 Blackwell (from 223.50 ms R0) and <strong>125.85 ms</strong> on M5 Pro (from 289.14 ms R0), with <strong>490/490</strong> tokenization/span &amp; <strong>184/184 (100%)</strong> decisive vision parity.
                 </div>
               </div>
 
               <div class="chart-card">
                 <div class="chart-head">
-                  <h4 data-i18n="dec_c2_t">Text Routing &amp; Shared-Prefix Batch Scaling (Apple M5 Pro Metal 4 NAX)</h4>
+                  <h4 data-i18n="dec_c2_t">Text Routing &amp; Shared-Prefix Batch Scaling — G4 Blackwell CUDA vs M5 Pro Metal</h4>
                 </div>
                 <div class="scope-bar">
+                  <span class="scope-tag hw-cuda">RTX PRO 6000 Blackwell (G4 96 GB · SM120)</span>
                   <span class="scope-tag hw-metal">Apple M5 Pro 64 GB (Metal 4 NAX)</span>
-                  <span class="scope-tag mode">Text 75/75 (100%) · single_vs_shared_diff = 0.000000</span>
+                  <span class="scope-tag mode">Text 75/75 (100%) Parity</span>
                 </div>
                 <div class="bar-list">
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Text 1 Question (173 tokens — Metal 4 NAX vs Metal 3 67.36 ms)</span><span class="bar-val metal">32.80 ms (min 32.73 ms · 2.05×)</span></div>
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA R3 — Text 1 Question (173 tok · MQA-8 TC FA2)</span><span class="bar-val cuda">9.03 ms (min 9.01 ms · 13.56× vs R0)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:3.5%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">G4 Blackwell CUDA R3 — Text 30 Questions Shared State (2,695 tok)</span><span class="bar-val cuda">39.54 ms (1.32 ms/q · 68,164 tok/s)</span></div>
+                    <div class="bar-track"><div class="bar-fill cuda" style="width:15.4%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Apple M5 Pro Metal 4 NAX — Text 1 Question (vs Metal 3 67.36 ms)</span><span class="bar-val metal">32.80 ms (min 32.73 ms · 2.05×)</span></div>
                     <div class="bar-track"><div class="bar-fill metal" style="width:12.8%"></div></div>
                   </div>
                   <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Text 30 Questions Shared State (2,695 tokens — Metal 4 NAX)</span><span class="bar-val accent">256.28 ms (8.54 ms/q · 10,516 tok/s)</span></div>
-                    <div class="bar-track"><div class="bar-fill" style="width:36.0%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Image 10 Questions Shared State (2,394 patches + 1,087 tokens)</span><span class="bar-val cuda">217.99 ms (21.80 ms/q · 1.76×)</span></div>
-                    <div class="bar-track"><div class="bar-fill cuda" style="width:30.6%"></div></div>
-                  </div>
-                  <div class="bar-row">
-                    <div class="bar-meta"><span class="bar-name">Text 30 Questions Shared State — Metal 3 Fallback Baseline</span><span class="bar-val other">712.08 ms (23.74 ms/q)</span></div>
-                    <div class="bar-track"><div class="bar-fill other" style="width:100%"></div></div>
+                    <div class="bar-meta"><span class="bar-name">Apple M5 Pro Metal 4 NAX — Text 30 Questions Shared State (2,695 tok)</span><span class="bar-val accent">256.28 ms (8.54 ms/q · 10,516 tok/s)</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="dec_c2_f">
-                  Archive: <code>benchmarks/results/2026-12-16-m5-pro-strands-decider-p2.json</code>. Text 1q on a laptop M5 Pro (<strong>32.8 ms</strong>) runs ~1.9× faster than the official H100 PyTorch reference (~62 ms); SM80+ Tensor Core CUDA kernels are ready for A100 benchmarking.
+                  Archives: <code>2026-12-16-g4-blackwell-cuda-decider-fish.json</code> &amp; <code>2026-12-16-m5-pro-strands-decider-p2.json</code>. On G4 Blackwell, Text 1q runs in <strong>9.03 ms</strong> (<strong>6.9× faster</strong> than official H100 PyTorch ~62 ms) and Text 30q hits <strong>68,164 tok/s (1.32 ms/q)</strong>; M5 Pro hits <strong>32.80 ms</strong> (1q).
                 </div>
               </div>
             </div>
@@ -2436,7 +2450,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         th_model: "模型家族",
         th_cap: "能力与默认权重",
         th_m5: "Apple M5 Pro 64 GB（Metal 4 NAX）",
-        th_a100: "NVIDIA A100-SXM4-80GB（CUDA SM80+）",
+        th_a100: "NVIDIA CUDA（A100-80GB / G4 Blackwell）",
         th_vram: "常驻 → 卸载显存",
         btn_inspect: "查看详情 →",
         cap_qwen4: "大语言模型 / 深度推理 / 编程",
@@ -2514,15 +2528,15 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         svg_c2_t: "端到端矢量化总耗时（整图 Trace，越低越快）",
         svg_c2_f: "DeepEncoder SAM+CLIP 视觉塔融合（<strong>6.46×</strong>）与批处理 MoE Prefill（<strong>7.49×</strong>）将 A100-80GB Q8 端到端由 3.22 s 压至 <strong>1.66 s（1.94×）</strong>，M5 Pro 由 8.14 s 压至 <strong>2.60 s（Q8）</strong> / <strong>2.18 s（Q4）</strong>。",
         fish_desc: "跳过 ASR 的端到端全双工语音对话 Agent：组合 0.6B 因果音频编码器 + 32 层 4B GDN/GQA 流式轮次检测（<code>ATD</code>，320 ms 分块，26/26 100% 黄金对齐）、40 层 35B-A3B 语音直入思考与原生 XML 工具调用大脑（<code>Thinker</code>）及 <code>VoxCPM2</code> 48 kHz 流式语音合成，提供 OpenAI Realtime GA WebSocket（<code>/v1/realtime</code>）与 Studio <code>Realtime</code> 通话页。",
-        fish_c1_t: "Fish ATD 320 ms 流式分块延迟演进（Apple M5 Pro Metal 4 NAX）",
-        fish_c1_f: "单颗笔记本端 Apple M5 Pro 上，<code>fish-atd</code> 每 320 ms 分块仅需 <strong>63.31 ms</strong>（<strong>5.05× 实时</strong>，逼近 H200 PyTorch 56 ms 参考值），全部 <strong>26/26（100%）</strong> 原始/聚合/状态机输出完全一致，<code>max_logit_diff = 0.1250</code>。",
-        fish_c2_t: "Fish Thinker 4-bit（35B-A3B + 0.6B 音频编码器）语音直入稳态实测",
-        fish_c2_f: "归档：<code>benchmarks/results/2026-12-16-m5-pro-fish-realtime.json</code>。全双工三模型组合（ATD + Thinker + VoxCPM2）总占用 <strong>30.3 GiB</strong>，稳落 64 GB 统一内存预算内；SM80+ Tensor Core CUDA 内核已就绪，待 A100 容量恢复补测。",
-        dec_desc: "纯 Rust Gemma 4（E2B / E4B / 12B / 31B）校准结构化决策、路由、护栏与评分引擎（<code>noul</code> / <code>choice</code> / <code>score</code>），完整内置 Gemma 4 <code>vision_tower</code> + <code>embed_vision</code> 多模态图像支持。集成 KV-Shared 无损末位切片（3× FLOP 削减）、零拷贝多题共享前缀 SDPA 及硬件 FlashAttention-2（Metal 4 NAX 直接 <code>BK=64</code> + CUDA SM80 <code>m16n8k16</code>）。",
-        dec_c1_t: "多模态视觉优化演进 — 单图 1 题（2,394 Patches + 368 tok）",
-        dec_c1_f: "<strong>端到端多模态提速 2.30×：</strong>单图 1 题耗时由 289.14 ms 降至 <strong>125.85 ms</strong>（min 125.68 ms），单图 10 题由 383.94 ms 降至 <strong>217.99 ms（21.80 ms/题）</strong>，官方 <strong>490/490</strong> 词元与图像 Span 100% 对齐。",
-        dec_c2_t: "纯文本路由与共享前缀批处理扩展（Apple M5 Pro Metal 4 NAX）",
-        dec_c2_f: "归档：<code>benchmarks/results/2026-12-16-m5-pro-strands-decider-p2.json</code>。单题纯文本在笔记本 M5 Pro 上仅 <strong>32.8 ms</strong>（约为官方 H100 PyTorch ~62 ms 的 1.9× 速度）；SM80+ Tensor Core CUDA 内核已就绪，待 A100 容量恢复补测。",
+        fish_c1_t: "Fish ATD 320 ms 流式分块延迟 — G4 Blackwell CUDA 与 M5 Pro Metal",
+        fish_c1_f: "在 <strong>NVIDIA RTX PRO 6000 Blackwell（G4 96 GB）</strong> 上，<code>fish-atd</code> 从 R0 65.44 ms 暴降 4.62× 至 <strong>14.15 ms</strong>（<strong>22.61× 实时</strong>，快于官方 H200 PyTorch 56 ms 参考值 <strong>3.96×</strong>）；在笔记本 M5 Pro 上达 <strong>63.31 ms（5.05× 实时）</strong>，全部 <strong>26/26（100%）</strong> 黄金对齐。",
+        fish_c2_t: "Fish Thinker 4-bit（35B-A3B + 0.6B 音频编码器）— G4 Blackwell 与 M5 Pro",
+        fish_c2_f: "归档：<code>2026-12-16-g4-blackwell-cuda-decider-fish.json</code> 与 <code>2026-12-16-m5-pro-fish-realtime.json</code>。全双工三模型组合总占用 <strong>30.3 GiB</strong>，稳落 64 GB 统一内存或 96 GB G4 显存预算，卸载严格归零 <code>0.00 GiB</code>。",
+        dec_desc: "纯 Rust Gemma 4（E2B / E4B / 12B / 31B）校准结构化决策、路由、护栏与评分引擎（<code>noul</code> / <code>choice</code> / <code>score</code>），完整内置 Gemma 4 <code>vision_tower</code> + <code>embed_vision</code> 多模态图像支持。集成 KV-Shared 无损末位切片（3× FLOP 削减）、零拷贝多题共享前缀 SDPA 及硬件 FlashAttention-2（Metal 4 NAX 直接 <code>BK=64</code> + CUDA SM80 MQA-8 <code>m16n8k16</code>）。",
+        dec_c1_t: "多模态视觉延迟 — 单图 1 题与 10 题（G4 Blackwell CUDA vs M5 Pro Metal）",
+        dec_c1_f: "<strong>CUDA 提速 7.45–8.36×、Metal 提速 2.30×：</strong>单图 1 题在 G4 Blackwell 上由 R0 223.50 ms 降至 <strong>29.98 ms</strong>，在 M5 Pro 上由 289.14 ms 降至 <strong>125.85 ms</strong>，官方 <strong>490/490</strong> 词元/Span 与 <strong>184/184（100%）</strong> 决定性视觉题目全对齐。",
+        dec_c2_t: "纯文本路由与共享前缀批处理扩展 — G4 Blackwell CUDA vs M5 Pro Metal",
+        dec_c2_f: "归档：<code>2026-12-16-g4-blackwell-cuda-decider-fish.json</code> 与 <code>2026-12-16-m5-pro-strands-decider-p2.json</code>。在 G4 Blackwell 上纯文本 1 题仅需 <strong>9.03 ms</strong>（快于官方 H100 PyTorch ~62 ms <strong>6.9×</strong>），30 题达 <strong>68,164 tok/s（1.32 ms/题）</strong>；M5 Pro 单题 <strong>32.80 ms</strong>。",
         u_cli: "CLI 命令行用法",
         u_api: "Claude Code 与 HTTP API",
         u_api_std: "OpenAI 兼容语音转写 API",

@@ -102,6 +102,31 @@ impl<B: Backend> DeciderLayer<B> {
         }
         total
     }
+
+    fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        out.push(&self.input_layernorm);
+        match &self.attn_proj {
+            AttnProj::FusedQkv {
+                qkv_proj, k_norm, ..
+            } => {
+                out.push(qkv_proj);
+                out.push(k_norm);
+            }
+            AttnProj::SharedQOnly { q_proj } => out.push(q_proj),
+        }
+        out.push(&self.q_norm);
+        out.push(&self.o_proj);
+        out.push(&self.post_attention_layernorm);
+        out.push(&self.pre_feedforward_layernorm);
+        out.push(&self.gate_up_proj);
+        out.push(&self.down_proj);
+        out.push(&self.post_feedforward_layernorm);
+        if let Some(ple) = &self.ple {
+            out.push(&ple.input_gate);
+            out.push(&ple.projection);
+            out.push(&ple.post_norm);
+        }
+    }
 }
 
 struct RopeCache<B: Backend> {
@@ -334,6 +359,7 @@ pub struct StrandsDeciderModel<B: Backend> {
     final_norm: B::Buffer,
     readout_weight: Vec<bf16>,
     memory_bytes: usize,
+    _residency: B::Residency,
     scratch: Mutex<RuntimeScratch<B>>,
 }
 
@@ -575,6 +601,29 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
 
         let rope = RopeCache::build(dev.as_ref(), tc, INITIAL_ROPE_CACHE_POS)?;
+
+        // Wire & prefetch 100% of weights into GPU VRAM (CUDA `cuMemPrefetchAsync` / Metal
+        // `MTLResidencySet`) so kernels stream at full VRAM bandwidth instead of PCIe faults!
+        let mut weight_bufs: Vec<&B::Buffer> = Vec::with_capacity(512);
+        weight_bufs.push(&embed_tokens);
+        weight_bufs.push(&final_norm);
+        weight_bufs.push(&rope.sl_cos);
+        weight_bufs.push(&rope.sl_sin);
+        weight_bufs.push(&rope.fl_cos);
+        weight_bufs.push(&rope.fl_sin);
+        if let Some(p) = &ple {
+            weight_bufs.push(&p.embed_tokens_per_layer);
+            weight_bufs.push(&p.per_layer_model_projection);
+            weight_bufs.push(&p.per_layer_projection_norm);
+        }
+        if let Some(v) = &vision {
+            v.collect_weight_buffers(&mut weight_bufs);
+        }
+        for layer in &layers {
+            layer.collect_weight_buffers(&mut weight_bufs);
+        }
+        let residency = dev.wire_buffers(&weight_bufs)?;
+
         let scratch = Mutex::new(RuntimeScratch {
             rope,
             text: None,
@@ -593,6 +642,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             final_norm,
             readout_weight,
             memory_bytes,
+            _residency: residency,
             scratch,
         })
     }
@@ -815,12 +865,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let last_pos = [(total_s - 1) as u32];
 
         let dev = self.dev.as_ref();
-        let ids_buf = dev.buffer_from_slice(&llm_ids)?;
-        let pos_buf = dev.buffer_from_slice(&pos_all)?;
-        let last_row_buf = dev.buffer_from_slice(&last_pos)?;
+        let ids_buf = dev.device_buffer_from_slice(&llm_ids)?;
+        let pos_buf = dev.device_buffer_from_slice(&pos_all)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_pos)?;
         let patch_bufs: Vec<B::Buffer> = images
             .iter()
-            .map(|im| dev.buffer_from_slice(&im.patches_bf16))
+            .map(|im| dev.device_buffer_from_slice(&im.patches_bf16))
             .collect::<std::result::Result<_, _>>()?;
 
         let mut rt = self.scratch.lock().map_err(|_| {
@@ -1152,19 +1202,19 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let max_seq = s_state.max(total_q);
 
         let dev = self.dev.as_ref();
-        let state_ids_buf = dev.buffer_from_slice(&llm_state_ids)?;
-        let state_pos_buf = dev.buffer_from_slice(&state_pos)?;
-        let q_ids_buf = dev.buffer_from_slice(&q_all_ids)?;
-        let q_pos_buf = dev.buffer_from_slice(&q_pos_ids)?;
-        let q_owner_buf = dev.buffer_from_slice(&q_owner)?;
-        let q_starts_buf = dev.buffer_from_slice(&q_starts)?;
-        let q_lens_buf = dev.buffer_from_slice(&q_lens)?;
-        let last_row_buf = dev.buffer_from_slice(&last_row_indices)?;
-        let last_pos_buf = dev.buffer_from_slice(&last_pos_ids)?;
-        let last_owner_buf = dev.buffer_from_slice(&last_owner)?;
+        let state_ids_buf = dev.device_buffer_from_slice(&llm_state_ids)?;
+        let state_pos_buf = dev.device_buffer_from_slice(&state_pos)?;
+        let q_ids_buf = dev.device_buffer_from_slice(&q_all_ids)?;
+        let q_pos_buf = dev.device_buffer_from_slice(&q_pos_ids)?;
+        let q_owner_buf = dev.device_buffer_from_slice(&q_owner)?;
+        let q_starts_buf = dev.device_buffer_from_slice(&q_starts)?;
+        let q_lens_buf = dev.device_buffer_from_slice(&q_lens)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_row_indices)?;
+        let last_pos_buf = dev.device_buffer_from_slice(&last_pos_ids)?;
+        let last_owner_buf = dev.device_buffer_from_slice(&last_owner)?;
         let patch_bufs: Vec<B::Buffer> = images
             .iter()
-            .map(|im| dev.buffer_from_slice(&im.patches_bf16))
+            .map(|im| dev.device_buffer_from_slice(&im.patches_bf16))
             .collect::<std::result::Result<_, _>>()?;
 
         let mut rt = self.scratch.lock().map_err(|_| {

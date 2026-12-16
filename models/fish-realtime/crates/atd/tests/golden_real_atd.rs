@@ -76,7 +76,7 @@ fn test_should_match_official_atd_reference_chunks_on_gpu() {
     #[cfg(target_os = "macos")]
     let dev = Arc::new(ActiveBackend::new().unwrap_or_else(|e| panic!("metal init: {e}")));
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-    let dev = Arc::new(ActiveBackend::new(0).unwrap_or_else(|e| panic!("cuda init: {e}")));
+    let dev = Arc::new(ActiveBackend::with_ordinal(0).unwrap_or_else(|e| panic!("cuda init: {e}")));
     let model = Arc::new(
         FishAtdModel::load(dev, &model_dir).unwrap_or_else(|e| panic!("FishAtdModel::load: {e}")),
     );

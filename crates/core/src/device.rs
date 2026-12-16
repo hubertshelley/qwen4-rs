@@ -249,6 +249,31 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
     /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<Self::Buffer>;
 
+    /// Allocates a device-resident buffer initialized from host slice `data`.
+    ///
+    /// On unified-memory backends (Metal) this aliases [`Self::buffer_from_slice`]; on discrete
+    /// GPUs (CUDA) it allocates from the stream-ordered device pool (`cuMemAllocAsync`) and
+    /// uploads via `cuMemcpyHtoDAsync`, avoiding `cuMemAllocManaged` UVM stalls and PCIe faults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::Allocation`] or [`crate::BackendError::Execution`] on
+    /// failure.
+    fn device_buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<Self::Buffer> {
+        self.buffer_from_slice(data)
+    }
+
+    /// Uploads host slice `data` into an existing buffer (`cuMemcpyHtoDAsync` for CUDA device
+    /// buffers, direct write for host/unified buffers) without reallocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if `data` exceeds `buf` capacity, or a backend
+    /// execution error.
+    fn write_device_slice<T: Copy>(&self, buf: &mut Self::Buffer, data: &[T]) -> Result<()> {
+        buf.write_slice(data)
+    }
+
     /// Allocates a buffer of `count` 32-bit words filled with `value` using `placement`
     /// (on CUDA, uses `cuMemAllocAsync` + `cuMemsetD32Async` for device placements so per-session
     /// GPU state avoids `cuMemAllocManaged` UVM VMA overhead).

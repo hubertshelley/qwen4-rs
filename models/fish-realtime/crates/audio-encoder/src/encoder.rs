@@ -223,6 +223,33 @@ impl<B: FishAudioBackend> FishAudioEncoder<B> {
         self.memory_bytes
     }
 
+    /// Appends all GPU weight buffers owned by the 0.6B audio encoder for `Backend::wire_buffers`.
+    pub fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        out.push(&self.conv2d1_w);
+        out.push(&self.conv2d1_b);
+        out.push(&self.conv2d2_w);
+        out.push(&self.conv2d2_b);
+        out.push(&self.conv2d3_w);
+        out.push(&self.conv2d3_b);
+        self.conv_out.collect_buffers(out);
+        for l in &self.layers {
+            out.push(&l.self_attn_ln_w);
+            out.push(&l.self_attn_ln_b);
+            l.q_proj.collect_buffers(out);
+            l.k_proj.collect_buffers(out);
+            l.v_proj.collect_buffers(out);
+            l.out_proj.collect_buffers(out);
+            out.push(&l.final_ln_w);
+            out.push(&l.final_ln_b);
+            l.fc1.collect_buffers(out);
+            l.fc2.collect_buffers(out);
+        }
+        out.push(&self.ln_post_w);
+        out.push(&self.ln_post_b);
+        self.proj1.collect_buffers(out);
+        self.proj2.collect_buffers(out);
+    }
+
     /// Encodes one or more concatenated mel-major audio segments `[num_mel_bins, total_mel_frames]`
     /// with per-segment lengths `feature_lens`.
     ///
@@ -340,11 +367,11 @@ impl<B: FishAudioBackend> FishAudioEncoder<B> {
         }
 
         // Upload host inputs.
-        let d_in = dev.buffer_from_slice(&padded_host)?;
-        let d_block_out_lens = dev.buffer_from_slice(&block_out_lens)?;
-        let d_block_out_offs = dev.buffer_from_slice(&block_out_offs)?;
-        let d_pos_ids = dev.buffer_from_slice(&pos_ids)?;
-        let d_seg_bounds = dev.buffer_from_slice(&seg_bounds)?;
+        let d_in = dev.device_buffer_from_slice(&padded_host)?;
+        let d_block_out_lens = dev.device_buffer_from_slice(&block_out_lens)?;
+        let d_block_out_offs = dev.device_buffer_from_slice(&block_out_offs)?;
+        let d_pos_ids = dev.device_buffer_from_slice(&pos_ids)?;
+        let d_seg_bounds = dev.device_buffer_from_slice(&seg_bounds)?;
 
         // Compute Conv2d intermediate shapes.
         let ds = self.config.downsample_hidden_size;

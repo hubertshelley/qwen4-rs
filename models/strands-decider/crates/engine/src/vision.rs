@@ -643,6 +643,33 @@ impl<B: StrandsDeciderBackend> VisionTower<B> {
         self.memory_bytes
     }
 
+    /// Appends all GPU weight buffers owned by the vision tower & embedder so the parent model can
+    /// wire/prefetch them into VRAM (`dev.wire_buffers`) once at load time.
+    pub(crate) fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        out.push(&self.input_proj);
+        out.push(&self.position_embedding_table);
+        out.push(&self.embed_vision_proj);
+        out.push(&self.inv_freq);
+        if let Some(b) = &self.std_bias {
+            out.push(b);
+        }
+        if let Some(s) = &self.std_scale {
+            out.push(s);
+        }
+        for l in &self.layers {
+            out.push(&l.input_layernorm);
+            out.push(&l.qkv_proj);
+            out.push(&l.o_proj);
+            out.push(&l.q_norm);
+            out.push(&l.k_norm);
+            out.push(&l.post_attention_layernorm);
+            out.push(&l.pre_feedforward_layernorm);
+            out.push(&l.gate_up_proj);
+            out.push(&l.down_proj);
+            out.push(&l.post_feedforward_layernorm);
+        }
+    }
+
     /// Encodes one [`PreparedImage`] on GPU and writes `[num_soft_tokens, text_hidden_size]`
     /// BF16 embeddings directly into `out_text_embeds`.
     #[allow(

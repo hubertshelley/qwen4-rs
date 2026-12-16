@@ -127,7 +127,11 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     gather_rows_bf16: B::Kernel,
     scatter_rows_bf16: B::Kernel,
     prefix_bidir_sdpa_bf16: B::Kernel,
+    prefix_bidir_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
+    prefix_bidir_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_bf16: B::Kernel,
+    shared_prefix_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
+    shared_prefix_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     // Gemma 4 Vision Tower kernels
     vision_patch_pos_add_bf16: B::Kernel,
     vision_qkv_clamp_norm_rope_split_bf16: B::Kernel,
@@ -201,7 +205,19 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             gather_rows_bf16: lib.kernel("gather_rows_bf16")?,
             scatter_rows_bf16: lib.kernel("scatter_rows_bf16")?,
             prefix_bidir_sdpa_bf16: lib.kernel("prefix_bidir_sdpa_bf16")?,
+            prefix_bidir_sdpa_mqa8_d256_tc_bf16: has_matrix_units
+                .then(|| lib.kernel("prefix_bidir_sdpa_mqa8_d256_tc_bf16").ok())
+                .flatten(),
+            prefix_bidir_sdpa_mqa8_d512_tc_bf16: has_matrix_units
+                .then(|| lib.kernel("prefix_bidir_sdpa_mqa8_d512_tc_bf16").ok())
+                .flatten(),
             shared_prefix_sdpa_bf16: lib.kernel("shared_prefix_sdpa_bf16")?,
+            shared_prefix_sdpa_mqa8_d256_tc_bf16: has_matrix_units
+                .then(|| lib.kernel("shared_prefix_sdpa_mqa8_d256_tc_bf16").ok())
+                .flatten(),
+            shared_prefix_sdpa_mqa8_d512_tc_bf16: has_matrix_units
+                .then(|| lib.kernel("shared_prefix_sdpa_mqa8_d512_tc_bf16").ok())
+                .flatten(),
             vision_patch_pos_add_bf16: lib.kernel("vision_patch_pos_add_bf16")?,
             vision_qkv_clamp_norm_rope_split_bf16: lib
                 .kernel("vision_qkv_clamp_norm_rope_split_bf16")?,
@@ -767,6 +783,22 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         out: B::View<'_>,
         params: PrefixBidirSdpaParams,
     ) -> CoreResult<()> {
+        if self.is_cuda && params.n_heads == 8 && params.kv_heads == 1 {
+            let tc_kernel = match params.head_dim {
+                256 => self.prefix_bidir_sdpa_mqa8_d256_tc_bf16.as_ref(),
+                512 => self.prefix_bidir_sdpa_mqa8_d512_tc_bf16.as_ref(),
+                _ => None,
+            };
+            if let Some(k_tc) = tc_kernel {
+                batch.set_kernel(k_tc)?;
+                batch.set_buffer(0, q)?;
+                batch.set_buffer(1, k)?;
+                batch.set_buffer(2, v)?;
+                batch.set_buffer(3, out)?;
+                batch.set_bytes(4, &params)?;
+                return batch.dispatch_threadgroups((1, params.q_len as usize, 1), (128, 1, 1));
+            }
+        }
         batch.set_kernel(&self.prefix_bidir_sdpa_bf16)?;
         batch.set_buffer(0, q)?;
         batch.set_buffer(1, k)?;
@@ -799,6 +831,28 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         out: B::View<'_>,
         params: SharedPrefixSdpaParams,
     ) -> CoreResult<()> {
+        if self.is_cuda && params.n_heads == 8 && params.kv_heads == 1 {
+            let tc_kernel = match params.head_dim {
+                256 => self.shared_prefix_sdpa_mqa8_d256_tc_bf16.as_ref(),
+                512 => self.shared_prefix_sdpa_mqa8_d512_tc_bf16.as_ref(),
+                _ => None,
+            };
+            if let Some(k_tc) = tc_kernel {
+                batch.set_kernel(k_tc)?;
+                batch.set_buffer(0, q)?;
+                batch.set_buffer(1, k_state)?;
+                batch.set_buffer(2, v_state)?;
+                batch.set_buffer(3, k_q)?;
+                batch.set_buffer(4, v_q)?;
+                batch.set_buffer(5, q_owner)?;
+                batch.set_buffer(6, q_starts)?;
+                batch.set_buffer(7, q_lens)?;
+                batch.set_buffer(8, out)?;
+                batch.set_bytes(9, &params)?;
+                return batch
+                    .dispatch_threadgroups((1, params.total_q_tokens as usize, 1), (128, 1, 1));
+            }
+        }
         batch.set_kernel(&self.shared_prefix_sdpa_bf16)?;
         batch.set_buffer(0, q)?;
         batch.set_buffer(1, k_state)?;
