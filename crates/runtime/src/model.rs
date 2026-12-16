@@ -24,6 +24,10 @@ pub enum ModelCapability {
     Image,
     /// Raster-to-SVG vectorization.
     Svg,
+    /// Streaming automatic turn detection (e.g. Fish Audio Realtime1-Mini-ATD).
+    TurnDetection,
+    /// Full-duplex real-time speech-to-speech voice agent (`WS /v1/realtime`).
+    Realtime,
 }
 
 impl ModelCapability {
@@ -38,6 +42,8 @@ impl ModelCapability {
             Self::Video => "video",
             Self::Image => "image",
             Self::Svg => "svg",
+            Self::TurnDetection => "turn-detection",
+            Self::Realtime => "realtime",
         }
     }
 }

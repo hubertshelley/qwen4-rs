@@ -33,8 +33,9 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     audio::{
-        AsrCliOptions, ImageCliOptions, MusicCliOptions, SvgCliOptions, TtsCliOptions,
-        VideoCliOptions, run_asr, run_image, run_music, run_svg, run_tts, run_video,
+        AsrCliOptions, ImageCliOptions, MusicCliOptions, RealtimeCliOptions, SvgCliOptions,
+        TtsCliOptions, VideoCliOptions, run_asr, run_image, run_music, run_realtime, run_svg,
+        run_tts, run_video,
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
@@ -147,6 +148,13 @@ struct ServeArgs {
     /// Decoder weight precision for Unlimited-SVG (`bf16`, `q8`, `q4`).
     #[arg(long, default_value = "q8")]
     svg_precision: String,
+    /// Optional local Fish Audio Realtime1-Mini ATD checkpoint directory (auto-detects HF cache).
+    #[arg(long, env = "FISH_ATD_MODEL_DIR")]
+    fish_atd_model_dir: Option<PathBuf>,
+    /// Optional local Fish Audio Realtime1-Mini Thinker checkpoint directory (auto-detects HF
+    /// cache).
+    #[arg(long, env = "FISH_THINKER_MODEL_DIR")]
+    fish_thinker_model_dir: Option<PathBuf>,
     /// Optional Studio static frontend directory (falls back to embedded Studio UI).
     #[arg(long)]
     studio_dir: Option<PathBuf>,
@@ -437,6 +445,27 @@ enum Command {
         /// Output PNG file path.
         #[arg(long, short, default_value = "image.png")]
         output: PathBuf,
+    },
+    /// Fish Audio Realtime1-Mini speech-in reasoning / audio-chat backed by `tensa serve`
+    /// (`/v1/realtime/chat`).
+    Realtime {
+        /// Optional 16 kHz / 24 kHz / 48 kHz WAV audio file sent directly to Fish Thinker.
+        #[arg(long, short)]
+        wav: Option<PathBuf>,
+        /// Optional text instruction or question accompanying `--wav` (or pure-text turn).
+        prompt: Option<String>,
+        /// System prompt for Fish Thinker.
+        #[arg(long, default_value = "You are a helpful voice assistant.")]
+        system: String,
+        /// Disable `<think>` reasoning trace (faster verbatim / direct replies).
+        #[arg(long)]
+        no_think: bool,
+        /// Maximum generated tokens (`1..=2048`).
+        #[arg(long, default_value_t = 512)]
+        max_tokens: usize,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
     },
     /// Kids animated content production pipeline (`storyboard`, `render`, `mix`).
     Kids {
@@ -751,6 +780,25 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Realtime {
+            wav,
+            prompt,
+            system,
+            no_think,
+            max_tokens,
+            keep_alive,
+        } => {
+            run_realtime(RealtimeCliOptions {
+                url: cli.url,
+                wav,
+                prompt,
+                system,
+                enable_thinking: !no_think,
+                max_tokens,
+                keep_alive,
+            })
+            .await
+        }
         Command::Kids { command } => kids::run_kids(cli.url, command).await,
     }
 }
@@ -890,6 +938,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             svg_model_dir: args.svg_model_dir,
             svg_model_id: args.svg_model_id,
             svg_precision: args.svg_precision,
+            fish_atd_model_dir: args.fish_atd_model_dir,
+            fish_thinker_model_dir: args.fish_thinker_model_dir,
         },
     )
     .await;

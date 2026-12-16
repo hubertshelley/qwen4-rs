@@ -14,6 +14,7 @@ import {
   Pencil,
   Plus,
   Power,
+  Radio,
   Shapes,
   Sparkles,
   Sun,
@@ -26,6 +27,7 @@ import { App as ChatPage } from "./App";
 import { TensaLogo } from "./components/TensaLogo";
 import { KidsPage } from "./pages/KidsPage";
 import { MusicPage } from "./pages/MusicPage";
+import { RealtimePage } from "./pages/RealtimePage";
 import { RuntimePage } from "./pages/RuntimePage";
 import { SpeechPage } from "./pages/SpeechPage";
 import { SvgPage } from "./pages/SvgPage";
@@ -67,7 +69,16 @@ function formatDurationCompact(ms: number): string {
   return `${mins}m ${rem}s`;
 }
 
-type StudioTab = "chat" | "tts" | "asr" | "music" | "video" | "svg" | "kids" | "runtime";
+type StudioTab =
+  | "chat"
+  | "realtime"
+  | "tts"
+  | "asr"
+  | "music"
+  | "video"
+  | "svg"
+  | "kids"
+  | "runtime";
 
 interface NavItem {
   id: StudioTab;
@@ -77,6 +88,7 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: "chat", label: "Chat", icon: MessageSquare },
+  { id: "realtime", label: "Realtime", icon: Radio },
   { id: "tts", label: "Speech", icon: AudioLines },
   { id: "asr", label: "Transcribe", icon: Mic },
   { id: "music", label: "Music", icon: Music },
@@ -131,6 +143,7 @@ export function StudioShell() {
   // Keep-alive lazy mount set so switching tabs NEVER aborts Chat streams or clears workbenches.
   const [mountedTabs, setMountedTabs] = useState<Record<StudioTab, boolean>>({
     chat: true,
+    realtime: false,
     tts: false,
     asr: false,
     music: false,
@@ -990,6 +1003,11 @@ export function StudioShell() {
                 runtimeStatus={status}
                 onUsersChanged={() => void refreshUsers()}
               />
+            </div>
+          )}
+          {mountedTabs.realtime && (
+            <div className={tab === "realtime" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
+              <RealtimePage models={models} onModelActivity={() => void refresh()} />
             </div>
           )}
           {mountedTabs.tts && (

@@ -22,6 +22,8 @@ pub mod music;
 pub mod plugin;
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
+#[cfg(feature = "realtime")]
+pub mod realtime;
 pub mod registry;
 pub mod routes;
 #[cfg(feature = "svg")]
