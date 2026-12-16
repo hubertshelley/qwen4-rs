@@ -226,6 +226,34 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         description: "Realtime Voice Agent Brain (Fish Audio 35B-A3B 4-bit speech-in reasoning + \
                       tools)",
     },
+    ModelPreset {
+        name: "strands-decider-e2b",
+        repo_id: "StrandsAgents/strands-decider-E2B-gemma4-v2-2611",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~9.5 GB",
+        description: "System-1 Decision Model (Gemma 4 E2B v2: ~35 ms routing, guardrails & \
+                      scoring)",
+    },
+    ModelPreset {
+        name: "strands-decider-e4b",
+        repo_id: "StrandsAgents/strands-decider-E4B-gemma4-v2-2611",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~14.9 GB",
+        description: "System-1 Decision Model (Gemma 4 E4B v2: balanced accuracy & low latency)",
+    },
+    ModelPreset {
+        name: "strands-decider-12b",
+        repo_id: "StrandsAgents/strands-decider-12B-gemma4-v2-2611",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: false,
+        approx_size: "~22.3 GB",
+        description: "System-1 Decision Model (Gemma 4 12B v2: high-accuracy agent routing & eval)",
+    },
 ];
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in

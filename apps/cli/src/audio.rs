@@ -830,3 +830,204 @@ pub async fn run_realtime(opts: RealtimeCliOptions) -> Result<()> {
     }
     Ok(())
 }
+
+/// Options for `tensa decide` (`POST /v1/decide`, `clade:RFC-135`).
+#[derive(Debug)]
+pub struct DecideCliOptions {
+    pub url: String,
+    pub state: Option<String>,
+    pub nouls: Vec<String>,
+    pub choices: Vec<String>,
+    pub scores: Vec<String>,
+    pub json_file: Option<PathBuf>,
+    pub model: Option<String>,
+    pub keep_alive: Option<String>,
+    pub json_output: bool,
+}
+
+/// Runs `tensa decide` against `POST /v1/decide` (`clade:RFC-135`).
+pub async fn run_decide(opts: DecideCliOptions) -> Result<()> {
+    let payload: serde_json::Value = if let Some(ref json_path) = opts.json_file {
+        let raw = tokio::fs::read_to_string(json_path)
+            .await
+            .with_context(|| format!("failed to read JSON request {}", json_path.display()))?;
+        let mut val: serde_json::Value =
+            serde_json::from_str(&raw).context("invalid JSON request payload")?;
+        if let Some(ref m) = opts.model
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("model".to_owned(), serde_json::Value::String(m.clone()));
+        }
+        val
+    } else {
+        let mut questions = serde_json::Map::new();
+        for (i, instr) in opts.nouls.iter().enumerate() {
+            questions.insert(
+                format!("noul_{i}"),
+                serde_json::json!({
+                    "type": "noul",
+                    "instructions": instr,
+                }),
+            );
+        }
+        for (i, spec) in opts.choices.iter().enumerate() {
+            let Some((instr, raw_opts)) = spec.split_once('=') else {
+                bail!("invalid --choice `{spec}` (expected `QUESTION=opt1,opt2,...`)");
+            };
+            let mut criteria = serde_json::Map::new();
+            for item in raw_opts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((name, desc)) = item.split_once(':') {
+                    criteria.insert(
+                        name.trim().to_owned(),
+                        serde_json::Value::String(desc.trim().to_owned()),
+                    );
+                } else {
+                    criteria.insert(item.to_owned(), serde_json::Value::Null);
+                }
+            }
+            if criteria.len() < 2 {
+                bail!("--choice `{spec}` requires at least 2 options");
+            }
+            questions.insert(
+                format!("choice_{i}"),
+                serde_json::json!({
+                    "type": "choice",
+                    "instructions": instr.trim(),
+                    "criteria": criteria,
+                }),
+            );
+        }
+        for (i, spec) in opts.scores.iter().enumerate() {
+            let Some((instr, raw_levels)) = spec.split_once('=') else {
+                bail!("invalid --score `{spec}` (expected `QUESTION=low,mid,high`)");
+            };
+            let levels: Vec<String> = raw_levels
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if levels.len() < 2 || levels.len() > 10 {
+                bail!("--score `{spec}` requires 2..=10 levels");
+            }
+            questions.insert(
+                format!("score_{i}"),
+                serde_json::json!({
+                    "type": "score",
+                    "instructions": instr.trim(),
+                    "criteria": levels,
+                }),
+            );
+        }
+        if questions.is_empty() {
+            bail!("provide at least one --noul, --choice, --score, or --json <file>");
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "state".to_owned(),
+            serde_json::Value::String(opts.state.unwrap_or_default()),
+        );
+        obj.insert("questions".to_owned(), serde_json::Value::Object(questions));
+        if let Some(m) = opts.model {
+            obj.insert("model".to_owned(), serde_json::Value::String(m));
+        }
+        serde_json::Value::Object(obj)
+    };
+
+    let endpoint = format!("{}/v1/decide", trim_base(&opts.url));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .context("failed to initialize HTTP client")?;
+    let mut req = client.post(&endpoint).json(&payload);
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("X-Tensa-Keep-Alive", ka);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to contact {endpoint} (is `tensa serve` running?)"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .context("failed to parse /v1/decide response JSON")?;
+    if !status.is_success() {
+        let err = body
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .or_else(|| body.get("error").and_then(|v| v.as_str()))
+            .unwrap_or("request failed");
+        bail!("POST /v1/decide failed ({status}): {err}");
+    }
+
+    let mut out = io::stdout().lock();
+    if opts.json_output {
+        writeln!(out, "{}", serde_json::to_string_pretty(&body)?)?;
+        return Ok(());
+    }
+
+    if let Some(answers) = body.get("answers").and_then(|v| v.as_object()) {
+        for (name, ans) in answers {
+            let kind = ans.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "noul" => {
+                    let p = ans.get("noul").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    writeln!(out, "{name} noul = {p:.4}")?;
+                }
+                "choice" => {
+                    let ch = ans.get("choice").and_then(|v| v.as_str()).unwrap_or("");
+                    let conf = ans
+                        .get("confidence")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    writeln!(out, "{name} -> {ch} (confidence {conf:.4})")?;
+                    if let Some(probs) = ans.get("probabilities").and_then(|v| v.as_object()) {
+                        for (opt, pv) in probs {
+                            writeln!(out, "    {opt:<24} {:.4}", pv.as_f64().unwrap_or(0.0))?;
+                        }
+                    }
+                }
+                "score" => {
+                    let sc = ans.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let conf = ans
+                        .get("confidence")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    writeln!(out, "{name} score = {sc:.4} (confidence {conf:.4})")?;
+                    if let Some(probs) = ans.get("probabilities").and_then(|v| v.as_object()) {
+                        let legend = ans.get("legend").and_then(|v| v.as_object());
+                        for (lv, pv) in probs {
+                            let label = legend
+                                .and_then(|l| l.get(lv))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(lv);
+                            writeln!(
+                                out,
+                                "    [{lv}] {label:<20} {:.4}",
+                                pv.as_f64().unwrap_or(0.0)
+                            )?;
+                        }
+                    }
+                }
+                _ => writeln!(out, "{name}: {ans}")?,
+            }
+        }
+    }
+    if let Some(usage) = body.get("usage") {
+        let ms = usage
+            .get("latency_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let toks = usage
+            .get("total_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("strands-decider");
+        writeln!(out, "\n[{model}] {toks} tokens in {ms:.2} ms")?;
+    }
+    Ok(())
+}

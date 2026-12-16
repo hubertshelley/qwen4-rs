@@ -1,4 +1,14 @@
-export type ModelCapability = "chat" | "tts" | "asr" | "music" | "video" | "svg";
+export type ModelCapability =
+  | "chat"
+  | "tts"
+  | "asr"
+  | "music"
+  | "video"
+  | "image"
+  | "svg"
+  | "turnDetection"
+  | "realtime"
+  | "decide";
 export type ModelState = "unloaded" | "loading" | "ready" | "unloading";
 
 export interface RuntimeStatus {

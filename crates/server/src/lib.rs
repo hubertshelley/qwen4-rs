@@ -11,6 +11,8 @@
 
 #[cfg(feature = "asr")]
 pub mod asr;
+#[cfg(feature = "decide")]
+pub mod decide;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "indextts")]

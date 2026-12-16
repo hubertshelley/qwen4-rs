@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -80,6 +80,10 @@ realtime = [
     "dep:tensa",
     "dep:uuid",
 ]
+decide = [
+    "dep:strands-decider",
+    "dep:tensa",
+]
 cuda = [
     "tensa?/cuda",
     "qwen4-rs-engine?/cuda",
@@ -96,6 +100,7 @@ cuda = [
     "fish-audio-encoder?/cuda",
     "fish-atd?/cuda",
     "fish-thinker?/cuda",
+    "strands-decider?/cuda",
 ]
 
 [dependencies]
@@ -130,6 +135,7 @@ rusqlite = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+strands-decider = { workspace = true, optional = true }
 tensa = { workspace = true, optional = true }
 tensa-core.workspace = true
 tensa-runtime.workspace = true

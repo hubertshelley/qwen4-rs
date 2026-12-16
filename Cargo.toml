@@ -10,6 +10,7 @@ members = [
     "models/flux-schnell/crates/*",
     "models/unlimited-svg/crates/*",
     "models/fish-realtime/crates/*",
+    "models/strands-decider/crates/*",
     "apps/*",
 ]
 exclude = ["vendors", "apps/studio"]
@@ -157,6 +158,9 @@ fish-audio-encoder = { version = "0.1.0", path = "models/fish-realtime/crates/au
 fish-atd = { version = "0.1.0", path = "models/fish-realtime/crates/atd" }
 fish-thinker = { version = "0.1.0", path = "models/fish-realtime/crates/thinker" }
 fish-duplex = { version = "0.1.0", path = "models/fish-realtime/crates/duplex" }
+
+# strands-decider model crate (clade:RFC-135)
+strands-decider = { version = "0.1.0", path = "models/strands-decider/crates/engine" }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,422 @@
+import { CheckCircle2, Gauge, Play, Plus, Scale, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import type { ModelSnapshot } from "../runtimeApi";
+
+interface DecidePageProps {
+  models: ModelSnapshot[];
+  onModelActivity: () => void;
+}
+
+type QuestionKind = "choice" | "noul" | "score";
+
+interface DraftQuestion {
+  id: string;
+  name: string;
+  kind: QuestionKind;
+  instructions: string;
+  optionsText: string;
+}
+
+interface DecideUsage {
+  state_tokens: number;
+  question_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+}
+
+interface DecideAnswer {
+  type: QuestionKind;
+  noul?: number;
+  choice?: string;
+  score?: number;
+  confidence?: number;
+  probabilities?: Record<string, number>;
+  legend?: Record<string, string>;
+}
+
+interface DecideResponse {
+  model: string;
+  answers: Record<string, DecideAnswer>;
+  usage: DecideUsage;
+}
+
+const DEFAULT_STATE =
+  "Customer ticket #84729: Hi team, my company's automated payouts have been failing with HTTP 502 since Tuesday morning. We have 140 contractors waiting on invoices and our finance director is escalating to legal if this isn't resolved before 5pm today.";
+
+const DEFAULT_QUESTIONS: DraftQuestion[] = [
+  {
+    id: "q1",
+    name: "route",
+    kind: "choice",
+    instructions: "Which team should handle this ticket?",
+    optionsText:
+      "billing: payouts, invoices, ledger\nsales: pricing and enterprise deals\nsecurity: account compromise\nsupport: general inquiries",
+  },
+  {
+    id: "q2",
+    name: "urgent",
+    kind: "noul",
+    instructions: "Does this ticket require urgent same-day escalation?",
+    optionsText: "",
+  },
+  {
+    id: "q3",
+    name: "frustration",
+    kind: "score",
+    instructions: "How frustrated is the customer?",
+    optionsText: "calm\nannoyed\nangry\nfurious",
+  },
+];
+
+export function DecidePage({ models, onModelActivity }: DecidePageProps) {
+  const decideModels = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          m.descriptor.family === "strands-decider" ||
+          m.descriptor.capabilities.includes("decide"),
+      ),
+    [models],
+  );
+
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [stateText, setStateText] = useState<string>(DEFAULT_STATE);
+  const [questions, setQuestions] = useState<DraftQuestion[]>(DEFAULT_QUESTIONS);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<DecideResponse | null>(null);
+
+  const activeModelId =
+    selectedModel || decideModels[0]?.descriptor.id || "strands-decider-e2b";
+
+  const addQuestion = (kind: QuestionKind) => {
+    const idx = questions.length + 1;
+    setQuestions((prev) => [
+      ...prev,
+      {
+        id: `q_${Date.now()}_${idx}`,
+        name: `${kind}_${idx}`,
+        kind,
+        instructions:
+          kind === "noul"
+            ? "Does the statement hold for this state?"
+            : kind === "choice"
+              ? "Select the best category."
+              : "Rate the severity.",
+        optionsText:
+          kind === "choice"
+            ? "option_a: description A\noption_b: description B"
+            : kind === "score"
+              ? "low\nmedium\nhigh"
+              : "",
+      },
+    ]);
+  };
+
+  const updateQuestion = (id: string, patch: Partial<DraftQuestion>) => {
+    setQuestions((prev) => prev.map((q) => (q.id === id ? { ...q, ...patch } : q)));
+  };
+
+  const removeQuestion = (id: string) => {
+    setQuestions((prev) => prev.filter((q) => q.id !== id));
+  };
+
+  const runDecide = async () => {
+    setRunning(true);
+    setError(null);
+    try {
+      const qPayload: Record<string, unknown> = {};
+      for (const q of questions) {
+        const key = q.name.trim() || q.id;
+        if (q.kind === "noul") {
+          qPayload[key] = { type: "noul", instructions: q.instructions };
+        } else if (q.kind === "choice") {
+          const criteria: Record<string, string | null> = {};
+          for (const rawLine of q.optionsText.split("\n")) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            const sep = line.indexOf(":");
+            if (sep > 0) {
+              criteria[line.slice(0, sep).trim()] = line.slice(sep + 1).trim() || null;
+            } else {
+              criteria[line] = null;
+            }
+          }
+          qPayload[key] = {
+            type: "choice",
+            instructions: q.instructions,
+            criteria,
+          };
+        } else {
+          const levels = q.optionsText
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean);
+          qPayload[key] = {
+            type: "score",
+            instructions: q.instructions,
+            criteria: levels,
+          };
+        }
+      }
+
+      let parsedState: unknown = stateText;
+      const trimmed = stateText.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        try {
+          parsedState = JSON.parse(trimmed);
+        } catch {
+          parsedState = stateText;
+        }
+      }
+
+      const resp = await fetch("/v1/decide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: activeModelId,
+          state: parsedState,
+          questions: qPayload,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data?.error?.message ?? data?.error ?? `HTTP ${resp.status}`);
+      }
+      setResult(data as DecideResponse);
+      onModelActivity();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[#FAF9F5] text-[#141413] dark:bg-[#141413] dark:text-[#F4F3EE]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E2D9] px-6 py-4 dark:border-[#2E2E2B]">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#D97757]/12 text-[#D97757]">
+            <Scale className="h-5 w-5" />
+          </div>
+          <div>
+            <h1 className="text-base font-semibold tracking-tight">Strands Decider v2</h1>
+            <p className="text-xs text-[#6B6A64] dark:text-[#9E9C94]">
+              Single-pass Gemma 4 System-1 routing, guardrails & calibrated scoring (shared prefix KV)
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {decideModels.length > 0 && (
+            <select
+              value={activeModelId}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              className="rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs font-medium outline-none dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+            >
+              {decideModels.map((m) => (
+                <option key={m.descriptor.id} value={m.descriptor.id}>
+                  {m.descriptor.id} ({m.state})
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            disabled={running || questions.length === 0}
+            onClick={() => void runDecide()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[#C66545] disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {running ? "Evaluating…" : `Run ${questions.length} Question${questions.length === 1 ? "" : "s"}`}
+          </button>
+        </div>
+      </div>
+
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-6 lg:grid-cols-12">
+        <div className="flex flex-col gap-4 lg:col-span-7">
+          <section className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+            <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-[#6B6A64] dark:text-[#9E9C94]">
+              Shared State (Text or JSON)
+            </label>
+            <textarea
+              value={stateText}
+              onChange={(e) => setStateText(e.target.value)}
+              rows={5}
+              className="w-full resize-y rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3 font-mono text-xs leading-relaxed outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+              placeholder="Paste ticket, user message, agent trace, or JSON state…"
+            />
+          </section>
+
+          <section className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-[#6B6A64] dark:text-[#9E9C94]">
+                Questions ({questions.length})
+              </span>
+              <div className="flex items-center gap-1.5">
+                {(["choice", "noul", "score"] as QuestionKind[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => addQuestion(k)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E5E2D9] px-2.5 py-1 text-[11px] font-medium transition hover:border-[#D97757] hover:text-[#D97757] dark:border-[#2E2E2B]"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {k}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {questions.map((q) => (
+                <div
+                  key={q.id}
+                  className="rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3 dark:border-[#2E2E2B] dark:bg-[#141413]"
+                >
+                  <div className="mb-2 flex items-center gap-2">
+                    <input
+                      value={q.name}
+                      onChange={(e) => updateQuestion(q.id, { name: e.target.value })}
+                      className="w-36 rounded-lg border border-[#E5E2D9] bg-white px-2 py-1 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                      placeholder="name"
+                    />
+                    <select
+                      value={q.kind}
+                      onChange={(e) =>
+                        updateQuestion(q.id, { kind: e.target.value as QuestionKind })
+                      }
+                      className="rounded-lg border border-[#E5E2D9] bg-white px-2 py-1 text-xs outline-none dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                    >
+                      <option value="choice">choice</option>
+                      <option value="noul">noul (yes/no)</option>
+                      <option value="score">score</option>
+                    </select>
+                    <div className="flex-1" />
+                    <button
+                      type="button"
+                      onClick={() => removeQuestion(q.id)}
+                      className="rounded-lg p-1 text-[#6B6A64] hover:bg-red-500/10 hover:text-red-500"
+                      title="Remove question"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <input
+                    value={q.instructions}
+                    onChange={(e) => updateQuestion(q.id, { instructions: e.target.value })}
+                    className="mb-2 w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                    placeholder="Question instructions…"
+                  />
+                  {q.kind !== "noul" && (
+                    <textarea
+                      value={q.optionsText}
+                      onChange={(e) => updateQuestion(q.id, { optionsText: e.target.value })}
+                      rows={3}
+                      className="w-full resize-y rounded-lg border border-[#E5E2D9] bg-white p-2 font-mono text-[11px] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                      placeholder={
+                        q.kind === "choice"
+                          ? "One option per line (name: optional description)"
+                          : "One ordered rubric level per line (lowest first)"
+                      }
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        <div className="flex flex-col gap-4 lg:col-span-5">
+          {error && (
+            <div className="rounded-2xl border border-red-500/40 bg-red-500/10 p-4 text-xs text-red-700 dark:text-red-300">
+              {error}
+            </div>
+          )}
+
+          {result ? (
+            <section className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E2D9] pb-3 dark:border-[#2E2E2B]">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>{result.model}</span>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  <Gauge className="h-3.5 w-3.5 text-[#D97757]" />
+                  <span>{result.usage.latency_ms.toFixed(1)} ms</span>
+                  <span>·</span>
+                  <span>
+                    {result.usage.state_tokens}+{result.usage.question_tokens} toks
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                {Object.entries(result.answers).map(([name, ans]) => (
+                  <div
+                    key={name}
+                    className="rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3 dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="font-mono text-xs font-semibold">{name}</span>
+                      <span className="rounded-full bg-[#D97757]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#D97757]">
+                        {ans.type === "noul"
+                          ? `P(true) = ${((ans.noul ?? 0) * 100).toFixed(1)}%`
+                          : ans.type === "choice"
+                            ? `${ans.choice} · conf ${((ans.confidence ?? 0) * 100).toFixed(1)}%`
+                            : `score ${ans.score?.toFixed(2)} · conf ${((ans.confidence ?? 0) * 100).toFixed(1)}%`}
+                      </span>
+                    </div>
+
+                    {ans.type === "noul" && (
+                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#E5E2D9] dark:bg-[#2E2E2B]">
+                        <div
+                          className="h-full rounded-full bg-[#D97757] transition-all"
+                          style={{ width: `${Math.min(100, (ans.noul ?? 0) * 100)}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {ans.probabilities && (
+                      <div className="space-y-1.5">
+                        {Object.entries(ans.probabilities).map(([opt, prob]) => {
+                          const label =
+                            ans.legend && ans.legend[opt] ? `[${opt}] ${ans.legend[opt]}` : opt;
+                          const pct = Math.min(100, prob * 100);
+                          return (
+                            <div key={opt} className="space-y-0.5">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="truncate font-medium">{label}</span>
+                                <span className="font-mono text-[#6B6A64] dark:text-[#9E9C94]">
+                                  {pct.toFixed(1)}%
+                                </span>
+                              </div>
+                              <div className="h-2 w-full overflow-hidden rounded-full bg-[#E5E2D9] dark:bg-[#2E2E2B]">
+                                <div
+                                  className="h-full rounded-full bg-[#2D7A56] transition-all dark:bg-emerald-500"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : (
+            <div className="flex h-56 flex-col items-center justify-center rounded-2xl border border-dashed border-[#E5E2D9] p-6 text-center text-xs text-[#6B6A64] dark:border-[#2E2E2B] dark:text-[#9E9C94]">
+              <Scale className="mb-2 h-6 w-6 opacity-40" />
+              <p className="font-medium">Click “Run Questions” to evaluate via POST /v1/decide</p>
+              <p className="mt-1 opacity-75">
+                All questions share a single bidirectional state KV pass on Metal 4 NAX / CUDA.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

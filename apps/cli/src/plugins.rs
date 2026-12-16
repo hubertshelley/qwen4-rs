@@ -67,6 +67,8 @@ pub struct ModelServeOptions {
     pub svg_precision: String,
     pub fish_atd_model_dir: Option<PathBuf>,
     pub fish_thinker_model_dir: Option<PathBuf>,
+    pub decider_model_dir: Option<PathBuf>,
+    pub decider_model_id: String,
 }
 
 /// Builds the default [`PluginRegistry`] containing every model family enabled at compile time.
@@ -159,10 +161,19 @@ pub async fn build_default_registry(
     #[cfg(feature = "realtime")]
     {
         registry.push(Box::new(tensa_server::realtime::FishRealtimePlugin::new(
-            backend,
+            Arc::clone(&backend),
             opts.fish_atd_model_dir,
             opts.fish_thinker_model_dir,
             opts.tts_model_id,
+        )));
+    }
+
+    #[cfg(feature = "decide")]
+    {
+        registry.push(Box::new(tensa_server::decide::StrandsDeciderPlugin::new(
+            backend,
+            opts.decider_model_dir,
+            opts.decider_model_id,
         )));
     }
 

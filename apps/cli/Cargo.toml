@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -57,6 +57,9 @@ svg = [
 realtime = [
     "tts",
     "tensa-server/realtime",
+]
+decide = [
+    "tensa-server/decide",
 ]
 cuda = [
     "tensa/cuda",

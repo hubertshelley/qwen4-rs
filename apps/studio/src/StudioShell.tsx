@@ -15,6 +15,7 @@ import {
   Plus,
   Power,
   Radio,
+  Scale,
   Shapes,
   Sun,
   Trash2,
@@ -24,6 +25,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { App as ChatPage } from "./App";
 import { TensaLogo } from "./components/TensaLogo";
+import { DecidePage } from "./pages/DecidePage";
 import { MusicPage } from "./pages/MusicPage";
 import { RealtimePage } from "./pages/RealtimePage";
 import { RuntimePage } from "./pages/RuntimePage";
@@ -70,6 +72,7 @@ function formatDurationCompact(ms: number): string {
 type StudioTab =
   | "chat"
   | "realtime"
+  | "decide"
   | "tts"
   | "asr"
   | "music"
@@ -86,6 +89,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: "chat", label: "Chat", icon: MessageSquare },
   { id: "realtime", label: "Realtime", icon: Radio },
+  { id: "decide", label: "Decide", icon: Scale },
   { id: "tts", label: "Speech", icon: AudioLines },
   { id: "asr", label: "Transcribe", icon: Mic },
   { id: "music", label: "Music", icon: Music },
@@ -140,6 +144,7 @@ export function StudioShell() {
   const [mountedTabs, setMountedTabs] = useState<Record<StudioTab, boolean>>({
     chat: true,
     realtime: false,
+    decide: false,
     tts: false,
     asr: false,
     music: false,
@@ -1003,6 +1008,11 @@ export function StudioShell() {
           {mountedTabs.realtime && (
             <div className={tab === "realtime" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
               <RealtimePage models={models} onModelActivity={() => void refresh()} />
+            </div>
+          )}
+          {mountedTabs.decide && (
+            <div className={tab === "decide" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
+              <DecidePage models={models} onModelActivity={() => void refresh()} />
             </div>
           )}
           {mountedTabs.tts && (

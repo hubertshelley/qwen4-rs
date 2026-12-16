@@ -32,9 +32,9 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     audio::{
-        AsrCliOptions, ImageCliOptions, MusicCliOptions, RealtimeCliOptions, SvgCliOptions,
-        TtsCliOptions, VideoCliOptions, run_asr, run_image, run_music, run_realtime, run_svg,
-        run_tts, run_video,
+        AsrCliOptions, DecideCliOptions, ImageCliOptions, MusicCliOptions, RealtimeCliOptions,
+        SvgCliOptions, TtsCliOptions, VideoCliOptions, run_asr, run_decide, run_image, run_music,
+        run_realtime, run_svg, run_tts, run_video,
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
@@ -160,6 +160,12 @@ struct ServeArgs {
     /// cache).
     #[arg(long, env = "FISH_THINKER_MODEL_DIR")]
     fish_thinker_model_dir: Option<PathBuf>,
+    /// Optional local Strands Decider v2 checkpoint directory (auto-detects cached E2B/E4B/12B).
+    #[arg(long, env = "STRANDS_DECIDER_MODEL_DIR")]
+    decider_model_dir: Option<PathBuf>,
+    /// Model ID exposed for explicit `--decider-model-dir`.
+    #[arg(long, default_value = "strands-decider-e2b")]
+    decider_model_id: String,
     /// Optional Studio static frontend directory (falls back to embedded Studio UI).
     #[arg(long)]
     studio_dir: Option<PathBuf>,
@@ -471,6 +477,35 @@ enum Command {
         /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
         #[arg(long)]
         keep_alive: Option<String>,
+    },
+    /// Strands Decider v2 System-1 structured decision / routing / scoring (`POST /v1/decide`).
+    Decide {
+        /// Text state evaluated by all questions.
+        #[arg(long, short)]
+        state: Option<String>,
+        /// Binary yes/no (`noul`) question (repeatable).
+        #[arg(long = "noul")]
+        nouls: Vec<String>,
+        /// Categorical choice (`QUESTION=opt1,opt2` or `QUESTION=opt1:desc,opt2:desc`,
+        /// repeatable).
+        #[arg(long = "choice")]
+        choices: Vec<String>,
+        /// Ordered score (`QUESTION=level0,level1,level2`, repeatable).
+        #[arg(long = "score")]
+        scores: Vec<String>,
+        /// Optional path to a raw System-One JSON request file.
+        #[arg(long = "json")]
+        json_file: Option<PathBuf>,
+        /// Model ID override (e.g. `strands-decider-e2b`, `strands-decider-e4b`,
+        /// `strands-decider-12b`).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Print raw JSON response instead of formatted probabilities.
+        #[arg(long)]
+        raw: bool,
     },
 }
 
@@ -798,6 +833,29 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Decide {
+            state,
+            nouls,
+            choices,
+            scores,
+            json_file,
+            model,
+            keep_alive,
+            raw,
+        } => {
+            run_decide(DecideCliOptions {
+                url: cli.url,
+                state,
+                nouls,
+                choices,
+                scores,
+                json_file,
+                model,
+                keep_alive,
+                json_output: raw,
+            })
+            .await
+        }
     }
 }
 
@@ -940,6 +998,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             svg_precision: args.svg_precision,
             fish_atd_model_dir: args.fish_atd_model_dir,
             fish_thinker_model_dir: args.fish_thinker_model_dir,
+            decider_model_dir: args.decider_model_dir,
+            decider_model_id: args.decider_model_id,
         },
     )
     .await;

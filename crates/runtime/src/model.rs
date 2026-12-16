@@ -28,6 +28,8 @@ pub enum ModelCapability {
     TurnDetection,
     /// Full-duplex real-time speech-to-speech voice agent (`WS /v1/realtime`).
     Realtime,
+    /// Structured System-1 decision / routing / guardrail scoring (`POST /v1/decide`).
+    Decide,
 }
 
 impl ModelCapability {
@@ -44,6 +46,7 @@ impl ModelCapability {
             Self::Svg => "svg",
             Self::TurnDetection => "turn-detection",
             Self::Realtime => "realtime",
+            Self::Decide => "decide",
         }
     }
 }
