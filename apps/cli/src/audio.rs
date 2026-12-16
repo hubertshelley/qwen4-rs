@@ -961,18 +961,32 @@ pub async fn run_decide(opts: DecideCliOptions) -> Result<()> {
         .await
         .with_context(|| format!("failed to contact {endpoint} (is `tensa serve` running?)"))?;
     let status = resp.status();
-    let body: serde_json::Value = resp
-        .json()
+    let raw_body = resp
+        .text()
         .await
-        .context("failed to parse /v1/decide response JSON")?;
+        .context("failed to read /v1/decide response body")?;
+    let parsed: Option<serde_json::Value> = serde_json::from_str(&raw_body).ok();
     if !status.is_success() {
-        let err = body
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .or_else(|| body.get("error").and_then(|v| v.as_str()))
-            .unwrap_or("request failed");
+        let err = parsed
+            .as_ref()
+            .and_then(|body| {
+                body.pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| body.get("error").and_then(|v| v.as_str()))
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let trimmed = raw_body.trim();
+                if trimmed.is_empty() {
+                    "empty response body (is a Strands Decider v2 model cached?)".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            });
         bail!("POST /v1/decide failed ({status}): {err}");
     }
+    let body = parsed
+        .ok_or_else(|| anyhow::anyhow!("failed to parse /v1/decide response JSON: {raw_body}"))?;
 
     let mut out = io::stdout().lock();
     if opts.json_output {

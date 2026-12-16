@@ -201,9 +201,26 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
           questions: qPayload,
         }),
       });
-      const data = await resp.json();
+      const rawText = await resp.text();
+      let data: unknown = null;
+      if (rawText.trim().length > 0) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = null;
+        }
+      }
       if (!resp.ok) {
-        throw new Error(data?.error?.message ?? data?.error ?? `HTTP ${resp.status}`);
+        const errObj = data as { error?: string | { message?: string } } | null;
+        const msg =
+          typeof errObj?.error === "string"
+            ? errObj.error
+            : errObj?.error?.message ??
+              (rawText.trim() || `HTTP ${resp.status} ${resp.statusText}`.trim());
+        throw new Error(msg);
+      }
+      if (!data || typeof data !== "object") {
+        throw new Error("Server returned an empty or invalid JSON response from /v1/decide.");
       }
       setResult(data as DecideResponse);
       onModelActivity();

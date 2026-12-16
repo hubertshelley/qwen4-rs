@@ -975,8 +975,14 @@ async fn download_repo_files(
     let blobs_dir = repo_dir.join("blobs");
 
     // Fast path when remote revision SHA is already complete locally (e.g. `qwen4 pull --update`
-    // when nothing changed upstream).
-    if is_snapshot_complete_for_filter(&snapshot_dir, filter) {
+    // when nothing changed upstream). Also verify every file selected by `should_download_file`
+    // is present so snapshots downloaded by older versions that omitted a newly-required metadata
+    // file (e.g. `decision_config.json`) still fetch the missing file while reusing existing blobs.
+    if is_snapshot_complete_for_filter(&snapshot_dir, filter)
+        && files
+            .iter()
+            .all(|f| snapshot_dir.join(&f.rfilename).is_file())
+    {
         commit_hf_ref(&repo_dir, &opts.revision, &info.sha).await;
         return Ok((snapshot_dir, true));
     }
@@ -1433,6 +1439,7 @@ fn should_download_file(name: &str, filter: DownloadFilter) -> bool {
                 || matches!(
                     basename,
                     "config.json"
+                        | "decision_config.json"
                         | "model.safetensors.index.json"
                         | "tokenizer.json"
                         | "tokenizer_config.json"
@@ -1448,6 +1455,12 @@ fn should_download_file(name: &str, filter: DownloadFilter) -> bool {
 #[allow(clippy::disallowed_methods)]
 fn is_complete_model_snapshot(dir: &Path) -> bool {
     if !dir.join("config.json").is_file() {
+        return false;
+    }
+    // Strands Decider v2 checkpoints ship `readout.safetensors` alongside `decision_config.json`;
+    // treat a snapshot that has `readout.safetensors` without `decision_config.json` as incomplete
+    // so `tensa pull` fetches the missing metadata file while reusing existing weight blobs.
+    if dir.join("readout.safetensors").is_file() && !dir.join("decision_config.json").is_file() {
         return false;
     }
     let index_path = dir.join("model.safetensors.index.json");
@@ -1660,8 +1673,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        ContentRange, HubOptions, find_preset, format_bytes, parse_content_range, part_path_for,
-        resolve_or_download_model, validate_endpoint, validate_rel_filename, validate_repo_id,
+        ContentRange, DownloadFilter, HubOptions, find_preset, format_bytes,
+        is_complete_model_snapshot, parse_content_range, part_path_for, resolve_or_download_model,
+        should_download_file, validate_endpoint, validate_rel_filename, validate_repo_id,
         validate_revision, validate_snapshot_sha,
     };
 
@@ -2040,5 +2054,50 @@ mod tests {
 
         server_task.abort();
         let _ = tokio::fs::remove_dir_all(&temp_cache).await;
+    }
+
+    #[tokio::test]
+    async fn test_should_include_decision_config_and_require_it_for_strands_decider_snapshots() {
+        assert!(should_download_file(
+            "decision_config.json",
+            DownloadFilter::FullModel
+        ));
+
+        let dir =
+            std::env::temp_dir().join(format!("tensa_hub_decider_complete_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        assert!(tokio::fs::create_dir_all(&dir).await.is_ok());
+        assert!(
+            tokio::fs::write(dir.join("config.json"), b"{}")
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::fs::write(dir.join("model.safetensors"), b"weights")
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::fs::write(dir.join("readout.safetensors"), b"readout")
+                .await
+                .is_ok()
+        );
+
+        assert!(
+            !is_complete_model_snapshot(&dir),
+            "snapshot with readout.safetensors but missing decision_config.json must be incomplete"
+        );
+
+        assert!(
+            tokio::fs::write(dir.join("decision_config.json"), b"{}")
+                .await
+                .is_ok()
+        );
+        assert!(
+            is_complete_model_snapshot(&dir),
+            "snapshot with decision_config.json should be complete"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

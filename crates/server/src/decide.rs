@@ -132,7 +132,7 @@ impl ModelLoader for StrandsDeciderLoader {
 #[derive(Debug, Clone)]
 pub struct DecideRouterState {
     models: ModelManager,
-    default_model_id: String,
+    default_model_id: Option<String>,
 }
 
 /// Builds the `/v1` sub-router exposing `POST /v1/decide`.
@@ -142,19 +142,34 @@ pub fn decide_v1_router(state: DecideRouterState) -> Router {
         .with_state(state)
 }
 
+const NO_DECIDER_MODEL_HINT: &str = "no Strands Decider v2 model is cached locally; run `tensa \
+                                     pull strands-decider-e2b` (or `strands-decider-e4b` / \
+                                     `strands-decider-12b`) and restart `tensa serve`";
+
 async fn post_decide(
     State(state): State<DecideRouterState>,
     headers: HeaderMap,
     Json(req): Json<DecideRequest>,
 ) -> Response {
     let keep_alive = parse_keep_alive_header(&headers);
-    let requested_id = req
+    let requested_id = match req
         .model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "strands-decider-latest")
-        .unwrap_or(&state.default_model_id)
-        .to_owned();
+    {
+        Some(id) => id.to_owned(),
+        None => match state.default_model_id.as_deref() {
+            Some(id) => id.to_owned(),
+            None => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "model_unavailable",
+                    NO_DECIDER_MODEL_HINT,
+                );
+            }
+        },
+    };
 
     let lease = match state
         .models
@@ -169,11 +184,12 @@ async fn post_decide(
     {
         Ok(l) => l,
         Err(err) => {
-            return api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "model_unavailable",
-                err.to_string(),
-            );
+            let msg = if state.default_model_id.is_none() {
+                format!("{err}; {NO_DECIDER_MODEL_HINT}")
+            } else {
+                err.to_string()
+            };
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "model_unavailable", msg);
         }
     };
 
@@ -214,7 +230,7 @@ async fn post_decide(
 /// Resolves the newest cached HuggingFace snapshot containing `decision_config.json` and
 /// `readout.safetensors`. Called once synchronously during startup plugin registration.
 #[allow(clippy::disallowed_methods)]
-fn find_cached_decider_snapshot(repo_id: &str) -> Option<PathBuf> {
+fn find_cached_decider_snapshot(model_id: &str, repo_id: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let hub = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
@@ -222,18 +238,34 @@ fn find_cached_decider_snapshot(repo_id: &str) -> Option<PathBuf> {
     let folder = format!("models--{}", repo_id.replace('/', "--"));
     let snapshots = hub.join(folder).join("snapshots");
     let entries = std::fs::read_dir(&snapshots).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.join("config.json").is_file()
-                && p.join("decision_config.json").is_file()
-                && p.join("readout.safetensors").is_file()
-        })
-        .collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut missing_decision_cfg: Option<PathBuf> = None;
+    for p in entries.flatten().map(|e| e.path()) {
+        if !p.is_dir()
+            || !p.join("config.json").is_file()
+            || !p.join("readout.safetensors").is_file()
+        {
+            continue;
+        }
+        if p.join("decision_config.json").is_file() {
+            dirs.push(p);
+        } else {
+            missing_decision_cfg = Some(p);
+        }
+    }
     dirs.sort();
-    dirs.pop()
+    if let Some(found) = dirs.pop() {
+        return Some(found);
+    }
+    if let Some(incomplete) = missing_decision_cfg {
+        tracing::warn!(
+            model_id,
+            dir = %incomplete.display(),
+            "cached Strands Decider v2 snapshot is missing `decision_config.json`; re-run `tensa \
+             pull {model_id}` to fetch it"
+        );
+    }
+    None
 }
 
 /// Open-Closed [`CapabilityPlugin`] registering cached Strands Decider v2 checkpoints
@@ -288,7 +320,7 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
             registered.push(self.model_id.clone());
         } else {
             for &(id, repo, est_gib) in BUILTIN_DECIDER_REPOS {
-                if let Some(dir) = find_cached_decider_snapshot(repo) {
+                if let Some(dir) = find_cached_decider_snapshot(id, repo) {
                     let loader = Arc::new(StrandsDeciderLoader {
                         backend: Arc::clone(&self.backend),
                         model_dir: dir.clone(),
@@ -309,13 +341,19 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
             }
         }
 
-        let Some(default_model_id) = registered.first().cloned() else {
-            return Ok(None);
+        let default_model_id = registered.first().cloned();
+        let advertised_capabilities = if default_model_id.is_some() {
+            vec!["decide".to_owned()]
+        } else {
+            Vec::new()
         };
 
+        // Always mount `POST /v1/decide` so callers receive a structured JSON 503 error instead of
+        // falling through to the Studio SPA fallback (405 Method Not Allowed with an empty body)
+        // when no Strands Decider checkpoint is cached locally yet.
         Ok(Some(PluginRegistration {
             registered_models: registered,
-            advertised_capabilities: vec!["decide".to_owned()],
+            advertised_capabilities,
             preload_models: Vec::new(),
             v1_router: Some(decide_v1_router(DecideRouterState {
                 models: ctx.models.clone(),
@@ -324,5 +362,100 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
             root_router: None,
             max_body_bytes: None,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tensa_runtime::{MemoryDriver, ModelManager, RuntimeConfig};
+    use tower::ServiceExt;
+
+    use super::{DecideRouterState, decide_v1_router};
+
+    #[derive(Debug)]
+    struct DummyDriver;
+
+    impl MemoryDriver for DummyDriver {
+        fn device_name(&self) -> String {
+            "TestGPU".to_owned()
+        }
+        fn device_kind(&self) -> tensa_core::DeviceKind {
+            tensa_core::DeviceKind::Metal
+        }
+        fn metal_tier(&self) -> Option<tensa_core::MetalTier> {
+            None
+        }
+        fn recommended_max_working_set_bytes(&self) -> u64 {
+            16 * 1024 * 1024 * 1024
+        }
+        fn current_allocated_bytes(&self) -> u64 {
+            0
+        }
+        fn reclaim(&self, f: Box<dyn FnOnce() + Send>) {
+            f();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_should_return_json_503_when_no_decider_model_is_registered() {
+        let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+
+        for payload in [
+            serde_json::json!({
+                "model": "strands-decider-e2b",
+                "state": "test ticket",
+                "questions": {
+                    "urgent": {
+                        "type": "noul",
+                        "instructions": "Is this urgent?"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "state": "test ticket",
+                "questions": {
+                    "urgent": {
+                        "type": "noul",
+                        "instructions": "Is this urgent?"
+                    }
+                }
+            }),
+        ] {
+            let app = decide_v1_router(DecideRouterState {
+                models: models.clone(),
+                default_model_id: None,
+            });
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/decide")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("build request");
+
+            let resp = app.oneshot(req).await.expect("service call");
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let body = to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).expect("response must be valid JSON");
+            let msg = json.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                msg.contains("tensa pull strands-decider-e2b"),
+                "unexpected error message: {json}"
+            );
+            assert_eq!(
+                json.get("code").and_then(|v| v.as_str()),
+                Some("model_unavailable")
+            );
+        }
     }
 }
