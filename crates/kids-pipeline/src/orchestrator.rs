@@ -20,11 +20,12 @@ use crate::{
         decode_wav_bytes_48k_stereo, mix_with_ducking, write_wav_16bit,
     },
     schema::{
-        CharacterVoice, ContentCategory, EpisodeStoryboard, SubtitleCue, TtsEngine, WordTiming,
+        CharacterVoice, ContentCategory, EpisodeStoryboard, SceneRenderMode, SubtitleCue,
+        TtsEngine, WordTiming,
     },
     video::{
-        RgbFrame, StreamingMp4Writer, burn_subtitle_bar, crossfade_frames, render_ken_burns_frame,
-        write_srt,
+        RgbFrame, StreamingMp4Writer, burn_subtitle_bar, crossfade_frames, decode_mp4_to_frames,
+        render_ken_burns_frame, write_srt,
     },
 };
 
@@ -518,14 +519,46 @@ impl TensaClient {
         }
     }
 
+    /// Checks whether `tensa serve` currently has a model registered for `capability`
+    /// (e.g. `"image"`, `"video"`, `"music"`, `"tts"`, `"asr"`).
+    pub async fn has_capability(&self, capability: &str) -> bool {
+        let url = format!("{}/v1/runtime/models", self.base_url);
+        let Ok(resp) = self.http.get(&url).send().await else {
+            return false;
+        };
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return false;
+        };
+        let Some(arr) = body
+            .as_array()
+            .or_else(|| body.get("models").and_then(|v| v.as_array()))
+        else {
+            return false;
+        };
+        arr.iter().any(|m| {
+            m.pointer("/descriptor/capabilities")
+                .and_then(|v| v.as_array())
+                .is_some_and(|caps| {
+                    caps.iter().any(|c| {
+                        c.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(capability))
+                    })
+                })
+        })
+    }
+
     /// Runs the full Stage-Batch episode render against `tensa serve`:
     /// 1. Stage 1 (Audio): Synthesizes all narration/dialogue lines (`voxcpm`/`index-tts`) +
     ///    generates BGM/song (`ace-music`) + runs 10 ms forced alignment (`cohere-asr`).
-    /// 2. Stage 2 (Assembly): Mixes 48 kHz stereo audio with ducking, renders 2.5D Ken Burns +
-    ///    karaoke/storybook subtitles + crossfades, exports `.srt`, and muxes final MP4.
+    /// 2. Stage 2 (Visuals): Generates missing keyframes via `/v1/images/generations` (when an
+    ///    image model is registered) and LTX-2.5 I2V/Loop clips via `/v1/videos/generations` (when
+    ///    a video model is registered), falling back cleanly to animated 2D storybook scenes.
+    /// 3. Stage 3 (Assembly): Mixes 48 kHz stereo audio with ducking, renders Ken Burns / LTX loops
+    ///    + karaoke/storybook subtitles + crossfades, exports `.srt`, and muxes final MP4.
     ///
     /// # Errors
     /// Returns [`KidsPipelineError`] if validation, API calls, or muxing fail.
+    #[allow(clippy::cast_precision_loss)]
     pub async fn render_episode(
         &self,
         storyboard: &EpisodeStoryboard,
@@ -538,15 +571,17 @@ impl TensaClient {
         let mut voice_clips: Vec<(StereoAudio, u32)> = Vec::new();
         let mut cue_texts: Vec<String> = Vec::new();
         let mut scene_voice_durations = vec![0.0_f32; storyboard.scenes.len()];
+        let mut effective_sb = storyboard.clone();
 
         for (s_idx, scene) in storyboard.scenes.iter().enumerate() {
+            let mut scene_spoken = 0.0_f32;
             if let Some(ref narr) = scene.narration
                 && !narr.trim().is_empty()
             {
                 let narrator = storyboard.characters.first();
                 let clip = self.synthesize_speech(narr, narrator, None).await?;
-                scene_voice_durations[s_idx] += clip.duration_secs() + 0.5;
-                voice_clips.push((clip, 500));
+                scene_spoken += clip.duration_secs() + 0.8;
+                voice_clips.push((clip, 800));
                 cue_texts.push(narr.trim().to_owned());
             }
             for dlg in &scene.dialogues {
@@ -557,34 +592,39 @@ impl TensaClient {
                 let clip = self
                     .synthesize_speech(&dlg.text, ch, dlg.emotion.as_deref())
                     .await?;
-                scene_voice_durations[s_idx] +=
-                    clip.duration_secs() + (dlg.pause_after_ms as f32 / 1000.0);
+                scene_spoken += clip.duration_secs() + (dlg.pause_after_ms as f32 / 1000.0);
                 voice_clips.push((clip, dlg.pause_after_ms));
                 cue_texts.push(dlg.text.trim().to_owned());
+            }
+            let target_dur = scene.duration_secs.max(scene_spoken);
+            effective_sb.scenes[s_idx].duration_secs = target_dur;
+            scene_voice_durations[s_idx] = target_dur;
+            if target_dur > scene_spoken + 0.05 {
+                let pad_secs = target_dur - scene_spoken;
+                voice_clips.push((StereoAudio::silence(pad_secs, TARGET_SAMPLE_RATE), 0));
+                cue_texts.push(String::new());
             }
         }
 
         let (voice_track, spans) = concat_clips_with_pauses(&voice_clips, TARGET_SAMPLE_RATE);
-        let planned_secs: f32 = storyboard
-            .scenes
-            .iter()
-            .enumerate()
-            .map(|(i, s)| s.duration_secs.max(scene_voice_durations[i]))
-            .sum();
+        let planned_secs: f32 = scene_voice_durations.iter().sum();
 
         let bgm = self
             .generate_music(
                 &storyboard.music_prompt,
                 storyboard.lyrics.as_deref(),
-                planned_secs.min(180.0),
+                planned_secs.clamp(15.0, 90.0),
                 storyboard.bpm,
             )
             .await?;
 
-        let mut cues = Vec::with_capacity(cue_texts.len());
+        let mut cues = Vec::new();
         for (i, text) in cue_texts.iter().enumerate() {
+            if text.is_empty() {
+                continue;
+            }
             let (start_secs, end_secs) = spans[i];
-            let words = self
+            let words: Vec<WordTiming> = self
                 .align_words(&voice_clips[i].0, text)
                 .await
                 .unwrap_or_default()
@@ -595,24 +635,154 @@ impl TensaClient {
                     w
                 })
                 .collect();
-            cues.push(SubtitleCue {
-                text: text.clone(),
-                start_secs,
-                end_secs,
-                words,
-            });
+            cues.extend(split_cue_for_display(
+                text, start_secs, end_secs, &words, 46,
+            ));
         }
 
-        render_episode_offline(
-            storyboard,
+        let has_image = self.has_capability("image").await;
+        let has_video = self.has_capability("video").await;
+        let work_dir = std::env::temp_dir().join(format!("tensa_kids_work_{}", std::process::id()));
+        if has_image || has_video {
+            let _ = tokio::fs::create_dir_all(&work_dir).await;
+        }
+
+        let mut scene_video_clips: Vec<Option<Vec<RgbFrame>>> =
+            vec![None; effective_sb.scenes.len()];
+        for (s_idx, scene) in effective_sb.scenes.iter_mut().enumerate() {
+            if scene.keyframe_path.is_none() && has_image {
+                let png_path = work_dir.join(format!("{}_keyframe.png", scene.scene_id));
+                if self
+                    .generate_image(
+                        &scene.visual_prompt,
+                        opts.width.min(1024),
+                        opts.height.min(1024),
+                        42 + s_idx as u64,
+                        &[],
+                        &png_path,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    scene.keyframe_path = Some(png_path);
+                }
+            }
+            if has_video
+                && matches!(
+                    scene.render_mode,
+                    SceneRenderMode::LtxI2vLoop | SceneRenderMode::LtxI2v | SceneRenderMode::LtxT2v
+                )
+            {
+                let first_png = match &scene.keyframe_path {
+                    Some(p) => tokio::fs::read(p).await.ok(),
+                    None => None,
+                };
+                let loop_img = scene.render_mode == SceneRenderMode::LtxI2vLoop;
+                let clip_mp4 = work_dir.join(format!("{}_ltx.mp4", scene.scene_id));
+                if self
+                    .generate_ltx_clip(
+                        &scene.visual_prompt,
+                        first_png.as_deref(),
+                        loop_img,
+                        49,
+                        opts.fps,
+                        &clip_mp4,
+                    )
+                    .await
+                    .is_ok()
+                    && let Ok(frames) =
+                        decode_mp4_to_frames(&clip_mp4, opts.width, opts.height, opts.fps)
+                {
+                    scene_video_clips[s_idx] = Some(frames);
+                }
+            }
+        }
+
+        let res = render_episode_with_clips(
+            &effective_sb,
             &voice_track,
             Some(&bgm),
             &cues,
+            &scene_video_clips,
             opts,
             mix_cfg,
             output_mp4,
-        )
+        );
+        if work_dir.exists() {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        }
+        res
     }
+}
+
+/// Splits a long narration/dialogue cue into readable subtitle lines (`<= max_chars`) while
+/// preserving word-level karaoke timings.
+#[allow(clippy::cast_precision_loss)]
+fn split_cue_for_display(
+    text: &str,
+    start_secs: f32,
+    end_secs: f32,
+    words: &[WordTiming],
+    max_chars: usize,
+) -> Vec<SubtitleCue> {
+    if text.len() <= max_chars {
+        return vec![SubtitleCue {
+            text: text.to_owned(),
+            start_secs,
+            end_secs,
+            words: words.to_vec(),
+        }];
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let start_i = i;
+        let mut line = String::new();
+        while i < tokens.len() {
+            let add_len = tokens[i].len() + usize::from(!line.is_empty());
+            if !line.is_empty() && line.len() + add_len > max_chars {
+                break;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(tokens[i]);
+            i += 1;
+        }
+        chunks.push((start_i, i, line));
+    }
+
+    let total_tokens = tokens.len().max(1) as f32;
+    let dur = (end_secs - start_secs).max(0.1);
+    let mut out = Vec::with_capacity(chunks.len());
+    for (w_lo, w_hi, line) in chunks {
+        let chunk_words: Vec<WordTiming> = if words.len() == tokens.len() {
+            words[w_lo..w_hi].to_vec()
+        } else {
+            Vec::new()
+        };
+        let c_start = chunk_words
+            .first()
+            .map_or(start_secs + dur * (w_lo as f32 / total_tokens), |w| {
+                w.start_secs
+            });
+        let c_end = chunk_words
+            .last()
+            .map_or(start_secs + dur * (w_hi as f32 / total_tokens), |w| {
+                w.end_secs
+            });
+        out.push(SubtitleCue {
+            text: line,
+            start_secs: c_start,
+            end_secs: c_end.max(c_start + 0.1),
+            words: chunk_words,
+        });
+    }
+    out
 }
 
 /// Pure-Rust offline episode assembler (no network or GPU required):
@@ -632,6 +802,41 @@ pub fn render_episode_offline(
     voice: &StereoAudio,
     bgm: Option<&StereoAudio>,
     cues: &[SubtitleCue],
+    opts: &RenderOptions,
+    mix_cfg: &MixConfig,
+    output_mp4: &Path,
+) -> Result<RenderSummary> {
+    let empty_clips: Vec<Option<Vec<RgbFrame>>> = vec![None; storyboard.scenes.len()];
+    render_episode_with_clips(
+        storyboard,
+        voice,
+        bgm,
+        cues,
+        &empty_clips,
+        opts,
+        mix_cfg,
+        output_mp4,
+    )
+}
+
+/// Renders an episode combining optional per-scene LTX video clips (looped seamlessly when
+/// shorter than the scene), static PNG keyframes with 2.5D Ken Burns motion, and animated
+/// procedural 2D storybook scenes, with audio mastering, crossfades, and subtitle burn-in.
+///
+/// # Errors
+/// Returns [`KidsPipelineError`] on validation, image loading, audio writing, or muxing failure.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn render_episode_with_clips(
+    storyboard: &EpisodeStoryboard,
+    voice: &StereoAudio,
+    bgm: Option<&StereoAudio>,
+    cues: &[SubtitleCue],
+    scene_video_clips: &[Option<Vec<RgbFrame>>],
     opts: &RenderOptions,
     mix_cfg: &MixConfig,
     output_mp4: &Path,
@@ -670,9 +875,8 @@ pub fn render_episode_offline(
     let srt_path = output_mp4.with_extension("srt");
     write_srt(cues, &srt_path)?;
 
-    // Load or synthesize per-scene base keyframe images.
-    let mut scene_images = Vec::with_capacity(storyboard.scenes.len());
-    for (idx, scene) in storyboard.scenes.iter().enumerate() {
+    let mut scene_images: Vec<Option<RgbFrame>> = Vec::with_capacity(storyboard.scenes.len());
+    for scene in &storyboard.scenes {
         let img = if let Some(ref rel) = scene.keyframe_path {
             let full = if rel.is_absolute() {
                 rel.clone()
@@ -681,9 +885,9 @@ pub fn render_episode_offline(
             } else {
                 rel.clone()
             };
-            RgbFrame::load_from_path(&full)?
+            Some(RgbFrame::load_from_path(&full)?)
         } else {
-            RgbFrame::storybook_gradient(opts.width, opts.height, idx)
+            None
         };
         scene_images.push(img);
     }
@@ -702,19 +906,21 @@ pub fn render_episode_offline(
 
     for (s_idx, scene) in storyboard.scenes.iter().enumerate() {
         let n_frames = ((scene.duration_secs * opts.fps).round() as usize).max(1);
+        let clip_frames = scene_video_clips.get(s_idx).and_then(Option::as_deref);
         for f in 0..n_frames {
             let progress = if n_frames <= 1 {
                 0.0
             } else {
                 f as f32 / (n_frames - 1) as f32
             };
-            let mut frame = render_ken_burns_frame(
-                &scene_images[s_idx],
-                opts.width,
-                opts.height,
-                progress,
-                scene.motion,
-            );
+            let local_t = f as f32 / opts.fps;
+            let mut frame = if let Some(frames) = clip_frames.filter(|v| !v.is_empty()) {
+                frames[f % frames.len()].clone()
+            } else if let Some(ref keyframe) = scene_images[s_idx] {
+                render_ken_burns_frame(keyframe, opts.width, opts.height, progress, scene.motion)
+            } else {
+                RgbFrame::storybook_scene(opts.width, opts.height, s_idx, local_t)
+            };
 
             if f < xfade_len
                 && let Some(ref prev) = prev_tail

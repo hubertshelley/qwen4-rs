@@ -59,41 +59,279 @@ impl RgbFrame {
         })
     }
 
-    /// Generates a warm starry storybook placeholder illustration (used when no keyframe image
-    /// was provided, e.g. for offline dry-runs or audio-first previews).
+    /// Generates a warm starry storybook illustration with glowing moon/sun, layered rolling
+    /// hills, twinkling stars, and gently drifting golden fireflies animated at `time_secs`.
     #[must_use]
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    pub fn storybook_gradient(width: usize, height: usize, scene_index: usize) -> Self {
-        let palettes: [([f32; 3], [f32; 3]); 4] = [
-            ([24.0, 32.0, 72.0], [76.0, 58.0, 122.0]),
-            ([32.0, 54.0, 88.0], [116.0, 84.0, 134.0]),
-            ([28.0, 46.0, 68.0], [148.0, 108.0, 88.0]),
-            ([42.0, 34.0, 84.0], [92.0, 76.0, 146.0]),
+    pub fn storybook_scene(
+        width: usize,
+        height: usize,
+        scene_index: usize,
+        time_secs: f32,
+    ) -> Self {
+        type ScenePalette = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+        let palettes: [ScenePalette; 6] = [
+            // Starry indigo night + deep pine hills + pale gold moon
+            (
+                [18.0, 24.0, 58.0],
+                [56.0, 48.0, 102.0],
+                [22.0, 34.0, 56.0],
+                [255.0, 238.0, 178.0],
+            ),
+            // Twilight lavender + plum hills + warm silver moon
+            (
+                [26.0, 36.0, 74.0],
+                [98.0, 68.0, 118.0],
+                [36.0, 32.0, 66.0],
+                [255.0, 244.0, 204.0],
+            ),
+            // Cozy dusk + forest teal hills + amber glow
+            (
+                [20.0, 42.0, 66.0],
+                [132.0, 92.0, 96.0],
+                [24.0, 44.0, 48.0],
+                [255.0, 224.0, 152.0],
+            ),
+            // Midnight aurora + indigo hills + soft cream moon
+            (
+                [14.0, 28.0, 54.0],
+                [48.0, 86.0, 106.0],
+                [18.0, 36.0, 52.0],
+                [248.0, 242.0, 210.0],
+            ),
+            // Dreamy violet + velvet hills + warm moon
+            (
+                [34.0, 26.0, 72.0],
+                [88.0, 66.0, 132.0],
+                [28.0, 24.0, 58.0],
+                [255.0, 234.0, 184.0],
+            ),
+            // Gentle dawn + sage hills + golden sunrise
+            (
+                [38.0, 54.0, 96.0],
+                [168.0, 124.0, 116.0],
+                [36.0, 58.0, 54.0],
+                [255.0, 218.0, 140.0],
+            ),
         ];
-        let (top, bot) = palettes[scene_index % palettes.len()];
+        let (top, bot, hill_col, moon_col) = palettes[scene_index % palettes.len()];
+        let wf = width.max(1) as f32;
+        let hf = height.max(1) as f32;
+
+        // Moon / celestial body center with gentle vertical drift.
+        let moon_x = wf * (0.22 + 0.56 * (((scene_index * 37) % 100) as f32 / 100.0));
+        let moon_y = hf * (0.24 + 0.03 * (time_secs * 0.4).sin());
+        let moon_r = hf * 0.075;
+        let halo_r = moon_r * 3.6;
+
         let mut rgb24 = vec![0u8; width * height * 3];
+
+        // 1. Sky gradient + radial moon halo + layered rolling hills.
         for y in 0..height {
-            let ty = y as f32 / height.max(1) as f32;
-            let r = (top[0] * (1.0 - ty) + bot[0] * ty).clamp(0.0, 255.0) as u8;
-            let g = (top[1] * (1.0 - ty) + bot[1] * ty).clamp(0.0, 255.0) as u8;
-            let b = (top[2] * (1.0 - ty) + bot[2] * ty).clamp(0.0, 255.0) as u8;
+            let yf = y as f32;
+            let ty = yf / hf;
+            let sky_r = top[0] * (1.0 - ty) + bot[0] * ty;
+            let sky_g = top[1] * (1.0 - ty) + bot[1] * ty;
+            let sky_b = top[2] * (1.0 - ty) + bot[2] * ty;
+
             for x in 0..width {
+                let xf = x as f32;
+                let nx = xf / wf;
+
+                // Two overlapping gentle hill silhouettes.
+                let phase = scene_index as f32 * 1.1;
+                let h_back = hf
+                    * (0.68
+                        + 0.055 * (nx * 4.2 + phase).sin()
+                        + 0.03 * (nx * 8.5 - phase * 0.5).cos());
+                let h_front = hf
+                    * (0.78
+                        + 0.045 * (nx * 3.4 - phase * 0.8 + 1.2).sin()
+                        + 0.02 * (nx * 6.8 + phase).cos());
+
+                let (mut r, mut g, mut b) = if yf >= h_front {
+                    (hill_col[0] * 0.68, hill_col[1] * 0.68, hill_col[2] * 0.68)
+                } else if yf >= h_back {
+                    (hill_col[0], hill_col[1], hill_col[2])
+                } else {
+                    // Sky + moon disc & soft radial glow.
+                    let dx = xf - moon_x;
+                    let dy = yf - moon_y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let mut sr = sky_r;
+                    let mut sg = sky_g;
+                    let mut sb = sky_b;
+                    if dist < halo_r {
+                        let glow = (1.0 - dist / halo_r).powi(2) * 0.42;
+                        sr += (moon_col[0] - sr) * glow;
+                        sg += (moon_col[1] - sg) * glow;
+                        sb += (moon_col[2] - sb) * glow;
+                    }
+                    if dist < moon_r {
+                        let edge = ((moon_r - dist) / 2.5).clamp(0.0, 1.0);
+                        sr += (moon_col[0] - sr) * edge;
+                        sg += (moon_col[1] - sg) * edge;
+                        sb += (moon_col[2] - sb) * edge;
+                    }
+                    (sr, sg, sb)
+                };
+
+                // Subtle warm vignette at edges.
+                let vx = (nx - 0.5) * 2.0;
+                let vy = (ty - 0.5) * 2.0;
+                let vig = 1.0 - 0.16 * (vx * vx + vy * vy).min(1.0);
+                r *= vig;
+                g *= vig;
+                b *= vig;
+
                 let idx = (y * width + x) * 3;
-                rgb24[idx] = r;
-                rgb24[idx + 1] = g;
-                rgb24[idx + 2] = b;
+                rgb24[idx] = r.clamp(0.0, 255.0) as u8;
+                rgb24[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                rgb24[idx + 2] = b.clamp(0.0, 255.0) as u8;
             }
         }
-        Self {
+
+        let mut frame = Self {
             width,
             height,
             rgb24,
+        };
+
+        // 2. Twinkling stars in upper sky.
+        let mut seed =
+            (scene_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
+        for s in 0..42u32 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let sx = ((seed >> 33) as usize) % width.max(1);
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let sy = ((seed >> 33) as usize) % ((height * 58 / 100).max(1));
+            let twinkle =
+                0.45 + 0.55 * (time_secs * (1.2 + (s % 5) as f32 * 0.35) + s as f32).sin();
+            let rad = if s % 7 == 0 { 2usize } else { 1usize };
+            paint_soft_dot(&mut frame, sx, sy, rad, [255, 248, 215], twinkle * 0.85);
+        }
+
+        // 3. Drifting golden fireflies over the hills.
+        for f in 0..10u32 {
+            let phase = f as f32 * 1.7 + scene_index as f32 * 0.9;
+            let fx = (wf
+                * (0.1 + 0.8 * ((0.5 + 0.45 * (time_secs * 0.18 + phase).sin()).clamp(0.0, 1.0))))
+                as usize;
+            let fy = (hf * (0.58 + 0.24 * (0.5 + 0.5 * (time_secs * 0.31 + phase * 1.3).cos())))
+                as usize;
+            let pulse = 0.35 + 0.65 * (0.5 + 0.5 * (time_secs * 1.8 + phase).sin());
+            paint_soft_dot(&mut frame, fx, fy, 4, [255, 226, 120], pulse * 0.75);
+        }
+
+        frame
+    }
+
+    /// Generates a warm starry storybook placeholder illustration at `time_secs = 0.0`.
+    #[must_use]
+    pub fn storybook_gradient(width: usize, height: usize, scene_index: usize) -> Self {
+        Self::storybook_scene(width, height, scene_index, 0.0)
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn paint_soft_dot(
+    frame: &mut RgbFrame,
+    cx: usize,
+    cy: usize,
+    radius: usize,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let r_i = radius as isize;
+    let rf = (radius as f32).max(1.0);
+    for dy in -r_i..=r_i {
+        let py = cy as isize + dy;
+        if py < 0 || py >= frame.height as isize {
+            continue;
+        }
+        for dx in -r_i..=r_i {
+            let px = cx as isize + dx;
+            if px < 0 || px >= frame.width as isize {
+                continue;
+            }
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            if d > rf {
+                continue;
+            }
+            let w = (1.0 - d / (rf + 0.5)) * alpha.clamp(0.0, 1.0);
+            let idx = (py as usize * frame.width + px as usize) * 3;
+            for c in 0..3 {
+                let bg = f32::from(frame.rgb24[idx + c]);
+                let fg = f32::from(color[c]);
+                frame.rgb24[idx + c] = (bg + (fg - bg) * w).clamp(0.0, 255.0) as u8;
+            }
         }
     }
+}
+
+/// Decodes an MP4 clip (e.g. from LTX-2.5 I2V / loop) into exact RGB24 [`RgbFrame`]s scaled to
+/// `(width, height)` at `fps` via `ffmpeg`.
+///
+/// # Errors
+/// Returns [`KidsPipelineError::Muxer`] if `ffmpeg` fails or outputs invalid frame byte counts.
+pub fn decode_mp4_to_frames(
+    mp4_path: &Path,
+    width: usize,
+    height: usize,
+    fps: f32,
+) -> Result<Vec<RgbFrame>> {
+    let out = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i"])
+        .arg(mp4_path)
+        .args([
+            "-vf",
+            &format!("scale={width}:{height}:flags=lanczos,fps={fps:.3}"),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| KidsPipelineError::Muxer(format!("failed spawning ffmpeg decoder: {e}")))?;
+
+    if !out.status.success() {
+        return Err(KidsPipelineError::Muxer(format!(
+            "ffmpeg decode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let frame_bytes = width * height * 3;
+    if frame_bytes == 0 || out.stdout.len() < frame_bytes {
+        return Err(KidsPipelineError::Muxer(
+            "decoded MP4 produced zero frames".to_owned(),
+        ));
+    }
+    let n = out.stdout.len() / frame_bytes;
+    let mut frames = Vec::with_capacity(n);
+    for i in 0..n {
+        let slice = out.stdout[i * frame_bytes..(i + 1) * frame_bytes].to_vec();
+        frames.push(RgbFrame {
+            width,
+            height,
+            rgb24: slice,
+        });
+    }
+    Ok(frames)
 }
 
 /// Renders one 2.5D Ken Burns frame from `src` at normalized progress `t in [0.0, 1.0]`.

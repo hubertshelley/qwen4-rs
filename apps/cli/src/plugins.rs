@@ -16,6 +16,7 @@ use tensa_server::PluginRegistry;
     feature = "indextts",
     feature = "music",
     feature = "video",
+    feature = "image",
     feature = "svg"
 ))]
 use tensa_server::{CapabilityPlugin, PluginContext, PluginRegistration};
@@ -36,6 +37,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
         feature = "indextts",
         feature = "music",
         feature = "video",
+        feature = "image",
         feature = "svg"
     )),
     allow(dead_code)
@@ -58,6 +60,8 @@ pub struct ModelServeOptions {
     pub music_model_id: String,
     pub video_model_dir: Option<PathBuf>,
     pub video_model_id: String,
+    pub image_model_dir: Option<PathBuf>,
+    pub image_model_id: String,
     pub svg_model_dir: Option<PathBuf>,
     pub svg_model_id: String,
     pub svg_precision: String,
@@ -130,6 +134,15 @@ pub async fn build_default_registry(
             backend: Arc::clone(&backend),
             model_dir: opts.video_model_dir,
             model_id: opts.video_model_id,
+        }));
+    }
+
+    #[cfg(feature = "image")]
+    {
+        registry.push(Box::new(FluxPlugin {
+            backend: Arc::clone(&backend),
+            model_dir: opts.image_model_dir,
+            model_id: opts.image_model_id,
         }));
     }
 
@@ -743,6 +756,61 @@ impl CapabilityPlugin for UnlimitedSvgPlugin {
         Ok(Some(PluginRegistration {
             registered_models: vec![self.model_id.clone()],
             advertised_capabilities: vec!["svg".to_owned()],
+            ..PluginRegistration::default()
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. FLUX.1-schnell Text-to-Image + Runtime LoRA plugin
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "image")]
+#[derive(Debug)]
+struct FluxPlugin {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: Option<PathBuf>,
+    model_id: String,
+}
+
+#[cfg(feature = "image")]
+impl CapabilityPlugin for FluxPlugin {
+    fn name(&self) -> &'static str {
+        "flux-schnell"
+    }
+
+    fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        let Some(dir) = self.model_dir.clone().or_else(|| {
+            crate::hub::find_cached_hf_snapshot_with_files(
+                flux_schnell_core::DEFAULT_MODEL_REPO,
+                &["flux1-schnell.safetensors"],
+            )
+        }) else {
+            return Ok(None);
+        };
+        let loader = Arc::new(tensa_server::image::FluxLoader::new(
+            Arc::clone(&self.backend),
+            dir.clone(),
+        ));
+        ctx.models.register_model(
+            tensa_runtime::ModelDescriptor {
+                id: self.model_id.clone(),
+                family: "flux-schnell".to_owned(),
+                capabilities: vec![tensa_runtime::ModelCapability::Image],
+                estimated_bytes: 24 * 1024 * 1024 * 1024,
+                source_path: Some(dir.clone()),
+                default_keep_alive_s: Some(ctx.default_keep_alive_s),
+            },
+            loader,
+        );
+        tracing::info!(
+            model = %self.model_id,
+            dir = %dir.display(),
+            "registered on-demand FLUX.1-schnell image + LoRA model"
+        );
+        Ok(Some(PluginRegistration {
+            registered_models: vec![self.model_id.clone()],
+            advertised_capabilities: vec!["image".to_owned()],
             ..PluginRegistration::default()
         }))
     }
