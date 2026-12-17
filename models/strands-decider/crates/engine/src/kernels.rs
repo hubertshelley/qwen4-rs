@@ -104,6 +104,8 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     bf16_gemv_nr2: Option<B::Kernel>,
     bf16_gemv_smallm: B::Kernel,
     bf16_gemm: B::Kernel,
+    bf16_gemm_bm32_bn64: Option<B::Kernel>,
+    bf16_gemm_bm64: Option<B::Kernel>,
     bf16_gemm_nax: Option<B::Kernel>,
     bf16_gemm_nax_bm64: Option<B::Kernel>,
     bf16_gemm_nax_bm32_bn32: Option<B::Kernel>,
@@ -169,6 +171,8 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             bf16_gemv_nr2: lib.kernel("bf16_gemv_nr2").ok(),
             bf16_gemv_smallm: ops.kernel("bf16_gemv_smallm")?,
             bf16_gemm: ops.kernel("bf16_gemm")?,
+            bf16_gemm_bm32_bn64: ops.kernel("bf16_gemm_bm32_bn64").ok(),
+            bf16_gemm_bm64: ops.kernel("bf16_gemm_bm64").ok(),
             bf16_gemm_nax: has_matrix_units
                 .then(|| ops.kernel("bf16_gemm_nax").ok())
                 .flatten(),
@@ -365,8 +369,23 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             return batch.dispatch_threadgroups(grid, (128, 1, 1));
         }
 
-        // Metal 3 fallback (`simdgroup_matrix`)
-        batch.set_kernel(&self.bf16_gemm)?;
+        // Metal 2.4 / Metal 3 (`simdgroup_bfloat8x8` on Metal 3.1+, `simdgroup_float8x8` on Metal
+        // 2.4)
+        let (pso, grid) = if m_s >= 64
+            && n_s >= 64
+            && (m_s.is_multiple_of(64) || m_s % 64 > 32)
+            && let Some(p) = &self.bf16_gemm_bm64
+        {
+            (p, (n_s.div_ceil(64), m_s.div_ceil(64), 1))
+        } else if m_s >= 17
+            && n_s >= 64
+            && let Some(p) = &self.bf16_gemm_bm32_bn64
+        {
+            (p, (n_s.div_ceil(64), m_s.div_ceil(32), 1))
+        } else {
+            (&self.bf16_gemm, (n_s.div_ceil(32), m_s.div_ceil(32), 1))
+        };
+        batch.set_kernel(pso)?;
         batch.set_buffer(0, x)?;
         batch.set_buffer(1, w)?;
         batch.set_buffer(2, self.dummy_buf.view())?;
@@ -375,7 +394,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_bytes(5, &k)?;
         batch.set_bytes(6, &n)?;
         batch.set_bytes(7, &has_bias)?;
-        batch.dispatch_threadgroups((n_s.div_ceil(32), m_s.div_ceil(32), 1), (128, 1, 1))
+        batch.dispatch_threadgroups(grid, (128, 1, 1))
     }
 
     /// Encodes Gemma 4 RMSNorm (weighted when `w` is `Some`, parameter-free `v_norm` when `None`).

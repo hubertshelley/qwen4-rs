@@ -424,6 +424,10 @@ pub struct DecideUsage {
     pub total_tokens: usize,
     /// End-to-end forward + readout latency in milliseconds.
     pub latency_ms: f64,
+    /// Whether the state prefix KV cache (`0..first_kv_shared_layer`) was reused from a prior
+    /// request (skipping state prefill and any Vision Tower pass).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_cache_hit: bool,
 }
 
 /// Complete response from [`crate::StrandsDeciderModel::decide`].

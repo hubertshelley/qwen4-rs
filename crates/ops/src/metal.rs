@@ -84,6 +84,8 @@ pub struct SharedBf16Ops {
     bf16_gemv: ComputePipeline,
     bf16_gemv_smallm: ComputePipeline,
     bf16_gemm: ComputePipeline,
+    bf16_gemm_bm32_bn64: ComputePipeline,
+    bf16_gemm_bm64: ComputePipeline,
     bf16_gemm_nax: Option<ComputePipeline>,
     bf16_gemm_nax_bm64: Option<ComputePipeline>,
     bf16_gemm_nax_bm32_bn32: Option<ComputePipeline>,
@@ -163,6 +165,8 @@ impl SharedBf16Ops {
             bf16_gemv: lib.pipeline("bf16_gemv")?,
             bf16_gemv_smallm: lib.pipeline("bf16_gemv_smallm")?,
             bf16_gemm: lib.pipeline("bf16_gemm")?,
+            bf16_gemm_bm32_bn64: lib.pipeline("bf16_gemm_bm32_bn64")?,
+            bf16_gemm_bm64: lib.pipeline("bf16_gemm_bm64")?,
             bf16_gemm_nax: if use_nax {
                 Some(lib.pipeline("bf16_gemm_nax")?)
             } else {
@@ -362,7 +366,17 @@ impl SharedBf16Ops {
             batch.set_bytes(7, &has_bias);
             batch.dispatch_threadgroups(grid, (128, 1, 1));
         } else {
-            batch.set_pipeline(&self.bf16_gemm);
+            let (pso, grid) = if m >= 64 && n >= 64 && (m.is_multiple_of(64) || m % 64 > 32) {
+                (&self.bf16_gemm_bm64, (n.div_ceil(64), m.div_ceil(64), 1))
+            } else if m >= 17 && n >= 64 {
+                (
+                    &self.bf16_gemm_bm32_bn64,
+                    (n.div_ceil(64), m.div_ceil(32), 1),
+                )
+            } else {
+                (&self.bf16_gemm, (n.div_ceil(32), m.div_ceil(32), 1))
+            };
+            batch.set_pipeline(pso);
             batch.set_slice(0, x);
             batch.set_buffer(1, weight, 0);
             batch.set_buffer(2, bias_buf, 0);
@@ -371,7 +385,7 @@ impl SharedBf16Ops {
             batch.set_bytes(5, &k_u);
             batch.set_bytes(6, &n_u);
             batch.set_bytes(7, &has_bias);
-            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+            batch.dispatch_threadgroups(grid, (128, 1, 1));
         }
         Ok(())
     }
@@ -1438,6 +1452,76 @@ mod tests {
                     "qmv_affine_8b_f32 gs={gs} c={c}: got={} ref={ref_val}",
                     y_out[c]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_for_metal3_tiled_bf16_gemm_variants() {
+        let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "bf16_gemm", None)
+            .expect("open Metal runtime");
+        let bf16_ops = SharedBf16Ops::for_runtime(&rt).expect("init SharedBf16Ops");
+
+        // Covers all 3 Metal 2.4 / Metal 3 tiled kernels (`bf16_gemm` 32x32, `bf16_gemm_bm32_bn64`
+        // 32x64, `bf16_gemm_bm64` 64x64) with both clean multiples and ragged edge dimensions.
+        for &(m, k, n, with_bias) in &[
+            (13usize, 65usize, 35usize, true),
+            (37, 128, 97, false),
+            (74, 128, 130, true),
+            (128, 96, 128, false),
+            (189, 64, 192, true),
+        ] {
+            let x_bf: Vec<u16> = (0..m * k)
+                .map(|i| bf16::from_f32(((i % 19) as f32 - 9.0) * 0.04).to_bits())
+                .collect();
+            let w_bf: Vec<u16> = (0..n * k)
+                .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.03).to_bits())
+                .collect();
+            let b_bf: Vec<u16> = (0..n)
+                .map(|i| bf16::from_f32(((i % 11) as f32 - 5.0) * 0.05).to_bits())
+                .collect();
+
+            let x_buf = rt.buffer_from_slice(&x_bf).expect("x");
+            let w_buf = rt.buffer_from_slice(&w_bf).expect("w");
+            let b_buf = rt.buffer_from_slice(&b_bf).expect("b");
+            let y_buf = rt.alloc_buffer(m * n * 2).expect("y");
+
+            let batch = rt.begin_batch().expect("batch");
+            bf16_ops
+                .linear_bf16(
+                    &batch,
+                    x_buf.as_slice(),
+                    &w_buf,
+                    with_bias.then_some(&b_buf),
+                    y_buf.as_slice(),
+                    m,
+                    k,
+                    n,
+                    false,
+                )
+                .expect("linear_bf16 metal3");
+            batch.commit_and_wait().expect("commit");
+
+            let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ref_val = if with_bias {
+                        bf16::from_bits(b_bf[c]).to_f32()
+                    } else {
+                        0.0
+                    };
+                    for j in 0..k {
+                        ref_val += bf16::from_bits(x_bf[r * k + j]).to_f32()
+                            * bf16::from_bits(w_bf[c * k + j]).to_f32();
+                    }
+                    let got = bf16::from_bits(y_out[r * n + c]).to_f32();
+                    let tol = 0.03 + ref_val.abs() * 0.02;
+                    assert!(
+                        (got - ref_val).abs() <= tol,
+                        "metal3 bf16_gemm ({m}x{k}x{n}, bias={with_bias}) ({r},{c}): got={got} \
+                         ref={ref_val}"
+                    );
+                }
             }
         }
     }

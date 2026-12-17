@@ -15,6 +15,7 @@ cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 base64.workspace = true
+blake3.workspace = true
 half.workspace = true
 image.workspace = true
 safetensors.workspace = true

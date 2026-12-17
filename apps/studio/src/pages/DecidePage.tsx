@@ -22,6 +22,7 @@ interface DecideUsage {
   question_tokens: number;
   total_tokens: number;
   latency_ms: number;
+  state_cache_hit?: boolean;
 }
 
 interface DecideAnswer {
@@ -431,6 +432,14 @@ export function DecidePage({ models, onModelActivity }: DecidePageProps) {
                   <span>
                     {result.usage.state_tokens}+{result.usage.question_tokens} toks
                   </span>
+                  {result.usage.state_cache_hit && (
+                    <span
+                      className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                      title="Reused cached state prefix KV (skipped state prefill & Vision Tower)"
+                    >
+                      KV hit
+                    </span>
+                  )}
                 </div>
               </div>
 
