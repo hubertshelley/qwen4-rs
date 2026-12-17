@@ -646,6 +646,47 @@ kernel void space_to_depth_3d_nhwc_bf16(
     y[out_idx] = x[in_idx];
 }
 
+/// Duplicates frame 0 once at the start of a Channels-Last `[T, H, W, C]` BF16 tensor:
+/// `x[T, H, W, C]` -> `y[T + 1, H, W, C]` where `y[0] = x[0]` and `y[t + 1] = x[t]`.
+/// Grid: `(frame_elems, T + 1, 1)` threads.
+kernel void dup_first_frame_nhwc_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device bfloat* y [[buffer(1)]],
+    constant uint& t_in [[buffer(2)]],
+    constant uint& frame_elems [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint elem = gid.x;
+    uint ot = gid.y;
+    if (elem >= frame_elems || ot > t_in) return;
+    uint it = (ot == 0u) ? 0u : (ot - 1u);
+    y[(ulong)ot * (ulong)frame_elems + (ulong)elem] = x[(ulong)it * (ulong)frame_elems + (ulong)elem];
+}
+
+/// Fused channel-group mean residual add in Channels-Last `[spatial, c_out]` BF16:
+///   `main[s, oc] += mean_{g=0..group_size}(res[s, oc * group_size + g])`
+/// Used by LTX-2.5 `SpaceToDepthDownsample(residual=True)` (`compress_*_res`).
+/// Grid: `(c_out, spatial, 1)` threads.
+kernel void channel_group_mean_add_nhwc_bf16(
+    device bfloat* main_buf [[buffer(0)]],
+    device const bfloat* res_buf [[buffer(1)]],
+    constant uint& spatial [[buffer(2)]],
+    constant uint& c_out [[buffer(3)]],
+    constant uint& group_size [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint oc = gid.x;
+    uint s = gid.y;
+    if (oc >= c_out || s >= spatial) return;
+    ulong res_base = ((ulong)s * (ulong)c_out + (ulong)oc) * (ulong)group_size;
+    float sum = 0.0f;
+    for (uint g = 0u; g < group_size; ++g) {
+        sum += float(res_buf[res_base + (ulong)g]);
+    }
+    ulong dst_idx = (ulong)s * (ulong)c_out + (ulong)oc;
+    main_buf[dst_idx] = bfloat(float(main_buf[dst_idx]) + sum / float(group_size));
+}
+
 // ============================================================================
 // High-Throughput GPU Audio VAE / BigVGAN v2 & Video VAE Utility Kernels
 // ============================================================================

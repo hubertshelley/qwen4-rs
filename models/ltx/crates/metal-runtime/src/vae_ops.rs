@@ -30,6 +30,8 @@ pub struct VaeMetalOps {
     pixel_norm_silu_nhwc_bf16: Pso,
     depth_to_space_3d_nhwc_bf16: Pso,
     space_to_depth_3d_nhwc_bf16: Pso,
+    dup_first_frame_nhwc_bf16: Pso,
+    channel_group_mean_add_nhwc_bf16: Pso,
     upsample_nearest_2x_f32: Pso,
     reshape_stereo_mel_f32: Pso,
     copy_f32: Pso,
@@ -69,6 +71,8 @@ impl VaeMetalOps {
             pixel_norm_silu_nhwc_bf16: ctx.pipeline("pixel_norm_silu_nhwc_bf16")?,
             depth_to_space_3d_nhwc_bf16: ctx.pipeline("depth_to_space_3d_nhwc_bf16")?,
             space_to_depth_3d_nhwc_bf16: ctx.pipeline("space_to_depth_3d_nhwc_bf16")?,
+            dup_first_frame_nhwc_bf16: ctx.pipeline("dup_first_frame_nhwc_bf16")?,
+            channel_group_mean_add_nhwc_bf16: ctx.pipeline("channel_group_mean_add_nhwc_bf16")?,
             upsample_nearest_2x_f32: ctx.pipeline("upsample_nearest_2x_f32")?,
             reshape_stereo_mel_f32: ctx.pipeline("reshape_stereo_mel_f32")?,
             copy_f32: ctx.pipeline("copy_f32")?,
@@ -718,6 +722,68 @@ impl VaeMetalOps {
             (c_out, w_out, t_out * h_out),
             (c_out.min(32), w_out.min(8), 1),
         );
+        Ok(())
+    }
+
+    /// Duplicates frame 0 once at the start of a Channels-Last `[T, H, W, C]` BF16 tensor,
+    /// producing `[T + 1, H, W, C]`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if dimensions overflow `u32`.
+    pub fn dup_first_frame_nhwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        x: BufferSlice<'_>,
+        y: BufferSlice<'_>,
+        t_in: usize,
+        frame_elems: usize,
+    ) -> Result<(), MetalError> {
+        if t_in == 0 || frame_elems == 0 {
+            return Ok(());
+        }
+        let ti_u = u32::try_from(t_in).map_err(|_| MetalError::Shape("t_in".to_owned()))?;
+        let fe_u =
+            u32::try_from(frame_elems).map_err(|_| MetalError::Shape("frame_elems".to_owned()))?;
+        batch.set_pipeline(&self.dup_first_frame_nhwc_bf16);
+        batch.set_slice(0, x);
+        batch.set_slice(1, y);
+        batch.set_bytes(2, &ti_u);
+        batch.set_bytes(3, &fe_u);
+        batch.dispatch_threads((frame_elems, t_in + 1, 1), (frame_elems.min(256), 1, 1));
+        Ok(())
+    }
+
+    /// Fused channel-group mean residual add in Channels-Last `[spatial, c_out]` BF16:
+    /// `main[s, oc] += mean_{g=0..group_size}(res[s, oc * group_size + g])`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if `group_size == 0` or dimensions overflow `u32`.
+    pub fn channel_group_mean_add_nhwc_bf16(
+        &self,
+        batch: &CommandBatch,
+        main_buf: BufferSlice<'_>,
+        res_buf: BufferSlice<'_>,
+        spatial: usize,
+        c_out: usize,
+        group_size: usize,
+    ) -> Result<(), MetalError> {
+        if group_size == 0 {
+            return Err(MetalError::Shape("group_size must be > 0".to_owned()));
+        }
+        if spatial == 0 || c_out == 0 {
+            return Ok(());
+        }
+        let sp_u = u32::try_from(spatial).map_err(|_| MetalError::Shape("spatial".to_owned()))?;
+        let co_u = u32::try_from(c_out).map_err(|_| MetalError::Shape("c_out".to_owned()))?;
+        let gs_u =
+            u32::try_from(group_size).map_err(|_| MetalError::Shape("group_size".to_owned()))?;
+        batch.set_pipeline(&self.channel_group_mean_add_nhwc_bf16);
+        batch.set_slice(0, main_buf);
+        batch.set_slice(1, res_buf);
+        batch.set_bytes(2, &sp_u);
+        batch.set_bytes(3, &co_u);
+        batch.set_bytes(4, &gs_u);
+        batch.dispatch_threads((c_out, spatial, 1), (c_out.min(64), spatial.min(4), 1));
         Ok(())
     }
 

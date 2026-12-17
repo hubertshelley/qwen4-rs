@@ -78,6 +78,7 @@ enum DownBlock {
     SpaceToDepth {
         conv: Conv3dWeights,
         stride: (usize, usize, usize),
+        residual: bool,
     },
 }
 
@@ -202,13 +203,18 @@ impl ConvVideoEncoder {
                     "compress_time" | "compress_time_res" => (2, 1, 1),
                     _ => (2, 2, 2),
                 };
+                let residual = btype.ends_with("_res");
                 let conv = Conv3dWeights::load(
                     &ctx,
                     &reader,
                     &mut residency,
                     &format!("{down_prefix}.conv"),
                 )?;
-                down_blocks.push(DownBlock::SpaceToDepth { conv, stride });
+                down_blocks.push(DownBlock::SpaceToDepth {
+                    conv,
+                    stride,
+                    residual,
+                });
             }
         }
 
@@ -395,43 +401,100 @@ impl ConvVideoEncoder {
                         keep_alive.push(tmp3);
                     }
                 }
-                DownBlock::SpaceToDepth { conv, stride } => {
+                DownBlock::SpaceToDepth {
+                    conv,
+                    stride,
+                    residual,
+                } => {
+                    // Official LTX-2 `SpaceToDepthDownsample`:
+                    // 1) If `st == 2`, duplicate frame 0 (`t_pad = t + 1`).
+                    // 2) Main branch: `conv(x_pad)` (`c -> conv.c_out`), then `space_to_depth`
+                    //    (`conv.c_out -> conv.c_out * st * sh * sw`).
+                    // 3) Residual branch (if `compress_*_res`): `space_to_depth(x_pad)` (`c -> c *
+                    //    st * sh * sw`), group-average over `group_size = (c * st * sh * sw) /
+                    //    c_out`, and add to main branch.
                     let (st, sh, sw) = *stride;
-                    let t_pad = st.saturating_sub(1);
-                    let t_out = (t + t_pad) / st;
+                    let factor = st * sh * sw;
+                    let (t_in, x_in_ref) = if st == 2 {
+                        let t_pad = t + 1;
+                        let padded = self.ctx.alloc_buffer(t_pad * h * w * c * 2)?;
+                        self.vae_ops.dup_first_frame_nhwc_bf16(
+                            &batch,
+                            cur.as_slice(),
+                            padded.as_slice(),
+                            t,
+                            h * w * c,
+                        )?;
+                        keep_alive.push(cur);
+                        cur = padded;
+                        (t_pad, &cur)
+                    } else {
+                        (t, &cur)
+                    };
+
+                    let t_out = t_in / st;
                     let h_out = h / sh;
                     let w_out = w / sw;
-                    let s2d_c = c * st * sh * sw;
-                    let s2d_buf = self.ctx.alloc_buffer(t_out * h_out * w_out * s2d_c * 2)?;
+                    let c_out = conv.c_out * factor;
+
+                    let conv_buf = self.ctx.alloc_buffer(t_in * h * w * conv.c_out * 2)?;
+                    self.encode_conv3d(
+                        &batch,
+                        x_in_ref,
+                        conv,
+                        &conv_buf,
+                        &col_buf,
+                        t_in,
+                        h,
+                        w,
+                        temporal_mode,
+                    )?;
+
+                    let next = self.ctx.alloc_buffer(t_out * h_out * w_out * c_out * 2)?;
                     self.vae_ops.space_to_depth_3d_nhwc_bf16(
                         &batch,
-                        cur.as_slice(),
-                        s2d_buf.as_slice(),
-                        c,
-                        t,
+                        conv_buf.as_slice(),
+                        next.as_slice(),
+                        conv.c_out,
+                        t_in,
                         h,
                         w,
                         *stride,
-                        true,
+                        false,
                     )?;
-                    let next = self
-                        .ctx
-                        .alloc_buffer(t_out * h_out * w_out * conv.c_out * 2)?;
-                    self.encode_conv3d(
-                        &batch,
-                        &s2d_buf,
-                        conv,
-                        &next,
-                        &col_buf,
-                        t_out,
-                        h_out,
-                        w_out,
-                        temporal_mode,
-                    )?;
-                    keep_alive.push(s2d_buf);
+                    keep_alive.push(conv_buf);
+
+                    if *residual {
+                        let s2d_res_c = c * factor;
+                        let group_size = s2d_res_c / c_out;
+                        let res_s2d = self
+                            .ctx
+                            .alloc_buffer(t_out * h_out * w_out * s2d_res_c * 2)?;
+                        self.vae_ops.space_to_depth_3d_nhwc_bf16(
+                            &batch,
+                            x_in_ref.as_slice(),
+                            res_s2d.as_slice(),
+                            c,
+                            t_in,
+                            h,
+                            w,
+                            *stride,
+                            false,
+                        )?;
+                        self.vae_ops.channel_group_mean_add_nhwc_bf16(
+                            &batch,
+                            next.as_slice(),
+                            res_s2d.as_slice(),
+                            t_out * h_out * w_out,
+                            c_out,
+                            group_size,
+                        )?;
+                        keep_alive.push(res_s2d);
+                    }
+
                     keep_alive.push(cur);
                     cur = next;
-                    c = conv.c_out;
+                    c = c_out;
                     t = t_out;
                     h = h_out;
                     w = w_out;
@@ -555,7 +618,9 @@ pub fn patchify_rgb24_to_bf16(
                         let src = ((ft * px_h + y_px) * px_w + x_px) * 3;
                         for ci in 0..3 {
                             let val = (f32::from(rgb24[src + ci]) / 127.5) - 1.0;
-                            let patch_idx = (ci * ps + ph) * ps + pw;
+                            // Official LTX-2 `video_vae/ops.py::patchify` (exact inverse of
+                            // `video_decoder.rs::unpatchify`): `pw` precedes `ph`.
+                            let patch_idx = (ci * ps + pw) * ps + ph;
                             patched[dst_base + patch_idx] = bf16::from_f32(val);
                         }
                     }
@@ -622,14 +687,105 @@ mod tests {
     #[test]
     fn patchify_maps_black_gray_white_correctly() {
         let mut rgb = vec![0u8; 4 * 4 * 3];
-        // Pixel (0,0) = black (0), pixel (0,1) = white (255)
+        // Pixel (y=0, x=0) = black (0), pixel (y=0, x=1) = white (255)
         rgb[3] = 255;
         rgb[4] = 255;
         rgb[5] = 255;
         let patched = patchify_rgb24_to_bf16(&rgb, 1, 4, 4, 4);
         assert_eq!(patched.len(), 48);
+        // Official LTX-2 patchify: `(ci * ps + pw) * ps + ph`
+        // (y=0, x=0) -> idx 0; (y=0, x=1) -> idx 4
         assert!((patched[0].to_f32() - (-1.0)).abs() < 1e-2);
-        assert!((patched[1].to_f32() - 1.0).abs() < 1e-2);
+        assert!((patched[4].to_f32() - 1.0).abs() < 1e-2);
+    }
+
+    #[test]
+    #[ignore = "requires local LTX-2.5 VAE checkpoint"]
+    #[allow(clippy::disallowed_methods)]
+    fn real_weight_encode_decode_roundtrip_psnr() {
+        use std::path::PathBuf;
+
+        use ltx_metal_runtime::{MetalContext, MetalOps, VaeMetalOps};
+
+        let vae_path = PathBuf::from(std::env::var("LTX_VAE_PATH").unwrap_or_else(|_| {
+            "/Users/tchen/.cache/huggingface/hub/models--Lightricks--LTX-2.5/snapshots/\
+             69ecadd4932572caf956135d41cbcdbd697aa442/vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+                .to_owned()
+        }));
+        let ctx = Arc::new(MetalContext::new().unwrap());
+        let ops = Arc::new(MetalOps::new(ctx.clone()).unwrap());
+        let vae_ops = Arc::new(VaeMetalOps::new(ctx.clone()).unwrap());
+        let enc =
+            ConvVideoEncoder::load(ctx.clone(), ops.clone(), vae_ops.clone(), &vae_path).unwrap();
+        let dec = crate::ConvVideoDecoder::load(ctx, ops, vae_ops, &vae_path).unwrap();
+
+        let (w, h, rgb) = if let Ok(ppm_path) = std::env::var("LTX_TEST_PPM") {
+            let bytes = std::fs::read(&ppm_path).unwrap();
+            let mut pos = 0usize;
+            let mut header_tokens = Vec::new();
+            while header_tokens.len() < 4 {
+                while bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                let start = pos;
+                while !bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                header_tokens.push(std::str::from_utf8(&bytes[start..pos]).unwrap().to_owned());
+            }
+            pos += 1; // single whitespace byte after maxval
+            let w: usize = header_tokens[1].parse().unwrap();
+            let h: usize = header_tokens[2].parse().unwrap();
+            (w, h, bytes[pos..pos + w * h * 3].to_vec())
+        } else {
+            let (w, h) = (384usize, 256usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    rgb[i] = ((x * 255) / w) as u8;
+                    rgb[i + 1] = ((y * 255) / h) as u8;
+                    rgb[i + 2] = 128;
+                }
+            }
+            (w, h, rgb)
+        };
+
+        let (tokens, shape) = enc.encode_rgb24(&rgb, 1, h, w).unwrap();
+        let min_v = tokens.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = tokens.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mean_v = tokens.iter().sum::<f32>() / tokens.len() as f32;
+        eprintln!("encoded shape={shape:?} latent min={min_v:.3} max={max_v:.3} mean={mean_v:.3}");
+
+        let spatial = shape.frames * shape.height * shape.width;
+        let mut cthw = vec![0.0_f32; shape.channels * spatial];
+        for s in 0..spatial {
+            for ci in 0..shape.channels {
+                cthw[ci * spatial + s] = tokens[s * shape.channels + ci];
+            }
+        }
+        let decoded = dec.decode(&cthw, shape).unwrap();
+        assert_eq!(decoded.width, w);
+        assert_eq!(decoded.height, h);
+
+        let mse: f64 = rgb
+            .iter()
+            .zip(decoded.rgb24.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / rgb.len() as f64;
+        let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-12)).log10();
+        eprintln!("VAE encode->decode roundtrip MSE={mse:.2} PSNR={psnr:.2} dB");
+
+        if let Ok(out_ppm) = std::env::var("LTX_OUT_PPM") {
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            out.extend_from_slice(&decoded.rgb24);
+            std::fs::write(&out_ppm, out).unwrap();
+        }
+        assert!(psnr > 25.0, "VAE roundtrip PSNR too low: {psnr:.2} dB");
     }
 
     #[test]

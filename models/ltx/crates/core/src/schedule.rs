@@ -175,8 +175,12 @@ pub fn apply_frame_conditioning_f32(
         )));
     }
     let frame_elems = shape.height * shape.width * shape.channels;
-    let one_minus_sigma = 1.0 - sigma_next;
-    let one_minus_strength = 1.0 - strength;
+    // Official LTX-2 `VideoConditionByLatentIndex`: conditioned frames carry effective noise
+    // `sigma_cond = sigma_next * (1.0 - strength)` (`0.0` = clean keyframe at `strength = 1.0`)
+    // throughout all denoising steps so unconditioned frames can attend directly to the clean
+    // keyframe from step 1.
+    let sigma_cond = sigma_next * (1.0 - strength);
+    let one_minus_sigma_cond = 1.0 - sigma_cond;
 
     let mut blend_frame = |frame_idx: usize, clean: &[f32]| -> Result<(), LtfxError> {
         if clean.len() != frame_elems {
@@ -187,9 +191,7 @@ pub fn apply_frame_conditioning_f32(
         }
         let base = frame_idx * frame_elems;
         for i in 0..frame_elems {
-            let target = one_minus_sigma * clean[i] + sigma_next * noise[base + i];
-            video_tokens[base + i] =
-                one_minus_strength * video_tokens[base + i] + strength * target;
+            video_tokens[base + i] = one_minus_sigma_cond * clean[i] + sigma_cond * noise[base + i];
         }
         Ok(())
     };

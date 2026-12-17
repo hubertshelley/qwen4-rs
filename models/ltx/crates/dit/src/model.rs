@@ -57,6 +57,37 @@ impl std::fmt::Debug for DitWorkspace {
     }
 }
 
+/// Optional per-frame conditioning timestep override for LTX-2.5 I2V / first-last frame
+/// conditioning (`VideoConditionByLatentIndex`). Conditioned frames receive `cond_sigma`
+/// (typically `sigma * (1.0 - strength)`, i.e. `0.0` at `strength = 1.0`) while unconditioned
+/// frames receive the denoising step's `sigma`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameConditioningTimestep {
+    /// Whether latent frame `0` (first `H_lat * W_lat` tokens) is conditioned.
+    pub first_frame: bool,
+    /// Whether latent frame `T_lat - 1` (last `H_lat * W_lat` tokens) is conditioned.
+    pub last_frame: bool,
+    /// Effective noise sigma for conditioned frame tokens (`0.0` = clean keyframe).
+    pub cond_sigma: f64,
+}
+
+struct VideoCondModOffsets {
+    v_shift_msa: usize,
+    v_scale_msa: usize,
+    v_gate_msa: usize,
+    v_shift_mlp: usize,
+    v_scale_mlp: usize,
+    v_gate_mlp: usize,
+    v_q_shift: usize,
+    v_q_scale: usize,
+    v_ca_gate: usize,
+    v_a2v_sc: usize,
+    v_a2v_sh: usize,
+    a2v_gate: usize,
+    v_v2a_sc: usize,
+    v_v2a_sh: usize,
+}
+
 struct BlockModOffsets {
     v_shift_msa: usize,
     v_scale_msa: usize,
@@ -790,10 +821,16 @@ impl LtxDitModel {
             (None, None, None, None)
         };
 
-        // Modulation pack size: per block = 11*v_dim + (if audio: 11*a_dim + 5*v_dim + 5*a_dim),
-        // plus final output norm = 2*v_dim + (if audio: 2*a_dim).
-        let per_blk_elems = 11 * v_dim + if run_audio { 16 * a_dim + 5 * v_dim } else { 0 };
-        let final_elems = 2 * v_dim + if run_audio { 2 * a_dim } else { 0 };
+        // Modulation pack size: per block = 11*v_dim + (if audio: 11*a_dim + 5*v_dim + 5*a_dim)
+        // plus optional conditioned-frame video slot (9*v_dim + if audio: 5*v_dim), and final
+        // output norm = 2*v_dim (+ 2*v_dim for conditioned slot) + (if audio: 2*a_dim).
+        let per_blk_elems = 20 * v_dim
+            + if run_audio {
+                16 * a_dim + 10 * v_dim
+            } else {
+                0
+            };
+        let final_elems = 4 * v_dim + if run_audio { 2 * a_dim } else { 0 };
         let mod_pack_bytes = (self.blocks.len() * per_blk_elems + final_elems) * 2;
         let mod_pack = self.ctx.alloc_buffer(mod_pack_bytes.max(64))?;
 
@@ -897,6 +934,33 @@ impl LtxDitModel {
         video_ctx: &MetalBuffer,
         audio_ctx: Option<&MetalBuffer>,
         sigma: f64,
+    ) -> Result<DitOutput, DitError> {
+        self.forward_step_with_workspace_conditioned(
+            ws,
+            video_latents,
+            audio_latents,
+            video_ctx,
+            audio_ctx,
+            sigma,
+            None,
+        )
+    }
+
+    /// Executes a single denoising step through all 48 Dual-Stream `BasicAVTransformerBlock`s
+    /// with optional per-frame I2V conditioning timestep overrides.
+    ///
+    /// # Errors
+    /// Returns [`DitError`] if shapes disagree or GPU execution fails.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn forward_step_with_workspace_conditioned(
+        &self,
+        ws: &mut DitWorkspace,
+        video_latents: &[f32],
+        audio_latents: Option<&[f32]>,
+        video_ctx: &MetalBuffer,
+        audio_ctx: Option<&MetalBuffer>,
+        sigma: f64,
+        frame_cond: Option<FrameConditioningTimestep>,
     ) -> Result<DitOutput, DitError> {
         let video_shape = ws.video_shape;
         let v_tokens = video_shape.num_tokens();
@@ -1212,6 +1276,180 @@ impl LtxDitModel {
         } else {
             (0, 0)
         };
+
+        // Optional conditioned-frame modulation vectors (exact LTX-2 per-token I2V conditioning).
+        let active_cond = frame_cond.filter(|c| c.first_frame || c.last_frame);
+        let (cond_blk_offsets, cond_v_out_shift_off, cond_v_out_scale_off) =
+            if let Some(fc) = active_cond {
+                let tc_scaled = fc.cond_sigma * self.config.timestep_scale_multiplier;
+                let tc_ca_scaled = fc.cond_sigma * self.config.av_ca_timestep_scale_multiplier;
+                let (cv_ada_proj, cv_t_emb) = self.adaln_single.forward(tc_scaled);
+                let (cav_v_ss_ada, _) = self.av_ca_video_ss_adaln.forward(tc_scaled);
+                let (cav_a2v_gate_ada, _) = self.av_ca_a2v_gate_adaln.forward(tc_ca_scaled);
+                let mut c_offs = Vec::with_capacity(self.blocks.len());
+                for blk in &self.blocks {
+                    let (v_a2v_sc, v_a2v_sh, a2v_gate, v_v2a_sc, v_v2a_sh) = if run_audio {
+                        (
+                            pack_mod_vec(
+                                &mut host_pack,
+                                &blk.scale_shift_table_a2v_ca_video,
+                                &cav_v_ss_ada,
+                                0,
+                                v_dim,
+                            ),
+                            pack_mod_vec(
+                                &mut host_pack,
+                                &blk.scale_shift_table_a2v_ca_video,
+                                &cav_v_ss_ada,
+                                1,
+                                v_dim,
+                            ),
+                            pack_mod_vec(
+                                &mut host_pack,
+                                &blk.scale_shift_table_a2v_ca_video[4 * v_dim..],
+                                &cav_a2v_gate_ada,
+                                0,
+                                v_dim,
+                            ),
+                            pack_mod_vec(
+                                &mut host_pack,
+                                &blk.scale_shift_table_a2v_ca_video,
+                                &cav_v_ss_ada,
+                                2,
+                                v_dim,
+                            ),
+                            pack_mod_vec(
+                                &mut host_pack,
+                                &blk.scale_shift_table_a2v_ca_video,
+                                &cav_v_ss_ada,
+                                3,
+                                v_dim,
+                            ),
+                        )
+                    } else {
+                        (0, 0, 0, 0, 0)
+                    };
+                    c_offs.push(VideoCondModOffsets {
+                        v_shift_msa: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            0,
+                            v_dim,
+                        ),
+                        v_scale_msa: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            1,
+                            v_dim,
+                        ),
+                        v_gate_msa: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            2,
+                            v_dim,
+                        ),
+                        v_shift_mlp: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            3,
+                            v_dim,
+                        ),
+                        v_scale_mlp: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            4,
+                            v_dim,
+                        ),
+                        v_gate_mlp: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            5,
+                            v_dim,
+                        ),
+                        v_q_shift: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            6,
+                            v_dim,
+                        ),
+                        v_q_scale: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            7,
+                            v_dim,
+                        ),
+                        v_ca_gate: pack_mod_vec(
+                            &mut host_pack,
+                            &blk.scale_shift_table,
+                            &cv_ada_proj,
+                            8,
+                            v_dim,
+                        ),
+                        v_a2v_sc,
+                        v_a2v_sh,
+                        a2v_gate,
+                        v_v2a_sc,
+                        v_v2a_sh,
+                    });
+                }
+                let cv_cat = [cv_t_emb.as_slice(), cv_t_emb.as_slice()].concat();
+                let cv_out_shift = pack_mod_vec(
+                    &mut host_pack,
+                    &self.out_scale_shift_table,
+                    &cv_cat,
+                    0,
+                    v_dim,
+                );
+                let cv_out_scale = pack_mod_vec(
+                    &mut host_pack,
+                    &self.out_scale_shift_table,
+                    &cv_cat,
+                    1,
+                    v_dim,
+                );
+                (Some(c_offs), cv_out_shift, cv_out_scale)
+            } else {
+                (None, v_out_shift_off, v_out_scale_off)
+            };
+
+        // Build contiguous `(tok_start, tok_count, is_cond)` video token segments (1 for T2V,
+        // 2-3 for I2V first/last frame conditioning).
+        let frame_toks = video_shape.height * video_shape.width;
+        let mut v_segments: Vec<(usize, usize, bool)> = Vec::with_capacity(3);
+        if let Some(fc) = active_cond {
+            if video_shape.frames <= 1 {
+                v_segments.push((0, v_tokens, true));
+            } else {
+                let mid_start = if fc.first_frame {
+                    v_segments.push((0, frame_toks, true));
+                    frame_toks
+                } else {
+                    0
+                };
+                let mid_end = if fc.last_frame {
+                    v_tokens - frame_toks
+                } else {
+                    v_tokens
+                };
+                if mid_end > mid_start {
+                    v_segments.push((mid_start, mid_end - mid_start, false));
+                }
+                if fc.last_frame {
+                    v_segments.push((v_tokens - frame_toks, frame_toks, true));
+                }
+            }
+        } else {
+            v_segments.push((0, v_tokens, false));
+        }
+
         ws.mod_pack.write_slice(0, &host_pack)?;
 
         // 2. Patchify input latents to hidden states on GPU (committed asynchronously in FIFO
@@ -1267,6 +1505,7 @@ impl LtxDitModel {
         // 3. Execute 48 dual-stream blocks with dual ping-pong ScratchArenas & async pipelining.
         let mut inflight: [Option<InflightBatch>; 2] = [None, None];
         for (blk_idx, (blk, mo)) in self.blocks.iter().zip(blk_offsets.iter()).enumerate() {
+            let cmo = cond_blk_offsets.as_ref().map(|v| &v[blk_idx]);
             let slot = blk_idx & 1;
             if let Some(prev) = inflight[slot].take() {
                 prev.wait()?;
@@ -1284,19 +1523,31 @@ impl LtxDitModel {
             {
                 let rot_vx = arena.alloc_elems::<bf16>(v_tokens * v_dim)?;
                 let need_norm = blk.attn1.to_gate_logits.is_some();
-                self.ops.rmsnorm_adaln_fwht(
-                    &batch,
-                    ws.vx.as_slice(),
-                    ws.mod_pack.subslice(mo.v_scale_msa, v_bytes)?,
-                    ws.mod_pack.subslice(mo.v_shift_msa, v_bytes)?,
-                    rot_vx,
-                    need_norm.then_some(norm_vx),
-                    v_tokens,
-                    v_dim,
-                    eps,
-                    g,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let (sc_off, sh_off) = match (is_cond, cmo) {
+                        (true, Some(c)) => (c.v_scale_msa, c.v_shift_msa),
+                        _ => (mo.v_scale_msa, mo.v_shift_msa),
+                    };
+                    self.ops.rmsnorm_adaln_fwht(
+                        &batch,
+                        ws.vx.subslice(off, len)?,
+                        ws.mod_pack.subslice(sc_off, v_bytes)?,
+                        ws.mod_pack.subslice(sh_off, v_bytes)?,
+                        rot_vx.subslice(off, len)?,
+                        if need_norm {
+                            Some(norm_vx.subslice(off, len)?)
+                        } else {
+                            None
+                        },
+                        ntok,
+                        v_dim,
+                        eps,
+                        g,
+                        false,
+                    )?;
+                }
                 blk.attn1.forward_self_pre_rotated(
                     &batch,
                     &self.ops,
@@ -1309,17 +1560,25 @@ impl LtxDitModel {
                     eps,
                 )?;
             } else {
-                self.ops.rmsnorm_adaln(
-                    &batch,
-                    ws.vx.as_slice(),
-                    ws.mod_pack.subslice(mo.v_scale_msa, v_bytes)?,
-                    ws.mod_pack.subslice(mo.v_shift_msa, v_bytes)?,
-                    norm_vx,
-                    v_tokens,
-                    v_dim,
-                    eps,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let (sc_off, sh_off) = match (is_cond, cmo) {
+                        (true, Some(c)) => (c.v_scale_msa, c.v_shift_msa),
+                        _ => (mo.v_scale_msa, mo.v_shift_msa),
+                    };
+                    self.ops.rmsnorm_adaln(
+                        &batch,
+                        ws.vx.subslice(off, len)?,
+                        ws.mod_pack.subslice(sc_off, v_bytes)?,
+                        ws.mod_pack.subslice(sh_off, v_bytes)?,
+                        norm_vx.subslice(off, len)?,
+                        ntok,
+                        v_dim,
+                        eps,
+                        false,
+                    )?;
+                }
                 blk.attn1.forward(
                     &batch,
                     &self.ops,
@@ -1336,30 +1595,46 @@ impl LtxDitModel {
                 )?;
             }
             self.ops.barrier(&batch);
-            self.ops.residual_gate_add(
-                &batch,
-                ws.vx.as_slice(),
-                v_tmp,
-                ws.mod_pack.subslice(mo.v_gate_msa, v_bytes)?,
-                ws.vx.as_slice(),
-                v_tokens,
-                v_dim,
-                false,
-            )?;
+            for &(tok0, ntok, is_cond) in &v_segments {
+                let off = tok0 * v_bytes;
+                let len = ntok * v_bytes;
+                let gate_off = match (is_cond, cmo) {
+                    (true, Some(c)) => c.v_gate_msa,
+                    _ => mo.v_gate_msa,
+                };
+                self.ops.residual_gate_add(
+                    &batch,
+                    ws.vx.subslice(off, len)?,
+                    v_tmp.subslice(off, len)?,
+                    ws.mod_pack.subslice(gate_off, v_bytes)?,
+                    ws.vx.subslice(off, len)?,
+                    ntok,
+                    v_dim,
+                    false,
+                )?;
+            }
             self.ops.barrier(&batch);
 
             // --- Video Text Cross-Attention (with Cross-Attn AdaLN) ---
-            self.ops.rmsnorm_adaln(
-                &batch,
-                ws.vx.as_slice(),
-                ws.mod_pack.subslice(mo.v_q_scale, v_bytes)?,
-                ws.mod_pack.subslice(mo.v_q_shift, v_bytes)?,
-                norm_vx,
-                v_tokens,
-                v_dim,
-                eps,
-                false,
-            )?;
+            for &(tok0, ntok, is_cond) in &v_segments {
+                let off = tok0 * v_bytes;
+                let len = ntok * v_bytes;
+                let (sc_off, sh_off) = match (is_cond, cmo) {
+                    (true, Some(c)) => (c.v_q_scale, c.v_q_shift),
+                    _ => (mo.v_q_scale, mo.v_q_shift),
+                };
+                self.ops.rmsnorm_adaln(
+                    &batch,
+                    ws.vx.subslice(off, len)?,
+                    ws.mod_pack.subslice(sc_off, v_bytes)?,
+                    ws.mod_pack.subslice(sh_off, v_bytes)?,
+                    norm_vx.subslice(off, len)?,
+                    ntok,
+                    v_dim,
+                    eps,
+                    false,
+                )?;
+            }
             let v_ctx_mod = arena.alloc_elems::<bf16>(text_len * v_dim)?;
             self.ops.affine_mod(
                 &batch,
@@ -1377,16 +1652,24 @@ impl LtxDitModel {
                 v_tmp, eps, false,
             )?;
             self.ops.barrier(&batch);
-            self.ops.residual_gate_add(
-                &batch,
-                ws.vx.as_slice(),
-                v_tmp,
-                ws.mod_pack.subslice(mo.v_ca_gate, v_bytes)?,
-                ws.vx.as_slice(),
-                v_tokens,
-                v_dim,
-                false,
-            )?;
+            for &(tok0, ntok, is_cond) in &v_segments {
+                let off = tok0 * v_bytes;
+                let len = ntok * v_bytes;
+                let gate_off = match (is_cond, cmo) {
+                    (true, Some(c)) => c.v_ca_gate,
+                    _ => mo.v_ca_gate,
+                };
+                self.ops.residual_gate_add(
+                    &batch,
+                    ws.vx.subslice(off, len)?,
+                    v_tmp.subslice(off, len)?,
+                    ws.mod_pack.subslice(gate_off, v_bytes)?,
+                    ws.vx.subslice(off, len)?,
+                    ntok,
+                    v_dim,
+                    false,
+                )?;
+            }
             self.ops.barrier(&batch);
 
             // --- Audio Self-Attention + Text Cross-Attention + Bidirectional A2V/V2A ---
@@ -1539,17 +1822,25 @@ impl LtxDitModel {
                 self.ops.barrier(&batch);
 
                 // A2V Cross-Attention (Q = Video, KV = Audio)
-                self.ops.rmsnorm_adaln(
-                    &batch,
-                    ws.vx_pre_av.as_slice(),
-                    ws.mod_pack.subslice(amo.v_a2v_sc, v_bytes)?,
-                    ws.mod_pack.subslice(amo.v_a2v_sh, v_bytes)?,
-                    norm_vx,
-                    v_tokens,
-                    v_dim,
-                    eps,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let (sc_off, sh_off) = match (is_cond, cmo) {
+                        (true, Some(c)) => (c.v_a2v_sc, c.v_a2v_sh),
+                        _ => (amo.v_a2v_sc, amo.v_a2v_sh),
+                    };
+                    self.ops.rmsnorm_adaln(
+                        &batch,
+                        ws.vx_pre_av.subslice(off, len)?,
+                        ws.mod_pack.subslice(sc_off, v_bytes)?,
+                        ws.mod_pack.subslice(sh_off, v_bytes)?,
+                        norm_vx.subslice(off, len)?,
+                        ntok,
+                        v_dim,
+                        eps,
+                        false,
+                    )?;
+                }
                 self.ops.rmsnorm_adaln(
                     &batch,
                     ax_snap.as_slice(),
@@ -1578,16 +1869,24 @@ impl LtxDitModel {
                     false,
                 )?;
                 self.ops.barrier(&batch);
-                self.ops.residual_gate_add(
-                    &batch,
-                    ws.vx.as_slice(),
-                    v_tmp,
-                    ws.mod_pack.subslice(amo.a2v_gate, v_bytes)?,
-                    ws.vx.as_slice(),
-                    v_tokens,
-                    v_dim,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let gate_off = match (is_cond, cmo) {
+                        (true, Some(c)) => c.a2v_gate,
+                        _ => amo.a2v_gate,
+                    };
+                    self.ops.residual_gate_add(
+                        &batch,
+                        ws.vx.subslice(off, len)?,
+                        v_tmp.subslice(off, len)?,
+                        ws.mod_pack.subslice(gate_off, v_bytes)?,
+                        ws.vx.subslice(off, len)?,
+                        ntok,
+                        v_dim,
+                        false,
+                    )?;
+                }
 
                 // V2A Cross-Attention (Q = Audio, KV = Video)
                 self.ops.rmsnorm_adaln(
@@ -1601,17 +1900,25 @@ impl LtxDitModel {
                     eps,
                     false,
                 )?;
-                self.ops.rmsnorm_adaln(
-                    &batch,
-                    ws.vx_pre_av.as_slice(),
-                    ws.mod_pack.subslice(amo.v_v2a_sc, v_bytes)?,
-                    ws.mod_pack.subslice(amo.v_v2a_sh, v_bytes)?,
-                    norm_vx,
-                    v_tokens,
-                    v_dim,
-                    eps,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let (sc_off, sh_off) = match (is_cond, cmo) {
+                        (true, Some(c)) => (c.v_v2a_sc, c.v_v2a_sh),
+                        _ => (amo.v_v2a_sc, amo.v_v2a_sh),
+                    };
+                    self.ops.rmsnorm_adaln(
+                        &batch,
+                        ws.vx_pre_av.subslice(off, len)?,
+                        ws.mod_pack.subslice(sc_off, v_bytes)?,
+                        ws.mod_pack.subslice(sh_off, v_bytes)?,
+                        norm_vx.subslice(off, len)?,
+                        ntok,
+                        v_dim,
+                        eps,
+                        false,
+                    )?;
+                }
                 self.ops.barrier(&batch);
 
                 blk.video_to_audio_attn.forward(
@@ -1723,33 +2030,49 @@ impl LtxDitModel {
             let v_ff = blk.ff_in.out_features();
             let v_ff_mid = arena.alloc_elems::<bf16>(v_tokens * v_ff)?;
             if let Some(g) = blk.ff_in.convrot_group_size() {
-                self.ops.rmsnorm_adaln_fwht(
-                    &batch,
-                    ws.vx.as_slice(),
-                    ws.mod_pack.subslice(mo.v_scale_mlp, v_bytes)?,
-                    ws.mod_pack.subslice(mo.v_shift_mlp, v_bytes)?,
-                    norm_vx,
-                    None,
-                    v_tokens,
-                    v_dim,
-                    eps,
-                    g,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let (sc_off, sh_off) = match (is_cond, cmo) {
+                        (true, Some(c)) => (c.v_scale_mlp, c.v_shift_mlp),
+                        _ => (mo.v_scale_mlp, mo.v_shift_mlp),
+                    };
+                    self.ops.rmsnorm_adaln_fwht(
+                        &batch,
+                        ws.vx.subslice(off, len)?,
+                        ws.mod_pack.subslice(sc_off, v_bytes)?,
+                        ws.mod_pack.subslice(sh_off, v_bytes)?,
+                        norm_vx.subslice(off, len)?,
+                        None,
+                        ntok,
+                        v_dim,
+                        eps,
+                        g,
+                        false,
+                    )?;
+                }
                 self.ops
                     .linear_pre_rotated(&batch, norm_vx, &blk.ff_in, v_ff_mid, v_tokens)?;
             } else {
-                self.ops.rmsnorm_adaln(
-                    &batch,
-                    ws.vx.as_slice(),
-                    ws.mod_pack.subslice(mo.v_scale_mlp, v_bytes)?,
-                    ws.mod_pack.subslice(mo.v_shift_mlp, v_bytes)?,
-                    norm_vx,
-                    v_tokens,
-                    v_dim,
-                    eps,
-                    false,
-                )?;
+                for &(tok0, ntok, is_cond) in &v_segments {
+                    let off = tok0 * v_bytes;
+                    let len = ntok * v_bytes;
+                    let (sc_off, sh_off) = match (is_cond, cmo) {
+                        (true, Some(c)) => (c.v_scale_mlp, c.v_shift_mlp),
+                        _ => (mo.v_scale_mlp, mo.v_shift_mlp),
+                    };
+                    self.ops.rmsnorm_adaln(
+                        &batch,
+                        ws.vx.subslice(off, len)?,
+                        ws.mod_pack.subslice(sc_off, v_bytes)?,
+                        ws.mod_pack.subslice(sh_off, v_bytes)?,
+                        norm_vx.subslice(off, len)?,
+                        ntok,
+                        v_dim,
+                        eps,
+                        false,
+                    )?;
+                }
                 self.ops
                     .linear(&batch, arena, norm_vx, &blk.ff_in, v_ff_mid, v_tokens)?;
             }
@@ -1768,16 +2091,24 @@ impl LtxDitModel {
                     .linear(&batch, arena, v_ff_mid, &blk.ff_out, v_tmp, v_tokens)?;
             }
             self.ops.barrier(&batch);
-            self.ops.residual_gate_add(
-                &batch,
-                ws.vx.as_slice(),
-                v_tmp,
-                ws.mod_pack.subslice(mo.v_gate_mlp, v_bytes)?,
-                ws.vx.as_slice(),
-                v_tokens,
-                v_dim,
-                false,
-            )?;
+            for &(tok0, ntok, is_cond) in &v_segments {
+                let off = tok0 * v_bytes;
+                let len = ntok * v_bytes;
+                let gate_off = match (is_cond, cmo) {
+                    (true, Some(c)) => c.v_gate_mlp,
+                    _ => mo.v_gate_mlp,
+                };
+                self.ops.residual_gate_add(
+                    &batch,
+                    ws.vx.subslice(off, len)?,
+                    v_tmp.subslice(off, len)?,
+                    ws.mod_pack.subslice(gate_off, v_bytes)?,
+                    ws.vx.subslice(off, len)?,
+                    ntok,
+                    v_dim,
+                    false,
+                )?;
+            }
 
             inflight[slot] = Some(batch.commit_async());
         }
@@ -1796,16 +2127,25 @@ impl LtxDitModel {
             arena.reset();
             let b = self.ctx.begin_unretained_batch()?;
             let norm_v = arena.alloc_elems::<bf16>(v_tokens * v_dim)?;
-            self.ops.layernorm_adaln(
-                &b,
-                ws.vx.as_slice(),
-                ws.mod_pack.subslice(v_out_scale_off, v_bytes)?,
-                ws.mod_pack.subslice(v_out_shift_off, v_bytes)?,
-                norm_v,
-                v_tokens,
-                v_dim,
-                eps,
-            )?;
+            for &(tok0, ntok, is_cond) in &v_segments {
+                let off = tok0 * v_bytes;
+                let len = ntok * v_bytes;
+                let (sc_off, sh_off) = if is_cond {
+                    (cond_v_out_scale_off, cond_v_out_shift_off)
+                } else {
+                    (v_out_scale_off, v_out_shift_off)
+                };
+                self.ops.layernorm_adaln(
+                    &b,
+                    ws.vx.subslice(off, len)?,
+                    ws.mod_pack.subslice(sc_off, v_bytes)?,
+                    ws.mod_pack.subslice(sh_off, v_bytes)?,
+                    norm_v.subslice(off, len)?,
+                    ntok,
+                    v_dim,
+                    eps,
+                )?;
+            }
             self.ops.barrier(&b);
             self.ops.linear(
                 &b,

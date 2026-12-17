@@ -625,6 +625,44 @@ TENSA_KERNEL space_to_depth_3d_nhwc_bf16(
     y[out_idx] = x[in_idx];
 }
 
+TENSA_KERNEL dup_first_frame_nhwc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    bf16_t* y,
+    uint t_in,
+    uint frame_elems
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint elem = gid.x;
+    const uint ot = gid.y;
+    if (elem >= frame_elems || ot > t_in) return;
+    const uint it = (ot == 0u) ? 0u : (ot - 1u);
+    y[static_cast<ulong>(ot) * static_cast<ulong>(frame_elems) + static_cast<ulong>(elem)] =
+        x[static_cast<ulong>(it) * static_cast<ulong>(frame_elems) + static_cast<ulong>(elem)];
+}
+
+TENSA_KERNEL channel_group_mean_add_nhwc_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* main_buf,
+    const bf16_t* res_buf,
+    uint spatial,
+    uint c_out,
+    uint group_size
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint oc = gid.x;
+    const uint s = gid.y;
+    if (oc >= c_out || s >= spatial) return;
+    const ulong res_base = (static_cast<ulong>(s) * static_cast<ulong>(c_out) + static_cast<ulong>(oc))
+        * static_cast<ulong>(group_size);
+    float sum = 0.0f;
+    for (uint g = 0u; g < group_size; ++g) {
+        sum += bf16_to_f32(res_buf[res_base + static_cast<ulong>(g)]);
+    }
+    const ulong dst_idx = static_cast<ulong>(s) * static_cast<ulong>(c_out) + static_cast<ulong>(oc);
+    main_buf[dst_idx] = f32_to_bf16(bf16_to_f32(main_buf[dst_idx]) + sum / float(group_size));
+}
+
 // ============================================================================
 // High-Throughput GPU Audio VAE / BigVGAN v2 & Video VAE Utility Kernels
 // ============================================================================

@@ -16,7 +16,7 @@ use ltx_core::{
     TDP_DISTILLED_SIGMA_VALUES, VideoLatentShape, ancestral_euler_step_f32,
     apply_frame_conditioning_f32,
 };
-use ltx_dit::LtxDitModel;
+use ltx_dit::{FrameConditioningTimestep, LtxDitModel};
 use ltx_gemma::GemmaTextEncoder;
 use ltx_metal_runtime::{MetalContext, MetalOps, VaeMetalOps};
 use ltx_vae::{AudioVaeVocoder, ConvVideoDecoder, ConvVideoEncoder, SpatialLatentUpsampler};
@@ -490,13 +490,19 @@ impl LtxPipeline {
                     ),
                 );
 
-                let out = dit.forward_step_with_workspace(
+                let s1_frame_cond = (cond_strength > 0.0).then(|| FrameConditioningTimestep {
+                    first_frame: s1_first_lat.is_some(),
+                    last_frame: s1_last_lat.is_some(),
+                    cond_sigma: f64::from(sigma) * f64::from(1.0 - cond_strength),
+                });
+                let out = dit.forward_step_with_workspace_conditioned(
                     &mut s1_ws,
                     &v_lat,
                     a_lat.as_deref(),
                     &v_ctx,
                     if cfg.enable_audio { Some(&a_ctx) } else { None },
                     f64::from(sigma),
+                    s1_frame_cond,
                 )?;
 
                 let v_eps = s1_noise_rng.randn_vec(v_lat.len());
@@ -601,6 +607,17 @@ impl LtxPipeline {
                     .zip(init_eps.iter())
                     .map(|(&c, &e)| (1.0 - s2_init_sigma) * c + s2_init_sigma * e)
                     .collect();
+                if cond_strength > 0.0 {
+                    apply_frame_conditioning_f32(
+                        &mut v_s2,
+                        &init_eps,
+                        v_shape_s2,
+                        s2_first_lat.as_deref(),
+                        s2_last_lat.as_deref(),
+                        s2_init_sigma,
+                        cond_strength,
+                    )?;
+                }
                 let mut v_s2_next = vec![0.0_f32; v_s2.len()];
                 let s2_steps = s2_sigmas.len() - 1;
 
@@ -627,13 +644,19 @@ impl LtxPipeline {
                             step + 1
                         ),
                     );
-                    let out = dit.forward_step_with_workspace(
+                    let s2_frame_cond = (cond_strength > 0.0).then(|| FrameConditioningTimestep {
+                        first_frame: s2_first_lat.is_some(),
+                        last_frame: s2_last_lat.is_some(),
+                        cond_sigma: f64::from(sigma) * f64::from(1.0 - cond_strength),
+                    });
+                    let out = dit.forward_step_with_workspace_conditioned(
                         &mut s2_ws,
                         &v_s2,
                         None,
                         &v_ctx,
                         None,
                         f64::from(sigma),
+                        s2_frame_cond,
                     )?;
                     let eps = s2_rng.randn_vec(v_s2.len());
                     ancestral_euler_step_f32(

@@ -8,4 +8,4 @@ pub mod model;
 
 pub use config::{DitError, LtxDitConfig};
 pub use connector::Embeddings1DConnector;
-pub use model::{DitOutput, DitWorkspace, LtxDitModel};
+pub use model::{DitOutput, DitWorkspace, FrameConditioningTimestep, LtxDitModel};
