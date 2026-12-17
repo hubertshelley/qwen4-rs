@@ -147,6 +147,25 @@ Sources: [`2026-12-14-a100-80gb-unified-shootout.json`](benchmarks/results/2026-
 
 ---
 
+### 5. Community Cohort — Apple M2 Max 64 GB (No Metal 4 NAX): `qwen4` v0.5.5 Field Results
+
+Source: [`2026-12-16-m2-max-qwen4-v0.5.5.json`](benchmarks/results/2026-12-16-m2-max-qwen4-v0.5.5.json) — measured 2026-12-16 on **Apple M2 Max 64 GB** (macOS 27.3, Native Metal 4 AOT, `has_nax=false`, ~400 GB/s) with the **exact same `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` weights** (`b2ba2a33`), `qwen4 v0.5.5` prebuilt binary (SHA-256 `a47a2af5…`), `--profile native` (lossless), MTP `K=3`, wired 32,864 MiB, load 21.35 s. Protocol: end-to-end OpenAI HTTP (`/v1/chat/completions`, non-streaming); decode tok/s derived from server counters (`tokens_generated / decode_seconds`) to exclude prefill/TTFT. This is a **separate hardware cohort** — not mixed into the M5 Pro / A100 tables above.
+
+| Protocol & Workload (Apple M2 Max 64 GB) | Measured Throughput | Notes |
+| :--- | :--- | :--- |
+| **HTTP `B = 1` Solo, 1024t Greedy** | **`68.5 tok/s`** decode (`61.8` e2e) at default `K=3` | MTP acceptance `0.497`; TTFT `1.61 s` |
+| **HTTP `B = 1` Solo, 1024t Stochastic (`temp=0.7`)** | **`56.9 tok/s`** decode (`56.7` e2e) at default `K=3` | Below the no-MTP baseline (`58.1`) — see sweep below |
+| **MTP Depth Sweep `K=0/1/2/3` (1024t, same prompt)** | **K=0: `62.6`/`58.1`** · **K=1: `82.9`/`76.0`** · **K=2: `81.7`/`82.0`** · **K=3: `68.5`/`56.9` tok/s** (Greedy/Stochastic) | Acceptance `0.737` (K=1) → `0.56–0.61` (K=2) → `0.497` (K=3); **K=1/K=2 tie and beat the K=3 default by +19% to +44% on this non-NAX chip** |
+| **HTTP `B = 1` Solo, 256t Greedy (×3 warm)** | **`66.7–100.4 tok/s`** decode | Short runs are noisy; use the 1024t rows as the stable reference |
+| **Prefill Scaling (cold, small output)** | **`~195–276 tok/s`** (810 → 12,235 prompt tokens) | Consistent with the ~310 tok/s measured on v0.5.0; v0.5.5 is a hardening release, no material prefill change |
+| **HTTP Concurrent Distinct `B = 4` (128t)** | **`38.3 tok/s`** aggregate | `max_active_sessions=3` (native profile) queues HTTP requests; not engine-batched |
+| **HTTP Concurrent Distinct `B = 8` (128t)** | **`45.6 tok/s`** greedy · **`46.4 tok/s`** `temp=0.7` aggregate | Saturates around ~46 tok/s; per-user `5.7–22.5 tok/s` |
+| **HTTP Concurrent SamePrompt `B = 8` (128t)** | **`46.5 tok/s`** aggregate | No SamePrompt advantage at the HTTP layer on this profile |
+| **Snapshot Dual-Write (PR #6, `share_to_prefix_cache`)** | **Verified end-to-end** | Snapshot (40 tokens, 527 ms prefill) seeds the prefix cache; a subsequent plain request with the identical header hits it (40 cached tokens, 1 hit, 0.58 s wall); `state_id` continuation reuses 41 cached tokens (0.44 s) |
+
+**How to read this cohort:** M2 Max has no Metal 4 NAX tensor cores (`has_nax=false`), so single-stream decode lands at roughly half the M5 Pro HTTP solo figure (`132.2 tok/s` MTP `K=2` / `89.5` no-MTP) despite higher theoretical bandwidth. HTTP concurrency is session-limited rather than engine-batched, so the `B = 4/8` HTTP aggregates above must **not** be compared with the M5 Pro Pure Engine rows (`194.1 / 251.6 tok/s` non-MTP, `213.8 / 315.2 tok/s` MTP `K=1`). Versus the same machine on v0.5.0 (`native`, MTP `K=2`: `92.0 tok/s` decode, acceptance `0.676` on different prompts), the sweep above shows the v0.5.5 default `K=3` is **not** optimal without NAX: deeper drafts accept less per token and the extra verification cost is not recovered. The official `K=3` default was tuned on M5 Pro (Metal 4 NAX), where verification is cheaper. **On non-NAX Apple Silicon (M1–M4), use `--draft-depth 1` or `2`** (K=2 is more stable under stochastic sampling).
+
+---
 ## Quick Start
 
 ### Apple Silicon (macOS — Native Metal 4 NAX)

@@ -147,6 +147,25 @@
 
 ---
 
+### 5. 社区队列 — Apple M2 Max 64 GB（无 Metal 4 NAX）：`qwen4` v0.5.5 实测
+
+原始数据：[`2026-12-16-m2-max-qwen4-v0.5.5.json`](benchmarks/results/2026-12-16-m2-max-qwen4-v0.5.5.json) — 2026-12-16 在 **Apple M2 Max 64 GB**（macOS 27.3，原生 Metal 4 AOT，`has_nax=false`，约 `400 GB/s`）上用 `qwen4 v0.5.5` 预编译二进制（SHA-256 `a47a2af5…`）实测，权重与官方队列 B **完全一致**（`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`，`b2ba2a33`），`--profile native`（无损），MTP `K=3`，wired 32,864 MiB，加载 21.35 s。协议：端到端 OpenAI HTTP（`/v1/chat/completions`，非流式）；解码 tok/s 由服务端计数器（`tokens_generated / decode_seconds`）推导，剔除 prefill/TTFT。此为**独立硬件队列**，不混入上方 M5 Pro / A100 表格。
+
+| 协议与负载（Apple M2 Max 64 GB） | 实测吞吐 | 说明 |
+| :--- | :--- | :--- |
+| **HTTP `B = 1` 单路，1024t 贪心** | **默认 `K=3`：`68.5 tok/s`** 解码（`61.8` 端到端） | MTP 接受率 `0.497`；TTFT `1.61 s` |
+| **HTTP `B = 1` 单路，1024t 随机（`temp=0.7`）** | **默认 `K=3`：`56.9 tok/s`** 解码（`56.7` 端到端） | 低于无 MTP 基线（`58.1`）——见下方深度扫描 |
+| **MTP 深度扫描 `K=0/1/2/3`（1024t，同一提示词）** | **K=0：`62.6`/`58.1`** · **K=1：`82.9`/`76.0`** · **K=2：`81.7`/`82.0`** · **K=3：`68.5`/`56.9` tok/s**（贪心/随机） | 接受率 `0.737`（K=1）→ `0.56–0.61`（K=2）→ `0.497`（K=3）；**K=1/K=2 打平且比默认 K=3 快 +19% 至 +44%** |
+| **HTTP `B = 1` 单路，256t 贪心（×3 热跑）** | **`66.7–100.4 tok/s`** 解码 | 短跑噪声大，以 1024t 行为稳定参考 |
+| **Prefill 扩展（冷启动，小输出）** | **`~195–276 tok/s`**（810 → 12,235 提示词 tokens） | 与同机 v0.5.0 的 ~310 tok/s 同档；v0.5.5 为加固版，无实质变化 |
+| **HTTP 并发异构 `B = 4`（128t）** | **`38.3 tok/s`** 聚合 | native 档 `max_active_sessions=3` 排队，非引擎批处理 |
+| **HTTP 并发异构 `B = 8`（128t）** | **贪心 `45.6 tok/s`** · `temp=0.7` **`46.4 tok/s`** 聚合 | 饱和于 ~46 tok/s；单用户 `5.7–22.5 tok/s` |
+| **HTTP 并发同题 `B = 8`（128t）** | **`46.5 tok/s`** 聚合 | 该档位 HTTP 层无同题优势 |
+| **Snapshot 双写（PR #6，`share_to_prefix_cache`）** | **端到端验证通过** | Snapshot（40 tokens，527 ms prefill）写入前缀缓存；随后同 header 的普通请求命中（40 cached tokens，1 次命中，0.58 s）；`state_id` 续写复用 41 tokens（0.44 s） |
+
+**如何读这个队列：** M2 Max 没有 Metal 4 NAX 张量核心（`has_nax=false`），单路解码约为 M5 Pro HTTP 单路（`132.2 tok/s` MTP `K=2` / `89.5` 无 MTP）的一半，尽管理论带宽更高。HTTP 并发受会话数限制而非引擎批处理，上方 `B = 4/8` HTTP 聚合**不得**与 M5 Pro 纯引擎行（非 MTP `194.1 / 251.6 tok/s`、MTP `K=1` `213.8 / 315.2 tok/s`）对比。与同机 v0.5.0（`native`、MTP `K=2`：`92.0 tok/s` 解码、接受率 `0.676`，提示词不同）相比，扫描表明 v0.5.5 默认 `K=3` 在无 NAX 时**并非最优**：草稿越深逐 token 接受率越低，多出的验证成本无法收回。官方 `K=3` 默认是在 M5 Pro（Metal 4 NAX）上调优的，那里验证更便宜。**在无 NAX 的 Apple Silicon（M1–M4）上请用 `--draft-depth 1` 或 `2`**（K=2 在随机采样下更稳）。
+
+---
 ## 快速开始
 
 ### Apple Silicon（macOS — 原生 Metal 4 NAX）

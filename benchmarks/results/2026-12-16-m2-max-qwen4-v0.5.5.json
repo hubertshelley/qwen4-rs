@@ -1,0 +1,380 @@
+{
+  "benchmark_date": "2026-12-16",
+  "version": "0.5.5",
+  "binary": "qwen4-v0.5.5-aarch64-apple-darwin.tar.gz",
+  "binary_sha256": "a47a2af57451298a495f32d332e6c402df6cda343b3776480554364efbc3e32c",
+  "hardware": {
+    "device": "Apple M2 Max",
+    "unified_memory_gb": 64,
+    "gpu_working_set_gb": 51.8,
+    "memory_bandwidth_gb_s": 400,
+    "macos": "27.3",
+    "backend": "Native Metal 4 AOT (Zero-MLX, 701 KB embedded metallib)",
+    "has_nax": false,
+    "has_native_bf16": true,
+    "is_wide_gpu": true
+  },
+  "model": {
+    "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "snapshot": "b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+    "profile": "native (lossless checkpoint defaults: 8b dense, 248K vocab, 6b lm_head, 4b wired PLE)",
+    "mtp_draft_depth": 3,
+    "wired_mib": 32864,
+    "load_secs": 21.35,
+    "prefix_cache_entries": 16,
+    "prefix_cache_tokens": 262144,
+    "max_active_sessions": 3,
+    "max_context_tokens": 262144
+  },
+  "protocol": "End-to-end HTTP (OpenAI /v1/chat/completions, non-streaming), same protocol family as official Cohort B HTTP/SSE rows. Decode tok/s below is derived from server counters (tokens_generated / decode_seconds delta) to exclude prefill/TTFT; wall-clock e2e tok/s is also reported. Concurrent rows use real HTTP concurrency (threads), not the pure-engine batched-decode harness.",
+  "solo_b1": {
+    "greedy_256t_clean_runs": [
+      {
+        "wall_s": 4.261,
+        "prompt_tokens": 41,
+        "completion_tokens": 256,
+        "ttft_s": 1.703,
+        "decode_s": 2.549,
+        "decode_tok_s": 100.44,
+        "mtp_acceptance": 0.4997
+      },
+      {
+        "wall_s": 3.987,
+        "prompt_tokens": 41,
+        "completion_tokens": 256,
+        "ttft_s": 0.7,
+        "decode_s": 3.278,
+        "decode_tok_s": 78.1,
+        "mtp_acceptance": 0.5015
+      },
+      {
+        "wall_s": 4.592,
+        "prompt_tokens": 41,
+        "completion_tokens": 256,
+        "ttft_s": 0.745,
+        "decode_s": 3.838,
+        "decode_tok_s": 66.69,
+        "mtp_acceptance": 0.5004
+      }
+    ],
+    "greedy_1024t": {
+      "wall_s": 16.582,
+      "prompt_tokens": 49,
+      "completion_tokens": 1024,
+      "ttft_s": 1.614,
+      "decode_s": 14.954,
+      "decode_tok_s": 68.48,
+      "e2e_tok_s": 61.75,
+      "mtp_acceptance": 0.4968
+    },
+    "stochastic_t07_1024t": {
+      "wall_s": 18.065,
+      "prompt_tokens": 49,
+      "completion_tokens": 1024,
+      "ttft_s": 0.033,
+      "decode_s": 18.009,
+      "decode_tok_s": 56.86,
+      "e2e_tok_s": 56.68,
+      "mtp_acceptance": 0.4999
+    },
+    "note": "First-ever request after cold start showed 14.16s wall for 256t (one-time warmup); subsequent clean runs above are warm. Short 256t runs are noisy (66-100 tok/s decode); the 1024t runs are the stable decode reference."
+  },
+  "prefill_scaling": {
+    "rows": [
+      {
+        "prompt_tokens": 810,
+        "completion_tokens": 32,
+        "wall_s": 4.154,
+        "approx_prefill_tok_s": 195
+      },
+      {
+        "prompt_tokens": 3930,
+        "completion_tokens": 31,
+        "wall_s": 16.264,
+        "approx_prefill_tok_s": 242
+      },
+      {
+        "prompt_tokens": 9130,
+        "completion_tokens": 29,
+        "wall_s": 35.929,
+        "approx_prefill_tok_s": 254
+      },
+      {
+        "prompt_tokens": 12235,
+        "completion_tokens": 62,
+        "wall_s": 44.274,
+        "approx_prefill_tok_s": 276
+      }
+    ],
+    "note": "Approximate prefill tok/s = prompt_tokens / wall_s (wall includes a small decode tail, so this slightly understates pure prefill). Consistent with the ~310 tok/s measured on v0.5.0; no material prefill regression or gain in 0.5.5 (0.5.5 is a hardening release)."
+  },
+  "http_concurrent_128t": {
+    "distinct_b4_greedy": {
+      "batch": 4,
+      "total_completion_tokens": 512,
+      "wall_s": 13.358,
+      "aggregate_tok_s": 38.33,
+      "per_user_tok_s": [
+        16.5,
+        9.6,
+        12.5,
+        12.8
+      ]
+    },
+    "distinct_b8_greedy": {
+      "batch": 8,
+      "total_completion_tokens": 1024,
+      "wall_s": 22.473,
+      "aggregate_tok_s": 45.57,
+      "per_user_tok_s": [
+        15.8,
+        21.4,
+        16.3,
+        10.9,
+        5.7,
+        7.5,
+        6.3,
+        7.3
+      ]
+    },
+    "distinct_b8_stochastic_t07": {
+      "batch": 8,
+      "total_completion_tokens": 1024,
+      "wall_s": 22.078,
+      "aggregate_tok_s": 46.38,
+      "per_user_tok_s": [
+        22.5,
+        17.1,
+        15.7,
+        6.0,
+        9.3,
+        7.9,
+        8.1,
+        5.8
+      ]
+    },
+    "sameprompt_b8_greedy": {
+      "batch": 8,
+      "total_completion_tokens": 1024,
+      "wall_s": 22.037,
+      "aggregate_tok_s": 46.47,
+      "per_user_tok_s": [
+        13.5,
+        16.5,
+        13.2,
+        8.5,
+        6.0,
+        7.5,
+        7.6,
+        5.8
+      ]
+    },
+    "note": "HTTP concurrency on M2 Max (max_active_sessions=3 in native profile) queues behind 3 active sessions; aggregate throughput saturates around 38-46 tok/s and does NOT scale like the M5 Pro pure-engine batched harness. This is an HTTP-serving measurement, not comparable to the official Pure Engine B=4/8 rows."
+  },
+  "snapshot_dual_write_pr6": {
+    "snapshot_create": {
+      "tokens": 40,
+      "prefill_ms": 526.6,
+      "wall_s": 0.53
+    },
+    "plain_request_after_snapshot": {
+      "wall_s": 0.58,
+      "prompt_tokens": 56,
+      "completion_tokens": 12,
+      "cached_prefix_tokens_delta": 40,
+      "prefix_cache_hits_delta": 1
+    },
+    "continuation_via_state_id": {
+      "wall_s": 0.44,
+      "prompt_tokens": 57,
+      "completion_tokens": 11,
+      "cached_tokens": 41
+    },
+    "note": "End-to-end runtime verification of PR #6 (share_to_prefix_cache dual-write, merged in v0.5.2): a plain request with the identical system header hits the prefix cache seeded by the snapshot (40 cached tokens, 1 hit), and state_id continuation reuses 41 cached tokens. This closes the 'pending Metal Toolchain verification' note from PR #6."
+  },
+  "comparison_vs_official_m5_pro": {
+    "official_m5_pro_http_b1_solo_256t": {
+      "mtp_k2_tok_s": 132.2,
+      "no_mtp_tok_s": 89.5
+    },
+    "official_m5_pro_http_b4_b8_distinct_128t": {
+      "b4_greedy_tok_s": 190.5,
+      "b8_greedy_tok_s": 258.9,
+      "b8_temp07_tok_s": 254.4
+    },
+    "official_m5_pro_pure_engine_non_mtp": {
+      "b1_tok_s": 78.1,
+      "b4_tok_s": 194.1,
+      "b8_tok_s": 251.6
+    },
+    "official_m5_pro_pure_engine_mtp_k1": {
+      "b2_tok_s": 164.1,
+      "b4_tok_s": 213.8,
+      "b8_tok_s": 315.2
+    },
+    "m2_max_this_run": {
+      "b1_decode_1024t_greedy_tok_s": 68.48,
+      "b1_decode_1024t_stochastic_tok_s": 56.86,
+      "b1_mtp_acceptance": 0.497,
+      "http_b8_distinct_aggregate_tok_s": 45.57
+    },
+    "note": "M2 Max has no Metal 4 NAX tensor cores (has_nax=false) and ~400 GB/s vs M5 Pro 307 GB/s theoretical bandwidth, but lacks NAX acceleration; single-stream decode lands at roughly half the M5 Pro HTTP solo figure, and HTTP concurrency is session-limited (3 active sessions) rather than engine-batched."
+  },
+  "comparison_vs_v050_m2_max": {
+    "v050_native_no_mtp_decode_tok_s": 64.52,
+    "v050_native_mtp_k2_decode_tok_s": 91.96,
+    "v050_mtp_acceptance": 0.6763,
+    "v055_native_mtp_k3_decode_1024t_greedy_tok_s": 68.48,
+    "v055_mtp_acceptance": 0.4968,
+    "note": "v0.5.5 defaults to MTP draft depth K=3 (since v0.5.4) on the same b2ba2a33 weights; acceptance is lower (~0.50 vs 0.68 at K=2) because deeper drafts accept less per token, and net decode is in the same band. v0.5.5 itself is a hardening release (checked arithmetic / overflow guards) with no expected perf change."
+  },
+  "mtp_draft_depth_sweep": {
+    "note": "Controlled sweep on the same machine, same binary (v0.5.5), same profile (native), same prompts; only --draft-depth / --no-mtp varies. K=3 rows are the long-decode runs from the main solo_b1 section (same REST API prompt, 1024t). Decode tok/s from server counters (tokens_generated / decode_seconds delta).",
+    "prompts": {
+      "restapi_1024": "Write a comprehensive guide to designing a REST API, covering versioning, error handling, and authentication. Aim for a long detailed answer.",
+      "hashmap_256": "Write a concise explanation of how a hash map works, in about 200 words."
+    },
+    "k0_no_mtp": {
+      "restapi_1024_greedy": {
+        "label": "K0-restapi-1024-greedy",
+        "wall_s": 17.722,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 1.357,
+        "decode_s": 16.362,
+        "decode_tok_s": 62.58,
+        "mtp_acc": 0.0
+      },
+      "restapi_1024_stochastic_t07": {
+        "label": "K0-restapi-1024-stochastic",
+        "wall_s": 17.66,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 0.026,
+        "decode_s": 17.627,
+        "decode_tok_s": 58.09,
+        "mtp_acc": 0.0
+      },
+      "hashmap_256_greedy": {
+        "label": "K0-hashmap-256-greedy",
+        "wall_s": 4.905,
+        "prompt_tokens": 41,
+        "completion_tokens": 256,
+        "ttft_s": 0.702,
+        "decode_s": 4.201,
+        "decode_tok_s": 60.94,
+        "mtp_acc": 0.0
+      }
+    },
+    "k1": {
+      "restapi_1024_greedy": {
+        "label": "K1-restapi-1024-greedy",
+        "wall_s": 13.818,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 1.457,
+        "decode_s": 12.356,
+        "decode_tok_s": 82.87,
+        "mtp_acc": 0.7368
+      },
+      "restapi_1024_stochastic_t07": {
+        "label": "K1-restapi-1024-stochastic",
+        "wall_s": 13.508,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 0.026,
+        "decode_s": 13.472,
+        "decode_tok_s": 76.01,
+        "mtp_acc": 0.736
+      },
+      "hashmap_256_greedy": {
+        "label": "K1-hashmap-256-greedy",
+        "wall_s": 3.786,
+        "prompt_tokens": 41,
+        "completion_tokens": 256,
+        "ttft_s": 0.694,
+        "decode_s": 3.089,
+        "decode_tok_s": 82.88,
+        "mtp_acc": 0.7403
+      }
+    },
+    "k2": {
+      "restapi_1024_greedy": {
+        "label": "K2-restapi-1024-greedy",
+        "wall_s": 13.998,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 1.462,
+        "decode_s": 12.528,
+        "decode_tok_s": 81.74,
+        "mtp_acc": 0.5574
+      },
+      "restapi_1024_stochastic_t07": {
+        "label": "K2-restapi-1024-stochastic",
+        "wall_s": 12.529,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 0.028,
+        "decode_s": 12.489,
+        "decode_tok_s": 81.99,
+        "mtp_acc": 0.6114
+      },
+      "hashmap_256_greedy": {
+        "label": "K2-hashmap-256-greedy",
+        "wall_s": 3.748,
+        "prompt_tokens": 41,
+        "completion_tokens": 256,
+        "ttft_s": 0.692,
+        "decode_s": 3.052,
+        "decode_tok_s": 83.88,
+        "mtp_acc": 0.6131
+      }
+    },
+    "k3_default": {
+      "restapi_1024_greedy": {
+        "label": "long-decode-1024-greedy",
+        "wall_s": 16.582,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 1.614,
+        "decode_s": 14.954,
+        "decode_tok_s": 68.48,
+        "e2e_tok_s": 61.75,
+        "mtp_acc": 0.4968
+      },
+      "restapi_1024_stochastic_t07": {
+        "label": "long-decode-1024-stochastic",
+        "wall_s": 18.065,
+        "prompt_tokens": 49,
+        "completion_tokens": 1024,
+        "ttft_s": 0.033,
+        "decode_s": 18.009,
+        "decode_tok_s": 56.86,
+        "e2e_tok_s": 56.68,
+        "mtp_acc": 0.4999
+      }
+    },
+    "summary_decode_tok_s": {
+      "k0_no_mtp": {
+        "greedy_1024": 62.58,
+        "stochastic_1024": 58.09
+      },
+      "k1": {
+        "greedy_1024": 82.87,
+        "stochastic_1024": 76.01,
+        "acceptance": 0.737
+      },
+      "k2": {
+        "greedy_1024": 81.74,
+        "stochastic_1024": 81.99,
+        "acceptance": "0.56-0.61"
+      },
+      "k3_default": {
+        "greedy_1024": 68.48,
+        "stochastic_1024": 56.86,
+        "acceptance": 0.497
+      }
+    },
+    "conclusion": "On M2 Max (no Metal 4 NAX), K=1 and K=2 are effectively tied and both beat the v0.5.5 default K=3 by +19% (greedy) to +44% (stochastic); K=3 also falls below no-MTP on stochastic (56.9 vs 58.1). The official K=3 default was tuned on M5 Pro with NAX, where verification is cheaper. Recommendation for non-NAX Apple Silicon: --draft-depth 1 or 2 (K=2 is more stable under stochastic sampling)."
+  }
+}
