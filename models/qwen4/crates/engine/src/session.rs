@@ -17,7 +17,7 @@ use crate::{
     model::{BatchedMtpSlotOutcome, BatchedSlotSampling, Qwen4Model},
     mtp::{
         DegenerateLoopDetector, GrammarDriver, MaskAction, PromptLookupDrafter, SamplingConfig,
-        StreamGenerationStats,
+        StreamGenerationStats, matched_draft_len,
     },
 };
 
@@ -132,13 +132,11 @@ struct MtpDecodeState<B: Backend> {
     pending_toks_buf: B::Buffer,
     rollback_ids_buf: B::Buffer,
     draft_tok_bufs: Vec<B::Buffer>,
-    draft_prob_bufs: Vec<B::Buffer>,
-    target_draft_probs_buf: B::Buffer,
     mtp_chain_h: [B::Buffer; 2],
     saved_verify_h: B::Buffer,
     pending_sync_toks: Vec<i32>,
     last_committed_tok: u32,
-    lookup: Option<PromptLookupDrafter>,
+    lookup: PromptLookupDrafter,
     total_drafted: usize,
     total_accepted: usize,
     verify_cycles: usize,
@@ -152,7 +150,6 @@ struct MtpDecodeState<B: Backend> {
     pending_rollback: Option<u32>,
     verify_ids_arr: [i32; 8],
     target_ids_arr: [u32; 8],
-    p_targets_arr: [f32; 8],
     decode_start: Instant,
 }
 
@@ -996,11 +993,6 @@ impl<B: Backend> StreamSession<B> {
                 let draft_tok_bufs: Vec<B::Buffer> = (0..self.k_depth)
                     .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
                     .collect::<std::result::Result<Vec<_>, BackendError>>()?;
-                let draft_prob_bufs: Vec<B::Buffer> = (0..self.k_depth)
-                    .map(|_| model.ctx.alloc_buffer(4, Placement::Host))
-                    .collect::<std::result::Result<Vec<_>, BackendError>>()?;
-                let target_draft_probs_buf =
-                    model.ctx.alloc_buffer(self.k_depth * 4, Placement::Host)?;
                 let mtp_chain_h = [
                     model
                         .ctx
@@ -1027,13 +1019,8 @@ impl<B: Backend> StreamSession<B> {
                 }
                 let mut pending_sync_toks = Vec::with_capacity(self.m_verify as usize);
                 pending_sync_toks.push(i32::try_from(last_tok).unwrap_or(0));
-                let lookup = if self.sampling.is_greedy() {
-                    let mut pl = PromptLookupDrafter::new(&self.new_prompt_ids);
-                    pl.extend(&[last_tok]);
-                    Some(pl)
-                } else {
-                    None
-                };
+                let mut lookup = PromptLookupDrafter::new(&self.new_prompt_ids);
+                lookup.extend(&[last_tok]);
                 let mtp_synced_offset: u32 = cache
                     .mtp_layer
                     .as_ref()
@@ -1046,8 +1033,6 @@ impl<B: Backend> StreamSession<B> {
                     pending_toks_buf,
                     rollback_ids_buf,
                     draft_tok_bufs,
-                    draft_prob_bufs,
-                    target_draft_probs_buf,
                     mtp_chain_h,
                     saved_verify_h,
                     pending_sync_toks,
@@ -1063,7 +1048,6 @@ impl<B: Backend> StreamSession<B> {
                     pending_rollback: None,
                     verify_ids_arr: [0_i32; 8],
                     target_ids_arr: [0_u32; 8],
-                    p_targets_arr: [0.0_f32; 8],
                     decode_start,
                 }));
                 self.step(
@@ -1212,7 +1196,7 @@ impl<B: Backend> StreamSession<B> {
                     }
                     let prev_processed = cache.processed_tokens;
 
-                    let lookup_draft = st.lookup.as_ref().and_then(|pl| pl.try_draft(cur_k));
+                    let lookup_draft = st.lookup.try_draft(cur_k);
                     let sync_len = u32::try_from(st.pending_sync_toks.len()).unwrap_or(1);
                     st.pending_toks_buf.write_slice(&st.pending_sync_toks)?;
                     if let Some(ref pl_toks) = lookup_draft {
@@ -1268,7 +1252,6 @@ impl<B: Backend> StreamSession<B> {
                         let h_slice = st
                             .saved_verify_h
                             .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                        let draft0_seed = self.next_seed();
                         mtp.encode_step_nvme(
                             model.ctx(),
                             &mut batch,
@@ -1283,12 +1266,7 @@ impl<B: Backend> StreamSession<B> {
                             &mut cache.host_tok_idx_buf,
                             &mut cache.q4_accum_buf,
                             Some(st.mtp_chain_h[0].view()),
-                            Some((
-                                st.draft_tok_bufs[0].view(),
-                                Some(st.draft_prob_bufs[0].view()),
-                                self.sampling,
-                                draft0_seed,
-                            )),
+                            Some(st.draft_tok_bufs[0].view()),
                         )?;
                         st.mtp_synced_offset += sync_len;
                         model.pipes.mtp_pack_token(
@@ -1301,7 +1279,6 @@ impl<B: Backend> StreamSession<B> {
                         for j in 1..cur_k {
                             let prev_h_slot = (j - 1) & 1;
                             let next_h_slot = j & 1;
-                            let dj_seed = self.next_seed();
                             mtp.encode_step_nvme(
                                 model.ctx(),
                                 &mut batch,
@@ -1316,12 +1293,7 @@ impl<B: Backend> StreamSession<B> {
                                 &mut cache.host_tok_idx_buf,
                                 &mut cache.q4_accum_buf,
                                 Some(st.mtp_chain_h[next_h_slot].view()),
-                                Some((
-                                    st.draft_tok_bufs[j].view(),
-                                    Some(st.draft_prob_bufs[j].view()),
-                                    self.sampling,
-                                    dj_seed,
-                                )),
+                                Some(st.draft_tok_bufs[j].view()),
                             )?;
                             model.pipes.mtp_pack_token(
                                 &mut batch,
@@ -1372,25 +1344,6 @@ impl<B: Backend> StreamSession<B> {
                         false,
                     )?;
 
-                    if !self.sampling.is_greedy() {
-                        let logits_v = st.verify_scratch.arena.view(st.verify_scratch.logits)?;
-                        let draft_slice_v = st.verify_ids_buf.slice(4, cur_k * 4)?;
-                        model.pipes.target_prob_of_token_mapped(
-                            &mut batch,
-                            logits_v,
-                            draft_slice_v,
-                            st.target_draft_probs_buf.view(),
-                            model.vocab_o2c(),
-                            self.sampling.to_gpu_params_full(
-                                u32::try_from(cur_k).unwrap_or(2),
-                                model.active_vocab(),
-                                tc.vocab_size,
-                                false,
-                                verify_seed,
-                            ),
-                        )?;
-                    }
-
                     batch.commit_and_wait()?;
                     cycles += 1;
 
@@ -1400,33 +1353,10 @@ impl<B: Backend> StreamSession<B> {
                         .as_ref()
                         .ok_or_else(|| EngineError::InvalidInput("missing tok_out_buf".to_owned()))?
                         .read_into(&mut st.target_ids_arr[..cur_m_usize])?;
-                    let mut accepted = 0_usize;
-
-                    if self.sampling.is_greedy() {
-                        for j in 0..cur_k {
-                            let drafted = u32::try_from(st.verify_ids_arr[j + 1]).unwrap_or(0);
-                            if drafted == st.target_ids_arr[j] {
-                                accepted += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    } else {
-                        st.target_draft_probs_buf
-                            .read_into(&mut st.p_targets_arr[..cur_k])?;
-                        for j in 0..cur_k {
-                            let p_t = st.p_targets_arr[j];
-                            let p_d = st.draft_prob_bufs[j].read_scalar::<f32>(0)?.max(1e-12);
-                            let accept_prob = (p_t / p_d).min(1.0);
-                            #[allow(clippy::cast_precision_loss)]
-                            let u = (self.next_seed() >> 8) as f32 * (1.0_f32 / 16_777_216.0_f32);
-                            if u < accept_prob {
-                                accepted += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
+                    let accepted = matched_draft_len(
+                        &st.verify_ids_arr[..cur_m_usize],
+                        &st.target_ids_arr[..cur_m_usize],
+                    );
 
                     st.total_drafted += cur_k;
                     st.total_accepted += accepted;
@@ -1482,9 +1412,7 @@ impl<B: Backend> StreamSession<B> {
                     if !newly_emitted.is_empty() {
                         st.last_committed_tok = *newly_emitted.last().unwrap_or(&bonus_tok);
                     }
-                    if let Some(ref mut pl) = st.lookup {
-                        pl.extend(&newly_emitted);
-                    }
+                    st.lookup.extend(&newly_emitted);
 
                     let mut stop_now = hit_eos;
                     for tok in newly_emitted {

@@ -27,14 +27,23 @@ use crate::{
 /// chat tokens in Qwen4's 248,320 vocabulary, cutting 3-bit `draft_lm_head` bandwidth by 39%!).
 pub const DRAFT_SHORTLIST_VOCAB: u32 = 151_680;
 
-/// Draft sampling outputs of one MTP step: draft token IDs, optional draft probabilities, the
-/// sampler configuration, and its seed.
-pub(crate) type DraftOutputs<'a, 'b, B> = (
-    <B as Backend>::View<'a>,
-    Option<<B as Backend>::View<'b>>,
-    SamplingConfig,
-    u32,
-);
+/// Counts the draft tokens a verify pass confirms (sample-and-match, `clade:RFC-136`).
+///
+/// `verify_ids` is the verify input `[last_committed, d_1, .., d_k]` and `targets[j]` is the token
+/// the main model itself picked (argmax, or a sample from its own filtered distribution) after
+/// position `j`. Draft `d_{j+1}` is kept only while it equals `targets[j]`; the first mismatch ends
+/// the cycle and `targets[accepted]` is emitted in its place. Every emitted token is therefore the
+/// main model's own draw given a prefix it also drew, so the output distribution equals plain
+/// token-by-token decoding for any draft source and any sampler setting.
+#[must_use]
+pub(crate) fn matched_draft_len(verify_ids: &[i32], targets: &[u32]) -> usize {
+    verify_ids
+        .iter()
+        .skip(1)
+        .zip(targets)
+        .take_while(|&(&drafted, &target)| u32::try_from(drafted).is_ok_and(|d| d == target))
+        .count()
+}
 
 /// GPU sampling configuration for decode & Lightning MTP speculative decoding.
 #[derive(Debug, Clone, Copy)]
@@ -321,8 +330,9 @@ impl StreamGenerationStats {
     }
 }
 
-/// Zero-cost 6-gram / 4-gram Prompt Lookup hybrid drafter (used in greedy mode for refactoring,
-/// editing, and structured repetition where exact suffix matches give 0.00 ms drafting!).
+/// Zero-cost 6-gram / 4-gram Prompt Lookup hybrid drafter (for refactoring, editing, and structured
+/// repetition where exact suffix matches give 0.00 ms drafting!). Its drafts carry no probability,
+/// which sample-and-match verification does not need, so it serves greedy and sampled decoding.
 #[derive(Debug, Default)]
 pub struct PromptLookupDrafter {
     history: Vec<u32>,
@@ -756,9 +766,11 @@ impl<B: Backend> MtpHead<B> {
     /// Encodes one Lightning MTP step (`s` tokens) into `batch`:
     /// - If `out_draft_tok` is `None`: **prime mode** (advances `mtp_cache` only, skips `final_hc`
     ///   & `draft_lm_head`!).
-    /// - If `out_draft_tok` is `Some((tok_buf, prob_buf_opt, sampling, step_seed))`: computes the
-    ///   final position's `h_last` (copied into `out_h_last` if provided) AND drafts the next token
-    ///   via the 3-bit `151,680` shortlist `draft_lm_head`!
+    /// - If `out_draft_tok` is `Some(tok_buf)`: computes the final position's `h_last` (copied into
+    ///   `out_h_last` if provided) AND drafts the next token as the argmax of the 3-bit `151,680`
+    ///   shortlist `draft_lm_head`. Drafts are always the head's most likely token: the verify pass
+    ///   keeps a draft only when the main model draws the same token, so the likeliest draft is the
+    ///   one most often kept.
     ///
     /// # Errors
     ///
@@ -776,7 +788,7 @@ impl<B: Backend> MtpHead<B> {
         mtp_cache: &mut LayerCache<B>,
         scratch: &Scratch<B>,
         out_h_last: Option<B::View<'_>>,
-        out_draft: Option<DraftOutputs<'_, '_, B>>,
+        out_draft: Option<B::View<'_>>,
     ) -> Result<()> {
         self.encode_step_inner(
             None,
@@ -816,7 +828,7 @@ impl<B: Backend> MtpHead<B> {
         host_tok_idx_buf: &mut Option<B::Buffer>,
         q4_accum_buf: &mut Option<B::Buffer>,
         out_h_last: Option<B::View<'_>>,
-        out_draft: Option<DraftOutputs<'_, '_, B>>,
+        out_draft: Option<B::View<'_>>,
     ) -> Result<()> {
         self.encode_step_inner(
             Some((ctx, host_tok_idx_buf, q4_accum_buf)),
@@ -848,7 +860,7 @@ impl<B: Backend> MtpHead<B> {
         mtp_cache: &mut LayerCache<B>,
         scratch: &Scratch<B>,
         out_h_last: Option<B::View<'_>>,
-        out_draft: Option<DraftOutputs<'_, '_, B>>,
+        out_draft: Option<B::View<'_>>,
     ) -> Result<()> {
         let d = tc.hidden_size;
         let hc = tc.hc_count;
@@ -969,7 +981,7 @@ impl<B: Backend> MtpHead<B> {
         }
 
         // Prime-only mode stops right after updating `mtp_cache` — skips 256-expert MoE + HC!
-        let Some((draft_tok_out, draft_prob_out, sampling, step_seed)) = out_draft else {
+        let Some(draft_tok_out) = out_draft else {
             return Ok(());
         };
 
@@ -1050,7 +1062,7 @@ impl<B: Backend> MtpHead<B> {
             pipes.copy_bf16_slice(batch, final_h_tail, h_dst, 0, 0, hc * d)?;
         }
 
-        // 6. Shortlist `draft_lm_head` + GPU argmax / Top-P sampler (emitting original IDs!)
+        // 6. Shortlist `draft_lm_head` + GPU argmax (emitting original IDs!)
         let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
         match &self.draft_lm_head {
             LinearWeight::Marlin(mw) => {
@@ -1062,40 +1074,7 @@ impl<B: Backend> MtpHead<B> {
             }
         }
         batch.barrier()?;
-        if sampling.is_greedy() {
-            pipes.argmax_bf16_mapped(
-                batch,
-                logits_v,
-                draft_tok_out,
-                c2o,
-                1,
-                self.shortlist_vocab,
-            )?;
-        } else if let Some(prob_out) = draft_prob_out {
-            pipes.sample_top_p_mapped(
-                batch,
-                logits_v,
-                draft_tok_out,
-                prob_out,
-                c2o,
-                sampling.to_gpu_params_full(
-                    1,
-                    self.shortlist_vocab,
-                    tc.vocab_size,
-                    false,
-                    step_seed,
-                ),
-            )?;
-        } else {
-            pipes.argmax_bf16_mapped(
-                batch,
-                logits_v,
-                draft_tok_out,
-                c2o,
-                1,
-                self.shortlist_vocab,
-            )?;
-        }
+        pipes.argmax_bf16_mapped(batch, logits_v, draft_tok_out, c2o, 1, self.shortlist_vocab)?;
         batch.barrier()?;
         Ok(())
     }
@@ -1679,7 +1658,97 @@ impl DegenerateLoopDetector {
 
 #[cfg(test)]
 mod tests {
-    use super::DegenerateLoopDetector;
+    use super::{DegenerateLoopDetector, matched_draft_len};
+
+    /// Deterministic uniform draws in `[0, 1)` (SplitMix64) for the sampling simulation below.
+    struct Uniform(u64);
+
+    impl Uniform {
+        #[allow(clippy::cast_precision_loss)]
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+        }
+
+        fn pick(&mut self, dist: &[f64; 3]) -> u32 {
+            let u = self.next();
+            if u < dist[0] {
+                0
+            } else if u < dist[0] + dist[1] {
+                1
+            } else {
+                2
+            }
+        }
+    }
+
+    /// Toy main model: the next-token distribution depends on the previous token.
+    const fn target_dist(prev: u32) -> [f64; 3] {
+        match prev {
+            0 => [0.5, 0.3, 0.2],
+            1 => [0.1, 0.6, 0.3],
+            _ => [0.25, 0.25, 0.5],
+        }
+    }
+
+    #[test]
+    fn test_should_count_matching_draft_prefix() {
+        // verify_ids = [last_committed, d1, d2, d3]; targets[j] follows position j.
+        assert_eq!(matched_draft_len(&[9, 4, 5, 6], &[4, 5, 6, 7]), 3);
+        assert_eq!(matched_draft_len(&[9, 4, 5, 6], &[4, 8, 6, 7]), 1);
+        assert_eq!(matched_draft_len(&[9, 4, 5, 6], &[3, 5, 6, 7]), 0);
+        assert_eq!(matched_draft_len(&[9], &[4]), 0);
+        assert_eq!(matched_draft_len(&[9, -1], &[u32::MAX, 0]), 0);
+    }
+
+    #[test]
+    fn test_should_keep_target_distribution_under_sample_and_match() {
+        // Drafts come from a deliberately wrong, overconfident drafter (always token 0, then a
+        // skewed draw), yet the emitted pair must follow p(x) * p(y | x) of the toy main model.
+        let mut rng = Uniform(2026);
+        let mut counts = [[0_u32; 3]; 3];
+        let rounds = 400_000_u32;
+        for _ in 0..rounds {
+            let mut out: Vec<u32> = Vec::with_capacity(2);
+            let mut last = 2_u32;
+            while out.len() < 2 {
+                let d1 = 0_u32;
+                let d2 = rng.pick(&[0.8, 0.1, 0.1]);
+                // Verify pass: the main model draws its own token after each input position.
+                let t0 = rng.pick(&target_dist(last));
+                let t1 = rng.pick(&target_dist(d1));
+                let t2 = rng.pick(&target_dist(d2));
+                let verify_ids = [
+                    i32::try_from(last).unwrap_or(0),
+                    0,
+                    i32::try_from(d2).unwrap_or(0),
+                ];
+                let targets = [t0, t1, t2];
+                let accepted = matched_draft_len(&verify_ids, &targets);
+                for &d in &[d1, d2][..accepted] {
+                    out.push(d);
+                }
+                out.push(targets[accepted]);
+                last = targets[accepted];
+            }
+            counts[out[0] as usize][out[1] as usize] += 1;
+        }
+        let first = target_dist(2);
+        for x in 0..3_u32 {
+            let second = target_dist(x);
+            for y in 0..3_usize {
+                let expected = first[x as usize] * second[y];
+                let got = f64::from(counts[x as usize][y]) / f64::from(rounds);
+                assert!(
+                    (got - expected).abs() < 0.004,
+                    "pair ({x}, {y}): got {got:.4}, expected {expected:.4}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_should_detect_single_short_and_long_degenerate_loops() {

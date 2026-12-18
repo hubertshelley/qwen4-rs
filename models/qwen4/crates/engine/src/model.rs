@@ -34,7 +34,7 @@ use crate::{
     error::{EngineError, Result},
     mtp::{
         GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
-        StreamGenerationStats,
+        StreamGenerationStats, matched_draft_len,
     },
     paged_kv::{PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PagePartitionPlan, PagedKvConfig, QsaKvMode},
     session::{StreamSession, StreamStepOutcome},
@@ -1501,11 +1501,6 @@ impl<B: Backend> Qwen4Model<B> {
     #[inline]
     fn vocab_c2o(&self) -> Option<B::View<'_>> {
         self.vocab_map.as_ref().map(|m| m.compact_to_orig.view())
-    }
-
-    #[inline]
-    pub(crate) fn vocab_o2c(&self) -> Option<B::View<'_>> {
-        self.vocab_map.as_ref().map(|m| m.orig_to_compact.view())
     }
 
     /// Builds GPU penalty `(tok_ids, tok_counts, unique_n)` buffers, automatically remapping
@@ -10629,12 +10624,13 @@ impl<B: Backend> Qwen4Model<B> {
     /// (`clade:DES-398` Phase M3):
     /// - Encodes ALL `K` draft steps + `M = K + 1` 40-layer main-model verify + sampling in **ONE
     ///   SINGLE command list** (zero CPU sync between draft steps or between draft & verify!).
-    /// - Zero-cost 6-gram Prompt Lookup hybrid drafter in greedy mode (0.00 ms drafting on code
-    ///   refactoring & repetition!).
+    /// - Zero-cost 6-gram Prompt Lookup hybrid drafter (0.00 ms drafting on code refactoring &
+    ///   repetition!), in greedy and sampled decoding alike.
     /// - `0.00 ms` commit on full accept (`accepted == K`) and `~0.35 ms` GPU-only partial replay
     ///   on partial accept (`accepted < K`) — zero re-forward!
     /// - Supports both greedy (`temperature == 0`) AND stochastic (`temperature > 0`, Top-P/Min-P/
-    ///   Top-K/Penalties) via exact lossless Leviathan rejection sampling!
+    ///   Top-K) decoding through sample-and-match verification (`clade:RFC-136`): the verify pass
+    ///   draws every position from the main model itself and keeps a draft only when it matches.
     ///
     /// # Errors
     ///
@@ -11121,10 +11117,6 @@ impl<B: Backend> Qwen4Model<B> {
         let draft_tok_bufs: Vec<B::Buffer> = (0..k_depth)
             .map(|_| self.ctx.alloc_buffer(4, Placement::Host))
             .collect::<std::result::Result<Vec<_>, BackendError>>()?;
-        let draft_prob_bufs: Vec<B::Buffer> = (0..k_depth)
-            .map(|_| self.ctx.alloc_buffer(4, Placement::Host))
-            .collect::<std::result::Result<Vec<_>, BackendError>>()?;
-        let target_draft_probs_buf = self.ctx.alloc_buffer(k_depth * 4, Placement::Host)?;
         let mtp_chain_h = [
             self.ctx
                 .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
@@ -11145,13 +11137,8 @@ impl<B: Backend> Qwen4Model<B> {
         let mut pending_sync_toks: Vec<i32> = Vec::with_capacity(m_verify as usize);
         pending_sync_toks.push(i32::try_from(first_tok).unwrap_or(0));
         let mut last_committed_tok = first_tok;
-        let mut lookup = if sampling.is_greedy() {
-            let mut pl = PromptLookupDrafter::new(prompt_ids);
-            pl.extend(&[first_tok]);
-            Some(pl)
-        } else {
-            None
-        };
+        let mut lookup = PromptLookupDrafter::new(prompt_ids);
+        lookup.extend(&[first_tok]);
 
         let mut total_drafted = 0_usize;
         let mut total_accepted = 0_usize;
@@ -11166,7 +11153,6 @@ impl<B: Backend> Qwen4Model<B> {
         let mut pending_rollback: Option<u32> = None;
         let mut verify_ids_arr = [0_i32; 8];
         let mut target_ids_arr = [0_u32; 8];
-        let mut p_targets_arr = [0.0_f32; 8];
 
         while emitted_count < max_new_tokens {
             let rem = max_new_tokens - emitted_count;
@@ -11214,8 +11200,8 @@ impl<B: Backend> Qwen4Model<B> {
             }
             let prev_processed = cache.processed_tokens;
 
-            // Check 6-gram Prompt Lookup in greedy mode (0.00 ms GPU draft!).
-            let lookup_draft = lookup.as_ref().and_then(|pl| pl.try_draft(cur_k));
+            // Check 6-gram Prompt Lookup (0.00 ms GPU draft!).
+            let lookup_draft = lookup.try_draft(cur_k);
 
             let sync_len = u32::try_from(pending_sync_toks.len()).unwrap_or(1);
             pending_toks_buf.write_slice(&pending_sync_toks)?;
@@ -11286,12 +11272,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &mut cache.host_tok_idx_buf,
                     &mut cache.q4_accum_buf,
                     Some(mtp_chain_h[0].view()),
-                    Some((
-                        draft_tok_bufs[0].view(),
-                        Some(draft_prob_bufs[0].view()),
-                        sampling,
-                        next_seed(),
-                    )),
+                    Some(draft_tok_bufs[0].view()),
                 )?;
                 mtp_synced_offset += sync_len;
                 self.pipes.mtp_pack_token(
@@ -11319,12 +11300,7 @@ impl<B: Backend> Qwen4Model<B> {
                         &mut cache.host_tok_idx_buf,
                         &mut cache.q4_accum_buf,
                         Some(mtp_chain_h[next_h_slot].view()),
-                        Some((
-                            draft_tok_bufs[j].view(),
-                            Some(draft_prob_bufs[j].view()),
-                            sampling,
-                            next_seed(),
-                        )),
+                        Some(draft_tok_bufs[j].view()),
                     )?;
                     self.pipes.mtp_pack_token(
                         &mut batch,
@@ -11367,25 +11343,6 @@ impl<B: Backend> Qwen4Model<B> {
                 false, // verify ALL `cur_m` positions!
             )?;
 
-            if !sampling.is_greedy() {
-                let logits_v = verify_scratch.arena.view(verify_scratch.logits)?;
-                let draft_slice_v = verify_ids_buf.slice(4, cur_k * 4)?;
-                self.pipes.target_prob_of_token_mapped(
-                    &mut batch,
-                    logits_v,
-                    draft_slice_v,
-                    target_draft_probs_buf.view(),
-                    self.vocab_o2c(),
-                    sampling.to_gpu_params_full(
-                        u32::try_from(cur_k).unwrap_or(2),
-                        self.active_vocab(),
-                        tc.vocab_size,
-                        false,
-                        verify_seed,
-                    ),
-                )?;
-            }
-
             let committed = batch.commit_async();
             encode_secs_sum += t_enc.elapsed().as_secs_f64();
             encode_steps += 1;
@@ -11393,32 +11350,10 @@ impl<B: Backend> Qwen4Model<B> {
 
             verify_ids_buf.read_into(&mut verify_ids_arr[..cur_m_usize])?;
             tok_out_buf.read_into(&mut target_ids_arr[..cur_m_usize])?;
-            let mut accepted = 0_usize;
-
-            if sampling.is_greedy() {
-                for j in 0..cur_k {
-                    let drafted = u32::try_from(verify_ids_arr[j + 1]).unwrap_or(0);
-                    if drafted == target_ids_arr[j] {
-                        accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                target_draft_probs_buf.read_into(&mut p_targets_arr[..cur_k])?;
-                for j in 0..cur_k {
-                    let p_t = p_targets_arr[j];
-                    let p_d = draft_prob_bufs[j].read_scalar::<f32>(0)?.max(1e-12);
-                    let accept_prob = (p_t / p_d).min(1.0);
-                    #[allow(clippy::cast_precision_loss)]
-                    let u = (next_seed() >> 8) as f32 * (1.0_f32 / 16_777_216.0_f32);
-                    if u < accept_prob {
-                        accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
+            let accepted = matched_draft_len(
+                &verify_ids_arr[..cur_m_usize],
+                &target_ids_arr[..cur_m_usize],
+            );
 
             total_drafted += cur_k;
             total_accepted += accepted;
@@ -11452,9 +11387,7 @@ impl<B: Backend> Qwen4Model<B> {
                 pending_sync_toks.push(i32::try_from(t).unwrap_or(0));
             }
             last_committed_tok = bonus_tok;
-            if let Some(ref mut pl) = lookup {
-                pl.extend(&newly_emitted);
-            }
+            lookup.extend(&newly_emitted);
 
             let mut should_stop = false;
             for tok in newly_emitted {
