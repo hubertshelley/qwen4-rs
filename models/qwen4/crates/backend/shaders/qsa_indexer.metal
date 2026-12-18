@@ -10,6 +10,7 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 
 using namespace metal;
 
@@ -456,4 +457,353 @@ kernel void qsa_indexer_update_blocks_batched_native(
             dst_p[lane + i * 32u] = src_row[lane + i * 32u];
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5. INT8 Split Block Keys (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2)
+//    Halves 1M-context indexer memory from 640 MiB (BF16) -> 325 MiB (INT8 + BF16 scale)
+//    and doubles block-scoring memory bandwidth.
+//      - `block_keys_i8`:     [max_blocks, head_dim]  (int8_t, 128 B / block)
+//      - `block_scales_bf16`: [max_blocks]            (bfloat,   2 B / block)
+// ---------------------------------------------------------------------------
+
+kernel void qsa_indexer_update_blocks_q8_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    device bfloat* pending_k [[buffer(2)]],        // [r, head_dim]
+    device int8_t* block_keys_i8 [[buffer(3)]],    // [max_blocks, head_dim]
+    device bfloat* block_scales [[buffer(4)]],     // [max_blocks]
+    constant IndexerParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint prev_blocks = p.prev_offset / p.r;
+    uint new_blocks = p.n_blocks - prev_blocks;
+    uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
+    uint elems = p.head_dim >> 5; // 4 for head_dim=128
+
+    uint b_rel = gid.y;
+    if (b_rel < new_blocks) {
+        uint block_idx = prev_blocks + b_rel;
+        uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float inv_r = 1.0f / float(p.r);
+
+        for (uint j = 0u; j < p.r; ++j) {
+            uint global_t = first_tok + j;
+            const device bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
+            } else {
+                uint local_s = global_t - p.prev_offset;
+                src_ptr = proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
+            }
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) {
+            sq = fma(pooled[i], pooled[i], sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+
+        float pos = float(block_idx) * float(p.r);
+        float angle = pos * exp2(float(lane) * p.log_theta_inv);
+        float cv;
+        float sv = sincos(angle, cv);
+        float y0 = n0 * cv - n1 * sv;
+        float y1 = n0 * sv + n1 * cv;
+        float y2 = n2;
+        float y3 = n3;
+
+        float lmax = max(max(abs(y0), abs(y1)), max(abs(y2), abs(y3)));
+        float amax = simd_max(lmax);
+        float scale = amax * (1.0f / 127.0f);
+        float inv_scale = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+
+        device int8_t* dst_i8 = block_keys_i8 + size_t(block_idx) * size_t(p.head_dim);
+        dst_i8[lane]        = int8_t(clamp(rint(y0 * inv_scale), -127.0f, 127.0f));
+        dst_i8[lane + 32u]  = int8_t(clamp(rint(y1 * inv_scale), -127.0f, 127.0f));
+        dst_i8[lane + 64u]  = int8_t(clamp(rint(y2 * inv_scale), -127.0f, 127.0f));
+        dst_i8[lane + 96u]  = int8_t(clamp(rint(y3 * inv_scale), -127.0f, 127.0f));
+        if (lane == 0u) {
+            block_scales[block_idx] = bfloat(scale);
+        }
+    }
+
+    if (b_rel == 0u) {
+        uint new_offset = p.prev_offset + p.S;
+        uint tail_start = p.n_blocks * p.r;
+        uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                uint local_s = global_t - p.prev_offset;
+                const device bfloat* src_ptr =
+                    proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
+                device bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) {
+                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+                }
+            }
+        }
+    }
+}
+
+kernel void qsa_indexer_score_blocks_q8_native(
+    const device bfloat* q_idx [[buffer(0)]],         // [S, n_heads, head_dim]
+    const device int8_t* block_keys_i8 [[buffer(1)]], // [max_blocks, head_dim]
+    const device bfloat* block_scales [[buffer(2)]],  // [max_blocks]
+    device float* block_scores [[buffer(3)]],         // [S, n_blocks]
+    constant IndexerParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint BLOCKS_PER_SG = 16u;
+    uint b_start = gid.y * BLOCKS_PER_SG;
+    uint s = gid.z;
+    if (b_start >= p.n_blocks || s >= p.S) {
+        return;
+    }
+    uint b_end = min(b_start + BLOCKS_PER_SG, p.n_blocks);
+
+    uint q_pos = p.prev_offset + s;
+    uint n_complete = (q_pos + 1u) / p.r;
+    device float* score_row = block_scores + size_t(s) * size_t(p.n_blocks);
+
+    if (b_start >= n_complete) {
+        if (lane == 0u) {
+            for (uint b = b_start; b < b_end; ++b) {
+                score_row[b] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    const device bfloat* q_base =
+        q_idx + size_t(s) * size_t(p.n_heads) * size_t(p.head_dim);
+    float4 q0 = float4(reinterpret_cast<const device bfloat4*>(q_base)[lane]);
+    float4 q1 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(p.head_dim))[lane]);
+    float4 q2 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(2u * p.head_dim))[lane]);
+    float4 q3 = float4(reinterpret_cast<const device bfloat4*>(q_base + size_t(3u * p.head_dim))[lane]);
+
+    uint valid_end = min(b_end, n_complete);
+    for (uint b = b_start; b < valid_end; ++b) {
+        const device char4* kb4 =
+            reinterpret_cast<const device char4*>(block_keys_i8 + size_t(b) * size_t(p.head_dim));
+        float4 kv = float4(kb4[lane]);
+        float d0 = simd_sum(fma(q0.x, kv.x, fma(q0.y, kv.y, fma(q0.z, kv.z, q0.w * kv.w))));
+        float d1 = simd_sum(fma(q1.x, kv.x, fma(q1.y, kv.y, fma(q1.z, kv.z, q1.w * kv.w))));
+        float d2 = simd_sum(fma(q2.x, kv.x, fma(q2.y, kv.y, fma(q2.z, kv.z, q2.w * kv.w))));
+        float d3 = simd_sum(fma(q3.x, kv.x, fma(q3.y, kv.y, fma(q3.z, kv.z, q3.w * kv.w))));
+        if (lane == 0u) {
+            float sc = float(block_scales[b]);
+            score_row[b] = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * sc;
+        }
+    }
+    if (lane == 0u) {
+        for (uint b = valid_end; b < b_end; ++b) {
+            score_row[b] = -INFINITY;
+        }
+    }
+}
+
+// 4c. Tiled `simdgroup_bfloat8x8` Prefill INT8 Block-Key Indexer Scoring (`S >= 8`, `n_heads=4`, `head_dim=128`)
+//     Stages `block_keys_i8[64, 128]` into threadgroup memory ONCE across all 32 queries x 4 heads
+//     (32x lower DRAM traffic than per-query GEMV, plus 2x causal upper-triangle early-out).
+//     Grid (threadgroups): (ceil(n_blocks / 64), ceil(S / 32), 1), Threadgroup: (32, 4, 1).
+kernel void qsa_indexer_score_blocks_q8_gemm_native(
+    const device bfloat* q_idx [[buffer(0)]],         // [S, 4, 128]
+    const device int8_t* block_keys_i8 [[buffer(1)]], // [max_blocks, 128]
+    const device bfloat* block_scales [[buffer(2)]],  // [max_blocks]
+    device float* block_scores [[buffer(3)]],         // [S, n_blocks]
+    constant IndexerParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    constexpr uint A_STRIDE = 40u;
+    constexpr uint B_STRIDE = 136u;
+
+    uint b_block = tgid.x * BN;
+    uint s_block = tgid.y * BM;
+    if (b_block >= p.n_blocks || s_block >= p.S) {
+        return;
+    }
+    uint tid = sg_idx * 32u + lane;
+
+    // Causal upper-triangle early-out: if every query in this 32-row tile precedes `b_block`,
+    // fill `-INFINITY` directly without touching `q_idx` or `block_keys_i8`.
+    uint max_q_pos = p.prev_offset + min(s_block + BM - 1u, p.S - 1u);
+    uint max_complete = (max_q_pos + 1u) / p.r;
+    if (b_block >= max_complete) {
+        for (uint idx = tid; idx < BM * BN; idx += 128u) {
+            uint gm = s_block + (idx >> 6);
+            uint gb = b_block + (idx & 63u);
+            if (gm < p.S && gb < p.n_blocks) {
+                block_scores[size_t(gm) * size_t(p.n_blocks) + gb] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+    alignas(16) threadgroup bfloat Bs[BN * B_STRIDE]; // 17,408 B: 64 x 128 exact int8->bf16 keys (loaded ONCE!)
+    alignas(16) threadgroup bfloat As[BM * A_STRIDE]; //  2,560 B: 32 x 32 query slice (also epilogue tmp)
+    threadgroup float S_acc[BM * BN];     //  8,192 B: ReLU-summed scores across 4 heads
+    threadgroup float b_scales_tg[BN];    //    256 B
+
+    // 1. Load & exact-convert `block_keys_i8[b_block..+64, 0..128]` into `Bs` ONCE for all 4 heads.
+    uint b_r_base = tid >> 4;        // 0..7 (16 threads/row * 8 int8s = 128)
+    uint b_c_off = (tid & 15u) << 3; // 0, 8, ..., 120
+    #pragma clang loop unroll(full)
+    for (uint step = 0u; step < BN; step += 8u) {
+        uint r = b_r_base + step;
+        uint gb = b_block + r;
+        threadgroup bfloat4* dst4 =
+            reinterpret_cast<threadgroup bfloat4*>(Bs + r * B_STRIDE + b_c_off);
+        if (gb < p.n_blocks) {
+            const device char4* src4 = reinterpret_cast<const device char4*>(
+                block_keys_i8 + size_t(gb) * 128u + b_c_off
+            );
+            char4 c0 = src4[0];
+            char4 c1 = src4[1];
+            dst4[0] = bfloat4(bfloat(c0.x), bfloat(c0.y), bfloat(c0.z), bfloat(c0.w));
+            dst4[1] = bfloat4(bfloat(c1.x), bfloat(c1.y), bfloat(c1.z), bfloat(c1.w));
+        } else {
+            dst4[0] = bfloat4(bfloat(0.0f));
+            dst4[1] = bfloat4(bfloat(0.0f));
+        }
+    }
+    if (tid < BN) {
+        uint gb = b_block + tid;
+        b_scales_tg[tid] = (gb < p.n_blocks) ? float(block_scales[gb]) : 0.0f;
+    }
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        S_acc[idx] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_m = (sg_idx >> 1) * 16u;
+    uint sg_n = (sg_idx & 1u) * 32u;
+    uint a_r_base = tid >> 3;       // 0..15 (8 threads/row * 4 bf16 = 32)
+    uint a_c_off = (tid & 7u) << 2; // 0, 4, ..., 28
+
+    // 2. Four `[32, 128] @ [64, 128]^T` GEMMs (one per indexer head) reusing `Bs` in SRAM!
+    for (uint h = 0u; h < 4u; ++h) {
+        simdgroup_float8x8 acc[2][4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k_base = 0u; k_base < 128u; k_base += BK) {
+            #pragma clang loop unroll(full)
+            for (uint step = 0u; step < BM; step += 16u) {
+                uint r = a_r_base + step;
+                uint gm = s_block + r;
+                threadgroup bfloat4* dst_a =
+                    reinterpret_cast<threadgroup bfloat4*>(As + r * A_STRIDE + a_c_off);
+                if (gm < p.S) {
+                    *dst_a = *reinterpret_cast<const device bfloat4*>(
+                        q_idx + (size_t(gm) * 4u + size_t(h)) * 128u + k_base + a_c_off
+                    );
+                } else {
+                    *dst_a = bfloat4(bfloat(0.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_bfloat8x8 a0, a1;
+                simdgroup_load(a0, As + (sg_m + 0u) * A_STRIDE + kk, A_STRIDE);
+                simdgroup_load(a1, As + (sg_m + 8u) * A_STRIDE + kk, A_STRIDE);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_bfloat8x8 bj;
+                    simdgroup_load(
+                        bj,
+                        Bs + (sg_n + j * 8u) * B_STRIDE + k_base + kk,
+                        B_STRIDE,
+                        ulong2(0, 0),
+                        true
+                    );
+                    simdgroup_multiply_accumulate(acc[0][j], a0, bj, acc[0][j]);
+                    simdgroup_multiply_accumulate(acc[1][j], a1, bj, acc[1][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Accumulate `max(0, dot_h)` into `S_acc[32, 64]` using `As` as per-simdgroup 8x8 tmp.
+        threadgroup float* my_tmp = reinterpret_cast<threadgroup float*>(As) + sg_idx * 64u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            uint lr_base = sg_m + i * 8u;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                uint lc_base = sg_n + j * 8u;
+                simdgroup_store(acc[i][j], my_tmp, 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint r0 = lane >> 3;
+                uint c0 = lane & 7u;
+                S_acc[(lr_base + r0) * BN + (lc_base + c0)] += max(my_tmp[lane], 0.0f);
+                S_acc[(lr_base + r0 + 4u) * BN + (lc_base + c0)] += max(my_tmp[lane + 32u], 0.0f);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Apply `block_scales[b]` + causal mask and write coalesced `block_scores[S, n_blocks]`.
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        uint lm = idx >> 6;
+        uint ln = idx & 63u;
+        uint gm = s_block + lm;
+        uint gb = b_block + ln;
+        if (gm < p.S && gb < p.n_blocks) {
+            uint n_complete = (p.prev_offset + gm + 1u) / p.r;
+            block_scores[size_t(gm) * size_t(p.n_blocks) + gb] =
+                (gb < n_complete) ? (S_acc[idx] * b_scales_tg[ln]) : -INFINITY;
+        }
+    }
+#else
+    for (uint idx = tid; idx < BM * BN; idx += 128u) {
+        uint gm = s_block + (idx >> 6);
+        uint gb = b_block + (idx & 63u);
+        if (gm < p.S && gb < p.n_blocks) {
+            uint n_complete = (p.prev_offset + gm + 1u) / p.r;
+            if (gb >= n_complete) {
+                block_scores[size_t(gm) * size_t(p.n_blocks) + gb] = -INFINITY;
+            } else {
+                const device int8_t* kb = block_keys_i8 + size_t(gb) * 128u;
+                float sum = 0.0f;
+                for (uint h = 0u; h < 4u; ++h) {
+                    const device bfloat* qh = q_idx + (size_t(gm) * 4u + size_t(h)) * 128u;
+                    float d = 0.0f;
+                    for (uint k = 0u; k < 128u; ++k) {
+                        d = fma(float(qh[k]), float(kb[k]), d);
+                    }
+                    sum += max(d, 0.0f);
+                }
+                block_scores[size_t(gm) * size_t(p.n_blocks) + gb] = sum * float(block_scales[gb]);
+            }
+        }
+    }
+#endif
 }

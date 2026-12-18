@@ -14,6 +14,8 @@ pub mod config;
 pub mod error;
 pub mod model;
 pub mod mtp;
+pub mod nvme_store;
+pub mod paged_kv;
 pub mod session;
 pub mod vocab;
 
@@ -27,6 +29,12 @@ pub use model::{
 pub use mtp::{
     AdaptiveMtpController, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver,
     MaskAction, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
+};
+pub use nvme_store::{DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, default_spill_dir};
+pub use paged_kv::{
+    EvictedPage, MIN_HOT_PAGES, PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PageAllocOutcome, PageFault,
+    PageTable, PagedKvConfig, Q4_GROUP_SIZE, QsaKvMode, RemapOutcome,
+    partition_indices_by_hot_pages, q4_page_bytes,
 };
 pub use session::{BatchedSlotPrep, StreamSession, StreamStepOutcome, slot_sampling_views};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};

@@ -446,3 +446,159 @@ Q4_KERNEL qsa_indexer_update_blocks_batched_native(Q4_GRID_PARAM, const bfloat* 
         0u
     );
 }
+
+// 5a. INT8 split block-key update (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2).
+Q4_KERNEL qsa_indexer_update_blocks_q8_native(Q4_GRID_PARAM, const bfloat* __restrict__ proj_all,
+                                              const bfloat* __restrict__ k_norm_w,
+                                              bfloat* __restrict__ pending_k,
+                                              int8_t* __restrict__ block_keys_i8,
+                                              bfloat* __restrict__ block_scales,
+                                              const qsa_indexer_detail::IndexerParams p) {
+    using namespace qsa_indexer_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;
+    }
+    const uint lane = thread_index_in_simdgroup();
+    const uint b_rel = thread_position_in_grid().y;
+    const uint prev_blocks = p.prev_offset / p.r;
+    const uint new_blocks = p.n_blocks - prev_blocks;
+    const uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
+    const uint elems = p.head_dim >> 5;
+
+    if (b_rel < new_blocks) {
+        const uint block_idx = prev_blocks + b_rel;
+        const uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float inv_r = 1.0f / float(p.r);
+
+        for (uint j = 0u; j < p.r; ++j) {
+            const uint global_t = first_tok + j;
+            const bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                const uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + usize(pend_slot) * usize(p.head_dim);
+            } else {
+                const uint local_s = global_t - p.prev_offset;
+                src_ptr = proj_all + usize(local_s) * usize(p.in_stride) + k_col_off;
+            }
+            for (uint i = 0u; i < elems && i < 4u; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems && i < 4u; ++i) {
+            sq = fmaf(pooled[i], pooled[i], sq);
+        }
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+        const float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        const float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        const float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        const float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+
+        const float pos = float(block_idx) * float(p.r);
+        const float angle = pos * exp2f(float(lane) * p.log_theta_inv);
+        float sv;
+        float cv;
+        sincosf(angle, &sv, &cv);
+        const float y0 = n0 * cv - n1 * sv;
+        const float y1 = n0 * sv + n1 * cv;
+        const float y2 = n2;
+        const float y3 = n3;
+
+        const float lmax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+        const float amax = simd_max(lmax);
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_scale = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+
+        auto q_i8 = [&](float v) -> int8_t {
+            const float r = rintf(v * inv_scale);
+            return static_cast<int8_t>(fminf(fmaxf(r, -127.0f), 127.0f));
+        };
+
+        int8_t* dst_i8 = block_keys_i8 + usize(block_idx) * usize(p.head_dim);
+        dst_i8[lane] = q_i8(y0);
+        dst_i8[lane + 32u] = q_i8(y1);
+        dst_i8[lane + 64u] = q_i8(y2);
+        dst_i8[lane + 96u] = q_i8(y3);
+        if (lane == 0u) {
+            block_scales[block_idx] = bfloat(scale);
+        }
+    }
+
+    if (b_rel == 0u) {
+        const uint new_offset = p.prev_offset + p.S;
+        const uint tail_start = p.n_blocks * p.r;
+        const uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            const uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                const uint local_s = global_t - p.prev_offset;
+                const bfloat* src_ptr = proj_all + usize(local_s) * usize(p.in_stride) + k_col_off;
+                bfloat* dst_p = pending_k + usize(j) * usize(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) {
+                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+                }
+            }
+        }
+    }
+}
+
+// 5b. INT8 split block-key scoring (`score[s, b] = scale[b] * sum_h relu(dot(q_idx[s, h], k_i8[b]))`).
+Q4_KERNEL qsa_indexer_score_blocks_q8_native(Q4_GRID_PARAM, const bfloat* __restrict__ q_idx,
+                                             const int8_t* __restrict__ block_keys_i8,
+                                             const bfloat* __restrict__ block_scales,
+                                             float* __restrict__ block_scores,
+                                             const qsa_indexer_detail::IndexerParams p) {
+    using namespace qsa_indexer_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) {
+        return;
+    }
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint b_start = gid.y * BLOCKS_PER_SG;
+    const uint s = gid.z;
+    if (b_start >= p.n_blocks || s >= p.S) {
+        return;
+    }
+    const uint b_end = min(b_start + BLOCKS_PER_SG, p.n_blocks);
+
+    const uint q_pos = p.prev_offset + s;
+    const uint n_complete = (q_pos + 1u) / p.r;
+    float* score_row = block_scores + usize(s) * usize(p.n_blocks);
+
+    if (b_start >= n_complete) {
+        if (lane == 0u) {
+            for (uint b = b_start; b < b_end; ++b) {
+                score_row[b] = neg_inf();
+            }
+        }
+        return;
+    }
+
+    const bfloat* q_base = q_idx + usize(s) * usize(p.n_heads) * usize(p.head_dim);
+    const F4 q0 = load_bf16x4(q_base + lane * 4u);
+    const F4 q1 = load_bf16x4(q_base + usize(p.head_dim) + lane * 4u);
+    const F4 q2 = load_bf16x4(q_base + usize(2u * p.head_dim) + lane * 4u);
+    const F4 q3 = load_bf16x4(q_base + usize(3u * p.head_dim) + lane * 4u);
+
+    const uint valid_end = min(b_end, n_complete);
+    for (uint b = b_start; b < valid_end; ++b) {
+        const int8_t* kp = block_keys_i8 + usize(b) * usize(p.head_dim) + lane * 4u;
+        const F4 kv{float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3])};
+        const float d0 = simd_sum(dot4(q0, kv));
+        const float d1 = simd_sum(dot4(q1, kv));
+        const float d2 = simd_sum(dot4(q2, kv));
+        const float d3 = simd_sum(dot4(q3, kv));
+        if (lane == 0u) {
+            const float sc = float(block_scales[b]);
+            score_row[b] = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) * sc;
+        }
+    }
+    if (lane == 0u) {
+        for (uint b = valid_end; b < b_end; ++b) {
+            score_row[b] = neg_inf();
+        }
+    }
+}

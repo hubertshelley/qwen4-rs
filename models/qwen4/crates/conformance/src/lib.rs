@@ -32,6 +32,8 @@ macro_rules! conformance_suite {
             test_should_match_reference_for_hc_gdn_qsa_and_argmax => kernels::should_match_reference_for_hc_gdn_qsa_and_argmax,
             test_should_match_qmv_for_sorted_grouped_moe_prefill_s64 => kernels::should_match_qmv_for_sorted_grouped_moe_prefill_s64,
             test_should_match_flash_decoding_for_gqa8_prefill_qsa => kernels::should_match_flash_decoding_for_gqa8_prefill_qsa,
+            test_should_match_contiguous_bit_for_bit_for_paged_qsa_with_scrambled_pages => kernels::should_match_contiguous_bit_for_bit_for_paged_qsa_with_scrambled_pages,
+            test_should_match_bf16_within_tolerance_for_int8_indexer_and_q4_paged_qsa => kernels::should_match_bf16_within_tolerance_for_int8_indexer_and_q4_paged_qsa,
             test_should_compact_quant_rows_and_remap_sampler_and_grammar_mask => kernels::should_compact_quant_rows_and_remap_sampler_and_grammar_mask,
             test_should_match_4bit_ple_lookup_with_3bit_requantized_ple => kernels::should_match_4bit_ple_lookup_with_3bit_requantized_ple,
             test_should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe => kernels::should_match_reference_for_small_m_fused_hc_shared_and_dedup_moe,

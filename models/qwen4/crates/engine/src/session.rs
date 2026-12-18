@@ -258,12 +258,11 @@ impl<B: Backend> StreamSession<B> {
         .unwrap_or(131_072);
         cache.ensure_capacity(&model.ctx, &model.pipes, tc, needed_ctx)?;
 
-        let mtp_offset_aligned = match cache.mtp_layer.as_ref() {
-            Some(LayerCache::Qsa { offset, .. }) => {
-                *offset == cache.processed_tokens.saturating_sub(1)
-            }
-            _ => false,
-        };
+        let mtp_offset_aligned = cache
+            .mtp_layer
+            .as_ref()
+            .and_then(LayerCache::qsa_offset)
+            .is_some_and(|offset| offset == cache.processed_tokens.saturating_sub(1));
         let mtp_cache_ready =
             cache.processed_tokens == 0 || (mtp_offset_aligned && cache.last_h.is_some());
         let use_mtp = mtp_enabled
@@ -278,7 +277,7 @@ impl<B: Backend> StreamSession<B> {
             model.mtp.is_some() && (use_mtp || (!checkpoints.is_empty() && mtp_cache_ready));
 
         if keep_mtp_synced && cache.mtp_layer.is_none() {
-            cache.mtp_layer = Some(ModelCache::new_qsa_layer(model.ctx(), tc, cache.max_ctx)?);
+            cache.mtp_layer = Some(cache.new_mtp_layer(model.ctx(), tc)?);
         } else if !keep_mtp_synced && !mtp_cache_ready {
             // Drop any stale unaligned MTP layer rather than propagating drift.
             cache.mtp_layer = None;
@@ -297,7 +296,7 @@ impl<B: Backend> StreamSession<B> {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(1);
 
-        const PREFILL_CHUNK: usize = 512;
+        let prefill_chunk = cache.max_prefill_chunk(512);
         let mut chunk_bounds: Vec<(usize, usize, bool)> = Vec::new();
         let mut sorted_cps: Vec<usize> = checkpoints
             .iter()
@@ -310,14 +309,14 @@ impl<B: Backend> StreamSession<B> {
         for abs_cp in sorted_cps {
             let rel_cp = abs_cp.saturating_sub(cached_prefix_tokens);
             while rel_pos < rel_cp {
-                let end = rel_pos.saturating_add(PREFILL_CHUNK).min(rel_cp);
+                let end = rel_pos.saturating_add(prefill_chunk).min(rel_cp);
                 chunk_bounds.push((rel_pos, end, end == rel_cp));
                 rel_pos = end;
             }
         }
         while rel_pos < new_prompt_ids.len() {
             let end = rel_pos
-                .saturating_add(PREFILL_CHUNK)
+                .saturating_add(prefill_chunk)
                 .min(new_prompt_ids.len());
             chunk_bounds.push((rel_pos, end, false));
             rel_pos = end;
@@ -680,7 +679,8 @@ impl<B: Backend> StreamSession<B> {
                 ) {
                     if st.had_prev_chunk_h {
                         let first_id_v = st.ids_buf.slice(0, 4)?;
-                        mtp.encode_step(
+                        mtp.encode_step_nvme(
+                            model.ctx(),
                             &mut batch,
                             &model.pipes,
                             tc,
@@ -690,6 +690,8 @@ impl<B: Backend> StreamSession<B> {
                             1,
                             mtp_c,
                             &st.prefill_scratch,
+                            &mut cache.host_tok_idx_buf,
+                            &mut cache.q4_accum_buf,
                             None,
                             None,
                         )?;
@@ -697,7 +699,8 @@ impl<B: Backend> StreamSession<B> {
                     if cs > 1 {
                         let h_prefix = ph.slice(0, ((cs - 1) as usize) * (hc_d as usize) * 2)?;
                         let ids_shift = st.ids_buf.slice(4, ((cs - 1) as usize) * 4)?;
-                        mtp.encode_step(
+                        mtp.encode_step_nvme(
+                            model.ctx(),
                             &mut batch,
                             &model.pipes,
                             tc,
@@ -707,6 +710,8 @@ impl<B: Backend> StreamSession<B> {
                             cs - 1,
                             mtp_c,
                             &st.prefill_scratch,
+                            &mut cache.host_tok_idx_buf,
+                            &mut cache.q4_accum_buf,
                             None,
                             None,
                         )?;
@@ -1029,10 +1034,11 @@ impl<B: Backend> StreamSession<B> {
                 } else {
                     None
                 };
-                let mtp_synced_offset: u32 = match cache.mtp_layer.as_ref() {
-                    Some(LayerCache::Qsa { offset, .. }) => *offset,
-                    _ => 0,
-                };
+                let mtp_synced_offset: u32 = cache
+                    .mtp_layer
+                    .as_ref()
+                    .and_then(LayerCache::qsa_offset)
+                    .unwrap_or(0);
                 self.phase = StreamPhase::DecodeMtp(Box::new(MtpDecodeState {
                     verify_scratch,
                     verify_trace,
@@ -1122,7 +1128,8 @@ impl<B: Backend> StreamSession<B> {
                             let h_slice = st
                                 .saved_verify_h
                                 .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                            mtp.encode_step(
+                            mtp.encode_step_nvme(
+                                model.ctx(),
                                 &mut b,
                                 &model.pipes,
                                 tc,
@@ -1132,12 +1139,18 @@ impl<B: Backend> StreamSession<B> {
                                 sync_len,
                                 mtp_c,
                                 &st.verify_scratch,
+                                &mut cache.host_tok_idx_buf,
+                                &mut cache.q4_accum_buf,
                                 None,
                                 None,
                             )?;
                             st.mtp_synced_offset += sync_len;
                         }
-                        if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                        if let Some(offset) = cache
+                            .mtp_layer
+                            .as_mut()
+                            .and_then(LayerCache::qsa_offset_mut)
+                        {
                             *offset = st.mtp_synced_offset;
                         }
                         b.barrier()?;
@@ -1195,10 +1208,7 @@ impl<B: Backend> StreamSession<B> {
                     let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
                     let cur_m_usize = cur_m as usize;
                     for (dst, l) in st.prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
-                        *dst = match l {
-                            LayerCache::Qsa { offset, .. } => *offset,
-                            LayerCache::DeltaNet { .. } => 0,
-                        };
+                        *dst = l.qsa_offset().unwrap_or(0);
                     }
                     let prev_processed = cache.processed_tokens;
 
@@ -1233,7 +1243,8 @@ impl<B: Backend> StreamSession<B> {
                             let h_slice = st
                                 .saved_verify_h
                                 .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                            mtp.encode_step(
+                            mtp.encode_step_nvme(
+                                model.ctx(),
                                 &mut batch,
                                 &model.pipes,
                                 tc,
@@ -1243,6 +1254,8 @@ impl<B: Backend> StreamSession<B> {
                                 sync_len,
                                 mtp_c,
                                 &st.verify_scratch,
+                                &mut cache.host_tok_idx_buf,
+                                &mut cache.q4_accum_buf,
                                 None,
                                 None,
                             )?;
@@ -1256,7 +1269,8 @@ impl<B: Backend> StreamSession<B> {
                             .saved_verify_h
                             .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
                         let draft0_seed = self.next_seed();
-                        mtp.encode_step(
+                        mtp.encode_step_nvme(
+                            model.ctx(),
                             &mut batch,
                             &model.pipes,
                             tc,
@@ -1266,6 +1280,8 @@ impl<B: Backend> StreamSession<B> {
                             sync_len,
                             mtp_c,
                             &st.verify_scratch,
+                            &mut cache.host_tok_idx_buf,
+                            &mut cache.q4_accum_buf,
                             Some(st.mtp_chain_h[0].view()),
                             Some((
                                 st.draft_tok_bufs[0].view(),
@@ -1286,7 +1302,8 @@ impl<B: Backend> StreamSession<B> {
                             let prev_h_slot = (j - 1) & 1;
                             let next_h_slot = j & 1;
                             let dj_seed = self.next_seed();
-                            mtp.encode_step(
+                            mtp.encode_step_nvme(
+                                model.ctx(),
                                 &mut batch,
                                 &model.pipes,
                                 tc,
@@ -1296,6 +1313,8 @@ impl<B: Backend> StreamSession<B> {
                                 1,
                                 mtp_c,
                                 &st.verify_scratch,
+                                &mut cache.host_tok_idx_buf,
+                                &mut cache.q4_accum_buf,
                                 Some(st.mtp_chain_h[next_h_slot].view()),
                                 Some((
                                     st.draft_tok_bufs[j].view(),
@@ -1314,7 +1333,11 @@ impl<B: Backend> StreamSession<B> {
                         }
                     }
 
-                    if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                    if let Some(offset) = cache
+                        .mtp_layer
+                        .as_mut()
+                        .and_then(LayerCache::qsa_offset_mut)
+                    {
                         *offset = st.mtp_synced_offset;
                     }
                     batch.barrier()?;
@@ -1563,7 +1586,8 @@ impl<B: Backend> StreamSession<B> {
                 .saved_verify_h
                 .slice(0, (unsynced as usize) * (hc_d as usize) * 2)?;
             let ids_slice = st.verify_ids_buf.slice(4, (unsynced as usize) * 4)?;
-            mtp.encode_step(
+            mtp.encode_step_nvme(
+                model.ctx(),
                 &mut b_end,
                 &model.pipes,
                 tc,
@@ -1573,6 +1597,8 @@ impl<B: Backend> StreamSession<B> {
                 unsynced,
                 mtp_c,
                 &st.verify_scratch,
+                &mut cache.host_tok_idx_buf,
+                &mut cache.q4_accum_buf,
                 None,
                 None,
             )?;
@@ -1593,11 +1619,11 @@ impl<B: Backend> StreamSession<B> {
         // Hard safety invariant: never leave a misaligned `mtp_layer` in a cache that may be
         // inserted into `PrefixCache` or `StatePool`.
         let expected_mtp_off = cache.processed_tokens.saturating_sub(1);
-        if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_ref()
-            && *offset != expected_mtp_off
+        if let Some(offset) = cache.mtp_layer.as_ref().and_then(LayerCache::qsa_offset)
+            && offset != expected_mtp_off
         {
             tracing::debug!(
-                mtp_offset = *offset,
+                mtp_offset = offset,
                 expected = expected_mtp_off,
                 "dropping misaligned MTP layer cache on session exit"
             );

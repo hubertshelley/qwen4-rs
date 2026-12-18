@@ -23,7 +23,8 @@ use tensa_core::{
 use crate::{
     params::{
         BatchedMtpSampleParams, EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams,
-        MoeParams, PleGateParams, PleHashParams, QsaParams, RequantParams, SampleParams,
+        MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams, RequantParams,
+        SampleParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -122,6 +123,12 @@ pub struct Qwen4Kernels<B: Backend> {
     pub moe_combine_shared: B::Kernel,
     /// Zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache write.
     pub qsa_qk_rope_kv: B::Kernel,
+    /// Paged QSA Q/K RMSNorm + partial NeoX RoPE + indirect hot-pool KV write.
+    pub qsa_qk_rope_kv_paged: B::Kernel,
+    /// In-place virtual -> physical QSA token index remapper using page table.
+    pub qsa_remap_tok_indices: B::Kernel,
+    /// Causal dense paged QSA token index builder on GPU.
+    pub qsa_fill_dense_paged_indices: B::Kernel,
     /// Causal GQA dense SDPA + fused output `mul_sigmoid` gate.
     pub qsa_dense_sdpa_gated: B::Kernel,
     /// Prefill GQA-8 shared-KV dense SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
@@ -130,6 +137,17 @@ pub struct Qwen4Kernels<B: Backend> {
     pub qsa_indexed_sdpa_gated: B::Kernel,
     /// Prefill GQA-8 shared-KV sparse indexed SDPA + fused output `mul_sigmoid` gate (`S >= 8`).
     pub qsa_indexed_sdpa_prefill_gqa8: B::Kernel,
+    /// Group-32 Q4 paged QSA Q/K RMSNorm + partial NeoX RoPE + indirect 40 KiB page write.
+    pub qsa_qk_rope_kv_q4_paged: B::Kernel,
+    /// Group-32 Q4 sparse indexed GQA SDPA + fused output `mul_sigmoid` gate (`S < 8`).
+    pub qsa_indexed_sdpa_gated_q4: B::Kernel,
+    /// Group-32 Q4 prefill GQA-8 shared-KV sparse indexed SDPA + output gate (`S >= 8`).
+    pub qsa_indexed_sdpa_prefill_gqa8_q4: B::Kernel,
+    /// Multi-pass online-softmax Group-32 Q4 indexed SDPA accumulator for arbitrary spill ratios.
+    pub qsa_indexed_sdpa_q4_accum: B::Kernel,
+    /// GQA-8 multi-pass online-softmax Group-32 Q4 indexed SDPA accumulator (`S >= 8`, `HQ =
+    /// 8*HK`).
+    pub qsa_indexed_sdpa_q4_accum_gqa8: Option<B::Kernel>,
     /// Fused PLE 64-bit n-gram hash + 16-head 4-bit lookup + rolling tail update.
     pub ple_hash_lookup: B::Kernel,
     /// Fused PLE key/query RMSNorm + signed-sqrt gate + conv RMSNorm.
@@ -170,6 +188,13 @@ pub struct Qwen4Kernels<B: Backend> {
     pub qsa_indexer_prep_q: B::Kernel,
     /// QSA sparse indexer block scoring (`sum_h relu(dot(q, block_keys))`).
     pub qsa_indexer_score: B::Kernel,
+    /// QSA sparse indexer INT8 split block-key update (`int8_t` keys + `bf16` scales).
+    pub qsa_indexer_update_q8: B::Kernel,
+    /// QSA sparse indexer INT8 split block-key scoring.
+    pub qsa_indexer_score_q8: B::Kernel,
+    /// Tiled `simdgroup_bfloat8x8` prefill INT8 indexer scoring (`S >= 8`, `n_heads=4,
+    /// head_dim=128`).
+    pub qsa_indexer_score_q8_gemm: Option<B::Kernel>,
     /// QSA sparse indexer 256-bin Top-512 block selection + token index expansion.
     pub qsa_indexer_topk: B::Kernel,
     /// Affine re-quantization `(bits, g) -> (3|4|6, 64)` for load-time dense compression.
@@ -528,10 +553,21 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_grouped_down_4b: lib.kernel("moe_grouped_down_4b")?,
             moe_combine_shared: lib.kernel("moe_combine_shared_native")?,
             qsa_qk_rope_kv: lib.kernel("qsa_qk_norm_rope_kv_write_native")?,
+            qsa_qk_rope_kv_paged: lib.kernel("qsa_qk_norm_rope_kv_write_paged_native")?,
+            qsa_remap_tok_indices: lib.kernel("qsa_remap_tok_indices_native")?,
+            qsa_fill_dense_paged_indices: lib.kernel("qsa_fill_dense_paged_indices_native")?,
             qsa_dense_sdpa_gated: lib.kernel("qsa_dense_sdpa_gated_native")?,
             qsa_dense_sdpa_prefill_gqa8: lib.kernel("qsa_dense_sdpa_prefill_gqa8_native")?,
             qsa_indexed_sdpa_gated: lib.kernel("qsa_indexed_sdpa_gated_native")?,
             qsa_indexed_sdpa_prefill_gqa8: lib.kernel("qsa_indexed_sdpa_prefill_gqa8_native")?,
+            qsa_qk_rope_kv_q4_paged: lib.kernel("qsa_qk_norm_rope_kv_write_q4_paged_native")?,
+            qsa_indexed_sdpa_gated_q4: lib.kernel("qsa_indexed_sdpa_gated_q4_native")?,
+            qsa_indexed_sdpa_prefill_gqa8_q4: lib
+                .kernel("qsa_indexed_sdpa_prefill_gqa8_q4_native")?,
+            qsa_indexed_sdpa_q4_accum: lib.kernel("qsa_indexed_sdpa_q4_accum_native")?,
+            qsa_indexed_sdpa_q4_accum_gqa8: lib
+                .kernel("qsa_indexed_sdpa_q4_accum_gqa8_native")
+                .ok(),
             ple_hash_lookup: lib.kernel("ple_ngram_hash_lookup_native")?,
             ple_gate_norm: lib.kernel("ple_gate_norm_native")?,
             ple_short_conv_add: lib.kernel("ple_short_conv_add_native")?,
@@ -551,6 +587,9 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             qsa_indexer_update: lib.kernel("qsa_indexer_update_blocks_native")?,
             qsa_indexer_prep_q: lib.kernel("qsa_indexer_prep_q_native")?,
             qsa_indexer_score: lib.kernel("qsa_indexer_score_blocks_native")?,
+            qsa_indexer_update_q8: lib.kernel("qsa_indexer_update_blocks_q8_native")?,
+            qsa_indexer_score_q8: lib.kernel("qsa_indexer_score_blocks_q8_native")?,
+            qsa_indexer_score_q8_gemm: lib.kernel("qsa_indexer_score_blocks_q8_gemm_native").ok(),
             qsa_indexer_topk: lib.kernel("qsa_indexer_select_topk_native")?,
             requantize: lib.kernel("requantize_affine_g64")?,
             hc_inject_norm_down,
@@ -2358,6 +2397,142 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))
     }
 
+    /// Encodes paged QSA Q/K RMSNorm + partial NeoX RoPE + indirect hot-pool KV write.
+    ///
+    /// Decouples logical RoPE position (`params.offset + s`) from physical destination slot
+    /// (`dst_slots[s]`, stride `params.max_ctx = hot_tokens`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_qk_rope_kv_paged(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        dst_slots: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        let qk_grid_y = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_qk_rope_kv_paged",
+                reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
+            })?;
+        batch.set_kernel(&self.qsa_qk_rope_kv_paged)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_buffer(6, dst_slots)?;
+        batch.set_bytes(7, &params)?;
+        batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes Group-32 affine Q4 paged Q/K RMSNorm + partial NeoX RoPE + indirect 40 KiB
+    /// physical page write (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_qk_rope_kv_q4_paged(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        kv_pool_q4: B::View<'_>,
+        dst_slots: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        if params.d != 256 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_qk_rope_kv_q4_paged",
+                reason: format!("Q4 paged QSA requires head_dim=256, got {}", params.d),
+            });
+        }
+        let qk_grid_y = (params.hk as usize)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(params.hq as usize))
+            .and_then(|v| v.div_ceil(4).checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_qk_rope_kv_q4_paged",
+                reason: format!("qk grid_y overflow: hq={}, hk={}", params.hq, params.hk),
+            })?;
+        batch.set_kernel(&self.qsa_qk_rope_kv_q4_paged)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, kv_pool_q4)?;
+        batch.set_buffer(5, dst_slots)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threads((32, qk_grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Remaps `tok_indices[0..params.n_elems]` in-place from logical token IDs to physical
+    /// hot-pool slots using `logical_to_phys_page`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_remap_tok_indices(
+        &self,
+        batch: &mut B::Batch,
+        tok_indices: B::View<'_>,
+        logical_to_phys_page: B::View<'_>,
+        params: QsaRemapParams,
+    ) -> Result<()> {
+        if params.n_elems == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(&self.qsa_remap_tok_indices)?;
+        batch.set_buffer(0, tok_indices)?;
+        batch.set_buffer(1, logical_to_phys_page)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threadgroups(((params.n_elems as usize).div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Fills `tok_indices[0..params.s * params.sel_k]` on GPU with causal physical hot-pool slot
+    /// indices using `logical_to_phys_page` (used by paged QSA in dense mode `new_offset <= 2048`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_fill_dense_paged_indices(
+        &self,
+        batch: &mut B::Batch,
+        tok_indices: B::View<'_>,
+        logical_to_phys_page: B::View<'_>,
+        params: crate::params::QsaDenseIdxParams,
+    ) -> Result<()> {
+        let total = (params.s as usize)
+            .checked_mul(params.sel_k as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_fill_dense_paged_indices",
+                reason: format!("total overflow: s={}, sel_k={}", params.s, params.sel_k),
+            })?;
+        if total == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(&self.qsa_fill_dense_paged_indices)?;
+        batch.set_buffer(0, tok_indices)?;
+        batch.set_buffer(1, logical_to_phys_page)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threadgroups((total.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
     /// Encodes Stage 2 of dense QSA: causal GQA dense SDPA + fused output `mul_sigmoid` gate.
     ///
     /// # Errors
@@ -3488,6 +3663,40 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, new_blocks, 1), (32, 1, 1))
     }
 
+    /// Encodes QSA sparse indexer INT8 split block-key update (`int8_t` keys + `bf16` scales).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_update_q8(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pending_k: B::View<'_>,
+        block_keys_i8: B::View<'_>,
+        block_scales: B::View<'_>,
+        params: IndexerParams,
+    ) -> Result<()> {
+        if params.r == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexer_update_q8",
+                reason: "compress ratio r must be positive".to_owned(),
+            });
+        }
+        let prev_blocks = params.prev_offset / params.r;
+        let new_blocks = params.n_blocks.saturating_sub(prev_blocks).max(1) as usize;
+        batch.set_kernel(&self.qsa_indexer_update_q8)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, k_norm_w)?;
+        batch.set_buffer(2, pending_k)?;
+        batch.set_buffer(3, block_keys_i8)?;
+        batch.set_buffer(4, block_scales)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threads((32, new_blocks, 1), (32, 1, 1))
+    }
+
     /// Encodes Stage 1b of indexed QSA: prepare normalized + NeoX-RoPE'd indexer queries.
     ///
     /// # Errors
@@ -3542,6 +3751,53 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))
     }
 
+    /// Encodes Stage 2 of indexed QSA with INT8 split `block_keys_i8` + `block_scales`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_indexer_score_q8(
+        &self,
+        batch: &mut B::Batch,
+        q_idx_buf: B::View<'_>,
+        block_keys_i8: B::View<'_>,
+        block_scales: B::View<'_>,
+        block_scores: B::View<'_>,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        if idx_params.s >= 8
+            && idx_params.n_heads == 4
+            && idx_params.head_dim == 128
+            && let Some(gemm) = &self.qsa_indexer_score_q8_gemm
+        {
+            let tg_x = (idx_params.n_blocks as usize).div_ceil(64);
+            let tg_y = (idx_params.s as usize).div_ceil(32);
+            batch.set_kernel(gemm)?;
+            batch.set_buffer(0, q_idx_buf)?;
+            batch.set_buffer(1, block_keys_i8)?;
+            batch.set_buffer(2, block_scales)?;
+            batch.set_buffer(3, block_scores)?;
+            batch.set_bytes(4, &idx_params)?;
+            return batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1));
+        }
+        let block_groups = (idx_params.n_blocks as usize).div_ceil(16);
+        let score_grid_y =
+            block_groups
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "encode_qsa_indexer_score_q8",
+                    reason: format!("score grid_y overflow: n_blocks={}", idx_params.n_blocks),
+                })?;
+        batch.set_kernel(&self.qsa_indexer_score_q8)?;
+        batch.set_buffer(0, q_idx_buf)?;
+        batch.set_buffer(1, block_keys_i8)?;
+        batch.set_buffer(2, block_scales)?;
+        batch.set_buffer(3, block_scores)?;
+        batch.set_bytes(4, &idx_params)?;
+        batch.dispatch_threads((32, score_grid_y, idx_params.s as usize), (32, 4, 1))
+    }
+
     /// Encodes Stage 3 of indexed QSA: Top-512 block selection + token index expansion.
     ///
     /// # Errors
@@ -3561,12 +3817,15 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))
     }
 
-    /// Encodes Stage 4 of indexed QSA: sparse GQA SDPA + fused `mul_sigmoid` gate.
+    /// Encodes Stage 4 of indexed QSA with an explicit `sel_k` column count per query row:
+    /// gathers K/V from physical/logical slots listed in `tok_indices[S, sel_k]` (ignoring `< 0`)
+    /// and computes GQA SDPA + fused `mul_sigmoid` gate.
     ///
     /// # Errors
     ///
     /// Propagates validation or encoder errors.
-    pub fn qsa_indexed_sdpa_only(
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_with_sel_k(
         &self,
         batch: &mut B::Batch,
         q_buf: B::View<'_>,
@@ -3576,7 +3835,7 @@ impl<B: Backend> Qwen4Kernels<B> {
         tok_indices: B::View<'_>,
         gated_out: B::View<'_>,
         qsa_params: QsaParams,
-        idx_params: IndexerParams,
+        sel_k: u32,
     ) -> Result<()> {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -3584,17 +3843,6 @@ impl<B: Backend> Qwen4Kernels<B> {
             base: QsaParams,
             sel_k: u32,
         }
-        let sel_k = idx_params
-            .block_topk
-            .checked_add(1)
-            .and_then(|v| v.checked_mul(idx_params.r))
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "encode_qsa_indexed_sdpa_only",
-                reason: format!(
-                    "sel_k overflow: block_topk={}, r={}",
-                    idx_params.block_topk, idx_params.r
-                ),
-            })?;
         let use_gqa8 = qsa_params.s >= 8
             && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
             && qsa_params.d == 256;
@@ -3614,6 +3862,211 @@ impl<B: Backend> Qwen4Kernels<B> {
             &QsaSparseParams {
                 base: qsa_params,
                 sel_k,
+            },
+        )?;
+        let grid_y = if use_gqa8 {
+            qsa_params.hk as usize
+        } else {
+            qsa_params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+
+    /// Encodes Stage 4 of indexed QSA: sparse GQA SDPA + fused `mul_sigmoid` gate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_indexed_sdpa_only(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        let sel_k = idx_params
+            .block_topk
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(idx_params.r))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_sdpa_only",
+                reason: format!(
+                    "sel_k overflow: block_topk={}, r={}",
+                    idx_params.block_topk, idx_params.r
+                ),
+            })?;
+        self.qsa_indexed_sdpa_with_sel_k(
+            batch,
+            q_buf,
+            k_cache,
+            v_cache,
+            proj_all,
+            tok_indices,
+            gated_out,
+            qsa_params,
+            sel_k,
+        )
+    }
+
+    /// Encodes Group-32 affine Q4 indexed GQA SDPA + fused output `mul_sigmoid` gate with an
+    /// explicit `sel_k` column count per query row (`specs/qwen4-1m-paged-qsa-kv-design.md`,
+    /// Phase 2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_q4_with_sel_k(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        kv_pool_q4: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+    ) -> Result<()> {
+        if qsa_params.d != 256 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_sdpa_q4",
+                reason: format!("Q4 paged QSA requires head_dim=256, got {}", qsa_params.d),
+            });
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        let use_gqa8 = qsa_params.s >= 8 && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq);
+        if use_gqa8 {
+            batch.set_kernel(&self.qsa_indexed_sdpa_prefill_gqa8_q4)?;
+        } else {
+            batch.set_kernel(&self.qsa_indexed_sdpa_gated_q4)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, kv_pool_q4)?;
+        batch.set_buffer(2, proj_all)?;
+        batch.set_buffer(3, tok_indices)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(
+            5,
+            &QsaSparseParams {
+                base: qsa_params,
+                sel_k,
+            },
+        )?;
+        let grid_y = if use_gqa8 {
+            qsa_params.hk as usize
+        } else {
+            qsa_params.hq as usize
+        };
+        batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+
+    /// Encodes Group-32 affine Q4 sparse indexed GQA SDPA (`sel_k = (block_topk + 1) * r`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_q4_only(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        kv_pool_q4: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        let sel_k = idx_params
+            .block_topk
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(idx_params.r))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_sdpa_q4_only",
+                reason: format!(
+                    "sel_k overflow: block_topk={}, r={}",
+                    idx_params.block_topk, idx_params.r
+                ),
+            })?;
+        self.qsa_indexed_sdpa_q4_with_sel_k(
+            batch,
+            q_buf,
+            kv_pool_q4,
+            proj_all,
+            tok_indices,
+            gated_out,
+            qsa_params,
+            sel_k,
+        )
+    }
+
+    /// Encodes one pass of multi-pass online-softmax Group-32 Q4 indexed SDPA (`pass_flags`:
+    /// bit 0 = `IS_FIRST`, bit 1 = `IS_LAST`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_q4_accum(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        kv_pool_q4: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        accum_buf: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+        pass_flags: u32,
+    ) -> Result<()> {
+        if qsa_params.d != 256 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_sdpa_q4_accum",
+                reason: format!("Q4 paged QSA requires head_dim=256, got {}", qsa_params.d),
+            });
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaQ4AccumParams {
+            base: QsaParams,
+            sel_k: u32,
+            pass_flags: u32,
+        }
+        let use_gqa8 = qsa_params.s >= 8
+            && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
+            && self.qsa_indexed_sdpa_q4_accum_gqa8.is_some();
+        if let Some(gqa8) = self
+            .qsa_indexed_sdpa_q4_accum_gqa8
+            .as_ref()
+            .filter(|_| use_gqa8)
+        {
+            batch.set_kernel(gqa8)?;
+        } else {
+            batch.set_kernel(&self.qsa_indexed_sdpa_q4_accum)?;
+        }
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, kv_pool_q4)?;
+        batch.set_buffer(2, proj_all)?;
+        batch.set_buffer(3, tok_indices)?;
+        batch.set_buffer(4, accum_buf)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaQ4AccumParams {
+                base: qsa_params,
+                sel_k,
+                pass_flags,
             },
         )?;
         let grid_y = if use_gqa8 {
@@ -3648,6 +4101,17 @@ impl<B: Backend> Qwen4Kernels<B> {
         qsa_params: QsaParams,
         idx_params: IndexerParams,
     ) -> Result<()> {
+        let sel_k = idx_params
+            .block_topk
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(idx_params.r))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_qsa_indexed_gated",
+                reason: format!(
+                    "sel_k overflow: block_topk={}, r={}",
+                    idx_params.block_topk, idx_params.r
+                ),
+            })?;
         self.qsa_qk_rope_kv(
             batch, proj_all, q_norm_w, k_norm_w, q_buf, k_cache, v_cache, qsa_params,
         )?;
@@ -3657,7 +4121,7 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.barrier()?;
         self.qsa_indexer_topk(batch, block_scores, tok_indices, idx_params)?;
         batch.barrier()?;
-        self.qsa_indexed_sdpa_only(
+        self.qsa_indexed_sdpa_with_sel_k(
             batch,
             q_buf,
             k_cache,
@@ -3666,7 +4130,7 @@ impl<B: Backend> Qwen4Kernels<B> {
             tok_indices,
             gated_out,
             qsa_params,
-            idx_params,
+            sel_k,
         )
     }
 

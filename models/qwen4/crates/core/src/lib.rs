@@ -5,8 +5,8 @@ pub mod error;
 pub mod types;
 
 pub use config::{
-    DenseBits, LmHeadBits, PleBits, RuntimeProfile, ServerConfig, VirtualModelAlias, VocabFilter,
-    default_aliases,
+    DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy, PleBits, RuntimeProfile,
+    ServerConfig, VirtualModelAlias, VocabFilter, default_aliases,
 };
 pub use error::{CoreError, Result};
 pub use types::{

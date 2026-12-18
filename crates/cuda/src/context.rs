@@ -450,6 +450,126 @@ impl Backend for CudaContext {
         Ok(())
     }
 
+    fn write_device_bytes_at(
+        &self,
+        buf: &mut CudaBuffer,
+        byte_offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = byte_offset
+            .checked_add(data.len())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "CudaContext::write_device_bytes_at",
+                reason: "byte range overflow".to_owned(),
+            })?;
+        if end > buf.len_bytes() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaContext::write_device_bytes_at",
+                reason: format!(
+                    "range {byte_offset}..{end} exceeds buffer capacity {} bytes",
+                    buf.len_bytes()
+                ),
+            });
+        }
+        if buf.allocation().placement() == Placement::Host {
+            let bytes = buf.as_mut_bytes()?;
+            let Some(slot) = bytes.get_mut(byte_offset..end) else {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "CudaContext::write_device_bytes_at",
+                    reason: format!("range {byte_offset}..{end} out of bounds"),
+                });
+            };
+            slot.copy_from_slice(data);
+            return Ok(());
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let ptr = buf
+            .view()
+            .device_ptr()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "CudaContext::write_device_bytes_at",
+                reason: "device pointer offset overflow".to_owned(),
+            })?;
+        // SAFETY: `buf` owns a live device allocation covering `byte_offset..end`; `data` is a
+        // valid host slice of `data.len()` bytes; CUDA copies pageable host memory into its
+        // staging buffer before `cuMemcpyHtoDAsync` returns while ordering on `self.stream`.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                ptr,
+                data.as_ptr().cast::<std::ffi::c_void>(),
+                data.len(),
+                self.stream.cu_stream(),
+            )
+        }
+        .result()
+        .map_err(|err| BackendError::Execution(format!("cuMemcpyHtoDAsync failed: {err}")))?;
+        Ok(())
+    }
+
+    fn read_device_bytes_at(
+        &self,
+        buf: &CudaBuffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = byte_offset
+            .checked_add(dst.len())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "CudaContext::read_device_bytes_at",
+                reason: "byte range overflow".to_owned(),
+            })?;
+        if end > buf.len_bytes() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaContext::read_device_bytes_at",
+                reason: format!(
+                    "range {byte_offset}..{end} exceeds buffer capacity {} bytes",
+                    buf.len_bytes()
+                ),
+            });
+        }
+        if buf.allocation().placement() == Placement::Host {
+            let bytes = buf.as_bytes()?;
+            let Some(slot) = bytes.get(byte_offset..end) else {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "CudaContext::read_device_bytes_at",
+                    reason: format!("range {byte_offset}..{end} out of bounds"),
+                });
+            };
+            dst.copy_from_slice(slot);
+            return Ok(());
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let ptr = buf
+            .view()
+            .device_ptr()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "CudaContext::read_device_bytes_at",
+                reason: "device pointer offset overflow".to_owned(),
+            })?;
+        // SAFETY: `buf` owns a live device allocation covering `byte_offset..end`, caller has
+        // synchronized prior GPU writes, and `dst` is a valid writable host slice of `dst.len()`.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast::<std::ffi::c_void>(), ptr, dst.len())
+        }
+        .result()
+        .map_err(|err| BackendError::Execution(format!("cuMemcpyDtoH failed: {err}")))?;
+        Ok(())
+    }
+
     fn alloc_filled_u32_buffer(
         &self,
         count: usize,

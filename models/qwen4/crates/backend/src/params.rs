@@ -202,6 +202,38 @@ pub struct QsaParams {
     pub scale: f32,
 }
 
+/// Uniform parameters for in-place virtual -> physical QSA token index remapping via page table.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaRemapParams {
+    /// Total number of `i32` elements in `tok_indices`.
+    pub n_elems: u32,
+    /// Number of entries in `logical_to_phys_page`.
+    pub num_logical_pages: u32,
+    /// `log2(PAGE_TOKENS)` (`6` for `PAGE_TOKENS = 64`).
+    pub page_shift: u32,
+    /// `PAGE_TOKENS - 1` (`63` for `PAGE_TOKENS = 64`).
+    pub page_mask: u32,
+}
+
+/// Uniform parameters for filling causal dense paged token indices `[s, sel_k]` on GPU.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaDenseIdxParams {
+    /// Sequence length `S`.
+    pub s: u32,
+    /// Number of columns per query row (`new_offset = offset + s`).
+    pub sel_k: u32,
+    /// Starting KV logical offset BEFORE appending `s` tokens.
+    pub offset: u32,
+    /// Number of entries in `logical_to_phys_page`.
+    pub num_logical_pages: u32,
+    /// `log2(PAGE_TOKENS)` (`6` for `PAGE_TOKENS = 64`).
+    pub page_shift: u32,
+    /// `PAGE_TOKENS - 1` (`63` for `PAGE_TOKENS = 64`).
+    pub page_mask: u32,
+}
+
 /// Uniform parameters for PLE n-gram hash + 16-head lookup.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

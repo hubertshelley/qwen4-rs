@@ -104,6 +104,21 @@ struct ServeArgs {
     /// high-batch throughput (`clade:RFC-131` M1).
     #[arg(long, env = "TENSA_DENSE_BITS")]
     dense_bits: Option<String>,
+    /// Policy for 1M-context paged Q4 + INT8 indexer + NVMe cold-page KV caching for Qwen4:
+    /// `auto` (default: enables automatically above `--qwen4-paged-kv-threshold`, keeping <= 32K
+    /// on lossless BF16 + continuous batching), `on` (always paged), or `off` (always contiguous).
+    #[arg(long, env = "TENSA_QWEN4_PAGED_KV")]
+    qwen4_paged_kv: Option<String>,
+    /// Context length threshold (tokens) above which `--qwen4-paged-kv=auto` activates paged Q4 +
+    /// NVMe KV (default: `32768`).
+    #[arg(long, env = "TENSA_QWEN4_PAGED_KV_THRESHOLD")]
+    qwen4_paged_kv_threshold: Option<u32>,
+    /// Hot-pool token capacity per Qwen4 QSA layer when paged KV is active (default: `16384`).
+    #[arg(long, env = "TENSA_QWEN4_KV_HOT_TOKENS")]
+    qwen4_kv_hot_tokens: Option<u32>,
+    /// Optional NVMe spill directory for Qwen4 cold KV pages (lazily created on first eviction).
+    #[arg(long, env = "TENSA_QWEN4_KV_SPILL_DIR")]
+    qwen4_kv_spill_dir: Option<PathBuf>,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -985,6 +1000,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             tokenizer: args.tokenizer,
             qwen4_model_id: args.qwen4_model_id,
             dense_bits: args.dense_bits,
+            qwen4_paged_kv: args.qwen4_paged_kv,
+            qwen4_paged_kv_threshold: args.qwen4_paged_kv_threshold,
+            qwen4_kv_hot_tokens: args.qwen4_kv_hot_tokens,
+            qwen4_kv_spill_dir: args.qwen4_kv_spill_dir,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
             tts_model: args.tts_model,

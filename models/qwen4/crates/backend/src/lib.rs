@@ -16,7 +16,7 @@ pub use params::{
     BatchedMtpSampleParams, BatchedSampleSlotDesc, EmbedParams, GdnParams, GdnSlotDesc,
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,
     IndexerParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams, PleSlotDesc,
-    QsaParams, QsaSlotDesc, RequantParams, SampleParams,
+    QsaDenseIdxParams, QsaParams, QsaRemapParams, QsaSlotDesc, RequantParams, SampleParams,
 };
 pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};

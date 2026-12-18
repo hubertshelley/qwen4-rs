@@ -357,6 +357,87 @@ impl FromStr for RuntimeProfile {
     }
 }
 
+/// Default token threshold above which [`PagedKvPolicy::Auto`] activates `PagedQ4Nvme`
+/// (`32,768` tokens = `32K`): contexts `<= 32K` stay on lossless contiguous BF16 with full
+/// continuous batching; contexts `> 32K` automatically switch to `< 1 GiB` paged Q4 + NVMe.
+pub const DEFAULT_PAGED_KV_THRESHOLD: u32 = 32_768;
+
+/// Activation policy for 1M-context paged Group-32 Q4 + INT8 indexer + NVMe cold-page KV caching
+/// (`specs/qwen4-1m-paged-qsa-kv-design.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PagedKvPolicy {
+    /// Automatically enable `PagedQ4Nvme` when a session's context exceeds
+    /// `qwen4_paged_kv_threshold` (default `32,768` tokens), keeping shorter contexts on lossless
+    /// contiguous BF16 with full continuous batching (default).
+    #[default]
+    Auto,
+    /// Disable paged KV (always use contiguous BF16).
+    Off,
+    /// Always enable `PagedQ4Nvme` regardless of context length.
+    On,
+}
+
+impl fmt::Display for PagedKvPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Off => f.write_str("off"),
+            Self::On => f.write_str("on"),
+        }
+    }
+}
+
+impl FromStr for PagedKvPolicy {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" | "false" | "0" | "no" | "disabled" => Ok(Self::Off),
+            "on" | "true" | "1" | "yes" | "enabled" | "nvme" => Ok(Self::On),
+            other => Err(CoreError::Validation {
+                field: "qwen4_paged_kv",
+                reason: format!("expected 'auto', 'on', or 'off'; got '{other}'"),
+            }),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PagedKvPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct PolicyVisitor;
+        impl serde::de::Visitor<'_> for PolicyVisitor {
+            type Value = PagedKvPolicy;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("'auto', 'on', 'off', or a boolean")
+            }
+
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                v: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(if v {
+                    PagedKvPolicy::On
+                } else {
+                    PagedKvPolicy::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(PolicyVisitor)
+    }
+}
+
 /// Complete runtime configuration for `qwen4-rs-server`, loaded from YAML + env + CLI overrides.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -434,6 +515,21 @@ pub struct ServerConfig {
     /// P7).
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
+    /// Policy for 1M-context paged Group-32 Q4 + INT8 indexer + NVMe cold-page KV caching
+    /// (`auto` | `on` | `off`, default: `auto` — enables automatically above `32,768` tokens).
+    #[serde(default)]
+    pub qwen4_paged_kv: PagedKvPolicy,
+    /// Context length threshold (in tokens) above which [`PagedKvPolicy::Auto`] activates
+    /// `PagedQ4Nvme` (default: `32,768`).
+    #[serde(default = "default_qwen4_paged_kv_threshold")]
+    pub qwen4_paged_kv_threshold: u32,
+    /// Physical hot-pool token capacity per QSA layer when `qwen4_paged_kv` is enabled
+    /// (default: `16384` tokens = `256` pages = `102.4 MiB` across 10 QSA layers).
+    #[serde(default = "default_qwen4_kv_hot_tokens")]
+    pub qwen4_kv_hot_tokens: u32,
+    /// Optional directory for temporary NVMe cold KV page spill files (default: OS temp dir).
+    #[serde(default)]
+    pub qwen4_kv_spill_dir: Option<PathBuf>,
     /// Optional sustained API rate limit in requests per minute (`None` disables rate limiting).
     #[serde(default)]
     pub rate_limit_rpm: Option<u32>,
@@ -484,6 +580,10 @@ impl fmt::Debug for ServerConfig {
             .field("max_prefix_cache", &self.max_prefix_cache)
             .field("max_prefix_cache_tokens", &self.max_prefix_cache_tokens)
             .field("max_context_tokens", &self.max_context_tokens)
+            .field("qwen4_paged_kv", &self.qwen4_paged_kv)
+            .field("qwen4_paged_kv_threshold", &self.qwen4_paged_kv_threshold)
+            .field("qwen4_kv_hot_tokens", &self.qwen4_kv_hot_tokens)
+            .field("qwen4_kv_spill_dir", &self.qwen4_kv_spill_dir)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
@@ -504,6 +604,14 @@ fn default_listen_addr() -> SocketAddr {
 
 const fn default_wired_limit_gib() -> usize {
     48
+}
+
+const fn default_qwen4_paged_kv_threshold() -> u32 {
+    DEFAULT_PAGED_KV_THRESHOLD
+}
+
+const fn default_qwen4_kv_hot_tokens() -> u32 {
+    16_384
 }
 
 /// Default MTP draft depth (`K=3` verifies `K+1=4` tokens per step, aligned with Metal 4-row
@@ -533,7 +641,7 @@ const fn default_max_prefix_cache() -> usize {
 }
 
 const fn default_max_context_tokens() -> usize {
-    131_072
+    1_048_576
 }
 
 /// Builds the default virtual model alias table from `clade:RFC-62`.
@@ -600,6 +708,10 @@ impl Default for ServerConfig {
             max_prefix_cache: default_max_prefix_cache(),
             max_prefix_cache_tokens: None,
             max_context_tokens: default_max_context_tokens(),
+            qwen4_paged_kv: PagedKvPolicy::Auto,
+            qwen4_paged_kv_threshold: default_qwen4_paged_kv_threshold(),
+            qwen4_kv_hot_tokens: default_qwen4_kv_hot_tokens(),
+            qwen4_kv_spill_dir: None,
             rate_limit_rpm: None,
             rate_limit_burst: None,
             cors_allowed_origins: Vec::new(),
@@ -774,10 +886,10 @@ impl ServerConfig {
                 reason: "must be within 1..=67108864 bytes".to_owned(),
             });
         }
-        if self.max_context_tokens == 0 || self.max_context_tokens > 262_144 {
+        if self.max_context_tokens == 0 || self.max_context_tokens > 1_048_576 {
             return Err(CoreError::Validation {
                 field: "max_context_tokens",
-                reason: "must be within 1..=262144".to_owned(),
+                reason: "must be within 1..=1048576".to_owned(),
             });
         }
         if matches!(self.max_prefix_cache_tokens, Some(0)) {
@@ -948,5 +1060,74 @@ mod tests {
                 .map(|a| a.reasoning_effort)
         );
         assert!(cfg.resolve_alias("nonexistent-model").is_none());
+    }
+
+    #[test]
+    fn test_should_default_and_parse_paged_kv_policy_and_1m_context() {
+        use super::{DEFAULT_PAGED_KV_THRESHOLD, PagedKvPolicy};
+
+        let cfg = ServerConfig {
+            model_dir: "/tmp/model".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.qwen4_paged_kv, PagedKvPolicy::Auto);
+        assert_eq!(cfg.qwen4_paged_kv_threshold, DEFAULT_PAGED_KV_THRESHOLD);
+        assert_eq!(cfg.qwen4_paged_kv_threshold, 32_768);
+        assert_eq!(cfg.max_context_tokens, 1_048_576);
+        assert!(cfg.validate().is_ok());
+
+        // Exceeding 1M context is rejected.
+        let mut too_big = cfg.clone();
+        too_big.max_context_tokens = 1_048_577;
+        assert!(too_big.validate().is_err());
+
+        // String parsing via FromStr
+        assert_eq!(
+            "auto".parse::<PagedKvPolicy>().ok(),
+            Some(PagedKvPolicy::Auto)
+        );
+        assert_eq!(
+            "AUTO".parse::<PagedKvPolicy>().ok(),
+            Some(PagedKvPolicy::Auto)
+        );
+        assert_eq!("on".parse::<PagedKvPolicy>().ok(), Some(PagedKvPolicy::On));
+        assert_eq!(
+            "true".parse::<PagedKvPolicy>().ok(),
+            Some(PagedKvPolicy::On)
+        );
+        assert_eq!("1".parse::<PagedKvPolicy>().ok(), Some(PagedKvPolicy::On));
+        assert_eq!(
+            "off".parse::<PagedKvPolicy>().ok(),
+            Some(PagedKvPolicy::Off)
+        );
+        assert_eq!(
+            "false".parse::<PagedKvPolicy>().ok(),
+            Some(PagedKvPolicy::Off)
+        );
+        assert_eq!("0".parse::<PagedKvPolicy>().ok(), Some(PagedKvPolicy::Off));
+        assert!("invalid".parse::<PagedKvPolicy>().is_err());
+
+        // Serde JSON/YAML deserialization supports both strings and legacy booleans.
+        assert_eq!(
+            serde_json::from_str::<PagedKvPolicy>("\"auto\"").ok(),
+            Some(PagedKvPolicy::Auto)
+        );
+        assert_eq!(
+            serde_json::from_str::<PagedKvPolicy>("\"on\"").ok(),
+            Some(PagedKvPolicy::On)
+        );
+        assert_eq!(
+            serde_json::from_str::<PagedKvPolicy>("\"off\"").ok(),
+            Some(PagedKvPolicy::Off)
+        );
+        assert_eq!(
+            serde_json::from_str::<PagedKvPolicy>("true").ok(),
+            Some(PagedKvPolicy::On)
+        );
+        assert_eq!(
+            serde_json::from_str::<PagedKvPolicy>("false").ok(),
+            Some(PagedKvPolicy::Off)
+        );
+        assert!(serde_json::from_str::<PagedKvPolicy>("\"bogus\"").is_err());
     }
 }

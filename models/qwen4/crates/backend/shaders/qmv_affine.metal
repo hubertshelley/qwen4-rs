@@ -9,6 +9,7 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
@@ -598,6 +599,9 @@ inline void qmm_nax_impl(
     uint lane,
     uint sg_idx,
     threadgroup bfloat* Bs
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310 && __METAL_VERSION__ < 400
+    , threadgroup bfloat* As
+#endif
 ) {
     constexpr uint BN = NAX_BN;
     constexpr uint BK = NAX_BK;
@@ -632,6 +636,21 @@ inline void qmm_nax_impl(
             c[i] = 0.0f;
         }
     }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+    constexpr uint SG_M_TILES = (BM >= 16u) ? (BM / 16u) : 1u;
+    constexpr uint SG_N_TILES = 4u; // 4 * 8 = 32 cols per simdgroup (2x2 simdgroups -> 64 cols)
+    uint sg_m = (BM >= 16u) ? ((sg_idx >> 1) * (SG_M_TILES * 8u)) : 0u;
+    uint sg_n = (sg_idx & 1u) * 32u;
+    simdgroup_float8x8 acc_sg[SG_M_TILES][SG_N_TILES];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < SG_M_TILES; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < SG_N_TILES; ++j) {
+            acc_sg[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    uint a_r_base = tid >> 4;        // 0..7 (16 threads/row -> 64 bfloats = 128 B coalesced)
+    uint a_c_off = (tid & 15u) << 2; // 0, 4, ..., 60
 #else
     constexpr uint SG_ROWS = (BM + 1u) / 2u;
     uint sg_m = (sg_idx >> 1) * SG_ROWS;
@@ -664,6 +683,22 @@ inline void qmm_nax_impl(
                 b_dst4[j] = bfloat4(bfloat(0.0f));
             }
         }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310 && __METAL_VERSION__ < 400
+        #pragma clang loop unroll(full)
+        for (uint step = 0u; step < BM; step += 8u) {
+            uint r = a_r_base + step;
+            uint gm = m_block + r;
+            threadgroup bfloat4* dst_a4 =
+                reinterpret_cast<threadgroup bfloat4*>(As + r * B_STRIDE + a_c_off);
+            if (gm < p.M && (k_base + a_c_off + 3u) < K) {
+                *dst_a4 = *reinterpret_cast<const device bfloat4*>(
+                    x + size_t(gm) * size_t(K) + k_base + a_c_off
+                );
+            } else {
+                *dst_a4 = bfloat4(bfloat(0.0f));
+            }
+        }
+#endif
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -680,6 +715,36 @@ inline void qmm_nax_impl(
                 array<int, 2>{1, int(B_STRIDE)}
             );
             mm_op.run(a_sub, b_sub, c);
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_bfloat8x8 a_frag[SG_M_TILES];
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < SG_M_TILES; ++i) {
+                    simdgroup_load(
+                        a_frag[i],
+                        As + (sg_m + i * 8u) * B_STRIDE + kk,
+                        B_STRIDE
+                    );
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < SG_N_TILES; ++j) {
+                    simdgroup_bfloat8x8 b_frag;
+                    simdgroup_load(
+                        b_frag,
+                        Bs + (sg_n + j * 8u) * B_STRIDE + kk,
+                        B_STRIDE,
+                        ulong2(0, 0),
+                        true
+                    );
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < SG_M_TILES; ++i) {
+                        simdgroup_multiply_accumulate(
+                            acc_sg[i][j], a_frag[i], b_frag, acc_sg[i][j]
+                        );
+                    }
+                }
+            }
 #else
             uint bn_local = sg_n + lane;
             const threadgroup bfloat* br = Bs + bn_local * B_STRIDE;
@@ -737,6 +802,41 @@ inline void qmm_nax_impl(
                 }
             }
         }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+        threadgroup float* my_tile = reinterpret_cast<threadgroup float*>(Bs) + sg_idx * 64u;
+        bool write_sg = (BM >= 16u) || (sg_idx < 2u);
+        if (write_sg) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < SG_M_TILES; ++i) {
+                uint r_tile = m_block + sg_m + i * 8u;
+                if (r_tile >= p.M) {
+                    continue;
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < SG_N_TILES; ++j) {
+                    uint c_tile = n_block + sg_n + j * 8u;
+                    if (c_tile >= p.N) {
+                        continue;
+                    }
+                    simdgroup_store(acc_sg[i][j], my_tile, 8u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    uint r0 = lane >> 3;
+                    uint c0 = lane & 7u;
+                    uint gm0 = r_tile + r0;
+                    uint gm1 = r_tile + r0 + 4u;
+                    uint gn = c_tile + c0;
+                    if (gn < p.N) {
+                        if (gm0 < p.M) {
+                            y[size_t(gm0) * size_t(p.N) + gn] = bfloat(my_tile[lane]);
+                        }
+                        if (gm1 < p.M) {
+                            y[size_t(gm1) * size_t(p.N) + gn] = bfloat(my_tile[lane + 32u]);
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
 #else
         uint gn = n_block + sg_n + lane;
         if (gn < p.N) {
@@ -751,6 +851,60 @@ inline void qmm_nax_impl(
     }
 }
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310 && __METAL_VERSION__ < 400
+#define DEFINE_QMM_NAX_KERNEL(BITS)                                                    \
+    kernel void qmm_tiled_##BITS##b(                                                   \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        alignas(16) threadgroup bfloat Bs[NAX_BN * NAX_B_STRIDE];                      \
+        alignas(16) threadgroup bfloat As[NAX_BM * NAX_B_STRIDE];                      \
+        qmm_nax_impl<BITS, NAX_BM>(                                                    \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs, As                   \
+        );                                                                             \
+    }                                                                                  \
+    kernel void qmm_nax16_##BITS##b(                                                   \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        threadgroup bfloat Bs[NAX_BN * NAX_B_STRIDE];                                  \
+        threadgroup bfloat As[16u * NAX_B_STRIDE];                                     \
+        qmm_nax_impl<BITS, 16u>(                                                       \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs, As                   \
+        );                                                                             \
+    }                                                                                  \
+    kernel void qmm_nax8_##BITS##b(                                                    \
+        device bfloat* x [[buffer(0)]],                                                \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device bfloat* y [[buffer(4)]],                                                \
+        constant QuantParams& p [[buffer(5)]],                                         \
+        uint2 tgid [[threadgroup_position_in_grid]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]]                                 \
+    ) {                                                                                \
+        threadgroup bfloat Bs[NAX_BN * NAX_B_STRIDE];                                  \
+        threadgroup bfloat As[8u * NAX_B_STRIDE];                                      \
+        qmm_nax_impl<BITS, 8u>(                                                        \
+            x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs, As                   \
+        );                                                                             \
+    }
+#else
 #define DEFINE_QMM_NAX_KERNEL(BITS)                                                    \
     kernel void qmm_tiled_##BITS##b(                                                   \
         device bfloat* x [[buffer(0)]],                                                \
@@ -800,6 +954,7 @@ inline void qmm_nax_impl(
             x, w_q, scales, biases, y, p, tgid, lane, sg_idx, Bs                       \
         );                                                                             \
     }
+#endif
 
 DEFINE_QMM_NAX_KERNEL(8)
 DEFINE_QMM_NAX_KERNEL(6)

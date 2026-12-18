@@ -12,12 +12,15 @@ use std::{
 };
 
 use qwen4_rs_backend::Backend;
-use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
+use qwen4_rs_core::{
+    DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy, PleBits, VocabFilter,
+};
 use serde_json::Value;
 
 use crate::{
     cache::GdnStateDtype,
     error::{EngineError, Result},
+    paged_kv::QsaKvMode,
 };
 
 /// Complete load-time optimization and pruning configuration for [`crate::Qwen4Model`]
@@ -41,6 +44,17 @@ pub struct ModelLoadOptions {
     /// Storage precision for Gated DeltaNet recurrent states (`Fp32` lossless default; `Fp16`
     /// opt-in half-bandwidth mode on CUDA SM80+).
     pub gdn_state_dtype: GdnStateDtype,
+    /// Activation policy for 1M-context paged QSA KV (`Auto` enables `PagedQ4Nvme` above
+    /// `paged_kv_threshold`, keeping `<= 32K` on lossless contiguous BF16 + continuous batching).
+    pub paged_kv_policy: PagedKvPolicy,
+    /// Token threshold above which `PagedKvPolicy::Auto` activates paged KV (default: `32,768`).
+    pub paged_kv_threshold: u32,
+    /// Storage mode used when paged KV is active (default: `PagedQ4Nvme`).
+    pub paged_kv_mode: QsaKvMode,
+    /// Hot-pool token capacity per QSA layer when paged KV is active (default: `16_384`).
+    pub paged_kv_hot_tokens: u32,
+    /// Optional NVMe cold-page spill directory for `QsaKvMode::PagedQ4Nvme`.
+    pub paged_kv_spill_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadOptions {
@@ -54,6 +68,11 @@ impl Default for ModelLoadOptions {
             tokenizer_path: None,
             include_mtp: true,
             gdn_state_dtype: GdnStateDtype::Fp32,
+            paged_kv_policy: PagedKvPolicy::Auto,
+            paged_kv_threshold: DEFAULT_PAGED_KV_THRESHOLD,
+            paged_kv_mode: QsaKvMode::PagedQ4Nvme,
+            paged_kv_hot_tokens: 16_384,
+            paged_kv_spill_dir: None,
         }
     }
 }

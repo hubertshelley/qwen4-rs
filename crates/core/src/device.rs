@@ -274,6 +274,82 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
         buf.write_slice(data)
     }
 
+    /// Uploads raw host bytes `data` into `buf` starting at `byte_offset`.
+    ///
+    /// On unified-memory backends (Metal) this writes directly into a [`Placement::Host`] buffer;
+    /// on discrete GPUs (CUDA) it issues a stream-ordered `cuMemcpyHtoDAsync` directly into device
+    /// VRAM without requiring UVM managed memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if the range exceeds `buf` capacity or the
+    /// buffer is not host-accessible on the default implementation, or a backend execution error.
+    fn write_device_bytes_at(
+        &self,
+        buf: &mut Self::Buffer,
+        byte_offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = byte_offset.checked_add(data.len()).ok_or_else(|| {
+            crate::BackendError::InvalidArgs {
+                kernel: "Backend::write_device_bytes_at",
+                reason: "byte range overflow".to_owned(),
+            }
+        })?;
+        let bytes = buf.as_mut_bytes()?;
+        let cap = bytes.len();
+        let dst =
+            bytes
+                .get_mut(byte_offset..end)
+                .ok_or_else(|| crate::BackendError::InvalidArgs {
+                    kernel: "Backend::write_device_bytes_at",
+                    reason: format!("range {byte_offset}..{end} exceeds buffer capacity {cap}"),
+                })?;
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Downloads raw bytes from `buf` starting at `byte_offset` into host slice `dst`.
+    ///
+    /// Callers must have waited for any in-flight GPU writes to `buf` before calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] if the range exceeds `buf` capacity or the
+    /// buffer is not host-accessible on the default implementation, or a backend execution error.
+    fn read_device_bytes_at(
+        &self,
+        buf: &Self::Buffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end =
+            byte_offset
+                .checked_add(dst.len())
+                .ok_or_else(|| crate::BackendError::InvalidArgs {
+                    kernel: "Backend::read_device_bytes_at",
+                    reason: "byte range overflow".to_owned(),
+                })?;
+        let bytes = buf.as_bytes()?;
+        let src = bytes
+            .get(byte_offset..end)
+            .ok_or_else(|| crate::BackendError::InvalidArgs {
+                kernel: "Backend::read_device_bytes_at",
+                reason: format!(
+                    "range {byte_offset}..{end} exceeds buffer capacity {}",
+                    bytes.len()
+                ),
+            })?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
     /// Allocates a buffer of `count` 32-bit words filled with `value` using `placement`
     /// (on CUDA, uses `cuMemAllocAsync` + `cuMemsetD32Async` for device placements so per-session
     /// GPU state avoids `cuMemAllocManaged` UVM VMA overhead).

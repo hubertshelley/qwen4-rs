@@ -8,6 +8,7 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
@@ -734,8 +735,8 @@ kernel void moe_grouped_gate_up_swiglu_4b(
     const device bfloat* us_base = up_s + expert_sb_off;
     const device bfloat* ub_base = up_b + expert_sb_off;
 
-    threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
-    threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
+    alignas(16) threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
+    alignas(16) threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
     threadgroup uint tok_ids[MOE_NAX_TM];
     threadgroup uint slot_ids[MOE_NAX_TM];
 
@@ -769,6 +770,17 @@ kernel void moe_grouped_gate_up_swiglu_4b(
             if (cg.is_valid_element(i)) {
                 cg[i] = 0.0f;
                 cu[i] = 0.0f;
+            }
+        }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+        simdgroup_float8x8 cg_sg[2][4];
+        simdgroup_float8x8 cu_sg[2][4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                cg_sg[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                cu_sg[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             }
         }
 #else
@@ -825,6 +837,26 @@ kernel void moe_grouped_gate_up_swiglu_4b(
                     );
                     mm_op.run(a_sub, b_sub, cg);
                 }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+                #pragma clang loop unroll(full)
+                for (uint kk = 0u; kk < MOE_NAX_BK; kk += 8u) {
+                    simdgroup_bfloat8x8 a0, a1;
+                    simdgroup_load(a0, As + (sg_m + 0u) * MOE_NAX_STRIDE + kk, MOE_NAX_STRIDE);
+                    simdgroup_load(a1, As + (sg_m + 8u) * MOE_NAX_STRIDE + kk, MOE_NAX_STRIDE);
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) {
+                        simdgroup_bfloat8x8 bj;
+                        simdgroup_load(
+                            bj,
+                            Bs + (sg_n + j * 8u) * MOE_NAX_STRIDE + kk,
+                            MOE_NAX_STRIDE,
+                            ulong2(0, 0),
+                            true
+                        );
+                        simdgroup_multiply_accumulate(cg_sg[0][j], a0, bj, cg_sg[0][j]);
+                        simdgroup_multiply_accumulate(cg_sg[1][j], a1, bj, cg_sg[1][j]);
+                    }
+                }
 #else
                 uint bn_local = sg_n + lane;
                 const threadgroup bfloat* br_g = Bs + bn_local * MOE_NAX_STRIDE;
@@ -863,6 +895,26 @@ kernel void moe_grouped_gate_up_swiglu_4b(
                     );
                     mm_op.run(a_sub, b_sub, cu);
                 }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+                #pragma clang loop unroll(full)
+                for (uint kk = 0u; kk < MOE_NAX_BK; kk += 8u) {
+                    simdgroup_bfloat8x8 a0, a1;
+                    simdgroup_load(a0, As + (sg_m + 0u) * MOE_NAX_STRIDE + kk, MOE_NAX_STRIDE);
+                    simdgroup_load(a1, As + (sg_m + 8u) * MOE_NAX_STRIDE + kk, MOE_NAX_STRIDE);
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) {
+                        simdgroup_bfloat8x8 bj;
+                        simdgroup_load(
+                            bj,
+                            Bs + (sg_n + j * 8u) * MOE_NAX_STRIDE + kk,
+                            MOE_NAX_STRIDE,
+                            ulong2(0, 0),
+                            true
+                        );
+                        simdgroup_multiply_accumulate(cu_sg[0][j], a0, bj, cu_sg[0][j]);
+                        simdgroup_multiply_accumulate(cu_sg[1][j], a1, bj, cu_sg[1][j]);
+                    }
+                }
 #else
                 uint bn_local = sg_n + lane;
                 const threadgroup bfloat* br_u = Bs + bn_local * MOE_NAX_STRIDE;
@@ -897,6 +949,44 @@ kernel void moe_grouped_gate_up_swiglu_4b(
                     }
                 }
             }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+            threadgroup float* my_g = reinterpret_cast<threadgroup float*>(Bs) + sg_idx * 128u;
+            threadgroup float* my_u = my_g + 64u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 2u; ++i) {
+                uint t_base = sg_m + i * 8u;
+                if (t_base >= cnt) {
+                    continue;
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint c_base = n_block + sg_n + j * 8u;
+                    if (c_base >= p.I) {
+                        continue;
+                    }
+                    simdgroup_store(cg_sg[i][j], my_g, 8u);
+                    simdgroup_store(cu_sg[i][j], my_u, 8u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    uint r0 = lane >> 3;
+                    uint c0 = lane & 7u;
+                    uint col = c_base + c0;
+                    if (col < p.I) {
+                        uint t0 = t_base + r0;
+                        if (t0 < cnt) {
+                            float gv = my_g[lane];
+                            inter_out[size_t(slot_ids[t0]) * size_t(p.I) + col] =
+                                bfloat((gv / (1.0f + exp(-gv))) * my_u[lane]);
+                        }
+                        uint t1 = t_base + r0 + 4u;
+                        if (t1 < cnt) {
+                            float gv = my_g[lane + 32u];
+                            inter_out[size_t(slot_ids[t1]) * size_t(p.I) + col] =
+                                bfloat((gv / (1.0f + exp(-gv))) * my_u[lane + 32u]);
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
 #else
             uint col = n_block + sg_n + lane;
             uint m_cnt = min(16u, cnt - sg_m);
@@ -909,6 +999,7 @@ kernel void moe_grouped_gate_up_swiglu_4b(
             }
 #endif
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -956,8 +1047,8 @@ kernel void moe_grouped_down_4b(
     const device bfloat* ds_base = down_s + expert_sb_off;
     const device bfloat* db_base = down_b + expert_sb_off;
 
-    threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
-    threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
+    alignas(16) threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
+    alignas(16) threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
     threadgroup uint slot_ids[MOE_NAX_TM];
     threadgroup float slot_w[MOE_NAX_TM];
 
@@ -989,6 +1080,15 @@ kernel void moe_grouped_down_4b(
         for (int i = 0; i < cd.get_capacity(); ++i) {
             if (cd.is_valid_element(i)) {
                 cd[i] = 0.0f;
+            }
+        }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+        simdgroup_float8x8 cd_sg[2][4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 2u; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                cd_sg[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             }
         }
 #else
@@ -1040,6 +1140,26 @@ kernel void moe_grouped_down_4b(
                     );
                     mm_op.run(a_sub, b_sub, cd);
                 }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+                #pragma clang loop unroll(full)
+                for (uint kk = 0u; kk < MOE_NAX_BK; kk += 8u) {
+                    simdgroup_bfloat8x8 a0, a1;
+                    simdgroup_load(a0, As + (sg_m + 0u) * MOE_NAX_STRIDE + kk, MOE_NAX_STRIDE);
+                    simdgroup_load(a1, As + (sg_m + 8u) * MOE_NAX_STRIDE + kk, MOE_NAX_STRIDE);
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) {
+                        simdgroup_bfloat8x8 bj;
+                        simdgroup_load(
+                            bj,
+                            Bs + (sg_n + j * 8u) * MOE_NAX_STRIDE + kk,
+                            MOE_NAX_STRIDE,
+                            ulong2(0, 0),
+                            true
+                        );
+                        simdgroup_multiply_accumulate(cd_sg[0][j], a0, bj, cd_sg[0][j]);
+                        simdgroup_multiply_accumulate(cd_sg[1][j], a1, bj, cd_sg[1][j]);
+                    }
+                }
 #else
                 uint bn_local = sg_n + lane;
                 const threadgroup bfloat* br = Bs + bn_local * MOE_NAX_STRIDE;
@@ -1071,6 +1191,40 @@ kernel void moe_grouped_down_4b(
                     }
                 }
             }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+            threadgroup float* my_d = reinterpret_cast<threadgroup float*>(Bs) + sg_idx * 64u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 2u; ++i) {
+                uint t_base = sg_m + i * 8u;
+                if (t_base >= cnt) {
+                    continue;
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint c_base = n_block + sg_n + j * 8u;
+                    if (c_base >= p.D) {
+                        continue;
+                    }
+                    simdgroup_store(cd_sg[i][j], my_d, 8u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    uint r0 = lane >> 3;
+                    uint c0 = lane & 7u;
+                    uint col = c_base + c0;
+                    if (col < p.D) {
+                        uint t0 = t_base + r0;
+                        if (t0 < cnt) {
+                            expert_out[size_t(slot_ids[t0]) * size_t(p.D) + col] =
+                                bfloat(my_d[lane] * slot_w[t0]);
+                        }
+                        uint t1 = t_base + r0 + 4u;
+                        if (t1 < cnt) {
+                            expert_out[size_t(slot_ids[t1]) * size_t(p.D) + col] =
+                                bfloat(my_d[lane + 32u] * slot_w[t1]);
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
 #else
             uint col = n_block + sg_n + lane;
             uint m_cnt = min(16u, cnt - sg_m);
@@ -1082,6 +1236,7 @@ kernel void moe_grouped_down_4b(
             }
 #endif
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -1182,6 +1337,99 @@ kernel void moe_router_gemm_bf16_tiled(
             if (gm < p.S && gn < p.E) {
                 logits_out[size_t(gm) * size_t(p.E) + gn] = c[i];
             }
+        }
+    }
+#elif defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+    constexpr uint R_STRIDE = 72u;
+    alignas(16) threadgroup bfloat As[64u * R_STRIDE];
+    alignas(16) threadgroup bfloat Bs[64u * R_STRIDE];
+    uint tid = sg_idx * 32u + lane;
+    uint sg_m = (sg_idx >> 1) * 32u;
+    uint sg_n = (sg_idx & 1u) * 32u;
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    uint r_base = tid >> 4;        // 0..7
+    uint c_off = (tid & 15u) << 2; // 0..60
+    for (uint k_base = 0u; k_base < p.D; k_base += 64u) {
+        #pragma clang loop unroll(full)
+        for (uint step = 0u; step < 64u; step += 8u) {
+            uint r = r_base + step;
+            uint gm = m_block + r;
+            threadgroup bfloat4* dst_a =
+                reinterpret_cast<threadgroup bfloat4*>(As + r * R_STRIDE + c_off);
+            if (gm < p.S && (k_base + c_off + 3u) < p.D) {
+                *dst_a = *reinterpret_cast<const device bfloat4*>(
+                    x + size_t(gm) * size_t(p.D) + k_base + c_off
+                );
+            } else {
+                *dst_a = bfloat4(bfloat(0.0f));
+            }
+            uint gn = n_block + r;
+            threadgroup bfloat4* dst_b =
+                reinterpret_cast<threadgroup bfloat4*>(Bs + r * R_STRIDE + c_off);
+            if (gn < p.E && (k_base + c_off + 3u) < p.D) {
+                *dst_b = *reinterpret_cast<const device bfloat4*>(
+                    gate_w + size_t(gn) * size_t(p.D) + k_base + c_off
+                );
+            } else {
+                *dst_b = bfloat4(bfloat(0.0f));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_bfloat8x8 a_f[4];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                simdgroup_load(a_f[i], As + (sg_m + i * 8u) * R_STRIDE + kk, R_STRIDE);
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_bfloat8x8 b_f;
+                simdgroup_load(
+                    b_f, Bs + (sg_n + j * 8u) * R_STRIDE + kk, R_STRIDE, ulong2(0, 0), true
+                );
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    simdgroup_multiply_accumulate(acc[i][j], a_f[i], b_f, acc[i][j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* my_tile = reinterpret_cast<threadgroup float*>(Bs) + sg_idx * 64u;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint r_tile = m_block + sg_m + i * 8u;
+        if (r_tile >= p.S) {
+            continue;
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c_tile = n_block + sg_n + j * 8u;
+            if (c_tile >= p.E) {
+                continue;
+            }
+            simdgroup_store(acc[i][j], my_tile, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint r0 = lane >> 3;
+            uint c0 = lane & 7u;
+            uint gn = c_tile + c0;
+            if (gn < p.E) {
+                if (r_tile + r0 < p.S) {
+                    logits_out[size_t(r_tile + r0) * size_t(p.E) + gn] = my_tile[lane];
+                }
+                if (r_tile + r0 + 4u < p.S) {
+                    logits_out[size_t(r_tile + r0 + 4u) * size_t(p.E) + gn] = my_tile[lane + 32u];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 #else

@@ -953,3 +953,1051 @@ kernel void qsa_dense_sdpa_gated_batched_native(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Paged Q/K RMSNorm + partial NeoX RoPE + Indirect Hot-Pool KV Write
+//    Identical math to `qsa_qk_norm_rope_kv_write_native`, decoupling logical
+//    RoPE position (`rope_pos = p.offset + s`) from physical hot-pool slot
+//    (`phys_pos = dst_slots[s]`, stride `p.max_ctx = hot_tokens`).
+//    Grid: (32, HQ + 2 * HK, S), Threadgroup: (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void qsa_qk_norm_rope_kv_write_paged_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_w [[buffer(1)]],
+    const device bfloat* k_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_cache [[buffer(4)]],
+    device bfloat* v_cache [[buffer(5)]],
+    const device uint* dst_slots [[buffer(6)]],
+    constant QsaParams& p [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint head_slot = gid.y;
+    uint s = gid.z;
+    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK) {
+        return;
+    }
+
+    size_t tok_base = size_t(s) * size_t(p.in_stride);
+    uint rope_pos = p.offset + s;
+    uint phys_pos = dst_slots[s];
+    if (phys_pos >= p.max_ctx) {
+        return;
+    }
+
+    if (head_slot >= p.HQ + p.HK) {
+        uint vh = head_slot - (p.HQ + p.HK);
+        const device bfloat* v_in = proj_all + tok_base + p.v_off + size_t(vh) * size_t(p.D);
+        device bfloat* v_dst =
+            v_cache + (size_t(vh) * size_t(p.max_ctx) + size_t(phys_pos)) * size_t(p.D);
+        uint d4 = p.D >> 2;
+        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(v_in);
+        device bfloat4* vd4 = reinterpret_cast<device bfloat4*>(v_dst);
+        for (uint i = lane; i < d4; i += 32u) {
+            vd4[i] = vs4[i];
+        }
+        return;
+    }
+
+    bool is_q = (head_slot < p.HQ);
+    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
+    const device bfloat* in_ptr = is_q
+        ? (proj_all + tok_base + size_t(h_idx) * size_t(2u * p.D))
+        : (proj_all + tok_base + p.k_off + size_t(h_idx) * size_t(p.D));
+    const device bfloat* w_ptr = is_q ? q_w : k_w;
+    device bfloat* out_ptr = is_q
+        ? (q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * size_t(p.D))
+        : (k_cache + (size_t(h_idx) * size_t(p.max_ctx) + size_t(phys_pos)) * size_t(p.D));
+
+    if (p.D == 256u && p.rotary_dim == 64u) {
+        float xv[8];
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float v = float(in_ptr[lane + i * 32u]);
+            xv[i] = v;
+            sq = fma(v, v, sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
+        float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
+        float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
+        float angle = float(rope_pos) * exp2(float(lane) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[lane + 32u] = bfloat(x0 * s_val + x1 * c_val);
+        #pragma clang loop unroll(full)
+        for (uint i = 2u; i < 8u; ++i) {
+            uint d = lane + i * 32u;
+            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint d = lane; d < p.D; d += 32u) {
+        float v = float(in_ptr[d]);
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
+
+    float pos = float(rope_pos);
+    uint half_rot = p.rotary_dim >> 1;
+    for (uint j = lane; j < half_rot; j += 32u) {
+        float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
+        float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
+        float angle = pos * exp2(float(j) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
+    }
+    for (uint d = p.rotary_dim + lane; d < p.D; d += 32u) {
+        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. In-Place Virtual -> Physical Token Index Remapping via Page Table
+//    Rewrites logical token IDs emitted by `qsa_indexer_select_topk_native`
+//    into physical hot-pool slots `(phys_page << page_shift) | (t & page_mask)`.
+//    Grid: (ceil(n_elems / 256), 1, 1) * (256, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct QsaRemapParams {
+    uint n_elems;
+    uint num_logical_pages;
+    uint page_shift;
+    uint page_mask;
+};
+
+kernel void qsa_remap_tok_indices_native(
+    device int* tok_indices [[buffer(0)]],
+    const device int* logical_to_phys_page [[buffer(1)]],
+    constant QsaRemapParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n_elems) {
+        return;
+    }
+    int t = tok_indices[gid];
+    if (t < 0) {
+        return;
+    }
+    uint lp = uint(t) >> p.page_shift;
+    if (lp >= p.num_logical_pages) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    int pp = logical_to_phys_page[lp];
+    if (pp < 0) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    tok_indices[gid] = int((uint(pp) << p.page_shift) | (uint(t) & p.page_mask));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Causal Dense Paged Token Index Builder
+//    Fills `tok_indices[s, sel_k]` with physical hot-pool slot indices for
+//    causal dense attention (`new_offset <= indexer_budget`) so paged QSA
+//    can reuse `qsa_indexed_sdpa_*` with zero host-side index construction.
+//    Grid: (ceil(s * sel_k / 256), 1, 1) * (256, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct QsaDenseIdxParams {
+    uint s;
+    uint sel_k;
+    uint offset;
+    uint num_logical_pages;
+    uint page_shift;
+    uint page_mask;
+};
+
+kernel void qsa_fill_dense_paged_indices_native(
+    device int* tok_indices [[buffer(0)]],
+    const device int* logical_to_phys_page [[buffer(1)]],
+    constant QsaDenseIdxParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.s * p.sel_k;
+    if (gid >= total) {
+        return;
+    }
+    uint row = gid / p.sel_k;
+    uint col = gid - row * p.sel_k;
+    if (col > p.offset + row) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    uint lp = col >> p.page_shift;
+    if (lp >= p.num_logical_pages) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    int pp = logical_to_phys_page[lp];
+    if (pp < 0) {
+        tok_indices[gid] = -1;
+        return;
+    }
+    tok_indices[gid] = int((uint(pp) << p.page_shift) | (col & p.page_mask));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Group-32 Affine Q4 Paged KV Cache Kernels (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2)
+//    Each 64-token physical page is one contiguous 40,960-byte (10,240 uint32_t) slice (for HK=2,
+//    D=256, G=32 -> 8 groups/head):
+//      [0 .. k_data_words)                        : K_data  [HK, 64, 32] uint32 (8 nibbles/word)
+//      [k_data_words .. k_data_words+k_meta_words): K_meta  [HK, 64,  8] uint32 (lo16=scale, hi16=zero)
+//      [v_data_off .. v_meta_off)                 : V_data  [HK, 64, 32] uint32
+//      [v_meta_off .. page_words)                 : V_meta  [HK, 64,  8] uint32
+// ---------------------------------------------------------------------------
+
+static inline uint q4_pack_bf16_pair(float lo, float hi) {
+    ushort lo_bits = as_type<ushort>(bfloat(lo));
+    ushort hi_bits = as_type<ushort>(bfloat(hi));
+    return uint(lo_bits) | (uint(hi_bits) << 16u);
+}
+
+static inline void q4_unpack_bf16_pair(uint packed, thread float& lo, thread float& hi) {
+    lo = float(as_type<bfloat>(ushort(packed & 0xFFFFu)));
+    hi = float(as_type<bfloat>(ushort(packed >> 16u)));
+}
+
+static inline uint q4_quantize_pack_8(
+    const thread float v[8],
+    uint lane,
+    thread float& out_scale,
+    thread float& out_min
+) {
+    float mn = min(min(min(v[0], v[1]), min(v[2], v[3])), min(min(v[4], v[5]), min(v[6], v[7])));
+    float mx = max(max(max(v[0], v[1]), max(v[2], v[3])), max(max(v[4], v[5]), max(v[6], v[7])));
+    // Reduce across the 4 lanes belonging to group `g = lane >> 2` (32 elements total).
+    mn = min(mn, simd_shuffle_xor(mn, 1u));
+    mn = min(mn, simd_shuffle_xor(mn, 2u));
+    mx = max(mx, simd_shuffle_xor(mx, 1u));
+    mx = max(mx, simd_shuffle_xor(mx, 2u));
+    float span = mx - mn;
+    float scale = span * (1.0f / 15.0f);
+    float inv_scale = (span > 1e-8f) ? (15.0f / span) : 0.0f;
+    out_scale = scale;
+    out_min = mn;
+    uint packed = 0u;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) {
+        uint q = uint(clamp(rint((v[k] - mn) * inv_scale), 0.0f, 15.0f));
+        packed |= (q << (k * 4u));
+    }
+    return packed;
+}
+
+kernel void qsa_qk_norm_rope_kv_write_q4_paged_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_w [[buffer(1)]],
+    const device bfloat* k_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device uint* kv_pool_q4 [[buffer(4)]],
+    const device uint* dst_slots [[buffer(5)]],
+    constant QsaParams& p [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    threadgroup float tg_k[4][256];
+
+    uint head_slot = gid.y;
+    uint s = gid.z;
+    if (s >= p.S || head_slot >= p.HQ + 2u * p.HK || p.D != 256u) {
+        return;
+    }
+
+    size_t tok_base = size_t(s) * size_t(p.in_stride);
+    uint rope_pos = p.offset + s;
+    uint phys_pos = dst_slots[s];
+    if (phys_pos >= p.max_ctx) {
+        return;
+    }
+
+    uint phys_page = phys_pos >> 6u;
+    uint tok_in_page = phys_pos & 63u;
+    size_t hk_toks = size_t(p.HK) * 64u;
+    size_t k_data_words = hk_toks * 32u;
+    size_t k_meta_words = hk_toks * 8u;
+    size_t page_words = 2u * (k_data_words + k_meta_words);
+    size_t page_base = size_t(phys_page) * page_words;
+
+    if (head_slot >= p.HQ + p.HK) {
+        // V head: direct vectorized load of 8 contiguous elements -> group-32 Q4 pack!
+        uint vh = head_slot - (p.HQ + p.HK);
+        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(
+            proj_all + tok_base + p.v_off + size_t(vh) * 256u + size_t(lane) * 8u
+        );
+        bfloat4 va = vs4[0];
+        bfloat4 vb = vs4[1];
+        float vv[8] = {
+            float(va.x), float(va.y), float(va.z), float(va.w),
+            float(vb.x), float(vb.y), float(vb.z), float(vb.w)
+        };
+        float sc, mn;
+        uint packed = q4_quantize_pack_8(vv, lane, sc, mn);
+        size_t slot_idx = size_t(vh) * 64u + size_t(tok_in_page);
+        size_t v_data_off = page_base + k_data_words + k_meta_words + slot_idx * 32u + size_t(lane);
+        kv_pool_q4[v_data_off] = packed;
+        if ((lane & 3u) == 0u) {
+            size_t v_meta_off =
+                page_base + 2u * k_data_words + k_meta_words + slot_idx * 8u + size_t(lane >> 2u);
+            kv_pool_q4[v_meta_off] = q4_pack_bf16_pair(sc, mn);
+        }
+        return;
+    }
+
+    bool is_q = (head_slot < p.HQ);
+    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
+    const device bfloat* in_ptr = is_q
+        ? (proj_all + tok_base + size_t(h_idx) * 512u)
+        : (proj_all + tok_base + p.k_off + size_t(h_idx) * 256u);
+    const device bfloat* w_ptr = is_q ? q_w : k_w;
+
+    float xv[8];
+    float sq = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) {
+        float v = float(in_ptr[lane + i * 32u]);
+        xv[i] = v;
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
+    float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
+    float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
+    float angle = float(rope_pos) * exp2(float(lane) * p.log_theta_inv);
+    float c_val;
+    float s_val = sincos(angle, c_val);
+    float r0 = x0 * c_val - x1 * s_val;
+    float r1 = x0 * s_val + x1 * c_val;
+
+    if (is_q) {
+        device bfloat* out_ptr = q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * 256u;
+        out_ptr[lane] = bfloat(r0);
+        out_ptr[lane + 32u] = bfloat(r1);
+        #pragma clang loop unroll(full)
+        for (uint i = 2u; i < 8u; ++i) {
+            uint d = lane + i * 32u;
+            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
+        }
+        return;
+    }
+
+    // K head: scatter RoPE'd values into simdgroup-local scratch, then quantize contiguous 8-elem chunks.
+    uint sg = tid.y;
+    tg_k[sg][lane] = r0;
+    tg_k[sg][lane + 32u] = r1;
+    #pragma clang loop unroll(full)
+    for (uint i = 2u; i < 8u; ++i) {
+        uint d = lane + i * 32u;
+        tg_k[sg][d] = xv[i] * inv_rms * float(w_ptr[d]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float kv[8];
+    uint d_off = lane * 8u;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) {
+        kv[k] = tg_k[sg][d_off + k];
+    }
+    float sc, mn;
+    uint packed = q4_quantize_pack_8(kv, lane, sc, mn);
+    size_t slot_idx = size_t(h_idx) * 64u + size_t(tok_in_page);
+    kv_pool_q4[page_base + slot_idx * 32u + size_t(lane)] = packed;
+    if ((lane & 3u) == 0u) {
+        kv_pool_q4[page_base + k_data_words + slot_idx * 8u + size_t(lane >> 2u)] =
+            q4_pack_bf16_pair(sc, mn);
+    }
+}
+
+kernel void qsa_indexed_sdpa_gated_q4_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uint* kv_pool_q4 [[buffer(1)]],
+    const device bfloat* proj_all [[buffer(2)]],
+    const device int* tok_indices [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant QsaSparseParams& sp [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint NSG = 8u;
+    constant QsaParams& p = sp.base;
+    uint hq = tgid.y;
+    uint s = tgid.z;
+    if (hq >= p.HQ || s >= p.S || p.D != 256u) {
+        return;
+    }
+
+    uint group = p.HQ / p.HK;
+    uint hk = hq / group;
+    uint d_off = lane * 8u;
+    uint g_idx = lane >> 2u;
+
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * p.scale, qv1 = float(qa.y) * p.scale;
+    float qv2 = float(qa.z) * p.scale, qv3 = float(qa.w) * p.scale;
+    float qv4 = float(qb.x) * p.scale, qv5 = float(qb.y) * p.scale;
+    float qv6 = float(qb.z) * p.scale, qv7 = float(qb.w) * p.scale;
+    float q_sum = (qv0 + qv1) + (qv2 + qv3) + (qv4 + qv5) + (qv6 + qv7);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    size_t hk_toks = size_t(p.HK) * 64u;
+    size_t k_data_words = hk_toks * 32u;
+    size_t k_meta_words = hk_toks * 8u;
+    size_t v_data_rel = k_data_words + k_meta_words;
+    size_t v_meta_rel = 2u * k_data_words + k_meta_words;
+    size_t page_words = 2u * (k_data_words + k_meta_words);
+
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+    for (uint j = sg_id; j < sp.sel_k; j += NSG) {
+        int t = idx_row[j];
+        if (t < 0) {
+            continue;
+        }
+        uint phys_page = uint(t) >> 6u;
+        uint tok_in_page = uint(t) & 63u;
+        size_t page_base = size_t(phys_page) * page_words;
+        size_t slot_idx = size_t(hk) * 64u + size_t(tok_in_page);
+
+        uint kw = kv_pool_q4[page_base + slot_idx * 32u + size_t(lane)];
+        uint km = kv_pool_q4[page_base + k_data_words + slot_idx * 8u + size_t(g_idx)];
+        float k_sc, k_zr;
+        q4_unpack_bf16_pair(km, k_sc, k_zr);
+
+        float kd = fma(qv0, float(kw & 0xFu),
+                   fma(qv1, float((kw >> 4u) & 0xFu),
+                   fma(qv2, float((kw >> 8u) & 0xFu),
+                   fma(qv3, float((kw >> 12u) & 0xFu),
+                   fma(qv4, float((kw >> 16u) & 0xFu),
+                   fma(qv5, float((kw >> 20u) & 0xFu),
+                   fma(qv6, float((kw >> 24u) & 0xFu),
+                       qv7 * float((kw >> 28u) & 0xFu))))))));
+        float score = simd_sum(fma(k_sc, kd, k_zr * q_sum));
+
+        float new_m = max(m_max, score);
+        float alpha = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+        float w = exp(score - new_m);
+        l_sum = fma(l_sum, alpha, w);
+        m_max = new_m;
+
+        uint vw = kv_pool_q4[page_base + v_data_rel + slot_idx * 32u + size_t(lane)];
+        uint vm = kv_pool_q4[page_base + v_meta_rel + slot_idx * 8u + size_t(g_idx)];
+        float v_sc, v_zr;
+        q4_unpack_bf16_pair(vm, v_sc, v_zr);
+        float w_sc = w * v_sc;
+        float w_zr = w * v_zr;
+
+        o0 = fma(o0, alpha, fma(w_sc, float(vw & 0xFu), w_zr));
+        o1 = fma(o1, alpha, fma(w_sc, float((vw >> 4u) & 0xFu), w_zr));
+        o2 = fma(o2, alpha, fma(w_sc, float((vw >> 8u) & 0xFu), w_zr));
+        o3 = fma(o3, alpha, fma(w_sc, float((vw >> 12u) & 0xFu), w_zr));
+        o4 = fma(o4, alpha, fma(w_sc, float((vw >> 16u) & 0xFu), w_zr));
+        o5 = fma(o5, alpha, fma(w_sc, float((vw >> 20u) & 0xFu), w_zr));
+        o6 = fma(o6, alpha, fma(w_sc, float((vw >> 24u) & 0xFu), w_zr));
+        o7 = fma(o7, alpha, fma(w_sc, float((vw >> 28u) & 0xFu), w_zr));
+    }
+
+    threadgroup float tg_m[NSG];
+    threadgroup float tg_l[NSG];
+    threadgroup float tg_o[NSG][256];
+
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    tg_o[sg_id][d_off + 0u] = o0; tg_o[sg_id][d_off + 1u] = o1;
+    tg_o[sg_id][d_off + 2u] = o2; tg_o[sg_id][d_off + 3u] = o3;
+    tg_o[sg_id][d_off + 4u] = o4; tg_o[sg_id][d_off + 5u] = o5;
+    tg_o[sg_id][d_off + 6u] = o6; tg_o[sg_id][d_off + 7u] = o7;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float g_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = max(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            float sc = (tg_l[k] > 0.0f) ? exp(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fma(tg_l[k], sc, g_l);
+        }
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        const device bfloat* gate_ptr =
+            proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off;
+        device bfloat* out_ptr =
+            out + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < NSG; ++k) {
+                acc = fma(tg_o[k][d_off + i], scales[k], acc);
+            }
+            float g_val = float(gate_ptr[i]);
+            float sig = 1.0f / (1.0f + exp(-g_val));
+            out_ptr[i] = bfloat(acc * inv_l * sig);
+        }
+    }
+}
+
+kernel void qsa_indexed_sdpa_prefill_gqa8_q4_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uint* kv_pool_q4 [[buffer(1)]],
+    const device bfloat* proj_all [[buffer(2)]],
+    const device int* tok_indices [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant QsaSparseParams& sp [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constant QsaParams& p = sp.base;
+    uint hk = tgid.y;
+    uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S || p.D != 256u) {
+        return;
+    }
+
+    uint hq = hk * 8u + sg_id;
+    uint d_off = lane * 8u;
+    uint g_idx = lane >> 2u;
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float q_scale2 = p.scale * LOG2E;
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * q_scale2, qv1 = float(qa.y) * q_scale2;
+    float qv2 = float(qa.z) * q_scale2, qv3 = float(qa.w) * q_scale2;
+    float qv4 = float(qb.x) * q_scale2, qv5 = float(qb.y) * q_scale2;
+    float qv6 = float(qb.z) * q_scale2, qv7 = float(qb.w) * q_scale2;
+    float q_sum = (qv0 + qv1) + (qv2 + qv3) + (qv4 + qv5) + (qv6 + qv7);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    size_t hk_toks = size_t(p.HK) * 64u;
+    size_t k_data_words = hk_toks * 32u;
+    size_t k_meta_words = hk_toks * 8u;
+    size_t v_data_rel = k_data_words + k_meta_words;
+    size_t v_meta_rel = 2u * k_data_words + k_meta_words;
+    size_t page_words = 2u * (k_data_words + k_meta_words);
+
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+
+    threadgroup uint K_data_tile[8][32];
+    threadgroup uint K_meta_tile[8][8];
+    threadgroup uint V_data_tile[8][32];
+    threadgroup uint V_meta_tile[8][8];
+    threadgroup int T_tile[8];
+
+    for (uint j0 = 0u; j0 < sp.sel_k; j0 += 8u) {
+        int t = ((j0 + sg_id) < sp.sel_k) ? idx_row[j0 + sg_id] : -1;
+        if (lane == 0u) {
+            T_tile[sg_id] = t;
+        }
+        if (t >= 0) {
+            uint phys_page = uint(t) >> 6u;
+            uint tok_in_page = uint(t) & 63u;
+            size_t page_base = size_t(phys_page) * page_words;
+            size_t slot_idx = size_t(hk) * 64u + size_t(tok_in_page);
+            K_data_tile[sg_id][lane] = kv_pool_q4[page_base + slot_idx * 32u + size_t(lane)];
+            V_data_tile[sg_id][lane] = kv_pool_q4[page_base + v_data_rel + slot_idx * 32u + size_t(lane)];
+            if (lane < 8u) {
+                K_meta_tile[sg_id][lane] =
+                    kv_pool_q4[page_base + k_data_words + slot_idx * 8u + size_t(lane)];
+                V_meta_tile[sg_id][lane] =
+                    kv_pool_q4[page_base + v_meta_rel + slot_idx * 8u + size_t(lane)];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float scores[8];
+        float tile_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            if (T_tile[j] < 0) {
+                scores[j] = -INFINITY;
+                continue;
+            }
+            uint kw = K_data_tile[j][lane];
+            uint km = K_meta_tile[j][g_idx];
+            float k_sc, k_zr;
+            q4_unpack_bf16_pair(km, k_sc, k_zr);
+            float kd = fma(qv0, float(kw & 0xFu),
+                       fma(qv1, float((kw >> 4u) & 0xFu),
+                       fma(qv2, float((kw >> 8u) & 0xFu),
+                       fma(qv3, float((kw >> 12u) & 0xFu),
+                       fma(qv4, float((kw >> 16u) & 0xFu),
+                       fma(qv5, float((kw >> 20u) & 0xFu),
+                       fma(qv6, float((kw >> 24u) & 0xFu),
+                           qv7 * float((kw >> 28u) & 0xFu))))))));
+            float sc = simd_sum(fma(k_sc, kd, k_zr * q_sum));
+            scores[j] = sc;
+            tile_max = max(tile_max, sc);
+        }
+
+        if (tile_max > -INFINITY) {
+            float new_m = max(m_max, tile_max);
+            float alpha = (l_sum > 0.0f) ? exp2(m_max - new_m) : 0.0f;
+            l_sum *= alpha;
+            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha;
+            m_max = new_m;
+
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) {
+                if (T_tile[j] < 0) {
+                    continue;
+                }
+                float w = exp2(scores[j] - new_m);
+                l_sum += w;
+                uint vw = V_data_tile[j][lane];
+                uint vm = V_meta_tile[j][g_idx];
+                float v_sc, v_zr;
+                q4_unpack_bf16_pair(vm, v_sc, v_zr);
+                float w_sc = w * v_sc;
+                float w_zr = w * v_zr;
+                o0 = fma(w_sc, float(vw & 0xFu), o0 + w_zr);
+                o1 = fma(w_sc, float((vw >> 4u) & 0xFu), o1 + w_zr);
+                o2 = fma(w_sc, float((vw >> 8u) & 0xFu), o2 + w_zr);
+                o3 = fma(w_sc, float((vw >> 12u) & 0xFu), o3 + w_zr);
+                o4 = fma(w_sc, float((vw >> 16u) & 0xFu), o4 + w_zr);
+                o5 = fma(w_sc, float((vw >> 20u) & 0xFu), o5 + w_zr);
+                o6 = fma(w_sc, float((vw >> 24u) & 0xFu), o6 + w_zr);
+                o7 = fma(w_sc, float((vw >> 28u) & 0xFu), o7 + w_zr);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const device bfloat4* g4 = reinterpret_cast<const device bfloat4*>(
+        proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off
+    );
+    bfloat4 ga = g4[0];
+    bfloat4 gb = g4[1];
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(
+        out + size_t(s) * size_t(p.HQ) * 256u + size_t(hq) * 256u + d_off
+    );
+    out4[0] = bfloat4(
+        bfloat((o0 * inv_l) / (1.0f + exp(-float(ga.x)))),
+        bfloat((o1 * inv_l) / (1.0f + exp(-float(ga.y)))),
+        bfloat((o2 * inv_l) / (1.0f + exp(-float(ga.z)))),
+        bfloat((o3 * inv_l) / (1.0f + exp(-float(ga.w))))
+    );
+    out4[1] = bfloat4(
+        bfloat((o4 * inv_l) / (1.0f + exp(-float(gb.x)))),
+        bfloat((o5 * inv_l) / (1.0f + exp(-float(gb.y)))),
+        bfloat((o6 * inv_l) / (1.0f + exp(-float(gb.z)))),
+        bfloat((o7 * inv_l) / (1.0f + exp(-float(gb.w))))
+    );
+}
+
+// 9d. Multi-Pass Online-Softmax Group-32 Q4 Indexed SDPA Accumulator
+//     Used when a query row's selected tokens span more distinct logical pages than fit in
+//     the GPU hot pool (`distinct_pages > hot_pages`, e.g., extreme spill ratio or tiny hot pool).
+//     `accum` has layout `[S, HQ, 258]` float: `[0..256] = o`, `[256] = m_max`, `[257] = l_sum`.
+//     `pass_flags`: bit 0 = IS_FIRST (ignore prior `accum`), bit 1 = IS_LAST (normalize + gate -> `out`).
+struct QsaQ4AccumParams {
+    QsaParams base;
+    uint sel_k;
+    uint pass_flags;
+};
+
+kernel void qsa_indexed_sdpa_q4_accum_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uint* kv_pool_q4 [[buffer(1)]],
+    const device bfloat* proj_all [[buffer(2)]],
+    const device int* tok_indices [[buffer(3)]],
+    device float* accum [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant QsaQ4AccumParams& sp [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint NSG = 8u;
+    constant QsaParams& p = sp.base;
+    uint hq = tgid.y;
+    uint s = tgid.z;
+    if (hq >= p.HQ || s >= p.S || p.D != 256u) {
+        return;
+    }
+
+    uint group = p.HQ / p.HK;
+    uint hk = hq / group;
+    uint d_off = lane * 8u;
+    uint g_idx = lane >> 2u;
+
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * p.scale, qv1 = float(qa.y) * p.scale;
+    float qv2 = float(qa.z) * p.scale, qv3 = float(qa.w) * p.scale;
+    float qv4 = float(qb.x) * p.scale, qv5 = float(qb.y) * p.scale;
+    float qv6 = float(qb.z) * p.scale, qv7 = float(qb.w) * p.scale;
+    float q_sum = (qv0 + qv1) + (qv2 + qv3) + (qv4 + qv5) + (qv6 + qv7);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    size_t hk_toks = size_t(p.HK) * 64u;
+    size_t k_data_words = hk_toks * 32u;
+    size_t k_meta_words = hk_toks * 8u;
+    size_t v_data_rel = k_data_words + k_meta_words;
+    size_t v_meta_rel = 2u * k_data_words + k_meta_words;
+    size_t page_words = 2u * (k_data_words + k_meta_words);
+
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+    for (uint j = sg_id; j < sp.sel_k; j += NSG) {
+        int t = idx_row[j];
+        if (t < 0) {
+            continue;
+        }
+        uint phys_page = uint(t) >> 6u;
+        uint tok_in_page = uint(t) & 63u;
+        size_t page_base = size_t(phys_page) * page_words;
+        size_t slot_idx = size_t(hk) * 64u + size_t(tok_in_page);
+
+        uint kw = kv_pool_q4[page_base + slot_idx * 32u + size_t(lane)];
+        uint km = kv_pool_q4[page_base + k_data_words + slot_idx * 8u + size_t(g_idx)];
+        float k_sc, k_zr;
+        q4_unpack_bf16_pair(km, k_sc, k_zr);
+
+        float kd = fma(qv0, float(kw & 0xFu),
+                   fma(qv1, float((kw >> 4u) & 0xFu),
+                   fma(qv2, float((kw >> 8u) & 0xFu),
+                   fma(qv3, float((kw >> 12u) & 0xFu),
+                   fma(qv4, float((kw >> 16u) & 0xFu),
+                   fma(qv5, float((kw >> 20u) & 0xFu),
+                   fma(qv6, float((kw >> 24u) & 0xFu),
+                       qv7 * float((kw >> 28u) & 0xFu))))))));
+        float score = simd_sum(fma(k_sc, kd, k_zr * q_sum));
+
+        float new_m = max(m_max, score);
+        float alpha = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+        float w = exp(score - new_m);
+        l_sum = fma(l_sum, alpha, w);
+        m_max = new_m;
+
+        uint vw = kv_pool_q4[page_base + v_data_rel + slot_idx * 32u + size_t(lane)];
+        uint vm = kv_pool_q4[page_base + v_meta_rel + slot_idx * 8u + size_t(g_idx)];
+        float v_sc, v_zr;
+        q4_unpack_bf16_pair(vm, v_sc, v_zr);
+        float w_sc = w * v_sc;
+        float w_zr = w * v_zr;
+
+        o0 = fma(o0, alpha, fma(w_sc, float(vw & 0xFu), w_zr));
+        o1 = fma(o1, alpha, fma(w_sc, float((vw >> 4u) & 0xFu), w_zr));
+        o2 = fma(o2, alpha, fma(w_sc, float((vw >> 8u) & 0xFu), w_zr));
+        o3 = fma(o3, alpha, fma(w_sc, float((vw >> 12u) & 0xFu), w_zr));
+        o4 = fma(o4, alpha, fma(w_sc, float((vw >> 16u) & 0xFu), w_zr));
+        o5 = fma(o5, alpha, fma(w_sc, float((vw >> 20u) & 0xFu), w_zr));
+        o6 = fma(o6, alpha, fma(w_sc, float((vw >> 24u) & 0xFu), w_zr));
+        o7 = fma(o7, alpha, fma(w_sc, float((vw >> 28u) & 0xFu), w_zr));
+    }
+
+    threadgroup float tg_m[NSG];
+    threadgroup float tg_l[NSG];
+    threadgroup float tg_o[NSG][256];
+
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    tg_o[sg_id][d_off + 0u] = o0; tg_o[sg_id][d_off + 1u] = o1;
+    tg_o[sg_id][d_off + 2u] = o2; tg_o[sg_id][d_off + 3u] = o3;
+    tg_o[sg_id][d_off + 4u] = o4; tg_o[sg_id][d_off + 5u] = o5;
+    tg_o[sg_id][d_off + 6u] = o6; tg_o[sg_id][d_off + 7u] = o7;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float g_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = max(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            float sc = (tg_l[k] > 0.0f) ? exp(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fma(tg_l[k], sc, g_l);
+        }
+
+        device float* acc_row = accum + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 258u;
+        bool is_first = (sp.pass_flags & 1u) != 0u;
+        bool is_last = (sp.pass_flags & 2u) != 0u;
+
+        float prev_m = is_first ? -INFINITY : acc_row[256];
+        float prev_l = is_first ? 0.0f : acc_row[257];
+        float comb_m = max(prev_m, g_max);
+        float a_prev = (prev_l > 0.0f) ? exp(prev_m - comb_m) : 0.0f;
+        float a_cur = (g_l > 0.0f) ? exp(g_max - comb_m) : 0.0f;
+        float comb_l = fma(prev_l, a_prev, g_l * a_cur);
+
+        if (is_last) {
+            float inv_l = (comb_l > 0.0f) ? (1.0f / comb_l) : 0.0f;
+            const device bfloat* gate_ptr =
+                proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off;
+            device bfloat* out_ptr =
+                out + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) {
+                float cur_o = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint k = 0u; k < NSG; ++k) {
+                    cur_o = fma(tg_o[k][d_off + i], scales[k], cur_o);
+                }
+                float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+                float comb_o = fma(prev_o, a_prev, cur_o * a_cur);
+                float sig = 1.0f / (1.0f + exp(-float(gate_ptr[i])));
+                out_ptr[i] = bfloat(comb_o * inv_l * sig);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) {
+                float cur_o = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint k = 0u; k < NSG; ++k) {
+                    cur_o = fma(tg_o[k][d_off + i], scales[k], cur_o);
+                }
+                float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+                acc_row[d_off + i] = fma(prev_o, a_prev, cur_o * a_cur);
+            }
+            if (lane == 0u) {
+                acc_row[256] = comb_m;
+                acc_row[257] = comb_l;
+            }
+        }
+    }
+}
+
+// 9e. GQA-8 Multi-Pass Online-Softmax Group-32 Q4 Indexed SDPA Accumulator (`S >= 8`, `HQ = 8*HK`)
+//     Shares every 40 KiB Q4 KV page read across all 8 query heads in the GQA group (8x lower
+//     bandwidth during multi-pass NVMe prefill) and skips empty `-1` 8-token tiles in 1 instruction.
+//     `accum` uses base-2 log max `m_max` consistently across all passes of the same `S >= 8` call.
+kernel void qsa_indexed_sdpa_q4_accum_gqa8_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uint* kv_pool_q4 [[buffer(1)]],
+    const device bfloat* proj_all [[buffer(2)]],
+    const device int* tok_indices [[buffer(3)]],
+    device float* accum [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant QsaQ4AccumParams& sp [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constant QsaParams& p = sp.base;
+    uint hk = tgid.y;
+    uint s = tgid.z;
+    if (hk >= p.HK || s >= p.S || p.D != 256u) {
+        return;
+    }
+
+    uint hq = hk * 8u + sg_id;
+    uint d_off = lane * 8u;
+    uint g_idx = lane >> 2u;
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float q_scale2 = p.scale * LOG2E;
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(
+        q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+    );
+    bfloat4 qa = q4[0];
+    bfloat4 qb = q4[1];
+    float qv0 = float(qa.x) * q_scale2, qv1 = float(qa.y) * q_scale2;
+    float qv2 = float(qa.z) * q_scale2, qv3 = float(qa.w) * q_scale2;
+    float qv4 = float(qb.x) * q_scale2, qv5 = float(qb.y) * q_scale2;
+    float qv6 = float(qb.z) * q_scale2, qv7 = float(qb.w) * q_scale2;
+    float q_sum = (qv0 + qv1) + (qv2 + qv3) + (qv4 + qv5) + (qv6 + qv7);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    size_t hk_toks = size_t(p.HK) * 64u;
+    size_t k_data_words = hk_toks * 32u;
+    size_t k_meta_words = hk_toks * 8u;
+    size_t v_data_rel = k_data_words + k_meta_words;
+    size_t v_meta_rel = 2u * k_data_words + k_meta_words;
+    size_t page_words = 2u * (k_data_words + k_meta_words);
+
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+
+    threadgroup uint K_data_tile[8][32];
+    threadgroup uint K_meta_tile[8][8];
+    threadgroup uint V_data_tile[8][32];
+    threadgroup uint V_meta_tile[8][8];
+    threadgroup int T_tile[8];
+
+    for (uint j0 = 0u; j0 < sp.sel_k; j0 += 8u) {
+        int t = ((j0 + sg_id) < sp.sel_k) ? idx_row[j0 + sg_id] : -1;
+        if (lane == 0u) {
+            T_tile[sg_id] = t;
+        }
+        if (t >= 0) {
+            uint phys_page = uint(t) >> 6u;
+            uint tok_in_page = uint(t) & 63u;
+            size_t page_base = size_t(phys_page) * page_words;
+            size_t slot_idx = size_t(hk) * 64u + size_t(tok_in_page);
+            K_data_tile[sg_id][lane] = kv_pool_q4[page_base + slot_idx * 32u + size_t(lane)];
+            V_data_tile[sg_id][lane] = kv_pool_q4[page_base + v_data_rel + slot_idx * 32u + size_t(lane)];
+            if (lane < 8u) {
+                K_meta_tile[sg_id][lane] =
+                    kv_pool_q4[page_base + k_data_words + slot_idx * 8u + size_t(lane)];
+                V_meta_tile[sg_id][lane] =
+                    kv_pool_q4[page_base + v_meta_rel + slot_idx * 8u + size_t(lane)];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Fast skip when all 8 token slots in this tile belong to other passes (all `-1`).
+        int all_neg = T_tile[0] & T_tile[1] & T_tile[2] & T_tile[3]
+                    & T_tile[4] & T_tile[5] & T_tile[6] & T_tile[7];
+        if (all_neg < 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            continue;
+        }
+
+        float scores[8];
+        float tile_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            if (T_tile[j] < 0) {
+                scores[j] = -INFINITY;
+                continue;
+            }
+            uint kw = K_data_tile[j][lane];
+            uint km = K_meta_tile[j][g_idx];
+            float k_sc, k_zr;
+            q4_unpack_bf16_pair(km, k_sc, k_zr);
+            float kd = fma(qv0, float(kw & 0xFu),
+                       fma(qv1, float((kw >> 4u) & 0xFu),
+                       fma(qv2, float((kw >> 8u) & 0xFu),
+                       fma(qv3, float((kw >> 12u) & 0xFu),
+                       fma(qv4, float((kw >> 16u) & 0xFu),
+                       fma(qv5, float((kw >> 20u) & 0xFu),
+                       fma(qv6, float((kw >> 24u) & 0xFu),
+                           qv7 * float((kw >> 28u) & 0xFu))))))));
+            float sc = simd_sum(fma(k_sc, kd, k_zr * q_sum));
+            scores[j] = sc;
+            tile_max = max(tile_max, sc);
+        }
+
+        if (tile_max > -INFINITY) {
+            float new_m = max(m_max, tile_max);
+            float alpha = (l_sum > 0.0f) ? exp2(m_max - new_m) : 0.0f;
+            l_sum *= alpha;
+            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha;
+            m_max = new_m;
+
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) {
+                if (T_tile[j] < 0) {
+                    continue;
+                }
+                float w = exp2(scores[j] - new_m);
+                l_sum += w;
+                uint vw = V_data_tile[j][lane];
+                uint vm = V_meta_tile[j][g_idx];
+                float v_sc, v_zr;
+                q4_unpack_bf16_pair(vm, v_sc, v_zr);
+                float w_sc = w * v_sc;
+                float w_zr = w * v_zr;
+                o0 = fma(w_sc, float(vw & 0xFu), o0 + w_zr);
+                o1 = fma(w_sc, float((vw >> 4u) & 0xFu), o1 + w_zr);
+                o2 = fma(w_sc, float((vw >> 8u) & 0xFu), o2 + w_zr);
+                o3 = fma(w_sc, float((vw >> 12u) & 0xFu), o3 + w_zr);
+                o4 = fma(w_sc, float((vw >> 16u) & 0xFu), o4 + w_zr);
+                o5 = fma(w_sc, float((vw >> 20u) & 0xFu), o5 + w_zr);
+                o6 = fma(w_sc, float((vw >> 24u) & 0xFu), o6 + w_zr);
+                o7 = fma(w_sc, float((vw >> 28u) & 0xFu), o7 + w_zr);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* acc_row = accum + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 258u;
+    bool is_first = (sp.pass_flags & 1u) != 0u;
+    bool is_last = (sp.pass_flags & 2u) != 0u;
+
+    float prev_m = is_first ? -INFINITY : acc_row[256];
+    float prev_l = is_first ? 0.0f : acc_row[257];
+    float comb_m = max(prev_m, m_max);
+    float a_prev = (prev_l > 0.0f) ? exp2(prev_m - comb_m) : 0.0f;
+    float a_cur = (l_sum > 0.0f) ? exp2(m_max - comb_m) : 0.0f;
+    float comb_l = fma(prev_l, a_prev, l_sum * a_cur);
+
+    float co[8] = {o0, o1, o2, o3, o4, o5, o6, o7};
+    if (is_last) {
+        float inv_l = (comb_l > 0.0f) ? (1.0f / comb_l) : 0.0f;
+        const device bfloat4* g4 = reinterpret_cast<const device bfloat4*>(
+            proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * 512u + 256u + d_off
+        );
+        bfloat4 ga = g4[0];
+        bfloat4 gb = g4[1];
+        float g_arr[8] = {
+            float(ga.x), float(ga.y), float(ga.z), float(ga.w),
+            float(gb.x), float(gb.y), float(gb.z), float(gb.w)
+        };
+        float res[8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+            float comb_o = fma(prev_o, a_prev, co[i] * a_cur);
+            res[i] = (comb_o * inv_l) / (1.0f + exp(-g_arr[i]));
+        }
+        device bfloat4* out4 = reinterpret_cast<device bfloat4*>(
+            out + (size_t(s) * size_t(p.HQ) + size_t(hq)) * 256u + d_off
+        );
+        out4[0] = bfloat4(bfloat(res[0]), bfloat(res[1]), bfloat(res[2]), bfloat(res[3]));
+        out4[1] = bfloat4(bfloat(res[4]), bfloat(res[5]), bfloat(res[6]), bfloat(res[7]));
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float prev_o = is_first ? 0.0f : acc_row[d_off + i];
+            acc_row[d_off + i] = fma(prev_o, a_prev, co[i] * a_cur);
+        }
+        if (lane == 0u) {
+            acc_row[256] = comb_m;
+            acc_row[257] = comb_l;
+        }
+    }
+}
