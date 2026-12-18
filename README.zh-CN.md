@@ -238,6 +238,7 @@ cargo run --release -p tensa-ops --features cuda --example cuda_bench
 ```bash
 # 服务启动与按需显存生命周期管理
 tensa serve --open                         # 启动统一 HTTP/SSE 服务（127.0.0.1:8420）并打开 Studio UI
+tensa studio                               # 打开原生 Tensa Studio 桌面客户端（tensa-studio）
 tensa hardware                             # 显示 GPU 后端（Metal 4 NAX / CUDA SM）、显存与能力
 tensa --verbose hardware                   # 任意 CLI 命令可加 --verbose 开启 INFO 诊断日志
 tensa models                               # 列出全部注册模型及当前加载状态

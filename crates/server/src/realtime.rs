@@ -675,7 +675,7 @@ fn spawn_thinker_and_talker(
             starts_in_thinking,
         };
 
-        let _ =
+        let generated =
             thinker.generate_stream(&mut cache, &prompt_ids, &clip_refs, &opts, &cancel, |ev| {
                 match ev {
                     ThinkerStreamEvent::ThinkingDelta(_) => {}
@@ -701,6 +701,9 @@ fn spawn_thinker_and_talker(
                     }
                 }
             });
+        if let Err(err) = generated {
+            warn!(error = %err, %generation_id, "Thinker stream failed during realtime turn");
+        }
         if !cancel.load(Ordering::Acquire)
             && let Some(tail) = chunker.flush()
         {

@@ -22,7 +22,7 @@ use tensa_server::PluginRegistry;
 use tensa_server::{CapabilityPlugin, PluginContext, PluginRegistration};
 
 #[cfg(feature = "qwen4")]
-use crate::hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model};
+use crate::hub::{HubOptions, resolve_or_download_model};
 
 #[cfg(any(feature = "qwen4", feature = "video"))]
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -339,22 +339,25 @@ async fn resolve_qwen4_paths(
         return Some((dir, tok, tmpl_opt));
     }
     let hub_opts = HubOptions::from_env(None, true);
-    match resolve_or_download_model(
-        DEFAULT_MODEL_PRESET,
-        explicit_tok.as_deref(),
-        None,
-        &hub_opts,
-    )
-    .await
-    {
-        Ok(resolved) => Some((
-            resolved.model_dir,
-            resolved.tokenizer_path?,
-            resolved.chat_template_path,
-        )),
-        Err(_) => None,
+    // Offline: try every Qwen4 preset in turn, so a machine that pulled the
+    // compact `4bit` checkpoint (and not the default `oq4e-mtp`) is found too.
+    for preset in QWEN4_PRESET_ORDER {
+        if let Ok(resolved) =
+            resolve_or_download_model(preset, explicit_tok.as_deref(), None, &hub_opts).await
+            && resolved.from_cache
+        {
+            return Some((
+                resolved.model_dir,
+                resolved.tokenizer_path?,
+                resolved.chat_template_path,
+            ));
+        }
     }
+    None
 }
+
+/// The Qwen4 presets `serve` looks for offline, smallest first.
+const QWEN4_PRESET_ORDER: [&str; 3] = ["4bit", "oq4e-mtp", "oq6e-mtp"];
 
 // ---------------------------------------------------------------------------
 // 2. Cohere Transcribe 2 ASR plugin
@@ -857,5 +860,20 @@ impl CapabilityPlugin for FluxPlugin {
             advertised_capabilities: vec!["image".to_owned()],
             ..PluginRegistration::default()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QWEN4_PRESET_ORDER;
+    use crate::hub::{DEFAULT_MODEL_PRESET, find_preset};
+
+    #[test]
+    fn test_should_look_for_every_qwen4_preset_offline() {
+        assert!(QWEN4_PRESET_ORDER.contains(&DEFAULT_MODEL_PRESET));
+        for preset in QWEN4_PRESET_ORDER {
+            let found = find_preset(preset).expect("a built-in preset");
+            assert!(found.repo_id.starts_with("mlx-community/Qwen4-"));
+        }
     }
 }

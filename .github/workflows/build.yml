@@ -95,3 +95,30 @@ jobs:
           --doc
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check
+
+  studio-native:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: apps/studio-native
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Install nightly rustfmt
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/studio-native -> target
+      - name: Check code format
+        run: cargo +nightly fmt --all -- --check
+      - name: Lint all targets (pedantic)
+        run: cargo clippy --all-targets -- -D warnings -W clippy::pedantic
+      - name: Run the native Studio's tests
+        run: cargo nextest run --no-fail-fast
+      - name: Run the native Studio's doc tests
+        run: cargo test --doc

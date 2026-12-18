@@ -13,7 +13,10 @@ members = [
     "models/strands-decider/crates/*",
     "apps/*",
 ]
-exclude = ["vendors", "apps/studio"]
+# `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
+# NSH desktop client's own workspace (`make studio-native-build`). Neither
+# builds with the tensa workspace.
+exclude = ["vendors", "apps/studio", "apps/studio-native"]
 resolver = "3"
 
 [workspace.package]

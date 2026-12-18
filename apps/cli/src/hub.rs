@@ -66,6 +66,24 @@ pub const LTX_REQUIRED_FILES: &[&str] = &[
     "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
 ];
 
+/// Exact file set required from `yunfengwang/IndexTTS-2.5-mlx` (~3.4 GB total).
+///
+/// The repository also holds training leftovers (`raw/*`, `hf_cache/`); the loader reads only
+/// these files, so `FullModel` (`.safetensors` + config names) would miss the `.npz` projection,
+/// the `.tiktoken` vocabulary and the `raw/` sub-models.
+pub const INDEXTTS_REQUIRED_FILES: &[&str] = &[
+    "cfm_estimator.safetensors",
+    "gpt_int8.safetensors",
+    "multilingual_zh_ja_yue_char_del.tiktoken",
+    "spk_proj.npz",
+    "raw/bigvgan.safetensors",
+    "raw/campplus.safetensors",
+    "raw/emo.safetensors",
+    "raw/length_regulator.safetensors",
+    "raw/semantic_codec.safetensors",
+    "raw/semantic_model.safetensors",
+];
+
 /// Built-in Tensa model preset metadata (checkpoints hosted on Hugging Face Hub).
 #[derive(Debug, Clone, Copy)]
 pub struct ModelPreset {
@@ -165,7 +183,7 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         name: "indextts",
         repo_id: "yunfengwang/IndexTTS-2.5-mlx",
         companion_tokenizer_repo: None,
-        required_files: None,
+        required_files: Some(INDEXTTS_REQUIRED_FILES),
         requires_root_tokenizer: false,
         approx_size: "~3.5 GB",
         description: "TTS (IndexTTS-2.5 expressive 8-class emotion + [[emo=...]] director scripts)",
@@ -1673,10 +1691,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        ContentRange, DownloadFilter, HubOptions, find_preset, format_bytes,
-        is_complete_model_snapshot, parse_content_range, part_path_for, resolve_or_download_model,
-        should_download_file, validate_endpoint, validate_rel_filename, validate_repo_id,
-        validate_revision, validate_snapshot_sha,
+        ContentRange, DownloadFilter, HubOptions, INDEXTTS_REQUIRED_FILES, find_preset,
+        format_bytes, is_complete_model_snapshot, parse_content_range, part_path_for,
+        resolve_or_download_model, should_download_file, validate_endpoint,
+        validate_rel_filename, validate_repo_id, validate_revision, validate_snapshot_sha,
     };
 
     #[test]
@@ -1741,6 +1759,11 @@ mod tests {
             find_preset("4bit").map(|p| p.repo_id),
             Some("mlx-community/Qwen4-35B-A3B-4bit-text")
         );
+        let indextts = find_preset("indextts").and_then(|p| p.required_files);
+        assert_eq!(indextts, Some(INDEXTTS_REQUIRED_FILES));
+        assert!(INDEXTTS_REQUIRED_FILES.contains(&"spk_proj.npz"));
+        assert!(INDEXTTS_REQUIRED_FILES.contains(&"multilingual_zh_ja_yue_char_del.tiktoken"));
+        assert!(INDEXTTS_REQUIRED_FILES.contains(&"raw/semantic_model.safetensors"));
         assert!(format_bytes(30 * 1024 * 1024 * 1024).contains("GiB"));
     }
 
