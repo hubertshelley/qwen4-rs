@@ -336,6 +336,64 @@ impl PageTable {
         self.max_ctx = new_max_ctx;
     }
 
+    /// Returns all currently resident `(logical_page, phys_page, dirty)` entries in the hot pool.
+    #[must_use]
+    pub fn resident_pages(&self) -> Vec<(u32, u32, bool)> {
+        self.phys_to_logical
+            .iter()
+            .enumerate()
+            .filter_map(|(pp, &lp)| {
+                if lp >= 0 {
+                    Some((
+                        lp as u32,
+                        pp as u32,
+                        self.dirty.get(pp).copied().unwrap_or(false),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Marks this page table as having spilled cold pages in `NvmeColdStore` (required when
+    /// mounting a persisted read-only snapshot so on-demand paging is active immediately).
+    pub fn mark_spilled(&mut self) {
+        self.has_spilled = true;
+    }
+
+    /// Assigns a free physical hot-pool slot to `logical_page` as clean and unpinned (used for
+    /// warm-tail preloading when loading a persisted NVMe snapshot).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if `logical_page` is out of range or no free hot
+    /// slot remains.
+    pub fn preload_clean_page(&mut self, logical_page: u32) -> Result<u32> {
+        let lp_idx = logical_page as usize;
+        let Some(&existing) = self.logical_to_phys.get(lp_idx) else {
+            return Err(EngineError::InvalidInput(format!(
+                "preload logical page {logical_page} out of range (num_logical_pages={})",
+                self.logical_to_phys.len()
+            )));
+        };
+        if existing >= 0 {
+            return Ok(existing as u32);
+        }
+        let Some(free_pp) = self.phys_to_logical.iter().position(|&lp| lp < 0) else {
+            return Err(EngineError::InvalidInput(
+                "hot pool full during snapshot warm-tail preload".to_owned(),
+            ));
+        };
+        self.clock = self.clock.wrapping_add(1);
+        self.logical_to_phys[lp_idx] = free_pp as i32;
+        self.phys_to_logical[free_pp] = logical_page as i32;
+        self.last_used[free_pp] = self.clock;
+        self.dirty[free_pp] = false;
+        self.pinned[free_pp] = false;
+        Ok(free_pp as u32)
+    }
+
     /// Ensures `logical_page` is resident and pinned in the GPU hot pool, allocating a free slot
     /// or evicting the least-recently-used unpinned page if full.
     ///

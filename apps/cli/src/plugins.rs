@@ -53,6 +53,7 @@ pub struct ModelServeOptions {
     pub qwen4_paged_kv_threshold: Option<u32>,
     pub qwen4_kv_hot_tokens: Option<u32>,
     pub qwen4_kv_spill_dir: Option<PathBuf>,
+    pub qwen4_kv_snapshot_dir: Option<PathBuf>,
     pub asr_model_dir: Option<PathBuf>,
     pub asr_model_id: String,
     pub tts_model: Option<String>,
@@ -97,6 +98,7 @@ pub async fn build_default_registry(
             qwen4_paged_kv_threshold: opts.qwen4_paged_kv_threshold,
             qwen4_kv_hot_tokens: opts.qwen4_kv_hot_tokens,
             qwen4_kv_spill_dir: opts.qwen4_kv_spill_dir,
+            qwen4_kv_snapshot_dir: opts.qwen4_kv_snapshot_dir,
             resolved,
         }));
     }
@@ -204,6 +206,7 @@ struct Qwen4Plugin {
     qwen4_paged_kv_threshold: Option<u32>,
     qwen4_kv_hot_tokens: Option<u32>,
     qwen4_kv_spill_dir: Option<PathBuf>,
+    qwen4_kv_snapshot_dir: Option<PathBuf>,
     resolved: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
@@ -248,6 +251,9 @@ impl CapabilityPlugin for Qwen4Plugin {
         }
         if let Some(ref spill_dir) = self.qwen4_kv_spill_dir {
             server_cfg.qwen4_kv_spill_dir = Some(spill_dir.clone());
+        }
+        if let Some(ref snap_dir) = self.qwen4_kv_snapshot_dir {
+            server_cfg.qwen4_kv_snapshot_dir = Some(snap_dir.clone());
         }
 
         let tokenizer = qwen4_rs_tokenizer::Qwen4Tokenizer::from_files(

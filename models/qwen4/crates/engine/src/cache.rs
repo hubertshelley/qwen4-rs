@@ -994,6 +994,33 @@ impl<B: Backend> ModelCache<B> {
             gdn_state_dtype,
             false,
             Some(paged_cfg),
+            None,
+        )
+    }
+
+    /// Allocates a `PagedQ4Nvme` [`ModelCache`] attaching pre-opened per-layer [`NvmeColdStore`]
+    /// handles (e.g., mounted read-only snapshot base + lazy CoW overlay).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU buffer allocation or store-count mismatch errors.
+    pub fn new_paged_with_stores(
+        ctx: &B,
+        cfg: &TextConfig,
+        paged_cfg: &PagedKvConfig,
+        eos_token_id: i32,
+        gdn_state_dtype: GdnStateDtype,
+        stores: Vec<NvmeColdStore>,
+    ) -> Result<Self> {
+        Self::new_inner(
+            ctx,
+            cfg,
+            paged_cfg.max_ctx,
+            eos_token_id,
+            gdn_state_dtype,
+            false,
+            Some(paged_cfg),
+            Some(stores),
         )
     }
 
@@ -1027,6 +1054,7 @@ impl<B: Backend> ModelCache<B> {
             gdn_state_dtype,
             false,
             None,
+            None,
         )
     }
 
@@ -1054,9 +1082,11 @@ impl<B: Backend> ModelCache<B> {
             gdn_state_dtype,
             lazy_gdn_zero,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         ctx: &B,
         cfg: &TextConfig,
@@ -1065,6 +1095,7 @@ impl<B: Backend> ModelCache<B> {
         gdn_state_dtype: GdnStateDtype,
         lazy_gdn_zero: bool,
         paged_cfg: Option<&PagedKvConfig>,
+        preopened_stores: Option<Vec<NvmeColdStore>>,
     ) -> Result<Self> {
         let overflow = || EngineError::InvalidConfig("ModelCache buffer size overflow".to_owned());
         let conv_dim = (cfg.linear_num_key_heads as usize)
@@ -1099,20 +1130,30 @@ impl<B: Backend> ModelCache<B> {
         let qsa_count = (0..cfg.num_hidden_layers)
             .filter(|&i| cfg.is_full_attention(i))
             .count();
-        let mut session_cold_stores: Vec<NvmeColdStore> = match paged_cfg {
-            Some(pcfg) if pcfg.mode == QsaKvMode::PagedQ4Nvme => {
-                let page_bytes =
-                    q4_page_bytes(cfg.num_key_value_heads, cfg.head_dim).ok_or_else(overflow)?;
-                let dir = pcfg.spill_dir.clone().unwrap_or_else(default_spill_dir);
-                NvmeColdStore::create_session_stores(
-                    &dir,
-                    page_bytes,
-                    pcfg.num_logical_pages(),
-                    qsa_count,
-                    pcfg.max_spill_bytes,
-                )?
+        let mut session_cold_stores: Vec<NvmeColdStore> = if let Some(stores) = preopened_stores {
+            if stores.len() != qsa_count {
+                return Err(EngineError::InvalidInput(format!(
+                    "expected {qsa_count} QSA cold stores, got {}",
+                    stores.len()
+                )));
             }
-            _ => Vec::new(),
+            stores
+        } else {
+            match paged_cfg {
+                Some(pcfg) if pcfg.mode == QsaKvMode::PagedQ4Nvme => {
+                    let page_bytes = q4_page_bytes(cfg.num_key_value_heads, cfg.head_dim)
+                        .ok_or_else(overflow)?;
+                    let dir = pcfg.spill_dir.clone().unwrap_or_else(default_spill_dir);
+                    NvmeColdStore::create_session_stores(
+                        &dir,
+                        page_bytes,
+                        pcfg.num_logical_pages(),
+                        qsa_count,
+                        pcfg.max_spill_bytes,
+                    )?
+                }
+                _ => Vec::new(),
+            }
         };
         let mut cold_iter = session_cold_stores.drain(..);
 
@@ -2184,6 +2225,18 @@ impl<B: Backend> ModelCache<B> {
     /// Propagates validation or GPU allocation errors.
     pub fn new_mtp_layer(&self, ctx: &B, cfg: &TextConfig) -> Result<LayerCache<B>> {
         if let Some(pcfg) = self.paged_kv_config() {
+            if pcfg.mode == QsaKvMode::PagedQ4Nvme
+                && let Some(sibling_cs) = self.layers.iter().find_map(|l| match l {
+                    LayerCache::QsaPagedQ4 {
+                        cold_store: Some(cs),
+                        ..
+                    } => Some(cs),
+                    _ => None,
+                })
+            {
+                let mtp_cs = sibling_cs.new_sibling()?;
+                return Self::new_qsa_paged_layer_with_store(ctx, cfg, &pcfg, Some(mtp_cs));
+            }
             Self::new_qsa_paged_layer(ctx, cfg, &pcfg)
         } else {
             Self::new_qsa_layer(ctx, cfg, self.max_ctx)

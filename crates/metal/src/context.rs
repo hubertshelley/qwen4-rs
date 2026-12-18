@@ -11,7 +11,8 @@ use objc2::{
 };
 use objc2_foundation::{NSObjectProtocol, NSString};
 use objc2_metal::{
-    MTLAllocation, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
+    MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
     MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
 };
 use tensa_core::{
@@ -574,6 +575,159 @@ impl Backend for MetalContext {
 
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
         MetalBuffer::from_slice(&self.device, data)
+    }
+
+    fn write_device_bytes_at(
+        &self,
+        buf: &mut MetalBuffer,
+        byte_offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = byte_offset
+            .checked_add(data.len())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "MetalContext::write_device_bytes_at",
+                reason: "byte range overflow".to_owned(),
+            })?;
+        if end > buf.len_bytes() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalContext::write_device_bytes_at",
+                reason: format!(
+                    "range {byte_offset}..{end} exceeds buffer capacity {} bytes",
+                    buf.len_bytes()
+                ),
+            });
+        }
+        if buf.placement() == Placement::Host {
+            let bytes = buf.as_mut_bytes()?;
+            let Some(slot) = bytes.get_mut(byte_offset..end) else {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "MetalContext::write_device_bytes_at",
+                    reason: format!("range {byte_offset}..{end} out of bounds"),
+                });
+            };
+            slot.copy_from_slice(data);
+            return Ok(());
+        }
+        let dst_off = buf.base_offset().checked_add(byte_offset).ok_or_else(|| {
+            BackendError::InvalidArgs {
+                kernel: "MetalContext::write_device_bytes_at",
+                reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
+            }
+        })?;
+        let mut stage = MetalBuffer::alloc(&self.device, data.len(), Placement::Host)?;
+        stage.as_mut_bytes()?.copy_from_slice(data);
+        with_autoreleasepool(|| -> Result<()> {
+            let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
+                BackendError::Execution("MTLCommandQueue::commandBuffer returned nil".to_owned())
+            })?;
+            let blit = cmd_buf.blitCommandEncoder().ok_or_else(|| {
+                BackendError::Execution(
+                    "MTLCommandBuffer::blitCommandEncoder returned nil".to_owned(),
+                )
+            })?;
+            // SAFETY: `stage` owns `data.len()` bytes starting at offset 0 and `buf` owns
+            // `dst_off..dst_off + data.len()` bytes; both live until `waitUntilCompleted` returns.
+            #[allow(unsafe_code)]
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    stage.raw(),
+                    stage.base_offset(),
+                    buf.raw(),
+                    dst_off,
+                    data.len(),
+                );
+            }
+            blit.endEncoding();
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                return Err(BackendError::Execution(
+                    "Metal blit upload failed".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn read_device_bytes_at(
+        &self,
+        buf: &MetalBuffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = byte_offset
+            .checked_add(dst.len())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "MetalContext::read_device_bytes_at",
+                reason: "byte range overflow".to_owned(),
+            })?;
+        if end > buf.len_bytes() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "MetalContext::read_device_bytes_at",
+                reason: format!(
+                    "range {byte_offset}..{end} exceeds buffer capacity {} bytes",
+                    buf.len_bytes()
+                ),
+            });
+        }
+        if buf.placement() == Placement::Host {
+            let bytes = buf.as_bytes()?;
+            let Some(slot) = bytes.get(byte_offset..end) else {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "MetalContext::read_device_bytes_at",
+                    reason: format!("range {byte_offset}..{end} out of bounds"),
+                });
+            };
+            dst.copy_from_slice(slot);
+            return Ok(());
+        }
+        let src_off = buf.base_offset().checked_add(byte_offset).ok_or_else(|| {
+            BackendError::InvalidArgs {
+                kernel: "MetalContext::read_device_bytes_at",
+                reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
+            }
+        })?;
+        let stage = MetalBuffer::alloc(&self.device, dst.len(), Placement::Host)?;
+        with_autoreleasepool(|| -> Result<()> {
+            let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
+                BackendError::Execution("MTLCommandQueue::commandBuffer returned nil".to_owned())
+            })?;
+            let blit = cmd_buf.blitCommandEncoder().ok_or_else(|| {
+                BackendError::Execution(
+                    "MTLCommandBuffer::blitCommandEncoder returned nil".to_owned(),
+                )
+            })?;
+            // SAFETY: `buf` owns `src_off..src_off + dst.len()` bytes and `stage` owns `dst.len()`
+            // bytes; both live until `waitUntilCompleted` returns.
+            #[allow(unsafe_code)]
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    buf.raw(),
+                    src_off,
+                    stage.raw(),
+                    stage.base_offset(),
+                    dst.len(),
+                );
+            }
+            blit.endEncoding();
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                return Err(BackendError::Execution(
+                    "Metal blit download failed".to_owned(),
+                ));
+            }
+            Ok(())
+        })?;
+        dst.copy_from_slice(stage.as_bytes()?);
+        Ok(())
     }
 
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {

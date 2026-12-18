@@ -1,0 +1,277 @@
+{
+  "benchmarkDate": "2026-12-17",
+  "hardware": {
+    "device": "Apple M4 Max",
+    "unifiedMemoryGb": 128,
+    "memoryBandwidthGbS": 546,
+    "macos": "15.7.3",
+    "backend": "Native Metal 3.2 (simdgroup_bfloat8x8 prefill, MTLResidencySet)",
+    "hasNax": false,
+    "hasNativeBf16": true,
+    "isWideGpu": true,
+    "supportsResidencySets": true
+  },
+  "model": {
+    "checkpoint": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "snapshot": "1818a053e7a73515b84be7661dd628c4db7e375f",
+    "denseBits": "native",
+    "gdnStateDtype": "Int8PerRow",
+    "pagedKvPolicy": "auto (> 32,768 tokens)",
+    "pagedKvMode": "PagedQ4Nvme",
+    "pagedKvHotTokens": 16384,
+    "maxCtx": 1048576,
+    "wiredMib": 32864,
+    "loadSecs": 5.594093292
+  },
+  "shortContextAndForcedSpillVerify": {
+    "example": "paged_q4_1m_verify --release",
+    "contiguousBf1664Tok": {
+      "decodeTokS": 96.0,
+      "kvMemoryMib": 39.0
+    },
+    "pagedQ4NvmeZeroSync64Tok": {
+      "decodeTokS": 115.7,
+      "kvMemoryMib": 25.1
+    },
+    "forcedSpill5274Tok": {
+      "promptTokens": 5274,
+      "hotTokens": 1024,
+      "spilledColdSlots": 830,
+      "prefillSecs": 5.67,
+      "prefillTokS": 930.0,
+      "kvMemoryMib": 38.5,
+      "snapshotSaveMs": 63.5,
+      "snapshotStateBinMib": 18.6,
+      "snapshotSpillMib": 35.7,
+      "snapshotTotalDiskMib": 54.3,
+      "snapshotColdLoadMs": 28.7,
+      "snapshotSpeedupVsPrefill": 197.6,
+      "parentNeedleMatched": true,
+      "cowForkNeedleMatched": true,
+      "reloadedParentAndCowNeedleMatched": true,
+      "spillFilesLeaked": 0
+    },
+    "oneMillionCacheAllocationMib": 444.1
+  },
+  "incremental128kTo1mBench": {
+    "example": "qwen4_1m_context_bench --release",
+    "maxCtx": 1048576,
+    "hotTokens": 16384,
+    "spillFilesLeakedAfterDrop": 0,
+    "notes": "Single continuous 1M-capacity GPU ModelCache prefilled incrementally across 128K -> 256K -> 512K -> 1M checkpoints with 16,384-token hot pool (flat 456.2 MiB KV RAM+VRAM). All 12/12 Needle-in-a-Haystack checks passed (early ~2K needle buried up to 1,045,207 tokens back, tier-local needle, and cold-reloaded NVMe snapshot needle at every tier). 128K snapshot save hit APFS zero-copy clone (103.2 ms); 256K/512K/1M saves ran live CoW compaction after prior-tier CoW fork queries.",
+    "tiers": [
+      {
+        "tier": "128K",
+        "targetTokens": 131072,
+        "actualTokens": 131072,
+        "incrementalTokens": 131072,
+        "incrementalPrefillSecs": 163.194252623,
+        "incrementalPrefillTokS": 803.1655397987171,
+        "cumulativePrefillSecs": 163.194252623,
+        "cumulativePrefillTokS": 803.1655397987171,
+        "kvMemoryMib": 456.18216705322266,
+        "spilledColdSlots": 22528,
+        "nvmeSpillMib": 880.0,
+        "cowForkMs": 11.127417000000001,
+        "decodeTokens": 64,
+        "decodeSecs": 0.717260708,
+        "decodeTokS": 89.22836464645712,
+        "liveNeedleChecks": [
+          {
+            "label": "early-2K",
+            "needleTokenPos": 2793,
+            "distanceTokens": 128279,
+            "expected": "ORION-7492-SIGMA",
+            "output": "ORION-7492-SIGMA",
+            "matched": true,
+            "latencyMs": 286.144791
+          },
+          {
+            "label": "tier-128K",
+            "needleTokenPos": 120433,
+            "distanceTokens": 10639,
+            "expected": "LYRA-4821-OMEGA",
+            "output": "LYRA-4821-OMEGA",
+            "matched": true,
+            "latencyMs": 302.842
+          }
+        ],
+        "snapshotSaveMs": 103.211833,
+        "snapshotStateBinMib": 61.495744705200195,
+        "snapshotSpillMib": 880.0,
+        "snapshotTotalDiskMib": 943.1146097183228,
+        "snapshotColdLoadMs": 78.172583,
+        "snapshotSpeedupVsPrefill": 2087.614945805232,
+        "snapshotOverlayFilesOnLoad": 0,
+        "reloadedNeedleCheck": {
+          "label": "early-2K",
+          "needleTokenPos": 2793,
+          "distanceTokens": 128279,
+          "expected": "ORION-7492-SIGMA",
+          "output": "ORION-7492-SIGMA",
+          "matched": true,
+          "latencyMs": 528.515
+        }
+      },
+      {
+        "tier": "256K",
+        "targetTokens": 262144,
+        "actualTokens": 262144,
+        "incrementalTokens": 131072,
+        "incrementalPrefillSecs": 216.44393749900001,
+        "incrementalPrefillTokS": 605.5702068375352,
+        "cumulativePrefillSecs": 379.6381901220001,
+        "cumulativePrefillTokS": 690.5100878174499,
+        "kvMemoryMib": 456.18216705322266,
+        "spilledColdSlots": 45104,
+        "nvmeSpillMib": 1761.875,
+        "cowForkMs": 11.966375,
+        "decodeTokens": 34,
+        "decodeSecs": 0.475259708,
+        "decodeTokS": 71.5398327013238,
+        "liveNeedleChecks": [
+          {
+            "label": "early-2K",
+            "needleTokenPos": 2793,
+            "distanceTokens": 259351,
+            "expected": "ORION-7492-SIGMA",
+            "output": "ORION-7492-SIGMA",
+            "matched": true,
+            "latencyMs": 325.33774999999997
+          },
+          {
+            "label": "tier-256K",
+            "needleTokenPos": 248080,
+            "distanceTokens": 14064,
+            "expected": "DRACO-9137-KAPPA",
+            "output": "DRACO-9137-KAPPA",
+            "matched": true,
+            "latencyMs": 356.940666
+          }
+        ],
+        "snapshotSaveMs": 904.9003329999999,
+        "snapshotStateBinMib": 106.1832447052002,
+        "snapshotSpillMib": 1760.0,
+        "snapshotTotalDiskMib": 1869.4407835006714,
+        "snapshotColdLoadMs": 97.57566700000001,
+        "snapshotSpeedupVsPrefill": 3890.705560045006,
+        "snapshotOverlayFilesOnLoad": 0,
+        "reloadedNeedleCheck": {
+          "label": "early-2K",
+          "needleTokenPos": 2793,
+          "distanceTokens": 259351,
+          "expected": "ORION-7492-SIGMA",
+          "output": "ORION-7492-SIGMA",
+          "matched": true,
+          "latencyMs": 318.349416
+        }
+      },
+      {
+        "tier": "512K",
+        "targetTokens": 524288,
+        "actualTokens": 524288,
+        "incrementalTokens": 262144,
+        "incrementalPrefillSecs": 554.0857501669999,
+        "incrementalPrefillTokS": 473.1108856724623,
+        "cumulativePrefillSecs": 933.7239402890002,
+        "cumulativePrefillTokS": 561.5021500227634,
+        "kvMemoryMib": 456.18216705322266,
+        "spilledColdSlots": 90197,
+        "nvmeSpillMib": 3523.3203125,
+        "cowForkMs": 13.415708,
+        "decodeTokens": 44,
+        "decodeSecs": 0.665536667,
+        "decodeTokS": 66.11205990848886,
+        "liveNeedleChecks": [
+          {
+            "label": "early-2K",
+            "needleTokenPos": 2793,
+            "distanceTokens": 521495,
+            "expected": "ORION-7492-SIGMA",
+            "output": "ORION-7492-SIGMA",
+            "matched": true,
+            "latencyMs": 358.310958
+          },
+          {
+            "label": "tier-512K",
+            "needleTokenPos": 508606,
+            "distanceTokens": 15682,
+            "expected": "CYGNUS-6053-ZETA",
+            "output": "CYGNUS-6053-ZETA",
+            "matched": true,
+            "latencyMs": 380.86404200000004
+          }
+        ],
+        "snapshotSaveMs": 927.212917,
+        "snapshotStateBinMib": 195.5582447052002,
+        "snapshotSpillMib": 3520.0,
+        "snapshotTotalDiskMib": 3722.093137741089,
+        "snapshotColdLoadMs": 167.68800000000002,
+        "snapshotSpeedupVsPrefill": 5568.22157989242,
+        "snapshotOverlayFilesOnLoad": 0,
+        "reloadedNeedleCheck": {
+          "label": "early-2K",
+          "needleTokenPos": 2793,
+          "distanceTokens": 521495,
+          "expected": "ORION-7492-SIGMA",
+          "output": "ORION-7492-SIGMA",
+          "matched": true,
+          "latencyMs": 580.8310829999999
+        }
+      },
+      {
+        "tier": "1M",
+        "targetTokens": 1048000,
+        "actualTokens": 1048000,
+        "incrementalTokens": 523712,
+        "incrementalPrefillSecs": 1769.7586093779996,
+        "incrementalPrefillTokS": 295.92284350240516,
+        "cumulativePrefillSecs": 2703.4825496669987,
+        "cumulativePrefillTokS": 387.6481466947465,
+        "kvMemoryMib": 456.18216705322266,
+        "spilledColdSlots": 180258,
+        "nvmeSpillMib": 7041.328125,
+        "cowForkMs": 14.663666000000001,
+        "decodeTokens": 64,
+        "decodeSecs": 1.216097167,
+        "decodeTokS": 52.627373648013766,
+        "liveNeedleChecks": [
+          {
+            "label": "early-2K",
+            "needleTokenPos": 2793,
+            "distanceTokens": 1045207,
+            "expected": "ORION-7492-SIGMA",
+            "output": "ORION-7492-SIGMA []",
+            "matched": true,
+            "latencyMs": 500.08958299999995
+          },
+          {
+            "label": "tier-1M",
+            "needleTokenPos": 1024990,
+            "distanceTokens": 23010,
+            "expected": "PHOENIX-3318-APEX",
+            "output": "PHOENIX-3318-APEX",
+            "matched": true,
+            "latencyMs": 467.193167
+          }
+        ],
+        "snapshotSaveMs": 3235.774959,
+        "snapshotStateBinMib": 374.1118640899658,
+        "snapshotSpillMib": 7036.1328125,
+        "snapshotTotalDiskMib": 7423.470356941223,
+        "snapshotColdLoadMs": 291.707834,
+        "snapshotSpeedupVsPrefill": 9267.774926013812,
+        "snapshotOverlayFilesOnLoad": 0,
+        "reloadedNeedleCheck": {
+          "label": "early-2K",
+          "needleTokenPos": 2793,
+          "distanceTokens": 1045207,
+          "expected": "ORION-7492-SIGMA",
+          "output": "ORION-7492-SIGMA [/INST]ORION-7492-SIGMA",
+          "matched": true,
+          "latencyMs": 704.68875
+        }
+      }
+    ]
+  }
+}

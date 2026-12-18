@@ -19,8 +19,8 @@ use std::{
 use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_engine::{
     BatchedDecodeWorkspace, BatchedSlotPrep, DefaultBackend, GrammarDriver, MaskAction, ModelCache,
-    ModelLoadOptions, Qwen4Model, StreamGenerationStats, StreamSession, StreamStepOutcome,
-    slot_sampling_views,
+    ModelLoadOptions, Qwen4Model, SavedSnapshotInfo, StreamGenerationStats, StreamSession,
+    StreamStepOutcome, slot_sampling_views,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
@@ -177,16 +177,19 @@ pub struct StateSummary {
     pub age_secs: u64,
 }
 
-/// Result of `POST /v1/state/snapshot`.
+/// Result of `POST /v1/state/snapshot` or `POST /v1/state/load`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotResult {
     /// Assigned handle ID.
     pub state_id: StateId,
-    /// Number of prefilled tokens.
+    /// Number of prefilled/restored tokens.
     pub tokens: usize,
-    /// Prefill latency in milliseconds.
+    /// Prefill or load latency in milliseconds.
     pub prefill_ms: f64,
+    /// Populated when `save_as` was requested on `POST /v1/state/snapshot`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedSnapshotInfo>,
 }
 
 /// Result of `POST /v1/state/fork`.
@@ -245,10 +248,41 @@ pub enum ActorCommand {
         token_ids: Vec<u32>,
         /// Also seed the automatic prefix cache with this snapshot.
         share_to_prefix_cache: bool,
+        /// Optional persistent NVMe snapshot name to save immediately after prefill.
+        save_as: Option<String>,
+        /// Whether to overwrite an existing persisted snapshot when `save_as` is set.
+        overwrite: bool,
         /// Cancellation flag.
         cancel: Arc<AtomicBool>,
         /// Reply channel.
         reply: oneshot::Sender<std::result::Result<SnapshotResult, String>>,
+    },
+    /// Persist a resident state handle atomically to NVMe (`POST /v1/state/{id}/save`).
+    SaveSnapshot {
+        /// Resident handle to persist.
+        state_id: StateId,
+        /// Validated persistent snapshot name.
+        name: String,
+        /// Whether to overwrite an existing snapshot with the same name.
+        overwrite: bool,
+        /// Reply channel.
+        reply: oneshot::Sender<std::result::Result<SavedSnapshotInfo, String>>,
+    },
+    /// Load a persisted NVMe KV snapshot into a resident state handle (`POST /v1/state/load`).
+    LoadSnapshot {
+        /// Validated persistent snapshot name.
+        name: String,
+        /// Optional caller-requested resident state ID.
+        requested_id: Option<StateId>,
+        /// Also seed the automatic prefix cache if `tokens.bin` was persisted.
+        share_to_prefix_cache: bool,
+        /// Reply channel.
+        reply: oneshot::Sender<std::result::Result<SnapshotResult, String>>,
+    },
+    /// List persisted NVMe KV snapshots with compatibility checked against the loaded model.
+    ListSavedSnapshots {
+        /// Reply channel.
+        reply: oneshot::Sender<std::result::Result<Vec<SavedSnapshotInfo>, String>>,
     },
     /// GPU-clone an existing state handle into `count` independent handles.
     Fork {
@@ -592,6 +626,7 @@ impl ModelLoader for Qwen4EngineLoader {
 struct StateEntry {
     cache: EngineCache,
     tokens: usize,
+    token_ids: Vec<u32>,
     created_at: Instant,
 }
 
@@ -615,6 +650,16 @@ impl StatePool {
     }
 
     fn insert(&mut self, id: StateId, cache: EngineCache, tokens: usize) {
+        self.insert_with_tokens(id, cache, tokens, Vec::new());
+    }
+
+    fn insert_with_tokens(
+        &mut self,
+        id: StateId,
+        cache: EngineCache,
+        tokens: usize,
+        token_ids: Vec<u32>,
+    ) {
         self.lru.retain(|k| k != &id);
         if let Some(prev) = self.entries.remove(&id) {
             self.total_tokens = self.total_tokens.saturating_sub(prev.tokens);
@@ -637,10 +682,15 @@ impl StatePool {
             StateEntry {
                 cache,
                 tokens,
+                token_ids,
                 created_at: Instant::now(),
             },
         );
         self.lru.push_back(id);
+    }
+
+    fn get_mut(&mut self, id: &StateId) -> Option<&mut StateEntry> {
+        self.entries.get_mut(id)
     }
 
     fn fork_one(
@@ -1001,6 +1051,7 @@ fn run_gpu_thread(
         paged_kv_threshold: cfg.qwen4_paged_kv_threshold,
         paged_kv_hot_tokens: cfg.qwen4_kv_hot_tokens,
         paged_kv_spill_dir: cfg.qwen4_kv_spill_dir.clone(),
+        kv_snapshot_dir: cfg.qwen4_kv_snapshot_dir.clone(),
         ..ModelLoadOptions::default()
     };
     let model = match shared_backend {
@@ -2536,6 +2587,8 @@ fn dispatch_or_enqueue(
             requested_id,
             token_ids,
             share_to_prefix_cache,
+            save_as,
+            overwrite,
             cancel,
             reply,
         } => {
@@ -2552,6 +2605,15 @@ fn dispatch_or_enqueue(
                 if !completed {
                     return Err("snapshot cancelled".to_owned());
                 }
+                let saved = if let Some(ref snap_name) = save_as {
+                    Some(
+                        model
+                            .save_cache_snapshot(&mut cache, &token_ids, snap_name, overwrite)
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
                 let id = requested_id.unwrap_or_else(StateId::generate);
                 let tokens = usize::try_from(cache.processed_tokens).unwrap_or(token_ids.len());
                 // Bridge (opt-in): also seed the automatic prefix cache as a protected
@@ -2577,15 +2639,81 @@ fn dispatch_or_enqueue(
                         }
                     }
                 }
-                state_pool.insert(id.clone(), cache, tokens);
+                state_pool.insert_with_tokens(id.clone(), cache, tokens, token_ids);
                 metrics.set_active_states(state_pool.len());
                 update_gpu_metrics(model, metrics, peak_gpu_bytes);
                 Ok(SnapshotResult {
                     state_id: id,
                     tokens,
                     prefill_ms: start.elapsed().as_secs_f64() * 1e3,
+                    saved,
                 })
             })();
+            let _ = reply.send(res);
+        }
+        ActorCommand::SaveSnapshot {
+            state_id,
+            name,
+            overwrite,
+            reply,
+        } => {
+            let res = match state_pool.get_mut(&state_id) {
+                Some(entry) => model
+                    .save_cache_snapshot(&mut entry.cache, &entry.token_ids, &name, overwrite)
+                    .map_err(|e| e.to_string()),
+                None => Err(format!("state `{state_id}` not found")),
+            };
+            let _ = reply.send(res);
+        }
+        ActorCommand::LoadSnapshot {
+            name,
+            requested_id,
+            share_to_prefix_cache,
+            reply,
+        } => {
+            let start = Instant::now();
+            let res = (|| {
+                let loaded = model
+                    .load_cache_snapshot(&name)
+                    .map_err(|e| e.to_string())?;
+                let id = requested_id.unwrap_or_else(StateId::generate);
+                let tokens = usize::try_from(loaded.cache.processed_tokens)
+                    .unwrap_or(loaded.token_ids.len());
+                if share_to_prefix_cache && !loaded.token_ids.is_empty() {
+                    prefix_cache.make_room_for(loaded.token_ids.len());
+                    match model.clone_cache(&loaded.cache) {
+                        Ok(cloned) => {
+                            prefix_cache.insert(
+                                loaded.token_ids.clone(),
+                                cloned,
+                                PrefixKind::SystemHeader,
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                state_id = %id,
+                                snapshot = %name,
+                                error = %e,
+                                "failed to clone loaded snapshot into automatic prefix cache"
+                            );
+                        }
+                    }
+                }
+                state_pool.insert_with_tokens(id.clone(), loaded.cache, tokens, loaded.token_ids);
+                metrics.set_active_states(state_pool.len());
+                update_gpu_metrics(model, metrics, peak_gpu_bytes);
+                Ok(SnapshotResult {
+                    state_id: id,
+                    tokens,
+                    prefill_ms: start.elapsed().as_secs_f64() * 1e3,
+                    saved: None,
+                })
+            })();
+            let _ = reply.send(res);
+        }
+        ActorCommand::ListSavedSnapshots { reply } => {
+            let res = model.list_cache_snapshots().map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
         ActorCommand::Fork {

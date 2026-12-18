@@ -245,6 +245,21 @@ fn main() -> Result<()> {
     );
     assert!(spilled_slots > 0, "expected cold pages spilled to NVMe!");
 
+    // 2b. Persist the spilled NVMe cache as a named snapshot BEFORE mutating it with Q1!
+    let t_save = Instant::now();
+    let saved_info =
+        model.save_cache_snapshot(&mut spill_cache, &prefix_ids, "m4-verify-snap", true)?;
+    let save_ms = t_save.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "[2b] Saved Persistent NVMe KV Snapshot `{}` in {:.1} ms (state={:.1} MiB, spill={:.1} \
+         MiB, total={:.1} MiB)",
+        saved_info.name,
+        save_ms,
+        (saved_info.state_bin_bytes as f64) / (1024.0 * 1024.0),
+        (saved_info.spill_file_bytes as f64) / (1024.0 * 1024.0),
+        (saved_info.total_disk_bytes as f64) / (1024.0 * 1024.0),
+    );
+
     // 3. CoW Fork BEFORE asking Q1 & Q2 on parent vs forked child!
     let mut fork_cache = model.clone_cache(&spill_cache)?;
 
@@ -316,6 +331,74 @@ fn main() -> Result<()> {
         spill_path.display()
     );
     println!("     CoW spill cleanup verified: 0 temp files leaked.");
+
+    // 3b. Cold-reload the persisted NVMe KV snapshot after original caches were dropped!
+    let t_reload = Instant::now();
+    let mut loaded = model.load_cache_snapshot("m4-verify-snap")?;
+    let reload_ms = t_reload.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(loaded.token_ids, prefix_ids);
+    let overlay_created_on_load = loaded.cache.layers.iter().any(|l| {
+        matches!(
+            l,
+            LayerCache::QsaPagedQ4 { cold_store: Some(cs), .. } if cs.spill_path().is_some()
+        )
+    });
+    assert!(
+        !overlay_created_on_load,
+        "read-only snapshot mount must not create an overlay file before writes"
+    );
+    let mut loaded_fork = model.clone_cache(&loaded.cache)?;
+    let mut rq1_out = Vec::new();
+    let _ = model.generate_streaming_with_cache(
+        &mut loaded.cache,
+        &q1_ids,
+        32,
+        &eos_ids,
+        2,
+        SamplingConfig::default(),
+        None,
+        |t| {
+            rq1_out.push(t);
+            ControlFlow::Continue(())
+        },
+    )?;
+    let rq1_text = tokenizer
+        .decode(&rq1_out, true)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut rq2_out = Vec::new();
+    let _ = model.generate_streaming_with_cache(
+        &mut loaded_fork,
+        &q2_ids,
+        32,
+        &eos_ids,
+        2,
+        SamplingConfig::default(),
+        None,
+        |t| {
+            rq2_out.push(t);
+            ControlFlow::Continue(())
+        },
+    )?;
+    let rq2_text = tokenizer
+        .decode(&rq2_out, true)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "[3b] Reloaded Persisted NVMe Snapshot in {:.1} ms (0 re-prefill!) -> Q1={}, CoW Q2={}",
+        reload_ms,
+        rq1_text.trim(),
+        rq2_text.trim()
+    );
+    assert!(
+        rq1_text.contains("ORION-7492-SIGMA"),
+        "expected ORION-7492-SIGMA from reloaded snapshot, got: {rq1_text:?}"
+    );
+    assert!(
+        rq2_text.contains("VEGA-3184-DELTA"),
+        "expected VEGA-3184-DELTA from reloaded CoW fork, got: {rq2_text:?}"
+    );
+    drop(loaded_fork);
+    drop(loaded);
+    assert!(model.delete_cache_snapshot("m4-verify-snap")?);
 
     // 4. Default Auto policy (> 32K threshold) + Real 1,048,576-token (1M) ModelCache allocation
     let cache_32k = model.new_cache(32_768)?;

@@ -119,6 +119,10 @@ struct ServeArgs {
     /// Optional NVMe spill directory for Qwen4 cold KV pages (lazily created on first eviction).
     #[arg(long, env = "TENSA_QWEN4_KV_SPILL_DIR")]
     qwen4_kv_spill_dir: Option<PathBuf>,
+    /// Optional persistent directory for named Qwen4 NVMe KV snapshots (`/v1/state/{id}/save` &
+    /// `/v1/state/load`).
+    #[arg(long, env = "TENSA_QWEN4_KV_SNAPSHOT_DIR")]
+    qwen4_kv_snapshot_dir: Option<PathBuf>,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -1004,6 +1008,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             qwen4_paged_kv_threshold: args.qwen4_paged_kv_threshold,
             qwen4_kv_hot_tokens: args.qwen4_kv_hot_tokens,
             qwen4_kv_spill_dir: args.qwen4_kv_spill_dir,
+            qwen4_kv_snapshot_dir: args.qwen4_kv_snapshot_dir,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
             tts_model: args.tts_model,

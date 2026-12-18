@@ -55,6 +55,8 @@ pub struct ModelLoadOptions {
     pub paged_kv_hot_tokens: u32,
     /// Optional NVMe cold-page spill directory for `QsaKvMode::PagedQ4Nvme`.
     pub paged_kv_spill_dir: Option<PathBuf>,
+    /// Optional persistent directory for named NVMe KV snapshots (`save` / `load`).
+    pub kv_snapshot_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadOptions {
@@ -73,6 +75,7 @@ impl Default for ModelLoadOptions {
             paged_kv_mode: QsaKvMode::PagedQ4Nvme,
             paged_kv_hot_tokens: 16_384,
             paged_kv_spill_dir: None,
+            kv_snapshot_dir: None,
         }
     }
 }

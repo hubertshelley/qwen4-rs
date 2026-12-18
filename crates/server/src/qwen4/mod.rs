@@ -192,6 +192,13 @@ pub fn build_chat_v1_router(state: AppState) -> Router {
         )
         .route("/state/snapshot", post(routes::state::snapshot_state))
         .route("/state/fork", post(routes::state::fork_state))
+        .route("/state/load", post(routes::state::load_state_snapshot))
+        .route("/state/saved", get(routes::state::list_saved_snapshots))
+        .route(
+            "/state/saved/{name}",
+            delete(routes::state::delete_saved_snapshot),
+        )
+        .route("/state/{id}/save", post(routes::state::save_state_snapshot))
         .route("/state", get(routes::state::list_states))
         .route("/state/{id}", delete(routes::state::delete_state))
         .route("/sandbox/run", post(routes::sandbox::run_sandbox))

@@ -22,7 +22,7 @@
 
 | 模型家族 | 核心能力 | 默认权重 | 关键特性 |
 | :--- | :--- | :--- | :--- |
-| **`qwen4`** | **大语言模型 / 推理 / 编程** | `Qwen4-35B-A3B-oQ4e-mtp` | 40 层 GDN+QSA+HC+PLE+MoE 混合架构、贪心与非贪心（`temp>0`）无损单图 Batched MTP（`K∈{0,1,2}`）、Per-Row INT8 GDN 状态（`-74.6%`）、Fork/Join 双分支 MoE CUDA 图、1-Step CPU-GPU 异步重叠、打包预填充、`llguidance` GPU 语法约束、6.51 ms `/v1/state/fork` |
+| **`qwen4`** | **大语言模型 / 推理 / 编程** | `Qwen4-35B-A3B-oQ4e-mtp` | 40 层 GDN+QSA+HC+PLE+MoE 混合架构、贪心与非贪心（`temp>0`）无损单图 Batched MTP（`K∈{0,1,2}`）、Per-Row INT8 GDN 状态（`-74.6%`）、**1M 上下文 `PagedQ4Nvme` KV（恒定 `456.2 MiB` 内存）** + **持久化 NVMe KV 快照（1M 冷重载 `291.7 ms`，快于重算 `9,268×`）**、Fork/Join 双分支 MoE CUDA 图、1-Step CPU-GPU 异步重叠、`llguidance` GPU 语法约束、6.51 ms `/v1/state/fork` |
 | **`fish-realtime`** | **全双工实时语音对话** | `realtime1-mini-atd` + `thinker-mlx-4bit` + `VoxCPM2` | 跳过 ASR 的端到端全双工语音 Agent：320 ms 流式轮次检测（`ATD`，26/26 100% 对齐）、35B-A3B 语音直入思考与原生 XML 工具调用（`Thinker`）、抢断打断与 `VoxCPM2` 48 kHz 流式合成，兼容 OpenAI Realtime GA WebSocket（`/v1/realtime`） |
 | **`strands-decider`** | **System-1 结构化决策与路由** | `strands-decider-E2B-gemma4-v2-2611` | 原生 Gemma 4 E2B/E4B/12B/31B 结构化路由/护栏/评分（`noul`/`choice`/`score`），支持 Gemma 4 `vision_tower` 多模态图像输入、KV-Shared 无损末位切片、零拷贝多题共享前缀 SDPA、Metal 4 NAX 与 CUDA SM80 FlashAttention-2（490/490 黄金向量对齐） |
 | **`cohere-asr`** | **语音识别与精准对齐（ASR）** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer 编码器 + 自回归解码器、10 ms 词级强制对齐、单次编码双轨逐字/净化对比与口癖提取 |
@@ -46,7 +46,7 @@
 - **开箱即用的标准协议兼容**（默认监听 `127.0.0.1:8420`）：
   - **OpenAI**：`/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/images/generations`、`/v1/realtime`（OpenAI Realtime GA WebSocket）、`/v1/models`
   - **Anthropic（直连 Claude Code）**：`/v1/messages`（原生 `thinking` / `redacted_thinking`）、`/v1/messages/count_tokens`
-  - **Agent 与多模态媒体**：`/v1/decide`（Strands 文本 + 图像结构化决策）、`/v1/realtime/chat`、`/v1/atd/session`（WS）、`/v1/music/generations`、`/v1/videos/generations`、`/v1/svg/vectorize`、`/v1/svg/trace/stream`、`/v1/jobs/{id}`（SSE 进度流与取消）、`/v1/artifacts/{id}`（异步流式文件传输）、`/v1/state/fork`、`/v1/runtime/status`、`/v1/runtime/models`、`/v1/runtime/models/load`、`/v1/runtime/models/unload`。
+  - **Agent 与多模态媒体**：`/v1/decide`（Strands 文本 + 图像结构化决策）、`/v1/realtime/chat`、`/v1/atd/session`（WS）、`/v1/music/generations`、`/v1/videos/generations`、`/v1/svg/vectorize`、`/v1/svg/trace/stream`、`/v1/jobs/{id}`（SSE 进度流与取消）、`/v1/artifacts/{id}`（异步流式文件传输）、`/v1/state/snapshot`、`/v1/state/{id}/save`、`/v1/state/load`、`/v1/state/saved`、`/v1/state/fork`、`/v1/runtime/status`、`/v1/runtime/models`、`/v1/runtime/models/load`、`/v1/runtime/models/unload`。
 
 ---
 
@@ -164,6 +164,28 @@
 | **Snapshot 双写（PR #6，`share_to_prefix_cache`）** | **端到端验证通过** | Snapshot（40 tokens，527 ms prefill）写入前缀缓存；随后同 header 的普通请求命中（40 cached tokens，1 次命中，0.58 s）；`state_id` 续写复用 41 tokens（0.44 s） |
 
 **如何读这个队列：** M2 Max 没有 Metal 4 NAX 张量核心（`has_nax=false`），单路解码约为 M5 Pro HTTP 单路（`132.2 tok/s` MTP `K=2` / `89.5` 无 MTP）的一半，尽管理论带宽更高。HTTP 并发受会话数限制而非引擎批处理，上方 `B = 4/8` HTTP 聚合**不得**与 M5 Pro 纯引擎行（非 MTP `194.1 / 251.6 tok/s`、MTP `K=1` `213.8 / 315.2 tok/s`）对比。与同机 v0.5.0（`native`、MTP `K=2`：`92.0 tok/s` 解码、接受率 `0.676`，提示词不同）相比，扫描表明 v0.5.5 默认 `K=3` 在无 NAX 时**并非最优**：草稿越深逐 token 接受率越低，多出的验证成本无法收回。官方 `K=3` 默认是在 M5 Pro（Metal 4 NAX）上调优的，那里验证更便宜。**在无 NAX 的 Apple Silicon（M1–M4）上请用 `--draft-depth 1` 或 `2`**（K=2 在随机采样下更稳）。
+
+---
+
+### 6. 超长上下文队列 — Apple M4 Max 128 GB（`546 GB/s`，Metal 3.2）：128K → 1M `PagedQ4Nvme` KV 与持久化 NVMe 快照实测
+
+原始数据：[`2026-12-17-m4-max-qwen4-1m-kv-snapshot.json`](benchmarks/results/2026-12-17-m4-max-qwen4-1m-kv-snapshot.json) — 实测于 **Apple M4 Max 128 GB**（macOS 15.7.3，原生 Metal 3.2 `simdgroup_bfloat8x8` prefill，`has_nax=false`），权重为 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`（加载 `5.59 s`，wired `32.1 GiB`，默认 `auto > 32K` `PagedQ4Nvme`，热池 `16,384` tokens）。
+
+**短上下文与强制冷页溢出基线（`paged_q4_1m_verify --release`）：**
+- **零同步热池提速（`64t`，MTP `K=2`）**：`PagedQ4Nvme` 达 **`115.7 tok/s`**（KV 占 `25.1 MiB`），较 `ContiguousBf16`（`96.0 tok/s`，`39.0 MiB`）**反超 +20.5%** 且 KV 显存再省 **35.6%**，热池未满前零磁盘文件创建。
+- **强制冷页溢出验证（`5,274 tok`，`hot=1,024 tok`，830 个冷页槽）**：Prefill `5.67 s`（`930 tok/s`，KV 仅 `38.5 MiB`），快照保存 **`63.5 ms`**（`54.3 MiB`），冷重载 **`28.7 ms`**（较重算快 **`197.6×`**，`0` 个 overlay 文件），MTP `K=2` 精准召回父缓存（`ORION-7492-SIGMA`）与 CoW 分支（`VEGA-3184-DELTA`），销毁后 `0` 临时文件泄漏。
+
+**单缓存连续递进 `128K → 256K → 512K → 1M`（`1,048,000` tokens）全档位真机实测（`qwen4_1m_context_bench --release`）：**
+
+| 上下文档位 | Tokens | 累计 Prefill（`tok/s`） | KV 内存（RAM+VRAM） | NVMe 冷页 | CoW 分叉 | 解码速度（MTP `K=2`） | 快照保存 | 快照冷重载 | 重载提速 | 早/当档/重载三路大海捞针 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`128K`** | `131,072` | `163.2 s`（**`803.2`**） | **`456.2 MiB`** | `0.86 GiB` | **`11.1 ms`** | **`89.2 tok/s`** | **`103.2 ms`** *（APFS 克隆）* | **`78.2 ms`** *（0 overlay）* | **`2,088×`** | **`3/3 PASS`** *（距 128K）* |
+| **`256K`** | `262,144` | `379.6 s`（**`690.5`**） | **`456.2 MiB`** | `1.72 GiB` | **`12.0 ms`** | **`71.5 tok/s`** | **`904.9 ms`** *（CoW 紧缩）* | **`97.6 ms`** *（0 overlay）* | **`3,891×`** | **`3/3 PASS`** *（距 259K）* |
+| **`512K`** | `524,288` | `933.7 s`（**`561.5`**） | **`456.2 MiB`** | `3.44 GiB` | **`13.4 ms`** | **`66.1 tok/s`** | **`927.2 ms`** *（CoW 紧缩）* | **`167.7 ms`** *（0 overlay）* | **`5,568×`** | **`3/3 PASS`** *（距 521K）* |
+| **`1M`** | **`1,048,000`** | `2,703.5 s`（**`387.6`**） | **`456.2 MiB`** | `6.88 GiB` | **`14.7 ms`** | **`52.6 tok/s`** | **`3,235.8 ms`** *（7.25 GiB）* | **`291.7 ms`** *（0 overlay）* | **`9,268×`** | **`3/3 PASS`** *（距 1,045,207）* |
+
+- **128K 至 1M 全程恒定 `< 0.5 GiB`（`456.2 MiB`）KV 内存**：上下文扩大 8 倍至 **1,048,000 tokens**，常驻 KV RAM+VRAM 零增长，释放后 `0` 临时溢出文件残留。
+- **1M 上下文 291.7 ms 冷重启恢复（`9,268×` 加速）**：持久化快照（`manifest.json` + `BLAKE3` 校验 `state.bin` + 只读 CoW 挂载 `kv_pages.spill` + `tokens.bin`）冷重载时 0 次磁盘写与 0 个 overlay 文件，12 项大海捞针测试（含埋藏于 **1,045,207 tokens** 之前的 NVMe Q4 冷页密码 `ORION-7492-SIGMA`）**12/12（100%）全部精准命中**。
 
 ---
 ## 快速开始

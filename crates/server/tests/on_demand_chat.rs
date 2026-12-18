@@ -113,6 +113,15 @@ impl ModelLoader for MockQwen4Loader {
                     ActorCommand::Fork { reply, .. } => {
                         let _ = reply.send(Err("unused".to_owned()));
                     }
+                    ActorCommand::SaveSnapshot { reply, .. } => {
+                        let _ = reply.send(Err("unused".to_owned()));
+                    }
+                    ActorCommand::LoadSnapshot { reply, .. } => {
+                        let _ = reply.send(Err("unused".to_owned()));
+                    }
+                    ActorCommand::ListSavedSnapshots { reply } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
                     ActorCommand::Shutdown => break,
                 }
             }

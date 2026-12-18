@@ -530,6 +530,10 @@ pub struct ServerConfig {
     /// Optional directory for temporary NVMe cold KV page spill files (default: OS temp dir).
     #[serde(default)]
     pub qwen4_kv_spill_dir: Option<PathBuf>,
+    /// Optional persistent directory for named NVMe KV snapshots
+    /// (`~/.cache/tensa/qwen4-kv-snapshots`).
+    #[serde(default)]
+    pub qwen4_kv_snapshot_dir: Option<PathBuf>,
     /// Optional sustained API rate limit in requests per minute (`None` disables rate limiting).
     #[serde(default)]
     pub rate_limit_rpm: Option<u32>,
@@ -584,6 +588,7 @@ impl fmt::Debug for ServerConfig {
             .field("qwen4_paged_kv_threshold", &self.qwen4_paged_kv_threshold)
             .field("qwen4_kv_hot_tokens", &self.qwen4_kv_hot_tokens)
             .field("qwen4_kv_spill_dir", &self.qwen4_kv_spill_dir)
+            .field("qwen4_kv_snapshot_dir", &self.qwen4_kv_snapshot_dir)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
@@ -712,6 +717,7 @@ impl Default for ServerConfig {
             qwen4_paged_kv_threshold: default_qwen4_paged_kv_threshold(),
             qwen4_kv_hot_tokens: default_qwen4_kv_hot_tokens(),
             qwen4_kv_spill_dir: None,
+            qwen4_kv_snapshot_dir: None,
             rate_limit_rpm: None,
             rate_limit_burst: None,
             cors_allowed_origins: Vec::new(),

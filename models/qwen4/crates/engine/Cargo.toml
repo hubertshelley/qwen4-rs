@@ -15,6 +15,7 @@ default = []
 cuda = ["qwen4-rs-backend/cuda", "dep:tensa-cuda"]
 
 [dependencies]
+blake3.workspace = true
 half.workspace = true
 qwen4-rs-core.workspace = true
 qwen4-rs-backend.workspace = true

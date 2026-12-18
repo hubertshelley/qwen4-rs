@@ -17,6 +17,7 @@ pub mod mtp;
 pub mod nvme_store;
 pub mod paged_kv;
 pub mod session;
+pub mod snapshot;
 pub mod vocab;
 
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
@@ -37,6 +38,11 @@ pub use paged_kv::{
     partition_indices_by_hot_pages, q4_page_bytes,
 };
 pub use session::{BatchedSlotPrep, StreamSession, StreamStepOutcome, slot_sampling_views};
+pub use snapshot::{
+    LoadedSnapshot, ModelFingerprint, QsaLayerSnapshotMeta, SNAPSHOT_SCHEMA_VERSION,
+    SavedSnapshotInfo, SnapshotManifest, default_snapshot_dir, delete_cache_snapshot,
+    list_cache_snapshots, load_cache_snapshot, save_cache_snapshot, validate_snapshot_name,
+};
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};
 
 /// The platform's GPU backend: Apple Metal on macOS when `cuda` feature is inactive.

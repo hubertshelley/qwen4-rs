@@ -22,7 +22,7 @@ All 10 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and
 
 | Model Family | Capability | Default Checkpoint | Key Features |
 | :--- | :--- | :--- | :--- |
-| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, lossless greedy & stochastic (`temp>0`) single-graph Batched MTP (`K∈{0,1,2}`), Per-Row INT8 GDN state (`-74.6%`), Fork/Join dual-branch MoE CUDA Graph, 1-step CPU-GPU overlap, packed prefill, `llguidance` GPU JSON Schema, 6.51 ms `/v1/state/fork` |
+| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, lossless greedy & stochastic (`temp>0`) single-graph Batched MTP (`K∈{0,1,2}`), Per-Row INT8 GDN state (`-74.6%`), **1M-context `PagedQ4Nvme` KV (`456.2 MiB` flat RAM+VRAM)** + **Persistent NVMe KV Snapshots (`291.7 ms` 1M cold reload, `9,268×` vs prefill)**, Fork/Join dual-branch MoE CUDA Graph, 1-step CPU-GPU overlap, `llguidance` GPU JSON Schema, 6.51 ms `/v1/state/fork` |
 | **`fish-realtime`** | **Full-Duplex Realtime Voice** | `realtime1-mini-atd` + `thinker-mlx-4bit` + `VoxCPM2` | End-to-end speech-to-speech voice agent skipping ASR: 320 ms streaming Audio Turn Detection (`ATD`, 26/26 100% parity), 35B-A3B speech-in reasoning + native XML tool calling (`Thinker`), duplex barge-in + `VoxCPM2` 48 kHz streaming TTS, OpenAI Realtime GA WebSocket (`/v1/realtime`) |
 | **`strands-decider`** | **System-1 Decision & Routing** | `strands-decider-E2B-gemma4-v2-2611` | Native Gemma 4 E2B/E4B/12B/31B structured decision, routing, guardrails & scoring (`noul`/`choice`/`score`) with Gemma 4 `vision_tower` multimodal image input, KV-Shared exact tail slicing, zero-copy multi-question shared-prefix SDPA, Metal 4 NAX & CUDA SM80 FlashAttention-2 (490/490 golden parity) |
 | **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, single-encode dual-track verbatim/clean filler diff |
@@ -46,7 +46,7 @@ All 10 model families run natively on **both Apple Metal (Metal 2/3/4 NAX)** and
 - **Drop-In API Compatibility** (default bind `127.0.0.1:8420`):
   - **OpenAI**: `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/generations`, `/v1/realtime` (OpenAI Realtime GA WebSocket), `/v1/models`
   - **Anthropic (Claude Code ready)**: `/v1/messages` (`thinking`, `redacted_thinking`, `signature_delta`), `/v1/messages/count_tokens`
-  - **Agent & Multimodal Media**: `/v1/decide` (Strands System-1 text + image), `/v1/realtime/chat`, `/v1/atd/session` (WS), `/v1/music/generations`, `/v1/videos/generations`, `/v1/svg/vectorize`, `/v1/svg/trace/stream`, `/v1/jobs/{id}` (SSE progress + cancel), `/v1/artifacts/{id}` (zero-copy async file streaming), `/v1/state/fork`, `/v1/runtime/status`, `/v1/runtime/models`, `/v1/runtime/models/load`, `/v1/runtime/models/unload`.
+  - **Agent & Multimodal Media**: `/v1/decide` (Strands System-1 text + image), `/v1/realtime/chat`, `/v1/atd/session` (WS), `/v1/music/generations`, `/v1/videos/generations`, `/v1/svg/vectorize`, `/v1/svg/trace/stream`, `/v1/jobs/{id}` (SSE progress + cancel), `/v1/artifacts/{id}` (zero-copy async file streaming), `/v1/state/snapshot`, `/v1/state/{id}/save`, `/v1/state/load`, `/v1/state/saved`, `/v1/state/fork`, `/v1/runtime/status`, `/v1/runtime/models`, `/v1/runtime/models/load`, `/v1/runtime/models/unload`.
 
 ---
 
@@ -164,6 +164,28 @@ Source: [`2026-12-16-m2-max-qwen4-v0.5.5.json`](benchmarks/results/2026-12-16-m2
 | **Snapshot Dual-Write (PR #6, `share_to_prefix_cache`)** | **Verified end-to-end** | Snapshot (40 tokens, 527 ms prefill) seeds the prefix cache; a subsequent plain request with the identical header hits it (40 cached tokens, 1 hit, 0.58 s wall); `state_id` continuation reuses 41 cached tokens (0.44 s) |
 
 **How to read this cohort:** M2 Max has no Metal 4 NAX tensor cores (`has_nax=false`), so single-stream decode lands at roughly half the M5 Pro HTTP solo figure (`132.2 tok/s` MTP `K=2` / `89.5` no-MTP) despite higher theoretical bandwidth. HTTP concurrency is session-limited rather than engine-batched, so the `B = 4/8` HTTP aggregates above must **not** be compared with the M5 Pro Pure Engine rows (`194.1 / 251.6 tok/s` non-MTP, `213.8 / 315.2 tok/s` MTP `K=1`). Versus the same machine on v0.5.0 (`native`, MTP `K=2`: `92.0 tok/s` decode, acceptance `0.676` on different prompts), the sweep above shows the v0.5.5 default `K=3` is **not** optimal without NAX: deeper drafts accept less per token and the extra verification cost is not recovered. The official `K=3` default was tuned on M5 Pro (Metal 4 NAX), where verification is cheaper. **On non-NAX Apple Silicon (M1–M4), use `--draft-depth 1` or `2`** (K=2 is more stable under stochastic sampling).
+
+---
+
+### 6. Long-Context Cohort — Apple M4 Max 128 GB (`546 GB/s`, Metal 3.2): 128K → 1M `PagedQ4Nvme` KV & Persistent NVMe Snapshots
+
+Source: [`2026-12-17-m4-max-qwen4-1m-kv-snapshot.json`](benchmarks/results/2026-12-17-m4-max-qwen4-1m-kv-snapshot.json) — measured on **Apple M4 Max 128 GB** (macOS 15.7.3, Native Metal 3.2 `simdgroup_bfloat8x8` prefill, `has_nax=false`) with `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (`5.59 s` load, `32.1 GiB` wired, default `auto > 32K` `PagedQ4Nvme` with `16,384`-token GPU hot pool).
+
+**Short-Context & Forced-Spill Baseline (`paged_q4_1m_verify --release`):**
+- **Zero-Sync Hot-Pool Speedup (`64t`, MTP `K=2`)**: `PagedQ4Nvme` reaches **`115.7 tok/s`** (`25.1 MiB` KV) vs `ContiguousBf16` **`96.0 tok/s`** (`39.0 MiB` KV) — **+20.5% faster** with **-35.6% KV memory** and zero NVMe files created before eviction.
+- **Forced-Spill Verification (`5,274 tok`, `hot=1,024 tok`, 830 cold slots)**: Prefill `5.67 s` (`930 tok/s`, `38.5 MiB` KV), snapshot save **`63.5 ms`** (`54.3 MiB`), cold reload **`28.7 ms`** (**`197.6×`** faster than prefill, `0` overlay files), recalling both parent (`ORION-7492-SIGMA`) and CoW-forked (`VEGA-3184-DELTA`) needles under MTP `K=2` with `0` leaked temp files.
+
+**Continuous `128K → 256K → 512K → 1M` (`1,048,000` tokens) Single-Cache Benchmark (`qwen4_1m_context_bench --release`):**
+
+| Context Tier | Tokens | Cum Prefill (`tok/s`) | KV RAM+VRAM | NVMe Spill | CoW Fork | Decode (MTP `K=2`) | Snap Save | Snap Cold Reload | Reload Speedup | Early-2K / Tier / Reload Needles |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`128K`** | `131,072` | `163.2 s` (**`803.2`**) | **`456.2 MiB`** | `0.86 GiB` | **`11.1 ms`** | **`89.2 tok/s`** | **`103.2 ms`** *(APFS clone)* | **`78.2 ms`** *(0 overlay)* | **`2,088×`** | **`3/3 PASS`** *(dist 128K)* |
+| **`256K`** | `262,144` | `379.6 s` (**`690.5`**) | **`456.2 MiB`** | `1.72 GiB` | **`12.0 ms`** | **`71.5 tok/s`** | **`904.9 ms`** *(CoW compact)* | **`97.6 ms`** *(0 overlay)* | **`3,891×`** | **`3/3 PASS`** *(dist 259K)* |
+| **`512K`** | `524,288` | `933.7 s` (**`561.5`**) | **`456.2 MiB`** | `3.44 GiB` | **`13.4 ms`** | **`66.1 tok/s`** | **`927.2 ms`** *(CoW compact)* | **`167.7 ms`** *(0 overlay)* | **`5,568×`** | **`3/3 PASS`** *(dist 521K)* |
+| **`1M`** | **`1,048,000`** | `2,703.5 s` (**`387.6`**) | **`456.2 MiB`** | `6.88 GiB` | **`14.7 ms`** | **`52.6 tok/s`** | **`3,235.8 ms`** *(7.25 GiB)* | **`291.7 ms`** *(0 overlay)* | **`9,268×`** | **`3/3 PASS`** *(dist 1,045,207)* |
+
+- **Flat `< 0.5 GiB` (`456.2 MiB`) KV RAM+VRAM all the way to 1M tokens** (`0` bytes of KV RAM growth from `128K` to `1,048,000` tokens, `0` leaked temp files after drop).
+- **Sub-300 ms Cold-Restart Recovery of 1M Tokens**: Persisted snapshots (`manifest.json` + `BLAKE3`-verified `state.bin` + read-only CoW-mounted `kv_pages.spill` + `tokens.bin`) restore a **1,048,000-token** context in **`291.7 ms`** (**`9,268×`** faster than re-prefill, zero overlay files created on mount) and pass **12/12 (100%)** Needle-in-a-Haystack checks including `ORION-7492-SIGMA` buried **`1,045,207` tokens** back in NVMe cold storage.
 
 ---
 ## Quick Start

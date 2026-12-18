@@ -145,6 +145,7 @@ fn spawn_mock_actor(reply_tokens: Vec<u32>) -> ActorHandle {
                         state_id: id,
                         tokens,
                         prefill_ms: 3.2,
+                        saved: None,
                     }));
                 }
                 ActorCommand::Fork {
@@ -183,6 +184,15 @@ fn spawn_mock_actor(reply_tokens: Vec<u32>) -> ActorHandle {
                 ActorCommand::DeleteState { state_id, reply } => {
                     let removed = states.remove(&state_id).is_some();
                     let _ = reply.send(removed);
+                }
+                ActorCommand::SaveSnapshot { reply, .. } => {
+                    let _ = reply.send(Err("mock actor does not persist snapshots".to_owned()));
+                }
+                ActorCommand::LoadSnapshot { reply, .. } => {
+                    let _ = reply.send(Err("snapshot not found".to_owned()));
+                }
+                ActorCommand::ListSavedSnapshots { reply } => {
+                    let _ = reply.send(Ok(Vec::new()));
                 }
                 ActorCommand::Shutdown => break,
             }
@@ -1525,6 +1535,7 @@ async fn test_should_forward_share_to_prefix_cache_flag_on_snapshot() {
                     state_id: id,
                     tokens: token_ids.len(),
                     prefill_ms: 1.5,
+                    saved: None,
                 }));
             }
         }
@@ -1584,4 +1595,256 @@ async fn test_should_forward_share_to_prefix_cache_flag_on_snapshot() {
     assert_eq!(st_shared, StatusCode::CREATED);
 
     assert_eq!(*observed.lock().await, vec![false, true]);
+}
+
+#[tokio::test]
+async fn test_should_validate_and_serve_persistent_nvme_snapshot_routes() {
+    let make_info = |name: String, tokens: usize| qwen4_rs_engine::SavedSnapshotInfo {
+        name,
+        created_at_unix_secs: 1_700_000_001,
+        processed_tokens: tokens as u32,
+        max_ctx: 65_536,
+        kv_mode: "PagedQ4Nvme".to_owned(),
+        total_disk_bytes: 1_048_576,
+        state_bin_bytes: 262_144,
+        spill_file_bytes: 786_432,
+        token_ids_len: tokens,
+        compatible: true,
+    };
+
+    let (tok, _) = build_test_tokenizer();
+    let (tx, rx) = flume::unbounded::<ActorCommand>();
+    let saved_names = Arc::new(tokio::sync::Mutex::new(HashMap::<String, usize>::new()));
+    let saved_bg = Arc::clone(&saved_names);
+
+    tokio::spawn(async move {
+        let mut states: HashMap<StateId, usize> = HashMap::new();
+        while let Ok(cmd) = rx.recv_async().await {
+            match cmd {
+                ActorCommand::Snapshot {
+                    requested_id,
+                    token_ids,
+                    save_as,
+                    reply,
+                    ..
+                } => {
+                    let id = requested_id.unwrap_or_else(StateId::generate);
+                    let tokens = token_ids.len();
+                    states.insert(id.clone(), tokens);
+                    let saved = if let Some(name) = save_as {
+                        saved_bg.lock().await.insert(name.clone(), tokens);
+                        Some(make_info(name, tokens))
+                    } else {
+                        None
+                    };
+                    let _ = reply.send(Ok(SnapshotResult {
+                        state_id: id,
+                        tokens,
+                        prefill_ms: 2.0,
+                        saved,
+                    }));
+                }
+                ActorCommand::SaveSnapshot {
+                    state_id,
+                    name,
+                    overwrite,
+                    reply,
+                } => {
+                    let Some(&tokens) = states.get(&state_id) else {
+                        let _ = reply.send(Err(format!("state `{state_id}` not found")));
+                        continue;
+                    };
+                    let mut guard = saved_bg.lock().await;
+                    if guard.contains_key(&name) && !overwrite {
+                        let _ = reply.send(Err(format!("snapshot `{name}` already exists")));
+                        continue;
+                    }
+                    guard.insert(name.clone(), tokens);
+                    let _ = reply.send(Ok(make_info(name, tokens)));
+                }
+                ActorCommand::LoadSnapshot {
+                    name,
+                    requested_id,
+                    reply,
+                    ..
+                } => {
+                    let guard = saved_bg.lock().await;
+                    let Some(&tokens) = guard.get(&name) else {
+                        let _ = reply.send(Err(format!("snapshot `{name}` not found")));
+                        continue;
+                    };
+                    let id = requested_id.unwrap_or_else(StateId::generate);
+                    states.insert(id.clone(), tokens);
+                    let _ = reply.send(Ok(SnapshotResult {
+                        state_id: id,
+                        tokens,
+                        prefill_ms: 8.5,
+                        saved: Some(make_info(name, tokens)),
+                    }));
+                }
+                ActorCommand::ListSavedSnapshots { reply } => {
+                    let guard = saved_bg.lock().await;
+                    let list = guard
+                        .iter()
+                        .map(|(name, &tokens)| make_info(name.clone(), tokens))
+                        .collect();
+                    let _ = reply.send(Ok(list));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let tmp_snap_dir = std::env::temp_dir().join(format!(
+        "tensa-server-snap-route-test-{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&tmp_snap_dir).await;
+    tokio::fs::create_dir_all(&tmp_snap_dir)
+        .await
+        .expect("create temp snap dir");
+
+    let actor = ActorHandle::from_parts(
+        tx,
+        EngineInfo {
+            chip_brand: "Apple M4 Max".to_owned(),
+            nax_verified: true,
+            mtp_available: true,
+            mtp_draft_depth: 2,
+            num_layers: 40,
+            vocab_size: 248_320,
+        },
+    );
+    let mut cfg = ServerConfig::default();
+    cfg.qwen4_kv_snapshot_dir = Some(tmp_snap_dir.clone());
+    let state = AppState {
+        config: Arc::new(ArcSwap::from_pointee(cfg.clone())),
+        backend: ChatBackend::Fixed(actor),
+        tokenizer: tok,
+        guidance: None,
+        metrics: Arc::new(ServerMetrics::new()),
+        concurrency: Arc::new(Semaphore::new(cfg.max_concurrency)),
+        rate_limiter: Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg))),
+        store: None,
+    };
+    let app = build_router(state);
+
+    // 1. Path-traversal snapshot names rejected with 400 across all persistence endpoints.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/snapshot",
+        Some(json!({
+            "state_id": "s1",
+            "prompt": "Hello",
+            "saveAs": "../escape"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/load",
+        Some(json!({ "name": "bad/name" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(&app, Method::DELETE, "/v1/state/saved/..bad", None, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Snapshot + immediate `saveAs` returns 201 with persisted summary.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/snapshot",
+        Some(json!({
+            "state_id": "repo-ctx",
+            "prompt": "Hello Tokyo",
+            "saveAs": "repo-v1"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body: {body}");
+    let v: Value = serde_json::from_str(&body).expect("snapshot json");
+    assert_eq!(v["saved"]["name"], "repo-v1");
+
+    // 3. Explicit save of an existing resident handle: duplicate without overwrite -> 400, with
+    //    overwrite -> 201.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/repo-ctx/save",
+        Some(json!({ "name": "repo-v1", "overwrite": false })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/repo-ctx/save",
+        Some(json!({ "name": "repo-v1", "overwrite": true })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body: {body}");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/missing-id/save",
+        Some(json!({ "name": "repo-v2" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 4. List saved snapshots & load back into a fresh state_id.
+    let (st, body) = send_json(&app, Method::GET, "/v1/state/saved", None, None).await;
+    assert_eq!(st, StatusCode::OK, "body: {body}");
+    let list: Value = serde_json::from_str(&body).expect("saved list json");
+    assert_eq!(list["snapshots"][0]["name"], "repo-v1");
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/load",
+        Some(json!({ "name": "repo-v1", "stateId": "restored-1" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body: {body}");
+    let loaded: Value = serde_json::from_str(&body).expect("loaded json");
+    assert_eq!(loaded["stateId"], "restored-1");
+    assert_eq!(loaded["saved"]["name"], "repo-v1");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/state/load",
+        Some(json!({ "name": "does-not-exist" })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 5. Deleting a non-existent persisted snapshot returns 404.
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        "/v1/state/saved/does-not-exist",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let _ = tokio::fs::remove_dir_all(&tmp_snap_dir).await;
 }

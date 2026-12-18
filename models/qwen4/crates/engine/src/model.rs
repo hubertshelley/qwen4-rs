@@ -38,6 +38,10 @@ use crate::{
     },
     paged_kv::{PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PagePartitionPlan, PagedKvConfig, QsaKvMode},
     session::{StreamSession, StreamStepOutcome},
+    snapshot::{
+        LoadedSnapshot, ModelFingerprint, SavedSnapshotInfo, default_snapshot_dir,
+        delete_cache_snapshot, list_cache_snapshots, load_cache_snapshot, save_cache_snapshot,
+    },
     vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
 
@@ -703,6 +707,8 @@ pub struct Qwen4Model<B: Backend> {
     paged_kv_mode: QsaKvMode,
     paged_kv_hot_tokens: u32,
     paged_kv_spill_dir: Option<std::path::PathBuf>,
+    kv_snapshot_dir: std::path::PathBuf,
+    snapshot_fingerprint: ModelFingerprint,
     _residency: Option<B::Residency>,
 }
 
@@ -1302,6 +1308,16 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             .paged_kv_spill_dir
             .clone()
             .or_else(|| std::env::var_os("TENSA_QWEN4_KV_SPILL_DIR").map(std::path::PathBuf::from));
+        let kv_snapshot_dir = opts
+            .kv_snapshot_dir
+            .clone()
+            .unwrap_or_else(default_snapshot_dir);
+        let quant_tag = format!(
+            "dense={}|ple={}|lm={}|vocab={}",
+            dense_bits, opts.ple_bits, opts.lm_head_bits, opts.vocab_filter
+        );
+        let snapshot_fingerprint =
+            ModelFingerprint::compute(&config.text_config, model_dir, &quant_tag);
 
         tracing::info!(
             device = ctx.device_name(),
@@ -1344,6 +1360,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             paged_kv_mode,
             paged_kv_hot_tokens,
             paged_kv_spill_dir,
+            kv_snapshot_dir,
+            snapshot_fingerprint,
             _residency: residency,
         })
     }
@@ -1389,6 +1407,81 @@ impl<B: Backend> Qwen4Model<B> {
     #[must_use]
     pub const fn gdn_state_dtype(&self) -> GdnStateDtype {
         self.gdn_state_dtype
+    }
+
+    /// Returns this model's deterministic KV snapshot compatibility fingerprint.
+    #[must_use]
+    pub const fn snapshot_fingerprint(&self) -> &ModelFingerprint {
+        &self.snapshot_fingerprint
+    }
+
+    /// Returns the root directory used for persisted KV snapshots.
+    #[must_use]
+    pub fn kv_snapshot_dir(&self) -> &Path {
+        &self.kv_snapshot_dir
+    }
+
+    /// Atomically persists `cache` (and optional prefix `token_ids`) as named snapshot `name`
+    /// under `self.kv_snapshot_dir()`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, overwrite-conflict, GPU sync, or filesystem errors.
+    pub fn save_cache_snapshot(
+        &self,
+        cache: &mut ModelCache<B>,
+        token_ids: &[u32],
+        name: &str,
+        overwrite: bool,
+    ) -> Result<SavedSnapshotInfo> {
+        save_cache_snapshot(
+            &*self.ctx,
+            &self.config.text_config,
+            &self.snapshot_fingerprint,
+            cache,
+            self.eos_token_id,
+            token_ids,
+            &self.kv_snapshot_dir,
+            name,
+            overwrite,
+        )
+    }
+
+    /// Loads persisted snapshot `name` from `self.kv_snapshot_dir()` into a ready GPU
+    /// [`ModelCache`] (mounting `kv_pages.spill` read-only with a lazy CoW overlay for
+    /// `PagedQ4Nvme` snapshots).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, missing-snapshot, fingerprint-mismatch, checksum, or IO errors.
+    pub fn load_cache_snapshot(&self, name: &str) -> Result<LoadedSnapshot<B>> {
+        load_cache_snapshot(
+            &*self.ctx,
+            &self.config.text_config,
+            &self.snapshot_fingerprint,
+            &self.kv_snapshot_dir,
+            name,
+            self.paged_kv_spill_dir.as_deref(),
+            Some(self.paged_kv_hot_tokens),
+        )
+    }
+
+    /// Lists all persisted KV snapshots under `self.kv_snapshot_dir()`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates directory read errors.
+    pub fn list_cache_snapshots(&self) -> Result<Vec<SavedSnapshotInfo>> {
+        list_cache_snapshots(&self.kv_snapshot_dir, Some(&self.snapshot_fingerprint))
+    }
+
+    /// Deletes persisted KV snapshot `name` from `self.kv_snapshot_dir()`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or filesystem errors.
+    pub fn delete_cache_snapshot(&self, name: &str) -> Result<bool> {
+        delete_cache_snapshot(&self.kv_snapshot_dir, name)
     }
 
     /// Whether single-graph `K = 2` Batched MTP (`verify3`) is supported on this backend.
