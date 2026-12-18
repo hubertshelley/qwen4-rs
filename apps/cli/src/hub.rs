@@ -1693,8 +1693,8 @@ mod tests {
     use super::{
         ContentRange, DownloadFilter, HubOptions, INDEXTTS_REQUIRED_FILES, find_preset,
         format_bytes, is_complete_model_snapshot, parse_content_range, part_path_for,
-        resolve_or_download_model, should_download_file, validate_endpoint,
-        validate_rel_filename, validate_repo_id, validate_revision, validate_snapshot_sha,
+        resolve_or_download_model, should_download_file, validate_endpoint, validate_rel_filename,
+        validate_repo_id, validate_revision, validate_snapshot_sha,
     };
 
     #[test]

@@ -2654,6 +2654,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         conv_in_buf: B::View<'_>,
         params: PleGateParams,
     ) -> Result<()> {
+        params
+            .hc
+            .checked_mul(params.d)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_ple_gate_norm",
+                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+            })?;
         batch.set_kernel(&self.ple_gate_norm)?;
         batch.set_buffer(0, key_raw)?;
         batch.set_buffer(1, val_raw)?;
@@ -2727,6 +2734,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         conv_in_buf: B::View<'_>,
         params: PleGateParams,
     ) -> Result<()> {
+        params
+            .hc
+            .checked_mul(params.d)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "encode_ple_gate_and_conv",
+                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+            })?;
         self.ple_gate_norm(
             batch,
             key_raw,
