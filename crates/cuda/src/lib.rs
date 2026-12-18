@@ -15,6 +15,7 @@
 mod batch;
 mod buffer;
 mod context;
+mod cublaslt;
 mod graph;
 mod library;
 pub mod model_runtime;

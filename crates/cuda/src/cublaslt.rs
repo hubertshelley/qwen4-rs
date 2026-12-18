@@ -1,0 +1,364 @@
+//! Dynamic-loaded `cublasLtMatmul` FP8 (`CUDA_R_8F_E4M3`) Tensor Core accelerator for Ada Lovelace
+//! (SM89, e.g., NVIDIA L40S) and Hopper+ (SM90/SM120) GPUs (`specs/wan-2.2-fp8-design.md`, §2.1).
+//!
+//! All `unsafe` FFI calls are isolated here behind safe, bounds-checked methods on
+//! [`crate::CudaContext`]. When `libcublasLt.so` is absent or the GPU is pre-SM89, initialization
+//! degrades gracefully and callers fall back to `tensa-ops`'s NVRTC fused FP8 dequant GEMM kernel.
+
+use std::{ffi::c_void, fmt, ptr};
+
+use cudarc::{
+    cublaslt::sys::{self, cublasComputeType_t, cublasLtHandle_t, cudaDataType_t},
+    driver::{CudaStream, sys as cu_sys},
+};
+use tensa_core::{BackendError, Result};
+
+/// Workspace allocated once per `CublasLtFp8` handle for cuBLASLt heuristic algorithm search (32
+/// MiB).
+const CUBLASLT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Owned `cublasLtHandle_t` + reusable device workspace for native SM89+ FP8 E4M3 Tensor Core GEMM.
+pub(crate) struct CublasLtFp8 {
+    handle: cublasLtHandle_t,
+    workspace_ptr: cu_sys::CUdeviceptr,
+    workspace_bytes: usize,
+}
+
+// SAFETY: Access to `CublasLtFp8` is serialized under a `Mutex` on `CudaContext`, and cuBLASLt
+// handles are valid across host threads bound to the same CUDA context.
+#[allow(unsafe_code)]
+unsafe impl Send for CublasLtFp8 {}
+
+impl fmt::Debug for CublasLtFp8 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CublasLtFp8")
+            .field("workspace_mib", &(self.workspace_bytes / (1024 * 1024)))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CublasLtFp8 {
+    fn drop(&mut self) {
+        // SAFETY: `workspace_ptr` and `handle` were created by `cuMemAlloc_v2` and
+        // `cublasLtCreate` on the active CUDA context and are destroyed once on drop.
+        #[allow(unsafe_code)]
+        unsafe {
+            if self.workspace_ptr != 0 {
+                let _ = cu_sys::cuMemFree_v2(self.workspace_ptr);
+                self.workspace_ptr = 0;
+            }
+            if !self.handle.is_null() {
+                let _ = sys::cublasLtDestroy(self.handle);
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl CublasLtFp8 {
+    /// Attempts to dynamically load `libcublasLt.so` and initialize an FP8 Tensor Core handle.
+    ///
+    /// Returns `Ok(None)` when `libcublasLt.so` is unavailable on the host so callers can fall
+    /// back seamlessly to NVRTC kernels.
+    pub(crate) fn try_new() -> Result<Option<Self>> {
+        // SAFETY: probing for libcublasLt only attempts dynamic loading.
+        #[allow(unsafe_code)]
+        let present = unsafe { sys::is_culib_present() };
+        if !present {
+            return Ok(None);
+        }
+
+        let mut handle: cublasLtHandle_t = ptr::null_mut();
+        // SAFETY: `handle` is a valid out-pointer and CUDA context is bound on this thread.
+        #[allow(unsafe_code)]
+        let st = unsafe { sys::cublasLtCreate(&raw mut handle) };
+        if st != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS || handle.is_null() {
+            return Ok(None);
+        }
+
+        let mut workspace_ptr: cu_sys::CUdeviceptr = 0;
+        // SAFETY: allocates a contiguous 32 MiB device workspace owned by `Self`.
+        #[allow(unsafe_code)]
+        let alloc_st =
+            unsafe { cu_sys::cuMemAlloc_v2(&raw mut workspace_ptr, CUBLASLT_WORKSPACE_BYTES) };
+        if alloc_st != cu_sys::CUresult::CUDA_SUCCESS {
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = sys::cublasLtDestroy(handle);
+            }
+            return Err(BackendError::CreationFailed(format!(
+                "cuMemAlloc_v2 for cublasLt workspace ({CUBLASLT_WORKSPACE_BYTES} B) failed: \
+                 {alloc_st:?}"
+            )));
+        }
+
+        Ok(Some(Self {
+            handle,
+            workspace_ptr,
+            workspace_bytes: CUBLASLT_WORKSPACE_BYTES,
+        }))
+    }
+
+    /// Executes row-major `Y[M, N] = (X[M, K] * x_scale) @ (W[N, K] * w_scale)^T` on Ada/Hopper+
+    /// `F8E4M3` Tensor Cores with FP32 accumulation and `BF16` output (`CUDA_R_16BF`).
+    ///
+    /// Column-major mapping: `D_col[N, M] = W_col[K, N]^T @ X_col[K, M]`, satisfying Ada's
+    /// required `TN` layout (`OP_T` on `A = W`, `OP_N` on `B = X`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fp8_gemm_bf16(
+        &self,
+        stream: &CudaStream,
+        x_fp8_ptr: cu_sys::CUdeviceptr,
+        w_fp8_ptr: cu_sys::CUdeviceptr,
+        x_scale_ptr: cu_sys::CUdeviceptr,
+        w_scale_ptr: cu_sys::CUdeviceptr,
+        bias_bf16_ptr: Option<cu_sys::CUdeviceptr>,
+        out_bf16_ptr: cu_sys::CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let m_i64 = i64::try_from(m).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_bf16",
+            reason: format!("m={m} overflows i64"),
+        })?;
+        let n_i64 = i64::try_from(n).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_bf16",
+            reason: format!("n={n} overflows i64"),
+        })?;
+        let k_i64 = i64::try_from(k).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_bf16",
+            reason: format!("k={k} overflows i64"),
+        })?;
+
+        let check = |op: &'static str, st: sys::cublasStatus_t| -> Result<()> {
+            if st == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                Ok(())
+            } else {
+                Err(BackendError::Execution(format!(
+                    "cublasLt {op} failed with status {st:?} (m={m}, n={n}, k={k})"
+                )))
+            }
+        };
+
+        // SAFETY: All device pointers have been bounds-checked by the caller, descriptors are
+        // created and unconditionally destroyed before returning, and `stream` belongs to the same
+        // CUDA context as `self.handle`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut matmul_desc: sys::cublasLtMatmulDesc_t = ptr::null_mut();
+            let mut a_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+            let mut b_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+            let mut d_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+            let mut pref: sys::cublasLtMatmulPreference_t = ptr::null_mut();
+
+            let res = (|| -> Result<()> {
+                check(
+                    "MatmulDescCreate",
+                    sys::cublasLtMatmulDescCreate(
+                        &raw mut matmul_desc,
+                        cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        cudaDataType_t::CUDA_R_32F,
+                    ),
+                )?;
+                let op_t: i32 = 1; // CUBLAS_OP_T
+                let op_n: i32 = 0; // CUBLAS_OP_N
+                let fast_accum: i8 = 1;
+                let a_scale_void = w_scale_ptr as *const c_void;
+                let b_scale_void = x_scale_ptr as *const c_void;
+
+                check(
+                    "TRANSA",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                        (&raw const op_t).cast::<c_void>(),
+                        std::mem::size_of_val(&op_t),
+                    ),
+                )?;
+                check(
+                    "TRANSB",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                        (&raw const op_n).cast::<c_void>(),
+                        std::mem::size_of_val(&op_n),
+                    ),
+                )?;
+                check(
+                    "FAST_ACCUM",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                        (&raw const fast_accum).cast::<c_void>(),
+                        std::mem::size_of_val(&fast_accum),
+                    ),
+                )?;
+                check(
+                    "A_SCALE_POINTER",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        (&raw const a_scale_void).cast::<c_void>(),
+                        std::mem::size_of_val(&a_scale_void),
+                    ),
+                )?;
+                check(
+                    "B_SCALE_POINTER",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                        (&raw const b_scale_void).cast::<c_void>(),
+                        std::mem::size_of_val(&b_scale_void),
+                    ),
+                )?;
+                if let Some(bias_ptr) = bias_bf16_ptr {
+                    let epilogue = sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                    let bias_void = bias_ptr as *const c_void;
+                    let bias_dt = cudaDataType_t::CUDA_R_16BF;
+                    check(
+                        "EPILOGUE",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                            (&raw const epilogue).cast::<c_void>(),
+                            std::mem::size_of_val(&epilogue),
+                        ),
+                    )?;
+                    check(
+                        "BIAS_POINTER",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                            (&raw const bias_void).cast::<c_void>(),
+                            std::mem::size_of_val(&bias_void),
+                        ),
+                    )?;
+                    check(
+                        "BIAS_DATA_TYPE",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                            (&raw const bias_dt).cast::<c_void>(),
+                            std::mem::size_of_val(&bias_dt),
+                        ),
+                    )?;
+                }
+
+                // Col-major layouts: A = W[K, N] (ld=K), B = X[K, M] (ld=K), D = Y[N, M] (ld=N).
+                check(
+                    "LayoutA",
+                    sys::cublasLtMatrixLayoutCreate(
+                        &raw mut a_desc,
+                        cudaDataType_t::CUDA_R_8F_E4M3,
+                        k_i64 as u64,
+                        n_i64 as u64,
+                        k_i64,
+                    ),
+                )?;
+                check(
+                    "LayoutB",
+                    sys::cublasLtMatrixLayoutCreate(
+                        &raw mut b_desc,
+                        cudaDataType_t::CUDA_R_8F_E4M3,
+                        k_i64 as u64,
+                        m_i64 as u64,
+                        k_i64,
+                    ),
+                )?;
+                check(
+                    "LayoutD",
+                    sys::cublasLtMatrixLayoutCreate(
+                        &raw mut d_desc,
+                        cudaDataType_t::CUDA_R_16BF,
+                        n_i64 as u64,
+                        m_i64 as u64,
+                        n_i64,
+                    ),
+                )?;
+
+                check(
+                    "PreferenceCreate",
+                    sys::cublasLtMatmulPreferenceCreate(&raw mut pref),
+                )?;
+                let ws_bytes = self.workspace_bytes;
+                check(
+                    "MAX_WORKSPACE_BYTES",
+                    sys::cublasLtMatmulPreferenceSetAttribute(
+                        pref,
+                        sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                        (&raw const ws_bytes).cast::<c_void>(),
+                        std::mem::size_of_val(&ws_bytes),
+                    ),
+                )?;
+
+                let mut heur =
+                    std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
+                let mut returned_results: i32 = 0;
+                check(
+                    "AlgoGetHeuristic",
+                    sys::cublasLtMatmulAlgoGetHeuristic(
+                        self.handle,
+                        matmul_desc,
+                        a_desc,
+                        b_desc,
+                        d_desc,
+                        d_desc,
+                        pref,
+                        1,
+                        heur.as_mut_ptr(),
+                        &raw mut returned_results,
+                    ),
+                )?;
+                if returned_results <= 0 {
+                    return Err(BackendError::Execution(format!(
+                        "cublasLt found no FP8 E4M3 algorithm for m={m}, n={n}, k={k}"
+                    )));
+                }
+                let heur = heur.assume_init();
+
+                let alpha: f32 = 1.0;
+                let beta: f32 = 0.0;
+                check(
+                    "Matmul",
+                    sys::cublasLtMatmul(
+                        self.handle,
+                        matmul_desc,
+                        (&raw const alpha).cast::<c_void>(),
+                        w_fp8_ptr as *const c_void,
+                        a_desc,
+                        x_fp8_ptr as *const c_void,
+                        b_desc,
+                        (&raw const beta).cast::<c_void>(),
+                        out_bf16_ptr as *const c_void,
+                        d_desc,
+                        out_bf16_ptr as *mut c_void,
+                        d_desc,
+                        &raw const heur.algo,
+                        self.workspace_ptr as *mut c_void,
+                        self.workspace_bytes,
+                        stream.cu_stream().cast(),
+                    ),
+                )?;
+                Ok(())
+            })();
+
+            if !pref.is_null() {
+                let _ = sys::cublasLtMatmulPreferenceDestroy(pref);
+            }
+            if !d_desc.is_null() {
+                let _ = sys::cublasLtMatrixLayoutDestroy(d_desc);
+            }
+            if !b_desc.is_null() {
+                let _ = sys::cublasLtMatrixLayoutDestroy(b_desc);
+            }
+            if !a_desc.is_null() {
+                let _ = sys::cublasLtMatrixLayoutDestroy(a_desc);
+            }
+            if !matmul_desc.is_null() {
+                let _ = sys::cublasLtMatmulDescDestroy(matmul_desc);
+            }
+            res
+        }
+    }
+}

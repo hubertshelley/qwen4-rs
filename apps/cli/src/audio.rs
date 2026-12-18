@@ -446,6 +446,12 @@ pub struct VideoCliOptions {
     pub last_image: Option<PathBuf>,
     pub loop_image: bool,
     pub conditioning_strength: Option<f32>,
+    pub width: Option<usize>,
+    pub height: Option<usize>,
+    pub steps: Option<usize>,
+    pub guidance_scale: Option<f32>,
+    pub negative_prompt: Option<String>,
+    pub shift: Option<f32>,
     pub model: Option<String>,
     pub keep_alive: Option<String>,
     pub output: PathBuf,
@@ -494,6 +500,27 @@ pub async fn run_video(opts: VideoCliOptions) -> Result<()> {
         }
         if let Some(s) = opts.conditioning_strength {
             obj.insert("conditioningStrength".to_owned(), serde_json::json!(s));
+        }
+        if let Some(w) = opts.width {
+            obj.insert("width".to_owned(), serde_json::json!(w));
+        }
+        if let Some(h) = opts.height {
+            obj.insert("height".to_owned(), serde_json::json!(h));
+        }
+        if let Some(steps) = opts.steps {
+            obj.insert("steps".to_owned(), serde_json::json!(steps));
+        }
+        if let Some(gs) = opts.guidance_scale {
+            obj.insert("guidanceScale".to_owned(), serde_json::json!(gs));
+        }
+        if let Some(ref neg) = opts.negative_prompt {
+            obj.insert(
+                "negativePrompt".to_owned(),
+                serde_json::Value::String(neg.clone()),
+            );
+        }
+        if let Some(shift) = opts.shift {
+            obj.insert("shift".to_owned(), serde_json::json!(shift));
         }
     }
     let url = format!("{base}/v1/videos/generations");

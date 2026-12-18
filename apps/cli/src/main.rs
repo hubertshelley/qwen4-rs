@@ -156,6 +156,13 @@ struct ServeArgs {
     /// Model ID exposed in `/v1/runtime/models` for LTX-2.5 video generation.
     #[arg(long, default_value = "ltx-2.5")]
     video_model_id: String,
+    /// Optional Wan 2.2 FP8 / TI2V-5B local checkpoint directory (auto-detects `WAN_MODELS_DIR`
+    /// and Hugging Face cache).
+    #[arg(long, env = "WAN_MODELS_DIR")]
+    wan_model_dir: Option<PathBuf>,
+    /// Model ID exposed for explicit `--wan-model-dir`.
+    #[arg(long, default_value = "wan-2.2-fp8")]
+    wan_model_id: String,
     /// Optional FLUX.1-schnell local checkpoint directory (auto-detects `FLUX_MODELS_DIR`).
     #[arg(long, env = "FLUX_MODELS_DIR")]
     image_model_dir: Option<PathBuf>,
@@ -383,23 +390,42 @@ enum Command {
         #[arg(long, short, default_value = "song.wav")]
         output: PathBuf,
     },
-    /// Video + audio generation (LTX-2.5) backed by `tensa serve` (`/v1/videos/generations`).
+    /// Video generation (LTX-2.5 audio-video or Wan 2.2 FP8 / TI2V-5B T2V+I2V) backed by
+    /// `tensa serve` (`/v1/videos/generations`).
     Video {
         /// Video scene description prompt.
         prompt: String,
-        /// Quality preset (`draft`, `balanced`, `cinema`).
+        /// Quality preset for LTX-2.5 (`draft`, `balanced`, `cinema`).
         #[arg(long, default_value = "balanced")]
         quality: String,
-        /// Number of pixel video frames (`8 * k + 1`, e.g. 25, 49, 97, 121).
+        /// Output pixel width (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+        #[arg(long)]
+        width: Option<usize>,
+        /// Output pixel height (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+        #[arg(long)]
+        height: Option<usize>,
+        /// Number of pixel video frames (`8*k+1` for LTX-2.5; `4*k+1` for Wan 2.2).
         #[arg(long, default_value_t = 49)]
         frames: usize,
         /// Output frame rate in Hz.
         #[arg(long, default_value_t = 24.0)]
         fps: f32,
+        /// Denoising steps for Wan 2.2 (`4..=100`, default `8` for FP8 LoRA / `20` for 5B).
+        #[arg(long)]
+        steps: Option<usize>,
+        /// Classifier-free guidance scale for Wan 2.2 (`1.0` for distilled LoRA, `5.0` standard).
+        #[arg(long)]
+        guidance_scale: Option<f32>,
+        /// Negative prompt for Wan 2.2 classifier-free guidance.
+        #[arg(long)]
+        negative_prompt: Option<String>,
+        /// FlowMatch timestep shift for Wan 2.2 (default `5.0`).
+        #[arg(long)]
+        shift: Option<f32>,
         /// Random seed.
         #[arg(long, default_value_t = 10)]
         seed: u64,
-        /// Disable synchronized 48 kHz stereo audio generation.
+        /// Disable synchronized 48 kHz stereo audio generation (LTX-2.5).
         #[arg(long)]
         no_audio: bool,
         /// Optional first-frame keyframe image path (PNG/JPEG/WebP) for Image-to-Video (I2V).
@@ -414,7 +440,7 @@ enum Command {
         /// Keyframe conditioning strength in `(0.0, 1.0]` (default `0.95`).
         #[arg(long)]
         conditioning_strength: Option<f32>,
-        /// Model ID override (defaults to the registered video model).
+        /// Model ID override (`wan-2.2-fp8`, `wan-2.2-5b`, `ltx-2.5`).
         #[arg(long, short)]
         model: Option<String>,
         /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
@@ -770,8 +796,14 @@ async fn main() -> Result<()> {
         Command::Video {
             prompt,
             quality,
+            width,
+            height,
             frames,
             fps,
+            steps,
+            guidance_scale,
+            negative_prompt,
+            shift,
             seed,
             no_audio,
             image,
@@ -794,6 +826,12 @@ async fn main() -> Result<()> {
                 last_image,
                 loop_image,
                 conditioning_strength,
+                width,
+                height,
+                steps,
+                guidance_scale,
+                negative_prompt,
+                shift,
                 model,
                 keep_alive,
                 output,
@@ -1095,6 +1133,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             music_model_id: args.music_model_id,
             video_model_dir: args.video_model_dir,
             video_model_id: args.video_model_id,
+            wan_model_dir: args.wan_model_dir,
+            wan_model_id: args.wan_model_id,
             image_model_dir: args.image_model_dir,
             image_model_id: args.image_model_id,
             svg_model_dir: args.svg_model_dir,

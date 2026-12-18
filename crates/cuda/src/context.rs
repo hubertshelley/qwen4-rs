@@ -11,12 +11,13 @@ use cudarc::driver::{
 };
 use tensa_core::{
     Backend, BackendError, BatchOptions, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
-    KernelLibrary, Placement, ResidencySet, Result,
+    DeviceView, KernelLibrary, Placement, ResidencySet, Result,
 };
 
 use crate::{
     batch::{BatchStorage, CommandBatch},
     buffer::{Allocation, CudaBuffer, CudaView},
+    cublaslt::CublasLtFp8,
     graph::GraphCache,
     library,
 };
@@ -141,6 +142,7 @@ pub struct CudaContext {
     // Dropped first: the cached graphs reference loaded modules' functions.
     graphs: Arc<Mutex<GraphCache>>,
     batch_pool: Arc<Mutex<Option<BatchStorage>>>,
+    cublaslt: Mutex<Option<CublasLtFp8>>,
     ctx: Arc<DriverContext>,
     stream: Arc<CudaStream>,
     device_name: String,
@@ -251,6 +253,7 @@ impl CudaContext {
                 graphs_enabled,
             ))),
             batch_pool: Arc::new(Mutex::new(None)),
+            cublaslt: Mutex::new(None),
             ctx,
             stream,
             device_name,
@@ -272,6 +275,116 @@ impl CudaContext {
     #[must_use]
     pub const fn sm_count(&self) -> u32 {
         self.sm_count
+    }
+
+    /// Whether the GPU supports native `F8E4M3` Tensor Cores (Ada Lovelace SM89+ / Hopper SM90+ /
+    /// Blackwell SM120+).
+    #[must_use]
+    pub const fn supports_fp8_tensor_cores(&self) -> bool {
+        let (major, minor) = self.compute_capability;
+        major > 8 || (major == 8 && minor >= 9)
+    }
+
+    /// Executes native SM89+ `cublasLtMatmul` with `CUDA_R_8F_E4M3` inputs, FP32 accumulation, and
+    /// `CUDA_R_16BF` output on the context's stream (`specs/wan-2.2-fp8-design.md`, §2.1).
+    ///
+    /// Returns `Ok(true)` when executed on `cublasLt` FP8 Tensor Cores, or `Ok(false)` when
+    /// `libcublasLt.so` is unavailable or the device is pre-SM89 (caller should fall back to
+    /// `fp8_gemm_bf16`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on bounds violation or cuBLASLt execution failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_cublaslt_fp8_gemm_bf16(
+        &self,
+        x_fp8: CudaView<'_>,
+        w_fp8: CudaView<'_>,
+        x_scale: CudaView<'_>,
+        w_scale: CudaView<'_>,
+        bias_bf16: Option<CudaView<'_>>,
+        out_bf16: CudaView<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        if !self.supports_fp8_tensor_cores()
+            || !k.is_multiple_of(16)
+            || !n.is_multiple_of(16)
+            || m == 0
+            || n == 0
+            || k == 0
+        {
+            return Ok(false);
+        }
+        let x_need = m.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_bf16",
+            reason: "x_fp8 size overflow".to_owned(),
+        })?;
+        let w_need = n.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_bf16",
+            reason: "w_fp8 size overflow".to_owned(),
+        })?;
+        let y_need = m
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_fp8_gemm_bf16",
+                reason: "out_bf16 size overflow".to_owned(),
+            })?;
+        if x_fp8.len_bytes() < x_need
+            || w_fp8.len_bytes() < w_need
+            || out_bf16.len_bytes() < y_need
+            || x_scale.len_bytes() < 4
+            || w_scale.len_bytes() < 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "cublaslt_fp8_gemm_bf16",
+                reason: "device buffer too small for FP8 GEMM dimensions".to_owned(),
+            });
+        }
+        if let Some(b) = bias_bf16 {
+            let b_need = n.checked_mul(2).ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_fp8_gemm_bf16",
+                reason: "bias size overflow".to_owned(),
+            })?;
+            if b.len_bytes() < b_need {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "cublaslt_fp8_gemm_bf16",
+                    reason: "bias buffer too small".to_owned(),
+                });
+            }
+        }
+
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+
+        let mut guard = self
+            .cublaslt
+            .lock()
+            .map_err(|_| BackendError::Execution("cublasLt handle mutex poisoned".to_owned()))?;
+        if guard.is_none() {
+            match CublasLtFp8::try_new()? {
+                Some(h) => *guard = Some(h),
+                None => return Ok(false),
+            }
+        }
+        let Some(handle) = guard.as_ref() else {
+            return Ok(false);
+        };
+        handle.fp8_gemm_bf16(
+            &self.stream,
+            x_fp8.device_ptr(),
+            w_fp8.device_ptr(),
+            x_scale.device_ptr(),
+            w_scale.device_ptr(),
+            bias_bf16.map(|b| b.device_ptr()),
+            out_bf16.device_ptr(),
+            m,
+            n,
+            k,
+        )?;
+        Ok(true)
     }
 
     /// Compiles and loads a [`CudaSourceBundle`] via NVRTC into an isolated [`CudaLibrary`].

@@ -4917,6 +4917,8 @@ dependencies = [
  "unlimited-svg-core",
  "url",
  "voxcpm-rs-core",
+ "wan-core",
+ "wan-pipeline",
 ]
 
 [[package]]
@@ -5046,6 +5048,8 @@ dependencies = [
  "unlimited-svg-core",
  "uuid",
  "voxcpm-rs-core",
+ "wan-core",
+ "wan-pipeline",
 ]
 
 [[package]]
@@ -5884,6 +5888,69 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wan-core"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "wan-dit"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "tensa-core",
+ "tracing",
+ "wan-core",
+]
+
+[[package]]
+name = "wan-pipeline"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "tempfile",
+ "tensa-core",
+ "tracing",
+ "wan-core",
+ "wan-dit",
+ "wan-umt5",
+ "wan-vae",
+]
+
+[[package]]
+name = "wan-umt5"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "tensa-core",
+ "tokenizers 0.23.2",
+ "tracing",
+ "wan-core",
+]
+
+[[package]]
+name = "wan-vae"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "tensa-core",
+ "tracing",
+ "wan-core",
 ]
 
 [[package]]

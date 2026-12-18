@@ -112,6 +112,11 @@ pub struct SharedBf16Ops {
     add_scaled_bf16: ComputePipeline,
     f32_to_bf16: ComputePipeline,
     bf16_to_f32: ComputePipeline,
+    fp8_e4m3_to_bf16: ComputePipeline,
+    fp8_e4m3_to_f32: ComputePipeline,
+    fp8_gemv_bf16: ComputePipeline,
+    fp8_gemm_bf16: ComputePipeline,
+    fp8_gemm_bf16_bm64: ComputePipeline,
 }
 
 impl std::fmt::Debug for SharedBf16Ops {
@@ -229,6 +234,11 @@ impl SharedBf16Ops {
             add_scaled_bf16: lib.pipeline("add_scaled_bf16")?,
             f32_to_bf16: lib.pipeline("f32_to_bf16")?,
             bf16_to_f32: lib.pipeline("bf16_to_f32")?,
+            fp8_e4m3_to_bf16: lib.pipeline("fp8_e4m3_to_bf16")?,
+            fp8_e4m3_to_f32: lib.pipeline("fp8_e4m3_to_f32")?,
+            fp8_gemv_bf16: lib.pipeline("fp8_gemv_bf16")?,
+            fp8_gemm_bf16: lib.pipeline("fp8_gemm_bf16")?,
+            fp8_gemm_bf16_bm64: lib.pipeline("fp8_gemm_bf16_bm64")?,
             lib,
             dummy_buf,
         })
@@ -387,6 +397,165 @@ impl SharedBf16Ops {
             batch.set_bytes(7, &has_bias);
             batch.dispatch_threadgroups(grid, (128, 1, 1));
         }
+        Ok(())
+    }
+
+    /// Encodes on-the-fly FP8 (`F8E4M3`) linear projection:
+    /// `y[m, n] = (x[m, k] @ weight_fp8[n, k]^T) * scale + bias[n]`.
+    ///
+    /// Decodes 1-byte `F8E4M3` weights on-the-fly in Metal threadgroup memory without duplicating
+    /// weights to BF16 (`specs/wan-2.2-fp8-design.md`, §2.1).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight_fp8: &SharedBuffer,
+        scales: &SharedBuffer,
+        bias: Option<&SharedBuffer>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+        per_channel_scale: bool,
+    ) -> Result<()> {
+        check_bf16_bounds("linear_fp8_bf16.x", x, m, k)?;
+        check_bf16_bounds("linear_fp8_bf16.y", y, m, n)?;
+        let w_need = n.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "linear_fp8_bf16",
+            reason: "weight size overflow".to_owned(),
+        })?;
+        if weight_fp8.byte_len() < w_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "linear_fp8_bf16",
+                reason: format!(
+                    "weight buffer too small ({} < {w_need} bytes)",
+                    weight_fp8.byte_len()
+                ),
+            });
+        }
+        let s_need = if per_channel_scale { n * 4 } else { 4 };
+        if scales.byte_len() < s_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "linear_fp8_bf16",
+                reason: format!(
+                    "scale buffer too small ({} < {s_need} bytes)",
+                    scales.byte_len()
+                ),
+            });
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let m_u = to_u32("linear_fp8_bf16.m", m)?;
+        let k_u = to_u32("linear_fp8_bf16.k", k)?;
+        let n_u = to_u32("linear_fp8_bf16.n", n)?;
+        let scale_mode = u32::from(per_channel_scale);
+        let (bias_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+        if m == 1 {
+            batch.set_pipeline(&self.fp8_gemv_bf16);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight_fp8, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, bias_buf, 0);
+            batch.set_slice(4, y);
+            batch.set_bytes(5, &k_u);
+            batch.set_bytes(6, &n_u);
+            batch.set_bytes(7, &has_bias);
+            batch.set_bytes(8, &scale_mode);
+            batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        } else {
+            let (pso, grid) = if m >= 64 && n >= 64 && (m.is_multiple_of(64) || m % 64 > 32) {
+                (
+                    &self.fp8_gemm_bf16_bm64,
+                    (n.div_ceil(64), m.div_ceil(64), 1),
+                )
+            } else {
+                (&self.fp8_gemm_bf16, (n.div_ceil(32), m.div_ceil(32), 1))
+            };
+            batch.set_pipeline(pso);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight_fp8, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, bias_buf, 0);
+            batch.set_slice(4, y);
+            batch.set_bytes(5, &m_u);
+            batch.set_bytes(6, &k_u);
+            batch.set_bytes(7, &n_u);
+            batch.set_bytes(8, &has_bias);
+            batch.set_bytes(9, &scale_mode);
+            batch.dispatch_threadgroups(grid, (128, 1, 1));
+        }
+        Ok(())
+    }
+
+    /// Elementwise FP8 (`F8E4M3`) -> BF16 dequantization (`count = rows * k_dim`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_to_bf16(
+        &self,
+        batch: &ScopedBatch,
+        src_fp8: BufferSlice<'_>,
+        scales: &SharedBuffer,
+        dst_bf16: BufferSlice<'_>,
+        k_dim: usize,
+        count: usize,
+        per_channel_scale: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let k_u = to_u32("fp8_to_bf16.k_dim", k_dim.max(1))?;
+        let c_u = to_u32("fp8_to_bf16.count", count)?;
+        let scale_mode = u32::from(per_channel_scale);
+        batch.set_pipeline(&self.fp8_e4m3_to_bf16);
+        batch.set_slice(0, src_fp8);
+        batch.set_buffer(1, scales, 0);
+        batch.set_slice(2, dst_bf16);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &c_u);
+        batch.set_bytes(5, &scale_mode);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Elementwise FP8 (`F8E4M3`) -> F32 dequantization (`count = rows * k_dim`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_to_f32(
+        &self,
+        batch: &ScopedBatch,
+        src_fp8: BufferSlice<'_>,
+        scales: &SharedBuffer,
+        dst_f32: BufferSlice<'_>,
+        k_dim: usize,
+        count: usize,
+        per_channel_scale: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let k_u = to_u32("fp8_to_f32.k_dim", k_dim.max(1))?;
+        let c_u = to_u32("fp8_to_f32.count", count)?;
+        let scale_mode = u32::from(per_channel_scale);
+        batch.set_pipeline(&self.fp8_e4m3_to_f32);
+        batch.set_slice(0, src_fp8);
+        batch.set_buffer(1, scales, 0);
+        batch.set_slice(2, dst_f32);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &c_u);
+        batch.set_bytes(5, &scale_mode);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
         Ok(())
     }
 
@@ -1519,6 +1688,116 @@ mod tests {
                     assert!(
                         (got - ref_val).abs() <= tol,
                         "metal3 bf16_gemm ({m}x{k}x{n}, bias={with_bias}) ({r},{c}): got={got} \
+                         ref={ref_val}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_match_cpu_reference_for_fp8_dequant_gemv_and_gemm() {
+        use half::bf16;
+        use tensa_core::{f8e4m3_to_f32, f32_to_f8e4m3};
+
+        let ctx = Arc::new(MetalContext::new().expect("metal context"));
+        let rt = ModelMetalRuntime::from_shared(Arc::clone(&ctx), &TENSA_OPS_METALLIB, "bf16_gemv")
+            .expect("runtime");
+        let ops = SharedBf16Ops::for_runtime(&rt).expect("ops");
+
+        // 1. Bit-exact GPU fp8_to_f32 across all 256 F8E4M3 byte encodings!
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let src_buf = rt.buffer_from_slice(&all_bytes).expect("all bytes");
+        let unit_scale = rt.buffer_from_slice(&[1.0_f32]).expect("scale");
+        let dst_f32 = rt.alloc_buffer(256 * 4).expect("dst f32");
+        let batch = rt.begin_batch().expect("batch");
+        ops.fp8_to_f32(
+            &batch,
+            src_buf.as_slice(),
+            &unit_scale,
+            dst_f32.as_slice(),
+            256,
+            256,
+            false,
+        )
+        .expect("fp8_to_f32");
+        batch.commit_and_wait().expect("commit");
+        let gpu_f32: Vec<f32> = dst_f32.read_vec(0, 256).expect("read");
+        for (i, &g) in gpu_f32.iter().enumerate() {
+            let cpu = f8e4m3_to_f32(i as u8);
+            if cpu.is_nan() {
+                assert!(g.is_nan(), "expected NaN for 0x{i:02X}, got {g}");
+            } else {
+                assert_eq!(
+                    g.to_bits(),
+                    cpu.to_bits(),
+                    "bit mismatch for 0x{i:02X}: gpu={g} cpu={cpu}"
+                );
+            }
+        }
+
+        // 2. FP8 GEMV (M=1), unaligned GEMM (M=37, per-channel), and BM64 GEMM (M=64, per-tensor).
+        let shapes = [
+            (1usize, 128usize, 64usize, false, true),
+            (37, 131, 71, true, true),
+            (64, 128, 64, false, true),
+        ];
+        for (m, k, n, per_ch, with_bias) in shapes {
+            let x_bf: Vec<u16> = (0..m * k)
+                .map(|i| bf16::from_f32(((i % 19) as f32 - 9.0) * 0.06).to_bits())
+                .collect();
+            let w_fp8: Vec<u8> = (0..n * k)
+                .map(|i| f32_to_f8e4m3(((i % 23) as f32 - 11.0) * 0.45))
+                .collect();
+            let scales_f32: Vec<f32> = if per_ch {
+                (0..n).map(|i| 0.02 + (i % 7) as f32 * 0.005).collect()
+            } else {
+                vec![0.03125]
+            };
+            let bias_bf: Vec<u16> = (0..n)
+                .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.04).to_bits())
+                .collect();
+
+            let x_buf = rt.buffer_from_slice(&x_bf).expect("x");
+            let w_buf = rt.buffer_from_slice(&w_fp8).expect("w");
+            let s_buf = rt.buffer_from_slice(&scales_f32).expect("s");
+            let b_buf = rt.buffer_from_slice(&bias_bf).expect("b");
+            let y_buf = rt.alloc_buffer(m * n * 2).expect("y");
+
+            let batch = rt.begin_batch().expect("batch");
+            ops.linear_fp8_bf16(
+                &batch,
+                x_buf.as_slice(),
+                &w_buf,
+                &s_buf,
+                with_bias.then_some(&b_buf),
+                y_buf.as_slice(),
+                m,
+                k,
+                n,
+                per_ch,
+            )
+            .expect("linear_fp8_bf16");
+            batch.commit_and_wait().expect("commit");
+
+            let y_out: Vec<u16> = y_buf.read_vec(0, m * n).expect("read y");
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0_f32;
+                    for j in 0..k {
+                        acc += bf16::from_bits(x_bf[r * k + j]).to_f32()
+                            * f8e4m3_to_f32(w_fp8[c * k + j]);
+                    }
+                    let sc = if per_ch { scales_f32[c] } else { scales_f32[0] };
+                    let mut ref_val = acc * sc;
+                    if with_bias {
+                        ref_val += bf16::from_bits(bias_bf[c]).to_f32();
+                    }
+                    let got = bf16::from_bits(y_out[r * n + c]).to_f32();
+                    let tol = 0.02 + ref_val.abs() * 0.015;
+                    assert!(
+                        (got - ref_val).abs() <= tol,
+                        "fp8_gemm ({m}x{k}x{n}, per_ch={per_ch}) ({r},{c}): got={got} \
                          ref={ref_val}"
                     );
                 }

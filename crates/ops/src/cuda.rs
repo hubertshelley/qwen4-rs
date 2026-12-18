@@ -127,6 +127,12 @@ pub struct SharedBf16Ops {
     add_scaled_bf16: CudaKernel,
     f32_to_bf16: CudaKernel,
     bf16_to_f32: CudaKernel,
+    fp8_e4m3_to_bf16: CudaKernel,
+    fp8_e4m3_to_f32: CudaKernel,
+    bf16_to_fp8_e4m3: CudaKernel,
+    bf16_absmax_fp8_scale: CudaKernel,
+    fp8_gemv_bf16: CudaKernel,
+    fp8_gemm_bf16: CudaKernel,
 }
 
 impl std::fmt::Debug for SharedBf16Ops {
@@ -208,6 +214,12 @@ impl SharedBf16Ops {
             add_scaled_bf16: lib.pipeline("add_scaled_bf16")?,
             f32_to_bf16: lib.pipeline("f32_to_bf16")?,
             bf16_to_f32: lib.pipeline("bf16_to_f32")?,
+            fp8_e4m3_to_bf16: lib.pipeline("fp8_e4m3_to_bf16")?,
+            fp8_e4m3_to_f32: lib.pipeline("fp8_e4m3_to_f32")?,
+            bf16_to_fp8_e4m3: lib.pipeline("bf16_to_fp8_e4m3")?,
+            bf16_absmax_fp8_scale: lib.pipeline("bf16_absmax_fp8_scale")?,
+            fp8_gemv_bf16: lib.pipeline("fp8_gemv_bf16")?,
+            fp8_gemm_bf16: lib.pipeline("fp8_gemm_bf16")?,
             lib,
             dummy_buf,
         })
@@ -326,7 +338,188 @@ impl SharedBf16Ops {
         Ok(())
     }
 
-    /// Encodes MLX affine quantized 8-bit or 4-bit linear projection.
+    /// Encodes on-the-fly FP8 (`F8E4M3`) linear projection via NVRTC CUDA kernel:
+    /// `y[m, n] = (x[m, k] @ weight_fp8[n, k]^T) * scale + bias[n]`.
+    ///
+    /// For Ada (L40S, SM89+) native FP8 Tensor Core acceleration via `cublasLtMatmul`, call
+    /// [`Self::linear_fp8_bf16_cublaslt`] on committed stream buffers.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds violation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight_fp8: &SharedBuffer,
+        scales: &SharedBuffer,
+        bias: Option<&SharedBuffer>,
+        y: BufferSlice<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+        per_channel_scale: bool,
+    ) -> Result<()> {
+        check_bf16_bounds("linear_fp8_bf16.x", x, m, k)?;
+        check_bf16_bounds("linear_fp8_bf16.y", y, m, n)?;
+        let w_need = n.checked_mul(k).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "linear_fp8_bf16",
+            reason: "weight size overflow".to_owned(),
+        })?;
+        if weight_fp8.byte_len() < w_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "linear_fp8_bf16",
+                reason: format!(
+                    "weight buffer too small ({} < {w_need} bytes)",
+                    weight_fp8.byte_len()
+                ),
+            });
+        }
+        let s_need = if per_channel_scale { n * 4 } else { 4 };
+        if scales.byte_len() < s_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: "linear_fp8_bf16",
+                reason: format!(
+                    "scale buffer too small ({} < {s_need} bytes)",
+                    scales.byte_len()
+                ),
+            });
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        let m_u = to_u32("linear_fp8_bf16.m", m)?;
+        let k_u = to_u32("linear_fp8_bf16.k", k)?;
+        let n_u = to_u32("linear_fp8_bf16.n", n)?;
+        let scale_mode = u32::from(per_channel_scale);
+        let (bias_buf, has_bias) = match bias {
+            Some(b) => (b, 1u32),
+            None => (&self.dummy_buf, 0u32),
+        };
+        if m == 1 {
+            batch.set_pipeline(&self.fp8_gemv_bf16);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight_fp8, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, bias_buf, 0);
+            batch.set_slice(4, y);
+            batch.set_bytes(5, &k_u);
+            batch.set_bytes(6, &n_u);
+            batch.set_bytes(7, &has_bias);
+            batch.set_bytes(8, &scale_mode);
+            batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        } else {
+            batch.set_pipeline(&self.fp8_gemm_bf16);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight_fp8, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, bias_buf, 0);
+            batch.set_slice(4, y);
+            batch.set_bytes(5, &m_u);
+            batch.set_bytes(6, &k_u);
+            batch.set_bytes(7, &n_u);
+            batch.set_bytes(8, &has_bias);
+            batch.set_bytes(9, &scale_mode);
+            batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
+        }
+        Ok(())
+    }
+
+    /// Quantizes BF16 `[count]` into FP8 (`F8E4M3`) using dynamic per-tensor absmax scaling
+    /// (`scale_buf[0] = max(|x|) / 448.0`), ready for `cublasLtMatmul` FP8 Tensor Cores.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow.
+    pub fn bf16_quant_to_fp8_dynamic(
+        &self,
+        batch: &ScopedBatch,
+        src_bf16: BufferSlice<'_>,
+        scale_out: BufferSlice<'_>,
+        dst_fp8: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = to_u32("bf16_quant_to_fp8.count", count)?;
+        batch.set_pipeline(&self.bf16_absmax_fp8_scale);
+        batch.set_slice(0, src_bf16);
+        batch.set_slice(1, scale_out);
+        batch.set_bytes(2, &c_u);
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
+
+        batch.set_pipeline(&self.bf16_to_fp8_e4m3);
+        batch.set_slice(0, src_bf16);
+        batch.set_slice(1, scale_out);
+        batch.set_slice(2, dst_fp8);
+        batch.set_bytes(3, &c_u);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Elementwise FP8 (`F8E4M3`) -> BF16 dequantization (`count = rows * k_dim`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_to_bf16(
+        &self,
+        batch: &ScopedBatch,
+        src_fp8: BufferSlice<'_>,
+        scales: &SharedBuffer,
+        dst_bf16: BufferSlice<'_>,
+        k_dim: usize,
+        count: usize,
+        per_channel_scale: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let k_u = to_u32("fp8_to_bf16.k_dim", k_dim.max(1))?;
+        let c_u = to_u32("fp8_to_bf16.count", count)?;
+        let scale_mode = u32::from(per_channel_scale);
+        batch.set_pipeline(&self.fp8_e4m3_to_bf16);
+        batch.set_slice(0, src_fp8);
+        batch.set_buffer(1, scales, 0);
+        batch.set_slice(2, dst_bf16);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &c_u);
+        batch.set_bytes(5, &scale_mode);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Elementwise FP8 (`F8E4M3`) -> F32 dequantization (`count = rows * k_dim`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_to_f32(
+        &self,
+        batch: &ScopedBatch,
+        src_fp8: BufferSlice<'_>,
+        scales: &SharedBuffer,
+        dst_f32: BufferSlice<'_>,
+        k_dim: usize,
+        count: usize,
+        per_channel_scale: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let k_u = to_u32("fp8_to_f32.k_dim", k_dim.max(1))?;
+        let c_u = to_u32("fp8_to_f32.count", count)?;
+        let scale_mode = u32::from(per_channel_scale);
+        batch.set_pipeline(&self.fp8_e4m3_to_f32);
+        batch.set_slice(0, src_fp8);
+        batch.set_buffer(1, scales, 0);
+        batch.set_slice(2, dst_f32);
+        batch.set_bytes(3, &k_u);
+        batch.set_bytes(4, &c_u);
+        batch.set_bytes(5, &scale_mode);
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
     ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on unsupported `bits` or bounds violation.

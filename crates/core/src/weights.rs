@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use half::bf16;
+use half::{bf16, f16};
 use safetensors::Dtype as StDtype;
 use serde::Deserialize;
 
@@ -426,33 +426,109 @@ impl SafetensorsRepo {
         Ok(dst)
     }
 
-    /// Loads a 1D tensor as an FP32 device buffer (accepting BF16 or F32 source dtypes).
+    /// Loads any tensor (`F32`, `BF16`, `F16`, or `F8_E4M3`) into a host `Vec<f32>`.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] if missing or unsupported dtype.
-    pub fn load_f32_buffer<B: Backend>(&self, dev: &B, name: &str) -> Result<B::Buffer> {
+    pub fn load_f32_vec(&self, name: &str) -> Result<Vec<f32>> {
         let (meta, raw) = self.read_vec(name)?;
-        let out_f32: Vec<f32> = match meta.dtype {
-            StDtype::BF16 => raw
+        match meta.dtype {
+            StDtype::F32 => Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()),
+            StDtype::BF16 => Ok(raw
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&c| bf16::from_le_bytes(c).to_f32())
+                .collect()),
+            StDtype::F16 => Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16::from_le_bytes(c).to_f32())
+                .collect()),
+            StDtype::F8_E4M3 => Ok(raw.iter().map(|&b| crate::fp8::f8e4m3_to_f32(b)).collect()),
+            other => Err(BackendError::InvalidArgs {
+                kernel: "load_f32_vec",
+                reason: format!("unsupported dtype {other:?} for '{name}'"),
+            }),
+        }
+    }
+
+    /// Loads a scalar (`shape: []` or `[1]`) `f32` tensor (e.g., FP8 `scale_weight` /
+    /// `weight_scale` / `scale_input`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if missing, empty, or not a single scalar element.
+    pub fn load_f32_scalar(&self, name: &str) -> Result<f32> {
+        let vals = self.load_f32_vec(name)?;
+        if vals.len() != 1 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "load_f32_scalar",
+                reason: format!(
+                    "expected scalar tensor for '{name}', got len={}",
+                    vals.len()
+                ),
+            });
+        }
+        Ok(vals[0])
+    }
+
+    /// Loads a tensor (`BF16`, `F16`, or `F32`) directly into a `BF16` device buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if missing, unsupported dtype, or allocation fails.
+    pub fn load_bf16_converting<B: Backend>(&self, dev: &B, name: &str) -> Result<B::Buffer> {
+        let meta = self.meta(name).ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "load_bf16_converting",
+            reason: format!("missing tensor '{name}'"),
+        })?;
+        if meta.dtype == StDtype::BF16 {
+            let (_, buf) = self.load_buffer(dev, name)?;
+            return Ok(buf);
+        }
+        let (_, raw) = self.read_vec(name)?;
+        let out_u16: Vec<u16> = match meta.dtype {
+            StDtype::F16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16::from_f32(f16::from_le_bytes(c).to_f32()).to_bits())
                 .collect(),
             StDtype::F32 => raw
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|&c| f32::from_le_bytes(c))
+                .map(|&c| bf16::from_f32(f32::from_le_bytes(c)).to_bits())
+                .collect(),
+            StDtype::F8_E4M3 => raw
+                .iter()
+                .map(|&b| crate::fp8::f8e4m3_to_bf16(b).to_bits())
                 .collect(),
             other => {
                 return Err(BackendError::InvalidArgs {
-                    kernel: "load_f32_buffer",
+                    kernel: "load_bf16_converting",
                     reason: format!("unsupported dtype {other:?} for '{name}'"),
                 });
             }
         };
+        dev.buffer_from_slice(&out_u16)
+    }
+
+    /// Loads a 1D tensor as an FP32 device buffer (accepting BF16, F16, or F32 source dtypes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if missing or unsupported dtype.
+    pub fn load_f32_buffer<B: Backend>(&self, dev: &B, name: &str) -> Result<B::Buffer> {
+        let out_f32 = self.load_f32_vec(name)?;
         dev.buffer_from_slice(&out_f32)
     }
 

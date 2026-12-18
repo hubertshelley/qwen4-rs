@@ -2,6 +2,7 @@ import {
   Dices,
   Download,
   Film,
+  ImagePlus,
   Loader2,
   Play,
   RefreshCw,
@@ -10,6 +11,7 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  X,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -68,14 +70,22 @@ const PROMPT_PRESETS: VideoPromptPreset[] = [
   },
 ];
 
-const RESOLUTION_OPTIONS = [
+const LTX_RESOLUTION_OPTIONS = [
   { value: "256x384", label: "256×384 (Fast HD)", h: 256, w: 384 },
   { value: "512x768", label: "512×768 (Cinema)", h: 512, w: 768 },
   { value: "768x512", label: "768×512 (Portrait)", h: 768, w: 512 },
   { value: "512x512", label: "512×512 (Square)", h: 512, w: 512 },
 ];
 
-const FRAME_OPTIONS = [
+const WAN_RESOLUTION_OPTIONS = [
+  { value: "768x512", label: "768×512 (3:2 Fast)", w: 768, h: 512 },
+  { value: "832x480", label: "832×480 (16:9 480p)", w: 832, h: 480 },
+  { value: "480x832", label: "480×832 (9:16 Vertical)", w: 480, h: 832 },
+  { value: "1280x704", label: "1280×704 (16:9 720p)", w: 1280, h: 704 },
+  { value: "512x512", label: "512×512 (Square)", w: 512, h: 512 },
+];
+
+const LTX_FRAME_OPTIONS = [
   { frames: 17, label: "17 (0.7s)" },
   { frames: 25, label: "25 (1.0s)" },
   { frames: 49, label: "49 (2.0s)" },
@@ -83,19 +93,41 @@ const FRAME_OPTIONS = [
   { frames: 121, label: "121 (5.0s)" },
 ];
 
+const WAN_FRAME_OPTIONS = [
+  { frames: 17, label: "17f (~1.1s)" },
+  { frames: 33, label: "33f (~2.1s)" },
+  { frames: 49, label: "49f (~3.1s)" },
+  { frames: 65, label: "65f (~4.1s)" },
+  { frames: 81, label: "81f (~5.1s)" },
+  { frames: 97, label: "97f (~6.1s)" },
+];
+
+const WAN_STEP_OPTIONS = [
+  { steps: 4, label: "4 (Ultra-fast LoRA)" },
+  { steps: 6, label: "6 (Fast LoRA)" },
+  { steps: 8, label: "8 (Balanced LoRA)" },
+  { steps: 20, label: "20 (Standard)" },
+  { steps: 30, label: "30 (High Quality)" },
+];
+
 const CTX_OPTIONS = [256, 512, 1024];
 
 interface VideoMeta {
+  modelFamily?: string;
+  variant?: string;
   prompt?: string;
   width?: number;
   height?: number;
   numFrames?: number;
   frameRate?: number;
+  steps?: number;
+  guidanceScale?: number;
   seed?: number;
   twoStage?: boolean;
   fastStage2?: boolean;
   textContextLen?: number;
   enableAudio?: boolean;
+  hasFirstFrame?: boolean;
   generationSecs?: number;
   deviceName?: string;
   metal4Nax?: boolean;
@@ -104,16 +136,21 @@ interface VideoMeta {
 function parseVideoMeta(raw?: Record<string, unknown>): VideoMeta {
   if (!raw) return {};
   return {
+    modelFamily: typeof raw.modelFamily === "string" ? raw.modelFamily : undefined,
+    variant: typeof raw.variant === "string" ? raw.variant : undefined,
     prompt: typeof raw.prompt === "string" ? raw.prompt : undefined,
     width: typeof raw.width === "number" ? raw.width : undefined,
     height: typeof raw.height === "number" ? raw.height : undefined,
     numFrames: typeof raw.numFrames === "number" ? raw.numFrames : undefined,
     frameRate: typeof raw.frameRate === "number" ? raw.frameRate : undefined,
+    steps: typeof raw.steps === "number" ? raw.steps : undefined,
+    guidanceScale: typeof raw.guidanceScale === "number" ? raw.guidanceScale : undefined,
     seed: typeof raw.seed === "number" ? raw.seed : undefined,
     twoStage: typeof raw.twoStage === "boolean" ? raw.twoStage : undefined,
     fastStage2: typeof raw.fastStage2 === "boolean" ? raw.fastStage2 : undefined,
     textContextLen: typeof raw.textContextLen === "number" ? raw.textContextLen : undefined,
     enableAudio: typeof raw.enableAudio === "boolean" ? raw.enableAudio : undefined,
+    hasFirstFrame: typeof raw.hasFirstFrame === "boolean" ? raw.hasFirstFrame : undefined,
     generationSecs: typeof raw.generationSecs === "number" ? raw.generationSecs : undefined,
     deviceName: typeof raw.deviceName === "string" ? raw.deviceName : undefined,
     metal4Nax: typeof raw.metal4Nax === "boolean" ? raw.metal4Nax : undefined,
@@ -126,33 +163,86 @@ function resolveStagePhase(stageKey: string): 0 | 1 | 2 | 3 {
   if (s.includes("stage_c") || s.includes("decode") || s.includes("mux") || s.includes("vae")) {
     return 2;
   }
-  if (s.includes("stage_b") || s.includes("dit") || s.includes("upscale")) return 1;
+  if (s.includes("stage_b") || s.includes("dit") || s.includes("denois") || s.includes("upscale")) {
+    return 1;
+  }
   return 0;
 }
 
 export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
+  const videoModels = useMemo(
+    () => models.filter((m) => m.descriptor.capabilities.includes("video")),
+    [models],
+  );
+
+  const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const activeModel = useMemo(
+    () => videoModels.find((m) => m.descriptor.id === selectedModelId) ?? videoModels[0] ?? null,
+    [videoModels, selectedModelId],
+  );
+  const activeModelId = activeModel?.descriptor.id ?? selectedModelId;
+  const isWanModel =
+    activeModel?.descriptor.family === "wan" ||
+    activeModelId.toLowerCase().startsWith("wan");
+  const isWan5b = activeModelId.toLowerCase().includes("5b");
+
+  useEffect(() => {
+    if (!selectedModelId && videoModels.length > 0) {
+      setSelectedModelId(videoModels[0].descriptor.id);
+    }
+  }, [selectedModelId, videoModels]);
+
+  // Shared state
   const [prompt, setPrompt] = useState(PROMPT_PRESETS[0].prompt);
+  const [seed, setSeed] = useState(42);
+  const [firstFrameDataUrl, setFirstFrameDataUrl] = useState<string | null>(null);
+  const [firstFrameName, setFirstFrameName] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // LTX-2.5 state
   const [quality, setQuality] = useState<QualityId>("balanced");
   const [stage1Height, setStage1Height] = useState(256);
   const [stage1Width, setStage1Width] = useState(384);
-  const [numFrames, setNumFrames] = useState(49);
-  const [frameRate] = useState(24);
-  const [seed, setSeed] = useState(10);
+  const [ltxFrames, setLtxFrames] = useState(49);
+  const [ltxFps] = useState(24);
   const [textContextLen, setTextContextLen] = useState(256);
   const [twoStage, setTwoStage] = useState(true);
   const [fastStage2, setFastStage2] = useState(true);
   const [enableAudio, setEnableAudio] = useState(true);
+
+  // Wan 2.2 state
+  const [wanWidth, setWanWidth] = useState(768);
+  const [wanHeight, setWanHeight] = useState(512);
+  const [wanFrames, setWanFrames] = useState(65);
+  const [wanFps, setWanFps] = useState(16);
+  const [wanSteps, setWanSteps] = useState(8);
+  const [wanGuidanceScale, setWanGuidanceScale] = useState(1.0);
+  const [wanShift, setWanShift] = useState(5.0);
+  const [wanNegativePrompt, setWanNegativePrompt] = useState("");
+  const [showNegPrompt, setShowNegPrompt] = useState(false);
+
+  // Sync sensible defaults when toggling between Wan A14B FP8 (LoRA) and Wan TI2V-5B
+  const handleSelectModel = (nextId: string) => {
+    setSelectedModelId(nextId);
+    const low = nextId.toLowerCase();
+    if (low.startsWith("wan")) {
+      if (low.includes("5b")) {
+        setWanSteps(20);
+        setWanGuidanceScale(5.0);
+        setWanFps(24);
+      } else {
+        setWanSteps(8);
+        setWanGuidanceScale(1.0);
+        setWanFps(16);
+      }
+    }
+  };
 
   const [job, setJob] = useState<JobRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [selectedEntry, setSelectedEntry] = useState<HistoryEntry | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
-
-  const videoModels = useMemo(
-    () => models.filter((m) => m.descriptor.capabilities.includes("video")),
-    [models],
-  );
 
   const refreshHistory = useCallback(async () => {
     const items = await fetchHistory("video", 40);
@@ -193,9 +283,35 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
     }
   };
 
-  const finalWidth = twoStage ? stage1Width * 2 : stage1Width;
-  const finalHeight = twoStage ? stage1Height * 2 : stage1Height;
-  const durationSecs = (numFrames / frameRate).toFixed(1);
+  const handleImageFile = (file: File | null) => {
+    if (!file) return;
+    if (file.size > 12 * 1024 * 1024) {
+      setError("First-frame image must be <= 12 MiB.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setFirstFrameDataUrl(reader.result);
+        setFirstFrameName(file.name);
+        setError(null);
+      }
+    };
+    reader.onerror = () => setError("Failed to read selected image file.");
+    reader.readAsDataURL(file);
+  };
+
+  const clearFirstFrame = () => {
+    setFirstFrameDataUrl(null);
+    setFirstFrameName(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const finalWidth = isWanModel ? wanWidth : twoStage ? stage1Width * 2 : stage1Width;
+  const finalHeight = isWanModel ? wanHeight : twoStage ? stage1Height * 2 : stage1Height;
+  const activeFrames = isWanModel ? wanFrames : ltxFrames;
+  const activeFps = isWanModel ? wanFps : ltxFps;
+  const durationSecs = (activeFrames / activeFps).toFixed(1);
 
   const isRunning =
     job !== null &&
@@ -207,22 +323,41 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
     setError(null);
     unsubRef.current?.();
     try {
+      const payload: Record<string, unknown> = isWanModel
+        ? {
+            model: activeModelId || undefined,
+            prompt: trimmed,
+            width: wanWidth,
+            height: wanHeight,
+            numFrames: wanFrames,
+            frameRate: wanFps,
+            steps: wanSteps,
+            guidanceScale: wanGuidanceScale,
+            shift: wanShift,
+            seed,
+            ...(wanNegativePrompt.trim() ? { negativePrompt: wanNegativePrompt.trim() } : {}),
+            ...(firstFrameDataUrl ? { image: firstFrameDataUrl } : {}),
+          }
+        : {
+            model: activeModelId || undefined,
+            prompt: trimmed,
+            quality,
+            stage1Width,
+            stage1Height,
+            numFrames: ltxFrames,
+            frameRate: ltxFps,
+            seed,
+            twoStage,
+            fastStage2,
+            textContextLen,
+            enableAudio,
+            ...(firstFrameDataUrl ? { image: firstFrameDataUrl } : {}),
+          };
+
       const resp = await fetch("/v1/videos/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt: trimmed,
-          quality,
-          stage1Width,
-          stage1Height,
-          numFrames,
-          frameRate,
-          seed,
-          twoStage,
-          fastStage2,
-          textContextLen,
-          enableAudio,
-        }),
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) {
         const body = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -256,11 +391,22 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
   }, [
     prompt,
     isRunning,
+    isWanModel,
+    activeModelId,
+    wanWidth,
+    wanHeight,
+    wanFrames,
+    wanFps,
+    wanSteps,
+    wanGuidanceScale,
+    wanShift,
+    wanNegativePrompt,
+    firstFrameDataUrl,
     quality,
     stage1Width,
     stage1Height,
-    numFrames,
-    frameRate,
+    ltxFrames,
+    ltxFps,
     seed,
     twoStage,
     fastStage2,
@@ -291,11 +437,19 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
     if (meta.prompt) setPrompt(meta.prompt);
     else if (entry.title) setPrompt(entry.title);
     if (typeof meta.seed === "number") setSeed(meta.seed);
-    if (typeof meta.numFrames === "number") setNumFrames(meta.numFrames);
-    if (typeof meta.enableAudio === "boolean") setEnableAudio(meta.enableAudio);
-    if (typeof meta.twoStage === "boolean") setTwoStage(meta.twoStage);
-    if (typeof meta.fastStage2 === "boolean") setFastStage2(meta.fastStage2);
-    if (typeof meta.textContextLen === "number") setTextContextLen(meta.textContextLen);
+    if (meta.modelFamily === "wan") {
+      if (typeof meta.numFrames === "number") setWanFrames(meta.numFrames);
+      if (typeof meta.width === "number") setWanWidth(meta.width);
+      if (typeof meta.height === "number") setWanHeight(meta.height);
+      if (typeof meta.steps === "number") setWanSteps(meta.steps);
+      if (typeof meta.guidanceScale === "number") setWanGuidanceScale(meta.guidanceScale);
+    } else {
+      if (typeof meta.numFrames === "number") setLtxFrames(meta.numFrames);
+      if (typeof meta.enableAudio === "boolean") setEnableAudio(meta.enableAudio);
+      if (typeof meta.twoStage === "boolean") setTwoStage(meta.twoStage);
+      if (typeof meta.fastStage2 === "boolean") setFastStage2(meta.fastStage2);
+      if (typeof meta.textContextLen === "number") setTextContextLen(meta.textContextLen);
+    }
   };
 
   const jobMeta = (job?.metadata ?? {}) as Record<string, unknown>;
@@ -312,6 +466,17 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
       : null;
 
   const selectedMeta = parseVideoMeta(selectedEntry?.metadata);
+  const progressStages = isWanModel
+    ? [
+        { idx: 0, label: "Stage A · UMT5-XXL FP8" },
+        { idx: 1, label: isWan5b ? "Stage B · Wan 5B DiT" : "Stage B · Wan A14B MoE" },
+        { idx: 2, label: "Stage C · 3D VAE & MP4" },
+      ]
+    : [
+        { idx: 0, label: "Stage A · Gemma 4 12B" },
+        { idx: 1, label: "Stage B · 22B DiT" },
+        { idx: 2, label: "Stage C · VAE & MP4" },
+      ];
 
   return (
     <div className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-[#FAF9F5] dark:bg-[#141413]">
@@ -319,18 +484,95 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[360px_minmax(0,1fr)_310px]">
         {/* Left Column: Generation Controls */}
         <aside className="flex min-h-0 flex-col overflow-y-auto border-b border-[#E5E2D9] bg-[#F5F3EC]/70 p-4 lg:border-r lg:border-b-0 dark:border-[#2A2A27] dark:bg-[#181816]">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h1 className="font-serif-editorial text-lg font-semibold tracking-tight text-[#141413] dark:text-[#F4F3EE]">
-                LTX-2.5 Video Studio
+                {isWanModel ? "Wan 2.2 Video Studio" : "Video Studio"}
               </h1>
               <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                Joint 22B DiT video + synchronized 48 kHz stereo audio
+                {isWanModel
+                  ? isWan5b
+                    ? "Apache 2.0 TI2V-5B · 48ch 16× 3D VAE"
+                    : "Apache 2.0 A14B MoE FP8 · Native Ada/Metal I2V & T2V"
+                  : "Joint 22B DiT video + synchronized 48 kHz stereo audio"}
               </p>
             </div>
-            <span className="rounded-full border border-[#D97757]/35 bg-[#D97757]/10 px-2 py-0.5 font-mono text-[10px] font-medium text-[#C66545] dark:text-[#E89174]">
-              {videoModels[0]?.descriptor.id ?? "ltx-2.5"}
-            </span>
+          </div>
+
+          {/* Model Selector */}
+          <div className="mb-3 space-y-1">
+            <label className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+              Video Model
+            </label>
+            {videoModels.length > 0 ? (
+              <select
+                value={activeModelId}
+                onChange={(e) => handleSelectModel(e.target.value)}
+                className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+              >
+                {videoModels.map((m) => (
+                  <option key={m.descriptor.id} value={m.descriptor.id}>
+                    {m.descriptor.id} ({m.state})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="rounded-lg border border-dashed border-[#DFDCD2] bg-white/60 px-2.5 py-2 text-[11px] text-[#6B6A64] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#9E9C94]">
+                No video model cached. Run{" "}
+                <code className="font-mono text-[#C66545]">tensa pull wan-2.2-fp8</code> or{" "}
+                <code className="font-mono text-[#C66545]">tensa pull ltx</code>.
+              </div>
+            )}
+          </div>
+
+          {/* First-Frame Image Upload (I2V Conditioning) */}
+          <div className="mb-3 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                First Frame (Optional I2V)
+              </label>
+              {firstFrameDataUrl && (
+                <button
+                  type="button"
+                  onClick={clearFirstFrame}
+                  className="inline-flex items-center gap-1 text-[10px] font-medium text-[#C66545] hover:underline"
+                >
+                  <X className="h-3 w-3" />
+                  Clear
+                </button>
+              )}
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => handleImageFile(e.target.files?.[0] ?? null)}
+              className="hidden"
+            />
+            {firstFrameDataUrl ? (
+              <div className="relative overflow-hidden rounded-xl border border-[#D97757]/50 bg-black">
+                <img
+                  src={firstFrameDataUrl}
+                  alt="I2V first frame"
+                  className="h-28 w-full object-cover"
+                />
+                <div className="flex items-center justify-between bg-zinc-950/85 px-2.5 py-1 text-[10px] text-zinc-300">
+                  <span className="truncate font-mono">{firstFrameName ?? "first_frame"}</span>
+                  <span className="rounded bg-[#D97757]/25 px-1.5 py-0.5 font-mono text-[#F4B49E]">
+                    I2V Active
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[#DFDCD2] bg-white/80 px-3 py-2.5 text-xs text-[#6B6A64] transition hover:border-[#D97757]/60 hover:text-[#141413] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
+              >
+                <ImagePlus className="h-4 w-4 text-[#D97757]" />
+                <span>Upload first-frame image (PNG / JPEG / WebP)</span>
+              </button>
+            )}
           </div>
 
           {/* Prompt + Presets */}
@@ -342,7 +584,7 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
               <span className="font-mono text-[10px] text-[#8C8A82]">⌘+Enter to generate</span>
             </div>
             <textarea
-              rows={5}
+              rows={4}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={(e) => {
@@ -351,7 +593,7 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
                   void handleGenerate();
                 }
               }}
-              placeholder="Describe camera motion, lighting, subject, and ambient sound..."
+              placeholder="Describe camera motion, lighting, subject, and action..."
               className="w-full rounded-xl border border-[#E5E2D9] bg-white px-3 py-2.5 text-xs leading-relaxed text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
             />
             <div className="flex flex-wrap gap-1.5">
@@ -368,189 +610,347 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
             </div>
           </div>
 
-          {/* 3-Tier Quality Presets */}
-          <div className="mt-4 space-y-1.5">
-            <label className="text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
-              Quality / Speed Preset
-            </label>
-            <div className="grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  { id: "draft", title: "Draft", sub: "384×256 · 1-Stage" },
-                  { id: "balanced", title: "Balanced", sub: "768×512 · 2-Step" },
-                  { id: "cinema", title: "Cinema", sub: "1536×1024 · Full" },
-                ] as const
-              ).map((q) => {
-                const active = quality === q.id;
-                return (
-                  <button
-                    key={q.id}
-                    type="button"
-                    onClick={() => applyQualityPreset(q.id)}
-                    className={`rounded-xl border px-2 py-2 text-left transition ${
-                      active
-                        ? "border-[#D97757] bg-[#D97757]/12 text-[#141413] dark:bg-[#D97757]/20 dark:text-[#F4F3EE]"
-                        : "border-[#E5E2D9] bg-white text-[#57564F] hover:border-[#D97757]/40 dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#B5B3AB]"
-                    }`}
+          {isWanModel ? (
+            /* Wan 2.2 Controls */
+            <>
+              <div className="mt-4 grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Resolution
+                  </span>
+                  <select
+                    value={`${wanWidth}x${wanHeight}`}
+                    onChange={(e) => {
+                      const found = WAN_RESOLUTION_OPTIONS.find((r) => r.value === e.target.value);
+                      if (found) {
+                        setWanWidth(found.w);
+                        setWanHeight(found.h);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
                   >
-                    <div className="text-xs font-semibold">{q.title}</div>
-                    <div className="mt-0.5 text-[10px] opacity-75">{q.sub}</div>
+                    {WAN_RESOLUTION_OPTIONS.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Frames (4k+1)
+                  </span>
+                  <select
+                    value={wanFrames}
+                    onChange={(e) => setWanFrames(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    {WAN_FRAME_OPTIONS.map((f) => (
+                      <option key={f.frames} value={f.frames}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Steps
+                  </span>
+                  <select
+                    value={wanSteps}
+                    onChange={(e) => setWanSteps(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    {WAN_STEP_OPTIONS.map((s) => (
+                      <option key={s.steps} value={s.steps}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    CFG Guidance
+                  </span>
+                  <input
+                    type="number"
+                    min={1.0}
+                    max={12.0}
+                    step={0.5}
+                    value={wanGuidanceScale}
+                    onChange={(e) =>
+                      setWanGuidanceScale(Math.max(1.0, Number(e.target.value) || 1.0))
+                    }
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Frame Rate
+                  </span>
+                  <select
+                    value={wanFps}
+                    onChange={(e) => setWanFps(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    <option value={16}>16 fps (Wan 2.2)</option>
+                    <option value={24}>24 fps (Cinema)</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Flow Shift
+                  </span>
+                  <input
+                    type="number"
+                    min={1.0}
+                    max={12.0}
+                    step={0.5}
+                    value={wanShift}
+                    onChange={(e) => setWanShift(Math.max(0.5, Number(e.target.value) || 5.0))}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  />
+                </label>
+              </div>
+
+              <div className="mt-2.5 space-y-1">
+                <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                  Seed
+                </span>
+                <div className="flex gap-1">
+                  <input
+                    type="number"
+                    value={seed}
+                    onChange={(e) => setSeed(Math.max(0, Number(e.target.value) || 0))}
+                    className="min-w-0 flex-1 rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  />
+                  <button
+                    type="button"
+                    title="Randomize seed"
+                    onClick={() => setSeed(Math.floor(Math.random() * 1_000_000))}
+                    className="inline-flex items-center justify-center rounded-lg border border-[#E5E2D9] bg-white px-2 text-[#57564F] transition hover:bg-[#F5F3EC] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#B5B3AB]"
+                  >
+                    <Dices className="h-3.5 w-3.5" />
                   </button>
-                );
-              })}
-            </div>
-          </div>
+                </div>
+              </div>
 
-          {/* Expert Parameters Grid */}
-          <div className="mt-4 grid grid-cols-2 gap-2.5">
-            <label className="space-y-1">
-              <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
-                Stage-1 Resolution
-              </span>
-              <select
-                value={`${stage1Height}x${stage1Width}`}
-                onChange={(e) => {
-                  const found = RESOLUTION_OPTIONS.find((r) => r.value === e.target.value);
-                  if (found) {
-                    setStage1Height(found.h);
-                    setStage1Width(found.w);
-                  }
-                }}
-                className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
-              >
-                {RESOLUTION_OPTIONS.map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="space-y-1">
-              <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
-                Frames @ 24 fps
-              </span>
-              <select
-                value={numFrames}
-                onChange={(e) => setNumFrames(Number(e.target.value))}
-                className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
-              >
-                {FRAME_OPTIONS.map((f) => (
-                  <option key={f.frames} value={f.frames}>
-                    {f.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <div className="space-y-1">
-              <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
-                Seed
-              </span>
-              <div className="flex gap-1">
-                <input
-                  type="number"
-                  value={seed}
-                  onChange={(e) => setSeed(Math.max(0, Number(e.target.value) || 0))}
-                  className="min-w-0 flex-1 rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
-                />
+              <div className="mt-2.5">
                 <button
                   type="button"
-                  title="Randomize seed"
-                  onClick={() => setSeed(Math.floor(Math.random() * 1_000_000))}
-                  className="inline-flex items-center justify-center rounded-lg border border-[#E5E2D9] bg-white px-2 text-[#57564F] transition hover:bg-[#F5F3EC] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#B5B3AB]"
+                  onClick={() => setShowNegPrompt((v) => !v)}
+                  className="text-[11px] font-medium text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
                 >
-                  <Dices className="h-3.5 w-3.5" />
+                  {showNegPrompt ? "▾ Hide Negative Prompt" : "▸ Custom Negative Prompt (CFG > 1)"}
                 </button>
+                {showNegPrompt && (
+                  <textarea
+                    rows={2}
+                    value={wanNegativePrompt}
+                    onChange={(e) => setWanNegativePrompt(e.target.value)}
+                    placeholder="Leave blank to use Wan 2.2 default negative prompt..."
+                    className="mt-1.5 w-full rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                  />
+                )}
               </div>
-            </div>
 
-            <label className="space-y-1">
-              <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
-                Text Context
-              </span>
-              <select
-                value={textContextLen}
-                onChange={(e) => setTextContextLen(Number(e.target.value))}
-                className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
-              >
-                {CTX_OPTIONS.map((c) => (
-                  <option key={c} value={c}>
-                    {c} tokens
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          {/* Live Final Output Summary Pill */}
-          <div className="mt-3 flex items-center justify-between rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-[11px] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
-            <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">Final Output</span>
-            <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
-              {finalWidth}×{finalHeight} · {numFrames}f ({durationSecs}s) ·{" "}
-              {twoStage ? (fastStage2 ? "2-step S2" : "3-step S2") : "1-stage"} · ctx{" "}
-              {textContextLen}
-            </span>
-          </div>
-
-          {/* 3 Toggle Cards */}
-          <div className="mt-3 space-y-2">
-            <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
-              <div>
-                <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
-                  Two-Stage ×2 Spatial Upscale
-                </div>
-                <div className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
-                  Upscale Stage-1 latents ×2 and refine high-frequency detail
-                </div>
+              <div className="mt-3 flex items-center justify-between rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-[11px] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">Final Output</span>
+                <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  {finalWidth}×{finalHeight} · {wanFrames}f ({durationSecs}s) · {wanSteps} steps ·{" "}
+                  {firstFrameDataUrl ? "I2V" : "T2V"}
+                </span>
               </div>
-              <input
-                type="checkbox"
-                checked={twoStage}
-                onChange={(e) => setTwoStage(e.target.checked)}
-                className="mt-0.5 accent-[#D97757]"
-              />
-            </label>
-
-            <label
-              className={`flex items-start justify-between gap-2 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 dark:border-[#2E2E2B] dark:bg-[#1C1C1A] ${
-                twoStage ? "cursor-pointer" : "opacity-50"
-              }`}
-            >
-              <div>
-                <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
-                  Fast 2-Step Stage-2 Refinement
-                </div>
-                <div className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
-                  Distilled 2-step sigma schedule (~33% faster Stage-2)
+            </>
+          ) : (
+            /* LTX-2.5 Controls */
+            <>
+              <div className="mt-4 space-y-1.5">
+                <label className="text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                  Quality / Speed Preset
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "draft", title: "Draft", sub: "384×256 · 1-Stage" },
+                      { id: "balanced", title: "Balanced", sub: "768×512 · 2-Step" },
+                      { id: "cinema", title: "Cinema", sub: "1536×1024 · Full" },
+                    ] as const
+                  ).map((q) => {
+                    const active = quality === q.id;
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        onClick={() => applyQualityPreset(q.id)}
+                        className={`rounded-xl border px-2 py-2 text-left transition ${
+                          active
+                            ? "border-[#D97757] bg-[#D97757]/12 text-[#141413] dark:bg-[#D97757]/20 dark:text-[#F4F3EE]"
+                            : "border-[#E5E2D9] bg-white text-[#57564F] hover:border-[#D97757]/40 dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#B5B3AB]"
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{q.title}</div>
+                        <div className="mt-0.5 text-[10px] opacity-75">{q.sub}</div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                disabled={!twoStage}
-                checked={fastStage2}
-                onChange={(e) => setFastStage2(e.target.checked)}
-                className="mt-0.5 accent-[#D97757]"
-              />
-            </label>
 
-            <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
-              <div>
-                <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
-                  Synchronized 48 kHz Stereo Audio
+              <div className="mt-4 grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Stage-1 Resolution
+                  </span>
+                  <select
+                    value={`${stage1Height}x${stage1Width}`}
+                    onChange={(e) => {
+                      const found = LTX_RESOLUTION_OPTIONS.find((r) => r.value === e.target.value);
+                      if (found) {
+                        setStage1Height(found.h);
+                        setStage1Width(found.w);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    {LTX_RESOLUTION_OPTIONS.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Frames @ 24 fps
+                  </span>
+                  <select
+                    value={ltxFrames}
+                    onChange={(e) => setLtxFrames(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    {LTX_FRAME_OPTIONS.map((f) => (
+                      <option key={f.frames} value={f.frames}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Seed
+                  </span>
+                  <div className="flex gap-1">
+                    <input
+                      type="number"
+                      value={seed}
+                      onChange={(e) => setSeed(Math.max(0, Number(e.target.value) || 0))}
+                      className="min-w-0 flex-1 rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                    />
+                    <button
+                      type="button"
+                      title="Randomize seed"
+                      onClick={() => setSeed(Math.floor(Math.random() * 1_000_000))}
+                      className="inline-flex items-center justify-center rounded-lg border border-[#E5E2D9] bg-white px-2 text-[#57564F] transition hover:bg-[#F5F3EC] dark:border-[#2E2E2B] dark:bg-[#1C1C1A] dark:text-[#B5B3AB]"
+                    >
+                      <Dices className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
-                  Joint audio-video DiT generation muxed directly into MP4
-                </div>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-[#57564F] dark:text-[#B5B3AB]">
+                    Text Context
+                  </span>
+                  <select
+                    value={textContextLen}
+                    onChange={(e) => setTextContextLen(Number(e.target.value))}
+                    className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413]"
+                  >
+                    {CTX_OPTIONS.map((c) => (
+                      <option key={c} value={c}>
+                        {c} tokens
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
-              <input
-                type="checkbox"
-                checked={enableAudio}
-                onChange={(e) => setEnableAudio(e.target.checked)}
-                className="mt-0.5 accent-[#D97757]"
-              />
-            </label>
-          </div>
+
+              <div className="mt-3 flex items-center justify-between rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-[11px] dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">Final Output</span>
+                <span className="font-mono font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  {finalWidth}×{finalHeight} · {ltxFrames}f ({durationSecs}s) ·{" "}
+                  {twoStage ? (fastStage2 ? "2-step S2" : "3-step S2") : "1-stage"} · ctx{" "}
+                  {textContextLen}
+                </span>
+              </div>
+
+              <div className="mt-3 space-y-2">
+                <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                  <div>
+                    <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
+                      Two-Stage ×2 Spatial Upscale
+                    </div>
+                    <div className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      Upscale Stage-1 latents ×2 and refine high-frequency detail
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={twoStage}
+                    onChange={(e) => setTwoStage(e.target.checked)}
+                    className="mt-0.5 accent-[#D97757]"
+                  />
+                </label>
+
+                <label
+                  className={`flex items-start justify-between gap-2 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 dark:border-[#2E2E2B] dark:bg-[#1C1C1A] ${
+                    twoStage ? "cursor-pointer" : "opacity-50"
+                  }`}
+                >
+                  <div>
+                    <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
+                      Fast 2-Step Stage-2 Refinement
+                    </div>
+                    <div className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      Distilled 2-step sigma schedule (~33% faster Stage-2)
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={!twoStage}
+                    checked={fastStage2}
+                    onChange={(e) => setFastStage2(e.target.checked)}
+                    className="mt-0.5 accent-[#D97757]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+                  <div>
+                    <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
+                      Synchronized 48 kHz Stereo Audio
+                    </div>
+                    <div className="text-[10px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      Joint audio-video DiT generation muxed directly into MP4
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={enableAudio}
+                    onChange={(e) => setEnableAudio(e.target.checked)}
+                    className="mt-0.5 accent-[#D97757]"
+                  />
+                </label>
+              </div>
+            </>
+          )}
 
           {error && (
             <div className="mt-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300">
@@ -571,7 +971,7 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
               ) : (
                 <Sparkles className="h-4 w-4" />
               )}
-              {isRunning ? "Generating…" : "Generate Video"}
+              {isRunning ? "Generating…" : firstFrameDataUrl ? "Generate I2V" : "Generate Video"}
             </button>
             {isRunning && (
               <button
@@ -603,12 +1003,12 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
               <div className="flex flex-col items-center justify-center text-center text-zinc-500">
                 <Film className="mb-3 h-12 w-12 opacity-30" />
                 <div className="font-serif-editorial text-lg text-zinc-300">
-                  LTX-2.5 Cinema Stage
+                  {isWanModel ? "Wan 2.2 Cinema Stage" : "Tensa Cinema Stage"}
                 </div>
                 <p className="mt-1 max-w-md text-xs text-zinc-500">
-                  Choose a scene preset or describe your shot on the left, then press{" "}
-                  <span className="font-mono text-zinc-300">⌘+Enter</span> to render native
-                  joint audio-video MP4 on {status?.deviceName ?? "local GPU"}.
+                  Choose a video model, optionally upload a first frame for I2V, and press{" "}
+                  <span className="font-mono text-zinc-300">⌘+Enter</span> to render native MP4 on{" "}
+                  {status?.deviceName ?? "local GPU"}.
                 </p>
               </div>
             )}
@@ -617,11 +1017,7 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
             {isRunning && (
               <div className="absolute inset-x-6 bottom-6 mx-auto max-w-2xl rounded-2xl border border-white/15 bg-zinc-950/85 p-4 shadow-2xl backdrop-blur-md">
                 <div className="mb-3 grid grid-cols-3 gap-2 text-[11px]">
-                  {[
-                    { idx: 0, label: "Stage A · Gemma 4 12B" },
-                    { idx: 1, label: "Stage B · 22B DiT" },
-                    { idx: 2, label: "Stage C · VAE & MP4" },
-                  ].map((st) => {
+                  {progressStages.map((st) => {
                     const done = activePhase > st.idx;
                     const active = activePhase === st.idx;
                     return (
@@ -669,6 +1065,9 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
                     {selectedMeta.prompt ?? selectedEntry.title}
                   </p>
                   <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                    <span className="rounded bg-[#D97757]/20 px-2 py-0.5 text-[#F4B49E]">
+                      {selectedEntry.modelId}
+                    </span>
                     {selectedMeta.width && selectedMeta.height && (
                       <span className="rounded bg-white/8 px-2 py-0.5 text-zinc-200">
                         {selectedMeta.width}×{selectedMeta.height}
@@ -677,6 +1076,16 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
                     {selectedMeta.numFrames && (
                       <span className="rounded bg-white/8 px-2 py-0.5">
                         {selectedMeta.numFrames}f @ {selectedMeta.frameRate ?? 24}fps
+                      </span>
+                    )}
+                    {selectedMeta.steps !== undefined && (
+                      <span className="rounded bg-white/8 px-2 py-0.5">
+                        {selectedMeta.steps} steps
+                      </span>
+                    )}
+                    {selectedMeta.hasFirstFrame && (
+                      <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
+                        I2V
                       </span>
                     )}
                     {selectedMeta.seed !== undefined && (
@@ -689,19 +1098,21 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
                         {selectedMeta.generationSecs.toFixed(1)}s
                       </span>
                     )}
-                    <span className="inline-flex items-center gap-1 rounded bg-white/8 px-2 py-0.5">
-                      {selectedMeta.enableAudio !== false ? (
-                        <>
-                          <Volume2 className="h-3 w-3 text-emerald-400" />
-                          48kHz Stereo
-                        </>
-                      ) : (
-                        <>
-                          <VolumeX className="h-3 w-3 text-zinc-500" />
-                          Silent
-                        </>
-                      )}
-                    </span>
+                    {selectedMeta.modelFamily !== "wan" && (
+                      <span className="inline-flex items-center gap-1 rounded bg-white/8 px-2 py-0.5">
+                        {selectedMeta.enableAudio !== false ? (
+                          <>
+                            <Volume2 className="h-3 w-3 text-emerald-400" />
+                            48kHz Stereo
+                          </>
+                        ) : (
+                          <>
+                            <VolumeX className="h-3 w-3 text-zinc-500" />
+                            Silent
+                          </>
+                        )}
+                      </span>
+                    )}
                     {selectedMeta.metal4Nax && (
                       <span className="rounded bg-[#D97757]/20 px-2 py-0.5 text-[#F4B49E]">
                         Metal 4 NAX
@@ -721,7 +1132,7 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
                   </button>
                   <a
                     href={selectedEntry.url}
-                    download={`ltx-${selectedEntry.id.slice(0, 8)}.mp4`}
+                    download={`${selectedMeta.modelFamily === "wan" ? "wan" : "ltx"}-${selectedEntry.id.slice(0, 8)}.mp4`}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#D97757] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#C66545]"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -789,8 +1200,8 @@ export function VideoPage({ status, models, onModelActivity }: VideoPageProps) {
                           {meta.prompt ?? item.title}
                         </p>
                         <div className="mt-1.5 flex items-center gap-2 font-mono text-[10px] text-[#8C8A82]">
-                          {meta.seed !== undefined && <span>seed {meta.seed}</span>}
-                          <span>{meta.enableAudio !== false ? "AV" : "Video"}</span>
+                          <span>{item.modelId}</span>
+                          {meta.hasFirstFrame && <span>· I2V</span>}
                           <span>{formatTimeAgo(item.createdAtUnixS)}</span>
                         </div>
                       </button>

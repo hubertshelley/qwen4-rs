@@ -65,6 +65,8 @@ pub struct ModelServeOptions {
     pub music_model_id: String,
     pub video_model_dir: Option<PathBuf>,
     pub video_model_id: String,
+    pub wan_model_dir: Option<PathBuf>,
+    pub wan_model_id: String,
     pub image_model_dir: Option<PathBuf>,
     pub image_model_id: String,
     pub svg_model_dir: Option<PathBuf>,
@@ -146,6 +148,11 @@ pub async fn build_default_registry(
             backend: Arc::clone(&backend),
             model_dir: opts.video_model_dir,
             model_id: opts.video_model_id,
+        }));
+        registry.push(Box::new(WanPlugin {
+            backend: Arc::clone(&backend),
+            model_dir: opts.wan_model_dir,
+            model_id: opts.wan_model_id,
         }));
     }
 
@@ -735,6 +742,155 @@ impl CapabilityPlugin for LtxPlugin {
         );
         Ok(Some(PluginRegistration {
             registered_models: vec![self.model_id.clone()],
+            advertised_capabilities: vec!["video".to_owned()],
+            ..PluginRegistration::default()
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Wan 2.2 FP8 / TI2V-5B Video Generation plugin
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "video")]
+#[derive(Debug)]
+struct WanPlugin {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: Option<PathBuf>,
+    model_id: String,
+}
+
+#[cfg(feature = "video")]
+impl CapabilityPlugin for WanPlugin {
+    fn name(&self) -> &'static str {
+        "wan"
+    }
+
+    fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        let tok_fallback = crate::hub::find_cached_hf_snapshot_with_files(
+            crate::hub::WAN_UMT5_TOKENIZER_REPO,
+            &["tokenizer.json"],
+        )
+        .map(|d| d.join("tokenizer.json"));
+
+        let mut registered = Vec::new();
+
+        // 1. Explicit `--wan-model-dir` or `WAN_MODELS_DIR` override.
+        if let Some(dir) = self.model_dir.clone().or_else(|| {
+            std::env::var_os("WAN_MODELS_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        }) {
+            let reg = wan_pipeline::WanModelRegistry::new(dir.clone());
+            if let Ok(paths) = reg.discover_variant(None, tok_fallback.as_deref()) {
+                let est_bytes = match paths.variant {
+                    wan_core::WanVariant::Ti2v5b => 12 * GIB,
+                    wan_core::WanVariant::I2vA14b | wan_core::WanVariant::T2vA14b => 22 * GIB,
+                };
+                let loader = Arc::new(tensa_server::video::WanLoader::new(
+                    Arc::clone(&self.backend),
+                    dir.clone(),
+                    Some(paths.variant),
+                    tok_fallback.clone(),
+                ));
+                ctx.models.register_model(
+                    tensa_runtime::ModelDescriptor {
+                        id: self.model_id.clone(),
+                        family: "wan".to_owned(),
+                        capabilities: vec![tensa_runtime::ModelCapability::Video],
+                        estimated_bytes: est_bytes,
+                        source_path: Some(dir.clone()),
+                        default_keep_alive_s: Some(ctx.default_keep_alive_s),
+                    },
+                    loader,
+                );
+                tracing::info!(
+                    model = %self.model_id,
+                    variant = ?paths.variant,
+                    dir = %dir.display(),
+                    "registered on-demand Wan 2.2 video generation model"
+                );
+                registered.push(self.model_id.clone());
+            }
+        }
+
+        // 2. Auto-discover cached `wan-2.2-fp8` (I2V-A14B FP8) from Hugging Face Hub cache.
+        if !registered.iter().any(|id| id == "wan-2.2-fp8") {
+            let min_a14b = [
+                "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+                "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+                "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+                "split_files/vae/wan_2.1_vae.safetensors",
+            ];
+            if let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+                crate::hub::WAN_22_HF_REPO,
+                &min_a14b,
+            ) && (hf_dir.join("tokenizer.json").is_file() || tok_fallback.is_some())
+            {
+                let loader = Arc::new(tensa_server::video::WanLoader::new(
+                    Arc::clone(&self.backend),
+                    hf_dir.clone(),
+                    Some(wan_core::WanVariant::I2vA14b),
+                    tok_fallback.clone(),
+                ));
+                ctx.models.register_model(
+                    tensa_runtime::ModelDescriptor {
+                        id: "wan-2.2-fp8".to_owned(),
+                        family: "wan".to_owned(),
+                        capabilities: vec![tensa_runtime::ModelCapability::Video],
+                        estimated_bytes: 22 * GIB,
+                        source_path: Some(hf_dir.clone()),
+                        default_keep_alive_s: Some(ctx.default_keep_alive_s),
+                    },
+                    loader,
+                );
+                tracing::info!(
+                    model = "wan-2.2-fp8",
+                    dir = %hf_dir.display(),
+                    "registered cached Wan 2.2 I2V-A14B FP8 video generation model"
+                );
+                registered.push("wan-2.2-fp8".to_owned());
+            }
+        }
+
+        // 3. Auto-discover cached `wan-2.2-5b` (TI2V-5B) from Hugging Face Hub cache.
+        if !registered.iter().any(|id| id == "wan-2.2-5b")
+            && let Some(hf_dir) = crate::hub::find_cached_hf_snapshot_with_files(
+                crate::hub::WAN_22_HF_REPO,
+                crate::hub::WAN_22_5B_REQUIRED_FILES,
+            )
+            && (hf_dir.join("tokenizer.json").is_file() || tok_fallback.is_some())
+        {
+            let loader = Arc::new(tensa_server::video::WanLoader::new(
+                Arc::clone(&self.backend),
+                hf_dir.clone(),
+                Some(wan_core::WanVariant::Ti2v5b),
+                tok_fallback,
+            ));
+            ctx.models.register_model(
+                tensa_runtime::ModelDescriptor {
+                    id: "wan-2.2-5b".to_owned(),
+                    family: "wan".to_owned(),
+                    capabilities: vec![tensa_runtime::ModelCapability::Video],
+                    estimated_bytes: 12 * GIB,
+                    source_path: Some(hf_dir.clone()),
+                    default_keep_alive_s: Some(ctx.default_keep_alive_s),
+                },
+                loader,
+            );
+            tracing::info!(
+                model = "wan-2.2-5b",
+                dir = %hf_dir.display(),
+                "registered cached Wan 2.2 TI2V-5B video generation model"
+            );
+            registered.push("wan-2.2-5b".to_owned());
+        }
+
+        if registered.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PluginRegistration {
+            registered_models: registered,
             advertised_capabilities: vec!["video".to_owned()],
             ..PluginRegistration::default()
         }))

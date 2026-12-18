@@ -1778,3 +1778,230 @@ TENSA_KERNEL bf16_to_f32(
     if (gid >= count) return;
     dst[gid] = bf16_to_f32(src[gid]);
 }
+
+// ============================================================================
+// OCP FP8 E4M3FN (`torch.float8_e4m3fn`) Dequantization, Quantization & GEMM
+// ============================================================================
+
+__device__ __forceinline__ float fp8_e4m3_to_f32(uchar bits) {
+    const uint sign = (static_cast<uint>(bits) & 0x80u) << 24;
+    const uint exp  = (static_cast<uint>(bits) >> 3) & 0x0Fu;
+    const uint mant = static_cast<uint>(bits) & 0x07u;
+    if (exp == 0x0Fu && mant == 0x07u) {
+        return __uint_as_float(sign | 0x7FC00000u);
+    }
+    if (exp == 0u) {
+        float mag = static_cast<float>(mant) * 0.001953125f;
+        return __uint_as_float(sign | __float_as_uint(mag));
+    }
+    return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+__device__ __forceinline__ uchar f32_to_fp8_e4m3(float val) {
+    const uint bits = __float_as_uint(val);
+    const uchar sign = static_cast<uchar>((bits >> 24) & 0x80u);
+    const uint abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits > 0x7F800000u) return static_cast<uchar>(sign | 0x7Fu);
+    if (abs_bits >= 0x43E00000u) return static_cast<uchar>(sign | 0x7Eu);
+    if (abs_bits < 0x3A800000u) return sign;
+    const int f32_exp = static_cast<int>((abs_bits >> 23) & 0xFFu);
+    const uint f32_mant = abs_bits & 0x007FFFFFu;
+    if (f32_exp < 121) {
+        const uint full_mant = 0x00800000u | f32_mant;
+        const uint shift = static_cast<uint>(141 - f32_exp);
+        const uint truncated = full_mant >> shift;
+        const uint rem = full_mant & ((1u << shift) - 1u);
+        const uint half = 1u << (shift - 1u);
+        const uint rnd = (rem > half || (rem == half && (truncated & 1u) != 0u)) ? 1u : 0u;
+        return static_cast<uchar>(sign | static_cast<uchar>(truncated + rnd));
+    }
+    const uint f8_exp = static_cast<uint>(f32_exp - 120);
+    const uint tm = f32_mant >> 20;
+    const uint rem = f32_mant & 0x000FFFFFu;
+    const uint rnd = (rem > 0x00080000u || (rem == 0x00080000u && (tm & 1u) != 0u)) ? 1u : 0u;
+    uint out = (f8_exp << 3) | tm;
+    out += rnd;
+    if (out > 0x7Eu) out = 0x7Eu;
+    return static_cast<uchar>(sign | static_cast<uchar>(out));
+}
+
+TENSA_KERNEL fp8_e4m3_to_bf16(
+    TENSA_GRID_PARAM,
+    const uchar* src,
+    const float* scales,
+    bf16_t* dst,
+    uint k_dim,
+    uint count,
+    uint scale_mode
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    const float sc = (scale_mode == 0u) ? __ldg(scales) : __ldg(scales + (gid / k_dim));
+    dst[gid] = f32_to_bf16(fp8_e4m3_to_f32(__ldg(src + gid)) * sc);
+}
+
+TENSA_KERNEL fp8_e4m3_to_f32(
+    TENSA_GRID_PARAM,
+    const uchar* src,
+    const float* scales,
+    float* dst,
+    uint k_dim,
+    uint count,
+    uint scale_mode
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    const float sc = (scale_mode == 0u) ? __ldg(scales) : __ldg(scales + (gid / k_dim));
+    dst[gid] = fp8_e4m3_to_f32(__ldg(src + gid)) * sc;
+}
+
+/// Quantizes BF16 `[count]` -> FP8 E4M3 `[count]` using device scalar `scale[0]` (`x / scale[0]`).
+TENSA_KERNEL bf16_to_fp8_e4m3(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    const float* scale_ptr,
+    uchar* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    const float sc = __ldg(scale_ptr);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 1.0f;
+    dst[gid] = f32_to_fp8_e4m3(bf16_to_f32(__ldg(src + gid)) * inv);
+}
+
+/// Computes dynamic per-tensor FP8 activation scale `max(|x|) / 448.0f` into `out_scale[0]`.
+/// Launch with 1 block of 256 threads.
+TENSA_KERNEL bf16_absmax_fp8_scale(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    float* out_scale,
+    uint count
+) {
+    __shared__ float smax[256];
+    const uint tid = threadIdx.x;
+    float local_max = 0.0f;
+    for (uint i = tid; i < count; i += 256u) {
+        float v = fabsf(bf16_to_f32(__ldg(src + i)));
+        if (v > local_max) local_max = v;
+    }
+    smax[tid] = local_max;
+    __syncthreads();
+    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride && smax[tid + stride] > smax[tid]) {
+            smax[tid] = smax[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        float amax = smax[0];
+        out_scale[0] = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    }
+}
+
+/// On-the-fly FP8 E4M3 GEMV (`M == 1`). Grid: (ceil(N / 4), 1, 1), Block: (128, 1, 1).
+TENSA_KERNEL_BOUNDS(128, 4) fp8_gemv_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* w,
+    const float* scales,
+    const bf16_t* bias,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint has_bias,
+    uint scale_mode
+) {
+    const uint row = threadgroup_position_in_grid().x * 4u + simdgroup_index_in_threadgroup();
+    const uint tiisg = thread_index_in_simdgroup();
+    if (row >= n_dim) return;
+    const uchar* w_row = w + static_cast<ulong>(row) * static_cast<ulong>(k_dim);
+    float acc = 0.0f;
+    for (uint i = tiisg; i < k_dim; i += 32u) {
+        acc = fmaf(bf16_to_f32(__ldg(x + i)), fp8_e4m3_to_f32(__ldg(w_row + i)), acc);
+    }
+    acc = simd_sum(acc);
+    if (tiisg == 0u) {
+        const float sc = (scale_mode == 0u) ? __ldg(scales) : __ldg(scales + row);
+        float v = acc * sc;
+        if (has_bias != 0u) v += bf16_to_f32(__ldg(bias + row));
+        y[row] = f32_to_bf16(v);
+    }
+}
+
+/// Tiled on-the-fly FP8 E4M3 GEMM (`Y[M, N] = (X[M, K] @ W_fp8[N, K]^T) * scale + bias[N]`):
+/// fallback kernel for per-channel scales, unaligned shapes, or pre-SM89 GPUs when cublasLt FP8
+/// is not used. Grid: (ceil(N / 32), ceil(M / 32), 1), Block: (128, 1, 1).
+TENSA_KERNEL_BOUNDS(128, 4) fp8_gemm_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* w,
+    const float* scales,
+    const bf16_t* bias,
+    bf16_t* y,
+    uint m_dim,
+    uint k_dim,
+    uint n_dim,
+    uint has_bias,
+    uint scale_mode
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 32u;
+    __shared__ float sA[BM][BK + 1u];
+    __shared__ float sB[BN][BK + 1u];
+
+    const uint row0 = threadgroup_position_in_grid().y * BM;
+    const uint col0 = threadgroup_position_in_grid().x * BN;
+    if (row0 >= m_dim || col0 >= n_dim) return;
+
+    const uint tid = threadIdx.x;
+    const uint ty = tid / 8u;     // 0..15 (2 rows per thread)
+    const uint tx = tid % 8u;     // 0..7  (4 cols per thread)
+    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128u) {
+            uint r = idx / BK;
+            uint c = idx % BK;
+            uint gr = row0 + r;
+            uint gk = k0 + c;
+            sA[r][c] = (gr < m_dim && gk < k_dim)
+                ? bf16_to_f32(__ldg(x + static_cast<ulong>(gr) * k_dim + gk))
+                : 0.0f;
+            uint gc = col0 + r;
+            sB[r][c] = (gc < n_dim && gk < k_dim)
+                ? fp8_e4m3_to_f32(__ldg(w + static_cast<ulong>(gc) * k_dim + gk))
+                : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint kk = 0u; kk < BK; ++kk) {
+            float a0 = sA[ty * 2u][kk];
+            float a1 = sA[ty * 2u + 1u][kk];
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                float bj = sB[tx * 4u + j][kk];
+                acc[0][j] = fmaf(a0, bj, acc[0][j]);
+                acc[1][j] = fmaf(a1, bj, acc[1][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float tensor_scale = (scale_mode == 0u) ? __ldg(scales) : 1.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i) {
+        uint rr = row0 + ty * 2u + i;
+        if (rr >= m_dim) continue;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            uint cc = col0 + tx * 4u + j;
+            if (cc >= n_dim) continue;
+            float sc = (scale_mode == 0u) ? tensor_scale : __ldg(scales + cc);
+            float v = acc[i][j] * sc;
+            if (has_bias != 0u) v += bf16_to_f32(__ldg(bias + cc));
+            y[static_cast<ulong>(rr) * n_dim + cc] = f32_to_bf16(v);
+        }
+    }
+}

@@ -44,6 +44,8 @@ music = [
 ]
 video = [
     "dep:ltx-pipeline",
+    "dep:wan-core",
+    "dep:wan-pipeline",
     "tensa-server/video",
 ]
 image = [
@@ -68,6 +70,8 @@ cuda = [
     "voxcpm-rs-core?/cuda",
     "index-tts-rs-core?/cuda",
     "ltx-pipeline?/cuda",
+    "wan-core?/cuda",
+    "wan-pipeline?/cuda",
 ]
 
 [dependencies]
@@ -102,6 +106,8 @@ tracing-subscriber.workspace = true
 unlimited-svg-core = { workspace = true, optional = true }
 url.workspace = true
 voxcpm-rs-core = { workspace = true, optional = true }
+wan-core = { workspace = true, optional = true }
+wan-pipeline = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -59,6 +59,8 @@ video = [
     "dep:ltx-pipeline",
     "dep:tempfile",
     "dep:tensa",
+    "dep:wan-core",
+    "dep:wan-pipeline",
 ]
 image = [
     "dep:base64",
@@ -101,6 +103,8 @@ cuda = [
     "fish-atd?/cuda",
     "fish-thinker?/cuda",
     "strands-decider?/cuda",
+    "wan-core?/cuda",
+    "wan-pipeline?/cuda",
 ]
 
 [dependencies]
@@ -149,6 +153,8 @@ unlimited-svg = { workspace = true, optional = true }
 unlimited-svg-core = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 voxcpm-rs-core = { workspace = true, optional = true }
+wan-core = { workspace = true, optional = true }
+wan-pipeline = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true

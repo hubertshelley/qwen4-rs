@@ -66,6 +66,31 @@ pub const LTX_REQUIRED_FILES: &[&str] = &[
     "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
 ];
 
+/// Apache 2.0 Hugging Face repository hosting scaled FP8 Wan 2.2 checkpoints.
+pub const WAN_22_HF_REPO: &str = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged";
+
+/// Companion Hugging Face repository providing `tokenizer.json` for UMT5-XXL.
+pub const WAN_UMT5_TOKENIZER_REPO: &str = "google/umt5-xxl";
+
+/// Exact FP8 checkpoint + LightX2V distilled LoRA + UMT5-XXL FP8 + Wan 2.1 VAE file set for
+/// `Wan2.2-I2V-A14B` FP8 (~36 GB disk, ~16–20 GB peak VRAM on L40S 48 GB).
+pub const WAN_22_FP8_REQUIRED_FILES: &[&str] = &[
+    "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+    "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+    "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+    "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+    "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "split_files/vae/wan_2.1_vae.safetensors",
+];
+
+/// Compact unified `Wan2.2-TI2V-5B` T2V+I2V checkpoint + UMT5-XXL FP8 + Wan 2.2 48ch 16× VAE
+/// (~18 GB disk, ~11 GB peak VRAM).
+pub const WAN_22_5B_REQUIRED_FILES: &[&str] = &[
+    "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+    "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "split_files/vae/wan2.2_vae.safetensors",
+];
+
 /// Exact file set required from `yunfengwang/IndexTTS-2.5-mlx` (~3.4 GB total).
 ///
 /// The repository also holds training leftovers (`raw/*`, `hf_cache/`); the loader reads only
@@ -205,6 +230,25 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         requires_root_tokenizer: false,
         approx_size: "~39.7 GB",
         description: "Video (LTX-2.5 22B Distilled INT8-ConvRot + Gemma 4 + Audio/Video VAE)",
+    },
+    ModelPreset {
+        name: "wan-2.2-fp8",
+        repo_id: WAN_22_HF_REPO,
+        companion_tokenizer_repo: Some(WAN_UMT5_TOKENIZER_REPO),
+        required_files: Some(WAN_22_FP8_REQUIRED_FILES),
+        requires_root_tokenizer: true,
+        approx_size: "~36.0 GB",
+        description: "Video (Apache 2.0 Wan 2.2 I2V-A14B MoE FP8 + LightX2V 4-8 step LoRA + UMT5 \
+                      FP8)",
+    },
+    ModelPreset {
+        name: "wan-2.2-5b",
+        repo_id: WAN_22_HF_REPO,
+        companion_tokenizer_repo: Some(WAN_UMT5_TOKENIZER_REPO),
+        required_files: Some(WAN_22_5B_REQUIRED_FILES),
+        requires_root_tokenizer: true,
+        approx_size: "~18.0 GB",
+        description: "Video (Apache 2.0 Wan 2.2 TI2V-5B unified T2V+I2V + 48ch 16x 3D VAE)",
     },
     ModelPreset {
         name: "flux-schnell",

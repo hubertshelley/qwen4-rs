@@ -8,7 +8,8 @@
 use anyhow::{Result, bail, ensure};
 pub use tensa_core::Backend as ConformanceBackend;
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, DeviceView, Placement, ResidencySet, ScratchArena,
+    Backend, BackendError, DeviceBuffer, DeviceView, Fp8ScaleGranularity, Fp8Weight, Placement,
+    ResidencySet, ScratchArena, dequantize_f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor,
 };
 
 /// Verifies host buffer creation, typed slice roundtrips, scalar reads, and zeroed allocations.
@@ -142,6 +143,52 @@ pub fn should_wire_residency_and_reclaim_memory_on_drop<B: Backend>(dev: &B) -> 
     Ok(())
 }
 
+/// Verifies `F8E4M3` quantized weight + scale GPU roundtrip and dequantization fidelity on any
+/// [`Backend`].
+///
+/// # Errors
+///
+/// Returns an error if FP8 weight buffers or scale metadata mismatch after GPU roundtrip.
+pub fn should_roundtrip_fp8_e4m3_weights<B: Backend>(dev: &B) -> Result<()> {
+    let values: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 0.05).collect();
+    let (quant, scale) = quantize_f32_to_f8e4m3_per_tensor(&values);
+    let weight_buf = dev.buffer_from_slice(&quant)?;
+    let scale_buf = dev.buffer_from_slice(&[scale])?;
+    let fp8: Fp8Weight<B> = Fp8Weight {
+        weight: weight_buf,
+        weight_scale: scale_buf,
+        weight_scale_scalar: Some(scale),
+        input_scale: None,
+        bias: None,
+        granularity: Fp8ScaleGranularity::PerTensor,
+        out_features: 16,
+        in_features: 16,
+    };
+    ensure!(fp8.weight.len_bytes() == 256);
+    ensure!(fp8.weight_scale.len_bytes() == 4);
+    let got_q: Vec<u8> = fp8.weight.to_vec()?;
+    let got_s: f32 = fp8.weight_scale.read_scalar(0)?;
+    ensure!(
+        got_q == quant,
+        "FP8 weight bytes corrupted across GPU roundtrip"
+    );
+    ensure!(
+        (got_s - scale).abs() <= 1e-12,
+        "FP8 scale corrupted across GPU roundtrip"
+    );
+    let restored = dequantize_f8e4m3_to_f32(&got_q, got_s);
+    let max_err = values
+        .iter()
+        .zip(&restored)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    ensure!(
+        max_err < 0.35,
+        "FP8 per-tensor max error too high: {max_err}"
+    );
+    Ok(())
+}
+
 /// Expands to one `#[test]` per backend-neutral conformance check for `$backend`.
 #[macro_export]
 macro_rules! backend_conformance_suite {
@@ -151,6 +198,7 @@ macro_rules! backend_conformance_suite {
             test_should_reject_out_of_bounds_slices_and_device_host_reads => should_reject_out_of_bounds_slices_and_device_host_reads,
             test_should_manage_scratch_arena_alignment_and_exhaustion => should_manage_scratch_arena_alignment_and_exhaustion,
             test_should_wire_residency_and_reclaim_memory_on_drop => should_wire_residency_and_reclaim_memory_on_drop,
+            test_should_roundtrip_fp8_e4m3_weights => should_roundtrip_fp8_e4m3_weights,
         );
     };
     (@checks $attrs:tt $backend:ty; $($test:ident => $check:ident,)+) => {

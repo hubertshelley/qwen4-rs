@@ -3,7 +3,15 @@
 //! [`tensa_runtime::ArtifactStore`] (`clade:RFC-109`).
 #![forbid(unsafe_code)]
 
-use std::{any::Any, path::PathBuf, sync::Arc};
+use std::{
+    any::Any,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use axum::{
     Json, Router,
@@ -22,6 +30,8 @@ use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
     Result as RuntimeResult, RuntimeError,
 };
+use wan_core::{RgbFrame as WanRgbFrame, WanGenerationRequest, WanVariant};
+use wan_pipeline::WanPipeline;
 
 use crate::{
     TensaServerState,
@@ -156,6 +166,134 @@ impl ModelLoader for LtxLoader {
     }
 }
 
+/// Resident Wan 2.2 FP8 / TI2V-5B video pipeline registered inside [`tensa_runtime::ModelManager`].
+///
+/// Dropping this handle evicts all cached UMT5/DiT/VAE weights inside `with_autoreleasepool`
+/// so unified/device GPU memory is reclaimed immediately.
+#[derive(Debug)]
+pub struct LoadedWan {
+    pipeline: Option<Arc<WanPipeline>>,
+    backend: Arc<tensa::DefaultBackend>,
+    model_id: String,
+    memory_bytes: u64,
+    capabilities: Vec<ModelCapability>,
+}
+
+impl LoadedWan {
+    /// Initializes a [`WanPipeline`] sharing the daemon's [`tensa::DefaultBackend`].
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::LoadFailed`] if checkpoint discovery or shader compilation fails.
+    pub fn load_on(
+        backend: Arc<tensa::DefaultBackend>,
+        model_id: String,
+        model_dir: PathBuf,
+        preferred_variant: Option<WanVariant>,
+        tokenizer_fallback: Option<PathBuf>,
+        estimated_floor_bytes: u64,
+    ) -> RuntimeResult<Self> {
+        let pipeline = WanPipeline::from_shared_variant(
+            Arc::clone(&backend),
+            model_dir,
+            preferred_variant,
+            tokenizer_fallback.as_deref(),
+        )
+        .map_err(|err| RuntimeError::LoadFailed {
+            id: model_id.clone(),
+            reason: err.to_string(),
+        })?;
+        Ok(Self {
+            pipeline: Some(Arc::new(pipeline)),
+            backend,
+            model_id,
+            memory_bytes: estimated_floor_bytes,
+            capabilities: vec![ModelCapability::Video],
+        })
+    }
+
+    /// Clones the thread-safe [`WanPipeline`] handle.
+    #[must_use]
+    pub fn pipeline(&self) -> Option<Arc<WanPipeline>> {
+        self.pipeline.as_ref().map(Arc::clone)
+    }
+}
+
+impl Drop for LoadedWan {
+    fn drop(&mut self) {
+        if let Some(pipeline) = self.pipeline.take() {
+            self.backend.with_autoreleasepool(|| {
+                pipeline.evict_cache();
+                drop(pipeline);
+            });
+            tracing::info!(
+                model_id = %self.model_id,
+                allocated_mib = self.backend.current_allocated_bytes() / (1024 * 1024),
+                "Wan 2.2 pipeline evicted and reclaimed GPU memory"
+            );
+        }
+    }
+}
+
+impl LoadedModel for LoadedWan {
+    fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    fn capabilities(&self) -> &[ModelCapability] {
+        &self.capabilities
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// On-demand [`ModelLoader`] for Wan 2.2 (`wan-2.2-fp8` / `wan-2.2-5b`) sharing a single
+/// [`tensa::DefaultBackend`].
+#[derive(Debug)]
+pub struct WanLoader {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: PathBuf,
+    preferred_variant: Option<WanVariant>,
+    tokenizer_fallback: Option<PathBuf>,
+}
+
+impl WanLoader {
+    /// Creates a new on-demand Wan 2.2 loader sharing `backend`.
+    #[must_use]
+    pub const fn new(
+        backend: Arc<tensa::DefaultBackend>,
+        model_dir: PathBuf,
+        preferred_variant: Option<WanVariant>,
+        tokenizer_fallback: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            backend,
+            model_dir,
+            preferred_variant,
+            tokenizer_fallback,
+        }
+    }
+}
+
+impl ModelLoader for WanLoader {
+    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+        let dir = desc
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.model_dir.clone());
+        let loaded = LoadedWan::load_on(
+            Arc::clone(&self.backend),
+            desc.id.clone(),
+            dir,
+            self.preferred_variant,
+            self.tokenizer_fallback.clone(),
+            desc.estimated_bytes,
+        )?;
+        Ok(Box::new(loaded))
+    }
+}
+
 /// Builds the `/v1` video generation sub-router (`/videos/generations`).
 pub fn build_video_v1_router(state: TensaServerState) -> Router {
     Router::new()
@@ -212,6 +350,27 @@ struct VideoGenerationApiRequest {
     /// Conditioning strength in `(0.0, 1.0]` (default `0.95`).
     #[serde(default, alias = "conditioning_strength")]
     conditioning_strength: Option<f32>,
+    /// Explicit output pixel width (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+    #[serde(default)]
+    width: Option<usize>,
+    /// Explicit output pixel height (Wan 2.2: multiple of 16 for A14B or 32 for 5B).
+    #[serde(default)]
+    height: Option<usize>,
+    /// Denoising step count (Wan 2.2: `4..=100`, default `8` with distilled LoRA or `20`).
+    #[serde(default)]
+    steps: Option<usize>,
+    /// Classifier-free guidance scale (Wan 2.2: `1.0` for distilled LoRA, `3.5..=6.0` standard).
+    #[serde(default, alias = "guidance_scale")]
+    guidance_scale: Option<f32>,
+    /// Negative prompt for classifier-free guidance (Wan 2.2).
+    #[serde(default, alias = "negative_prompt")]
+    negative_prompt: Option<String>,
+    /// FlowMatch timestep shift (Wan 2.2: default `5.0`).
+    #[serde(default)]
+    shift: Option<f32>,
+    /// Whether to use FlowMatch UniPC-BH2 (`true`, default) or Euler (`false`) on Wan 2.2.
+    #[serde(default, alias = "use_unipc")]
+    use_unipc: Option<bool>,
 }
 
 /// Maximum allowed base64 image payload size (16 MiB) to bound request memory.
@@ -266,12 +425,24 @@ fn resolve_video_model_id(
         requested,
         ModelCapability::Video,
         "video_model_unavailable",
-        "no LTX video model is registered on this tensa daemon; run `tensa pull ltx`, pass \
-         `--video-model-dir`, or set `LTX_MODELS_DIR`",
+        "no video model is registered on this tensa daemon; run `tensa pull wan-2.2-fp8`, `tensa \
+         pull wan-2.2-5b`, or `tensa pull ltx`, or pass `--wan-model-dir` / `--video-model-dir`",
     )
 }
 
-/// `POST /v1/videos/generations` — submit an async LTX-2.5 joint audio-video generation job.
+fn is_wan_video_model(state: &TensaServerState, model_id: &str) -> bool {
+    if state
+        .models
+        .list_models()
+        .iter()
+        .any(|m| m.descriptor.id == model_id && m.descriptor.family == "wan")
+    {
+        return true;
+    }
+    model_id.to_ascii_lowercase().starts_with("wan")
+}
+
+/// `POST /v1/videos/generations` — submit an async LTX-2.5 or Wan 2.2 video generation job.
 async fn handle_create_video_job(
     State(state): State<TensaServerState>,
     headers: HeaderMap,
@@ -285,18 +456,28 @@ async fn handle_create_video_job(
             "`prompt` must be non-empty and <= 8192 bytes",
         );
     }
-    if req.num_frames < 9 || !(req.num_frames - 1).is_multiple_of(8) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_num_frames",
-            "`num_frames` must satisfy `8 * k + 1` (e.g. 9, 25, 49, 97, 121)",
-        );
-    }
     if !(1.0..=60.0).contains(&req.frame_rate) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_frame_rate",
             "`frame_rate` must be within 1.0..=60.0",
+        );
+    }
+
+    let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    if is_wan_video_model(&state, &model_id) {
+        return handle_create_wan_video_job(state, headers, model_id, prompt, req);
+    }
+
+    if req.num_frames < 9 || !(req.num_frames - 1).is_multiple_of(8) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_num_frames",
+            "`num_frames` must satisfy `8 * k + 1` (e.g. 9, 25, 49, 97, 121)",
         );
     }
 
@@ -378,11 +559,6 @@ async fn handle_create_video_job(
             strength,
         });
     }
-
-    let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
 
     let keep_alive = parse_keep_alive_header(&headers);
     let (record, cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
@@ -543,6 +719,302 @@ async fn handle_create_video_job(
                 let _ = bg_state
                     .jobs
                     .fail(&bg_job_id, format!("video worker panicked: {join_err}"));
+            }
+        }
+    });
+
+    (StatusCode::ACCEPTED, Json(record)).into_response()
+}
+
+fn handle_create_wan_video_job(
+    state: TensaServerState,
+    headers: HeaderMap,
+    model_id: String,
+    prompt: String,
+    req: VideoGenerationApiRequest,
+) -> Response {
+    if req.num_frames == 0 || !(req.num_frames - 1).is_multiple_of(4) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_num_frames",
+            "Wan 2.2 `num_frames` must satisfy `4 * k + 1` (e.g. 17, 33, 49, 65, 81, 97)",
+        );
+    }
+
+    let is_5b = model_id.to_ascii_lowercase().contains("5b");
+    let align = if is_5b { 32 } else { 16 };
+    let width = req.width.unwrap_or(768);
+    let height = req.height.unwrap_or(512);
+    if !(128..=1920).contains(&width)
+        || !(128..=1920).contains(&height)
+        || !width.is_multiple_of(align)
+        || !height.is_multiple_of(align)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_dimensions",
+            format!("Wan 2.2 width and height must be multiples of {align} within 128..=1920"),
+        );
+    }
+
+    let steps = req.steps.unwrap_or(if is_5b { 20 } else { 8 });
+    if steps == 0 || steps > 100 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_steps",
+            "`steps` must be within 1..=100",
+        );
+    }
+    let guidance_scale = req.guidance_scale.unwrap_or(if is_5b { 5.0 } else { 1.0 });
+    if !guidance_scale.is_finite() || !(0.0..=20.0).contains(&guidance_scale) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_guidance_scale",
+            "`guidanceScale` must be within 0.0..=20.0",
+        );
+    }
+    let shift = req.shift.unwrap_or(5.0);
+    if !shift.is_finite() || !(0.1..=20.0).contains(&shift) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_shift",
+            "`shift` must be within 0.1..=20.0",
+        );
+    }
+
+    let first_frame = match req.image.as_deref() {
+        Some(raw) => match decode_base64_frame(raw) {
+            Ok(f) => match WanRgbFrame::new(f.width, f.height, f.rgb24) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    return api_error(StatusCode::BAD_REQUEST, "invalid_image", err.to_string());
+                }
+            },
+            Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_image", msg),
+        },
+        None => None,
+    };
+
+    let mut wan_req = WanGenerationRequest {
+        prompt: prompt.clone(),
+        width,
+        height,
+        num_frames: req.num_frames,
+        frame_rate: req.frame_rate,
+        steps,
+        guidance_scale,
+        guidance_scale_low: None,
+        shift,
+        seed: req.seed,
+        first_frame,
+        use_unipc: req.use_unipc.unwrap_or(true),
+        lora_strength: 1.0,
+        ..WanGenerationRequest::default()
+    };
+    if let Some(neg) = req.negative_prompt {
+        if neg.len() > 8192 {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_negative_prompt",
+                "`negativePrompt` must be <= 8192 bytes",
+            );
+        }
+        wan_req.negative_prompt = neg;
+    }
+
+    let keep_alive = parse_keep_alive_header(&headers);
+    let (record, cancel_token) = state.jobs.create(ModelCapability::Video, &model_id);
+    let job_id = record.id.clone();
+    let title: String = prompt.chars().take(120).collect();
+
+    let bg_state = state.clone();
+    let bg_job_id = job_id.clone();
+    let bg_model_id = model_id.clone();
+
+    tokio::spawn(async move {
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        let started = Instant::now();
+        let _ = bg_state.jobs.update_progress_with_meta(
+            &bg_job_id,
+            JobState::LoadingModel,
+            0.02,
+            format!("loading {bg_model_id}"),
+            Some(serde_json::json!({
+                "stageKey": "loading",
+                "message": format!("Loading {bg_model_id}..."),
+                "width": wan_req.width,
+                "height": wan_req.height,
+                "numFrames": wan_req.num_frames,
+                "frameRate": wan_req.frame_rate,
+                "steps": wan_req.steps,
+                "guidanceScale": wan_req.guidance_scale,
+                "seed": wan_req.seed,
+                "hasFirstFrame": wan_req.first_frame.is_some(),
+            })),
+        );
+        let opts = AcquireOptions {
+            keep_alive,
+            ..AcquireOptions::default()
+        };
+        let lease = match bg_state.models.acquire(&bg_model_id, opts).await {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
+                return;
+            }
+        };
+        if cancel_token.is_cancelled() {
+            drop(lease);
+            return;
+        }
+        let Some(pipeline) = lease
+            .downcast_ref::<LoadedWan>()
+            .and_then(LoadedWan::pipeline)
+        else {
+            let _ = bg_state.jobs.fail(
+                &bg_job_id,
+                format!("model `{bg_model_id}` is not a Wan 2.2 video pipeline"),
+            );
+            return;
+        };
+
+        let tmp_dir = match tempfile::Builder::new().prefix("tensa-wan-").tempdir() {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = bg_state
+                    .jobs
+                    .fail(&bg_job_id, format!("tempdir creation failed: {err}"));
+                return;
+            }
+        };
+        let out_mp4 = tmp_dir.path().join("output.mp4");
+        let out_mp4_bg = out_mp4.clone();
+        let jobs_handle = bg_state.jobs.clone();
+        let progress_job_id = bg_job_id.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_watcher = Arc::clone(&cancel_flag);
+        let cancel_token_watcher = cancel_token.clone();
+        let watcher = tokio::spawn(async move {
+            loop {
+                if cancel_token_watcher.is_cancelled() {
+                    cancel_flag_watcher.store(true, Ordering::Relaxed);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
+
+        let pipeline_for_bg = Arc::clone(&pipeline);
+        let req_for_bg = wan_req.clone();
+        let run_res = tokio::task::spawn_blocking(move || {
+            pipeline_for_bg.generate(
+                &req_for_bg,
+                &out_mp4_bg,
+                |ev| {
+                    let frac = ev.fraction.clamp(0.03, 0.99);
+                    let stage_key = if ev.stage.contains("UMT5") || ev.stage.contains("first frame")
+                    {
+                        "stage_a_umt5"
+                    } else if ev.stage.contains("Denoising") {
+                        "stage_b_dit"
+                    } else if ev.stage.contains("Completed") {
+                        "done"
+                    } else {
+                        "stage_c_vae"
+                    };
+                    let _ = jobs_handle.update_progress_with_meta(
+                        &progress_job_id,
+                        JobState::Running,
+                        frac,
+                        ev.stage.clone(),
+                        Some(serde_json::json!({
+                            "stageKey": stage_key,
+                            "step": ev.step,
+                            "totalSteps": ev.total_steps,
+                            "progressPct": frac * 100.0,
+                            "message": ev.stage,
+                            "gpuAllocatedMib": pipeline_for_bg.gpu_allocated_bytes() / (1024 * 1024),
+                            "elapsedSecs": started.elapsed().as_secs_f32(),
+                        })),
+                    );
+                },
+                Some(&cancel_flag),
+            )
+        })
+        .await;
+
+        watcher.abort();
+        let device_name = pipeline.device_name();
+        drop(lease);
+        if cancel_token.is_cancelled() {
+            return;
+        }
+
+        match run_res {
+            Ok(Ok(stats)) => match tokio::fs::read(&out_mp4).await {
+                Ok(mp4_bytes) => {
+                    let video_meta = serde_json::json!({
+                        "modelFamily": "wan",
+                        "variant": format!("{:?}", stats.variant),
+                        "prompt": prompt,
+                        "width": stats.width,
+                        "height": stats.height,
+                        "numFrames": stats.num_frames,
+                        "frameRate": stats.frame_rate,
+                        "steps": stats.steps,
+                        "guidanceScale": wan_req.guidance_scale,
+                        "seed": wan_req.seed,
+                        "enableAudio": false,
+                        "hasFirstFrame": wan_req.first_frame.is_some(),
+                        "generationSecs": (stats.total_ms as f64) / 1000.0,
+                        "textEncodeMs": stats.text_encode_ms,
+                        "denoiseMs": stats.denoise_ms,
+                        "vaeDecodeMs": stats.vae_decode_ms,
+                        "muxMs": stats.mux_ms,
+                        "deviceName": device_name,
+                    });
+                    match bg_state
+                        .artifacts
+                        .put_bytes_with_metadata(
+                            ModelCapability::Video,
+                            &bg_model_id,
+                            "video/mp4",
+                            "mp4",
+                            &title,
+                            &mp4_bytes,
+                            Some(video_meta.clone()),
+                        )
+                        .await
+                    {
+                        Ok(meta) => {
+                            let _ = bg_state.jobs.complete_with_meta(
+                                &bg_job_id,
+                                Some(meta.id),
+                                Some(serde_json::json!({ "result": video_meta })),
+                            );
+                        }
+                        Err(err) => {
+                            let _ = bg_state
+                                .jobs
+                                .fail(&bg_job_id, format!("failed to persist MP4 artifact: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = bg_state
+                        .jobs
+                        .fail(&bg_job_id, format!("failed reading output MP4: {err}"));
+                }
+            },
+            Ok(Err(err)) => {
+                let _ = bg_state.jobs.fail(&bg_job_id, err.to_string());
+            }
+            Err(join_err) => {
+                let _ = bg_state
+                    .jobs
+                    .fail(&bg_job_id, format!("Wan video worker panicked: {join_err}"));
             }
         }
     });

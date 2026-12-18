@@ -1,0 +1,341 @@
+//! IEEE / OCP FP8 E4M3FN (`torch.float8_e4m3fn`) dtype, bit-exact conversion utilities, and
+//! per-tensor / per-channel scaled FP8 weight metadata (`specs/wan-2.2-fp8-design.md`, §2.1).
+//!
+//! Layout of `F8E4M3` (`float8_e4m3fn`):
+//! - 1 sign bit (`bit 7`)
+//! - 4 exponent bits (`bits 6..3`, bias = `7`)
+//! - 3 mantissa bits (`bits 2..0`)
+//! - No infinities: `0x7F` (`+NaN`) and `0xFF` (`-NaN`) are the only NaN encodings; maximum finite
+//!   magnitude is `0x7E` = `1.75 * 2^8 = 448.0`; smallest positive subnormal is `0x01` = `2^-9`.
+
+use half::bf16;
+use safetensors::Dtype as StDtype;
+
+use crate::device::{Backend, DeviceBuffer};
+
+/// Maximum finite representable magnitude of `float8_e4m3fn` (`(1 + 6/8) * 2^(15 - 7) = 448.0`).
+pub const F8E4M3_MAX: f32 = 448.0;
+
+/// Smallest positive subnormal representable by `float8_e4m3fn` (`2^-9`).
+pub const F8E4M3_MIN_SUBNORMAL: f32 = 1.0 / 512.0;
+
+/// Tensor element data type supported across `tensa-core` backends and model crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DType {
+    /// 32-bit IEEE floating point (`4` bytes).
+    F32,
+    /// 16-bit Brain Float (`2` bytes).
+    BF16,
+    /// 16-bit IEEE half float (`2` bytes).
+    F16,
+    /// 8-bit OCP FP8 E4M3FN (`1` byte, matches `torch.float8_e4m3fn` & safetensors `F8_E4M3`).
+    F8E4M3,
+    /// 8-bit signed integer (`1` byte).
+    I8,
+    /// 8-bit unsigned integer (`1` byte).
+    U8,
+    /// 32-bit signed integer (`4` bytes).
+    I32,
+    /// 32-bit unsigned integer (`4` bytes).
+    U32,
+}
+
+impl DType {
+    /// Byte size per scalar element.
+    #[must_use]
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::BF16 | Self::F16 => 2,
+            Self::F8E4M3 | Self::I8 | Self::U8 => 1,
+        }
+    }
+
+    /// Maps a `safetensors::Dtype` tag into [`DType`], returning `None` for unsupported tags.
+    #[must_use]
+    pub const fn from_safetensors(dt: StDtype) -> Option<Self> {
+        match dt {
+            StDtype::F32 => Some(Self::F32),
+            StDtype::BF16 => Some(Self::BF16),
+            StDtype::F16 => Some(Self::F16),
+            StDtype::F8_E4M3 => Some(Self::F8E4M3),
+            StDtype::I8 => Some(Self::I8),
+            StDtype::U8 => Some(Self::U8),
+            StDtype::I32 => Some(Self::I32),
+            StDtype::U32 => Some(Self::U32),
+            _ => None,
+        }
+    }
+}
+
+/// Decodes a single `float8_e4m3fn` byte into `f32` at compile time.
+const fn decode_f8e4m3_const(bits: u8) -> f32 {
+    let sign = ((bits >> 7) as u32) << 31;
+    let exp = (bits >> 3) & 0x0F;
+    let mant = bits & 0x07;
+
+    if exp == 0x0F && mant == 0x07 {
+        // Canonical quiet NaN preserving sign bit (`0x7F` -> +NaN, `0xFF` -> -NaN).
+        return f32::from_bits(sign | 0x7FC0_0000);
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: mant * 2^(-9). Normalize mantissa into IEEE f32.
+        let mut m = mant as u32;
+        let mut e: i32 = -9;
+        while (m & 0x08) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        // Hidden 1-bit is now at bit 3; shift fractional 3 bits into f32 mantissa bits 22..20.
+        let f32_exp = ((e + 3 + 127) as u32) << 23;
+        let f32_mant = (m & 0x07) << 20;
+        return f32::from_bits(sign | f32_exp | f32_mant);
+    }
+
+    // Normal: (1 + mant / 8) * 2^(exp - 7).
+    let f32_exp = ((exp as u32) + 120) << 23; // (exp - 7) + 127 = exp + 120
+    let f32_mant = (mant as u32) << 20;
+    f32::from_bits(sign | f32_exp | f32_mant)
+}
+
+/// Compile-time 256-entry lookup table mapping every `float8_e4m3fn` byte to its exact `f32`.
+const F8E4M3_TO_F32_LUT: [f32; 256] = {
+    let mut lut = [0.0_f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = decode_f8e4m3_const(i as u8);
+        i += 1;
+    }
+    lut
+};
+
+/// Converts an OCP `float8_e4m3fn` byte to its exact `f32` value (bit-exact with PyTorch
+/// `torch.float8_e4m3fn`).
+#[inline]
+#[must_use]
+pub const fn f8e4m3_to_f32(bits: u8) -> f32 {
+    F8E4M3_TO_F32_LUT[bits as usize]
+}
+
+/// Converts an OCP `float8_e4m3fn` byte to `bf16`.
+#[inline]
+#[must_use]
+pub fn f8e4m3_to_bf16(bits: u8) -> bf16 {
+    bf16::from_f32(f8e4m3_to_f32(bits))
+}
+
+/// Quantizes an `f32` scalar to OCP `float8_e4m3fn` using round-to-nearest-even, clamping finite
+/// overflows and infinities to `±448.0` (`0x7E` / `0xFE`) and mapping `NaN` to `0x7F` / `0xFF`
+/// (matching PyTorch `tensor.to(torch.float8_e4m3fn)` saturating semantics).
+#[inline]
+#[must_use]
+pub fn f32_to_f8e4m3(val: f32) -> u8 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 31) as u8) << 7;
+    let abs_bits = bits & 0x7FFF_FFFF;
+
+    // NaN -> 0x7F | sign
+    if abs_bits > 0x7F80_0000 {
+        return sign | 0x7F;
+    }
+    // Clamp magnitudes >= 448.0 (including infinities) to 0x7E (max finite 448.0).
+    // Note: midpoint between 448.0 (0x7E) and 480.0 is 464.0, and saturating cast clamps >= 448.0.
+    if abs_bits >= 0x43E0_0000 {
+        return sign | 0x7E;
+    }
+    // Zero or tiny underflow (< half of smallest subnormal 2^-10 = 0x3A80_0000).
+    if abs_bits < 0x3A80_0000 {
+        return sign;
+    }
+
+    let f32_exp = ((abs_bits >> 23) & 0xFF) as i32;
+    let f32_mant = abs_bits & 0x007F_FFFF;
+
+    // Normal threshold in f8e4m3fn is 2^-6 => f32 unbiased exp = -6 => biased exp = 121.
+    if f32_exp < 121 {
+        // Subnormal range: value = (1.f32_mant) * 2^(f32_exp - 127), representable as m * 2^-9.
+        // Effective shift to align f32 hidden+mantissa (24 bits, LSB at 2^(f32_exp - 150)) to 2^-9:
+        // shift = (150 - f32_exp) - 9 = 141 - f32_exp (in 21..=25).
+        let full_mant = 0x0080_0000_u32 | f32_mant;
+        let shift = (141 - f32_exp) as u32;
+        let truncated = full_mant >> shift;
+        let remainder = full_mant & ((1_u32 << shift) - 1);
+        let halfway = 1_u32 << (shift - 1);
+        let round_up = remainder > halfway || (remainder == halfway && (truncated & 1) != 0);
+        let rounded = truncated + u32::from(round_up);
+        // `rounded == 8` seamlessly carries into exp=1, mant=0 (`0x08` = 2^-6)!
+        return sign | (rounded as u8);
+    }
+
+    // Normal range: f8_exp = f32_exp - 120 (in 1..=15).
+    // Round 23-bit f32 mantissa down to 3 bits (shift = 20) with round-to-nearest-even.
+    let f8_exp = (f32_exp - 120) as u32;
+    let truncated_mant = f32_mant >> 20;
+    let remainder = f32_mant & 0x000F_FFFF;
+    let round_up =
+        remainder > 0x0008_0000 || (remainder == 0x0008_0000 && (truncated_mant & 1) != 0);
+    let mut out = (f8_exp << 3) | truncated_mant;
+    if round_up {
+        out += 1;
+    }
+    // Never overflow into NaN (`0x7F`); saturate at `0x7E` (448.0).
+    if out > 0x7E {
+        out = 0x7E;
+    }
+    sign | (out as u8)
+}
+
+/// Quantizes an `f32` slice into `(f8e4m3_bytes, per_tensor_scale)` such that
+/// `f8e4m3_to_f32(byte) * scale ≈ src`.
+#[must_use]
+pub fn quantize_f32_to_f8e4m3_per_tensor(src: &[f32]) -> (Vec<u8>, f32) {
+    let amax = src
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    if amax == 0.0 {
+        return (vec![0_u8; src.len()], 1.0);
+    }
+    let scale = amax / F8E4M3_MAX;
+    let inv_scale = 1.0 / scale;
+    let out = src.iter().map(|&v| f32_to_f8e4m3(v * inv_scale)).collect();
+    (out, scale)
+}
+
+/// Dequantizes an `f8e4m3fn` byte slice into `f32` using a scalar per-tensor `scale`.
+#[must_use]
+pub fn dequantize_f8e4m3_to_f32(src: &[u8], scale: f32) -> Vec<f32> {
+    src.iter().map(|&b| f8e4m3_to_f32(b) * scale).collect()
+}
+
+/// Granularity of an FP8 tensor's `f32` dequantization scale (`weight_scale` / `scale_weight`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fp8ScaleGranularity {
+    /// Single `f32` scalar applied to the entire weight matrix (`shape: []` or `[1]`).
+    PerTensor,
+    /// One `f32` scale per output row (`shape: [out_features]` or `[out_features, 1]`).
+    PerChannel,
+}
+
+/// Device-resident FP8 (`F8E4M3`) linear projection weight with `f32` dequantization scale(s) and
+/// optional activation scale & bias (`specs/wan-2.2-fp8-design.md`, §2.1).
+#[derive(Debug)]
+pub struct Fp8Weight<B: Backend> {
+    /// Packed `F8E4M3` matrix `[out_features, in_features]` (1 byte/elem).
+    pub weight: B::Buffer,
+    /// Device `F32` scale buffer (`[1]` for `PerTensor`, `[out_features]` for `PerChannel`).
+    pub weight_scale: B::Buffer,
+    /// Cached host-side scalar weight scale when [`Self::granularity`] is `PerTensor`.
+    pub weight_scale_scalar: Option<f32>,
+    /// Optional static activation input scale (`scale_input` / `input_scale` in scaled FP8
+    /// checkpoints).
+    pub input_scale: Option<f32>,
+    /// Optional BF16 bias vector `[out_features]`.
+    pub bias: Option<B::Buffer>,
+    /// Output feature dimension (`N`).
+    pub out_features: usize,
+    /// Input feature dimension (`K`).
+    pub in_features: usize,
+    /// Scale granularity (`PerTensor` or `PerChannel`).
+    pub granularity: Fp8ScaleGranularity,
+}
+
+impl<B: Backend> Fp8Weight<B> {
+    /// Total device bytes consumed by this FP8 weight, its scale(s), and optional bias.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.weight.len_bytes()
+            + self.weight_scale.len_bytes()
+            + self.bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_match_ieee_ocp_f8e4m3fn_exact_values_and_all_256_roundtrip() {
+        // Exact landmark values matching PyTorch `torch.float8_e4m3fn`.
+        assert_eq!(f8e4m3_to_f32(0x00).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(f8e4m3_to_f32(0x80).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(f8e4m3_to_f32(0x01), F8E4M3_MIN_SUBNORMAL); // 2^-9 = 0.001953125
+        assert_eq!(f8e4m3_to_f32(0x07), 7.0 / 512.0);
+        assert_eq!(f8e4m3_to_f32(0x08), 1.0 / 64.0); // smallest normal 2^-6
+        assert_eq!(f8e4m3_to_f32(0x38), 1.0); // exp=7, mant=0
+        assert_eq!(f8e4m3_to_f32(0x3C), 1.5); // exp=7, mant=4
+        assert_eq!(f8e4m3_to_f32(0x40), 2.0); // exp=8, mant=0
+        assert_eq!(f8e4m3_to_f32(0x7E), 448.0); // max finite
+        assert_eq!(f8e4m3_to_f32(0xFE), -448.0); // min finite
+        assert!(f8e4m3_to_f32(0x7F).is_nan());
+        assert!(f8e4m3_to_f32(0xFF).is_nan());
+
+        // Every single one of the 256 byte patterns must roundtrip bit-identically!
+        for b in 0u8..=255 {
+            let f = f8e4m3_to_f32(b);
+            let back = f32_to_f8e4m3(f);
+            if b == 0x7F || b == 0xFF {
+                assert!(f8e4m3_to_f32(back).is_nan(), "NaN pattern 0x{b:02X}");
+            } else {
+                assert_eq!(
+                    back, b,
+                    "roundtrip mismatch for byte 0x{b:02X} (f32={f}): got 0x{back:02X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_round_to_nearest_even_and_saturate_overflows() {
+        // Saturation on overflow & infinities.
+        assert_eq!(f32_to_f8e4m3(500.0), 0x7E);
+        assert_eq!(f32_to_f8e4m3(-1000.0), 0xFE);
+        assert_eq!(f32_to_f8e4m3(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_f8e4m3(f32::NEG_INFINITY), 0xFE);
+        assert_eq!(f32_to_f8e4m3(f32::NAN), 0x7F);
+
+        // Round-to-nearest-even at midpoints between normal values:
+        // 1.0 = 0x38 (even), 1.125 = 0x39 (odd), 1.25 = 0x3A (even).
+        assert_eq!(f32_to_f8e4m3(1.0625), 0x38); // tie -> even (1.0)
+        assert_eq!(f32_to_f8e4m3(1.1875), 0x3A); // tie -> even (1.25)
+
+        // Subnormal -> normal boundary carry: 7.5/512 -> ties to even 8/512 = 2^-6 = 0x08!
+        assert_eq!(f32_to_f8e4m3(7.5 / 512.0), 0x08);
+        // Underflow to signed zero: 0.5 * 2^-9 = 2^-10 ties to even 0x00.
+        assert_eq!(f32_to_f8e4m3(1.0 / 1024.0), 0x00);
+        assert_eq!(f32_to_f8e4m3(-1.0 / 1024.0), 0x80);
+        // Strictly above 2^-10 rounds up to smallest subnormal 0x01.
+        assert_eq!(f32_to_f8e4m3(1.01 / 1024.0), 0x01);
+    }
+
+    #[test]
+    fn test_should_quantize_and_dequantize_per_tensor_within_fp8_precision() {
+        let src: Vec<f32> = (-64..64).map(|i| (i as f32) * 0.037).collect();
+        let (q, scale) = quantize_f32_to_f8e4m3_per_tensor(&src);
+        let deq = dequantize_f8e4m3_to_f32(&q, scale);
+        for (&a, &b) in src.iter().zip(&deq) {
+            let err = (a - b).abs();
+            // 3 mantissa bits -> max relative error <= 1/16 = 6.25% (+ tiny subnormal floor).
+            assert!(
+                err <= a.abs() * 0.07 + 1e-3,
+                "a={a}, b={b}, err={err}, scale={scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_should_map_dtype_byte_sizes_and_safetensors_tags() {
+        assert_eq!(DType::F8E4M3.byte_size(), 1);
+        assert_eq!(DType::BF16.byte_size(), 2);
+        assert_eq!(DType::F32.byte_size(), 4);
+        assert_eq!(
+            DType::from_safetensors(StDtype::F8_E4M3),
+            Some(DType::F8E4M3)
+        );
+    }
+}

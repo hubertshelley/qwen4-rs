@@ -10,6 +10,7 @@
 pub mod arena;
 pub mod device;
 pub mod error;
+pub mod fp8;
 pub mod model_runtime;
 pub mod pod;
 pub mod quant;
@@ -22,6 +23,11 @@ pub use device::{
     TieredMetallib,
 };
 pub use error::{BackendError, Result};
+pub use fp8::{
+    DType, F8E4M3_MAX, F8E4M3_MIN_SUBNORMAL, Fp8ScaleGranularity, Fp8Weight,
+    dequantize_f8e4m3_to_f32, f8e4m3_to_bf16, f8e4m3_to_f32, f32_to_f8e4m3,
+    quantize_f32_to_f8e4m3_per_tensor,
+};
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,
