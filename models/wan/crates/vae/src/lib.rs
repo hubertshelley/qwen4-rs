@@ -1,6 +1,6 @@
 //! Causal 3D Video VAE for Wan 2.1 (`16ch`, `4x8x8` compression, used by `Wan2.2-I2V-A14B` &
 //! `Wan2.2-T2V-A14B`) and Wan 2.2 (`48ch`, `4x16x16` compression with `patch_size=2`, `AvgDown3D`,
-//! and `DupUp3D`, used by `Wan2.2-TI2V-5B`) (`specs/wan-2.2-fp8-design.md`, §2.2).
+//! and `DupUp3D`, used by `Wan2.2-TI2V-5B`) (`clade:DES-460`, §2.2).
 //!
 //! All activations are stored on GPU in channel-last `[T, H, W, C]` `BF16` layout so:
 //! - Temporal causal caches (`CACHE_T = 2`) are zero-copy contiguous slices.
@@ -15,7 +15,7 @@ use std::path::Path;
 use half::bf16;
 use tensa_core::SafetensorsRepo;
 use wan_core::{
-    Result, RgbFrame, SharedBuffer, WanError, WanGpu, WanIm2Col3dParams, WanVaeConfig,
+    Result, RgbFrame, ScopedBatch, SharedBuffer, WanError, WanGpu, WanIm2Col3dParams, WanVaeConfig,
     WanVaeVersion,
 };
 
@@ -28,6 +28,39 @@ const MAX_IM2COL_STRIP_BYTES: usize = 64 * 1024 * 1024;
 
 /// PyTorch `F.normalize` default epsilon for `RMS_norm`.
 const VAE_RMS_EPS: f32 = 1e-12;
+
+/// Reusable GPU im2col scratch buffer shared across all 3D VAE convolutions in a single
+/// `encode_frames` or `decode_latents` call (eliminates hundreds of 64 MiB `cuMemAlloc`/`cuMemFree`
+/// driver stalls).
+#[derive(Debug, Default)]
+struct VaeScratch {
+    cols_buf: Option<SharedBuffer>,
+    /// Old buffers retired during an in-flight batch; cleared after `commit_and_wait()`.
+    retired: Vec<SharedBuffer>,
+}
+
+impl VaeScratch {
+    fn cols_buf(&mut self, gpu: &WanGpu, required_bytes: usize) -> Result<&SharedBuffer> {
+        let need_alloc = self
+            .cols_buf
+            .as_ref()
+            .is_none_or(|b| b.byte_len() < required_bytes);
+        if need_alloc {
+            let alloc_bytes = required_bytes.max(MAX_IM2COL_STRIP_BYTES);
+            let new_buf = gpu.alloc_buffer(alloc_bytes)?;
+            if let Some(old) = self.cols_buf.replace(new_buf) {
+                self.retired.push(old);
+            }
+        }
+        self.cols_buf
+            .as_ref()
+            .ok_or_else(|| WanError::InvalidInput("missing VAE im2col scratch".to_owned()))
+    }
+
+    fn release_retired(&mut self) {
+        self.retired.clear();
+    }
+}
 
 /// Channel-last `[T, H, W, C]` BF16 GPU activation tensor.
 #[derive(Debug)]
@@ -50,49 +83,118 @@ impl VaeTensor {
         Ok(Self { buf, t, h, w, c })
     }
 
-    fn zeroed(gpu: &WanGpu, t: usize, h: usize, w: usize, c: usize) -> Result<Self> {
-        let mut out = Self::alloc(gpu, t, h, w, c)?;
-        out.buf.zero_range(0, t * h * w * c * 2)?;
-        Ok(out)
-    }
-
-    fn clone_gpu(&self, gpu: &WanGpu) -> Result<Self> {
-        let byte_len = self.t * self.h * self.w * self.c * 2;
-        let mut dst = Self::alloc(gpu, self.t, self.h, self.w, self.c)?;
-        let bytes: Vec<u8> = self.buf.read_vec(0, byte_len)?;
-        dst.buf.write_bytes(0, &bytes)?;
+    fn clone_gpu_in_batch(&self, gpu: &WanGpu, batch: &ScopedBatch) -> Result<Self> {
+        let elems = self.t * self.h * self.w * self.c;
+        let dst = Self::alloc(gpu, self.t, self.h, self.w, self.c)?;
+        gpu.copy_u16(batch, self.buf.as_slice(), dst.buf.as_slice(), elems)?;
         Ok(dst)
     }
 
-    /// Extracts the last `n = count.min(self.t)` frames as a new contiguous `[n, H, W, C]` tensor.
-    fn last_frames(&self, gpu: &WanGpu, count: usize) -> Result<Self> {
+    /// Extracts the last `n = count.min(self.t)` frames on GPU as a contiguous `[n, H, W, C]`
+    /// tensor without PCIe roundtrips.
+    fn last_frames_in_batch(
+        &self,
+        gpu: &WanGpu,
+        batch: &ScopedBatch,
+        count: usize,
+    ) -> Result<Self> {
         let n = count.min(self.t);
-        let frame_bytes = self.h * self.w * self.c * 2;
+        let frame_elems = self.h * self.w * self.c;
         let start_frame = self.t - n;
-        let bytes: Vec<u8> = self
+        let dst = Self::alloc(gpu, n, self.h, self.w, self.c)?;
+        let src_slice = self
             .buf
-            .read_vec(start_frame * frame_bytes, n * frame_bytes)?;
-        let mut dst = Self::alloc(gpu, n, self.h, self.w, self.c)?;
-        dst.buf.write_bytes(0, &bytes)?;
+            .subslice(start_frame * frame_elems * 2, n * frame_elems * 2)?;
+        gpu.copy_u16(batch, src_slice, dst.buf.as_slice(), n * frame_elems)?;
         Ok(dst)
     }
 
-    /// Concatenates two tensors `[t_a, H, W, C]` and `[t_b, H, W, C]` along the temporal axis.
-    fn concat_t(gpu: &WanGpu, a: &Self, b: &Self) -> Result<Self> {
+    /// Builds the next causal cache tensor (`CACHE_T` frames) on GPU in one allocation directly
+    /// from `self` and an optional previous cache tensor (or leading zero frame when
+    /// `zero_pad_if_missing` is true).
+    fn build_next_cache_in_batch(
+        &self,
+        gpu: &WanGpu,
+        batch: &ScopedBatch,
+        prev_opt: Option<&Self>,
+        zero_pad_if_missing: bool,
+    ) -> Result<Self> {
+        if self.t >= CACHE_T {
+            return self.last_frames_in_batch(gpu, batch, CACHE_T);
+        }
+        let frame_elems = self.h * self.w * self.c;
+        let frame_bytes = frame_elems * 2;
+        if let Some(prev) = prev_opt {
+            let mut_dst = Self::alloc(gpu, 1 + self.t, self.h, self.w, self.c)?;
+            let prev_last = prev.buf.subslice((prev.t - 1) * frame_bytes, frame_bytes)?;
+            gpu.copy_u16(
+                batch,
+                prev_last,
+                mut_dst.buf.subslice(0, frame_bytes)?,
+                frame_elems,
+            )?;
+            gpu.copy_u16(
+                batch,
+                self.buf.as_slice(),
+                mut_dst.buf.subslice(frame_bytes, self.t * frame_bytes)?,
+                self.t * frame_elems,
+            )?;
+            return Ok(mut_dst);
+        }
+        if zero_pad_if_missing {
+            let dst = Self {
+                buf: gpu.alloc_zeroed_buffer((1 + self.t) * frame_bytes)?,
+                t: 1 + self.t,
+                h: self.h,
+                w: self.w,
+                c: self.c,
+            };
+            gpu.copy_u16(
+                batch,
+                self.buf.as_slice(),
+                dst.buf.subslice(frame_bytes, self.t * frame_bytes)?,
+                self.t * frame_elems,
+            )?;
+            return Ok(dst);
+        }
+        self.clone_gpu_in_batch(gpu, batch)
+    }
+
+    /// Concatenates two tensors `[t_a, H, W, C]` and `[t_b, H, W, C]` along the temporal axis on
+    /// GPU.
+    fn concat_t_in_batch(gpu: &WanGpu, batch: &ScopedBatch, a: &Self, b: &Self) -> Result<Self> {
         if a.h != b.h || a.w != b.w || a.c != b.c {
             return Err(WanError::InvalidInput(format!(
                 "concat_t shape mismatch: ({},{},{}) vs ({},{},{})",
                 a.h, a.w, a.c, b.h, b.w, b.c
             )));
         }
-        let a_bytes = a.t * a.h * a.w * a.c * 2;
-        let b_bytes = b.t * b.h * b.w * b.c * 2;
-        let mut dst = Self::alloc(gpu, a.t + b.t, a.h, a.w, a.c)?;
-        let ab: Vec<u8> = a.buf.read_vec(0, a_bytes)?;
-        let bb: Vec<u8> = b.buf.read_vec(0, b_bytes)?;
-        dst.buf.write_bytes(0, &ab)?;
-        dst.buf.write_bytes(a_bytes, &bb)?;
+        let a_elems = a.t * a.h * a.w * a.c;
+        let b_elems = b.t * b.h * b.w * b.c;
+        let a_bytes = a_elems * 2;
+        let b_bytes = b_elems * 2;
+        let dst = Self::alloc(gpu, a.t + b.t, a.h, a.w, a.c)?;
+        gpu.copy_u16(
+            batch,
+            a.buf.as_slice(),
+            dst.buf.subslice(0, a_bytes)?,
+            a_elems,
+        )?;
+        gpu.copy_u16(
+            batch,
+            b.buf.as_slice(),
+            dst.buf.subslice(a_bytes, b_bytes)?,
+            b_elems,
+        )?;
         Ok(dst)
+    }
+
+    /// Standalone GPU temporal concatenation (commits and waits).
+    fn concat_t(gpu: &WanGpu, a: &Self, b: &Self) -> Result<Self> {
+        let batch = gpu.begin_batch()?;
+        let out = Self::concat_t_in_batch(gpu, &batch, a, b)?;
+        batch.commit_and_wait()?;
+        Ok(out)
     }
 }
 
@@ -226,9 +328,15 @@ impl VaeConv {
         self.weight.byte_len() + self.bias.byte_len()
     }
 
-    /// Executes this convolution on `[t_in, h_in, w_in, c_in]` with optional temporal prefix
-    /// `cache` (`[cache_t, h_in, w_in, c_in]`), returning `[t_out, h_out, w_out, c_out]`.
-    fn forward(&self, gpu: &WanGpu, x: &VaeTensor, cache: Option<&VaeTensor>) -> Result<VaeTensor> {
+    /// Encodes this convolution into an open `ScopedBatch`, reusing `scratch.cols_buf`.
+    fn forward_in_batch(
+        &self,
+        gpu: &WanGpu,
+        batch: &mut ScopedBatch,
+        scratch: &mut VaeScratch,
+        x: &VaeTensor,
+        cache: Option<&VaeTensor>,
+    ) -> Result<VaeTensor> {
         if x.c != self.c_in {
             return Err(WanError::InvalidInput(format!(
                 "VaeConv c_in mismatch: input {} != weight {}",
@@ -262,9 +370,8 @@ impl VaeConv {
             && self.pad_w_left == 0
         {
             let m = t_out * h_out * w_out;
-            let batch = gpu.begin_batch()?;
-            gpu.ops().linear_bf16(
-                &batch,
+            gpu.linear_bf16_in_batch(
+                batch,
                 x.buf.as_slice(),
                 &self.weight,
                 Some(&self.bias),
@@ -272,23 +379,21 @@ impl VaeConv {
                 m,
                 self.c_in,
                 self.c_out,
-                true,
             )?;
-            batch.commit_and_wait()?;
             return Ok(out);
         }
 
-        // General path: strip-mined GPU im2col + tiled BF16 GEMM (bounded scratch <= 64 MiB).
+        // General path: strip-mined GPU im2col + tiled BF16 GEMM (reusing bounded <=64 MiB
+        // scratch).
         let k_total = self.kt * self.kh * self.kw * self.c_in;
         let max_rows_per_strip = (MAX_IM2COL_STRIP_BYTES / (k_total * 2).max(2)).max(w_out);
         let h_strip = (max_rows_per_strip / w_out).clamp(1, h_out);
         let strip_buf_bytes = h_strip * w_out * k_total * 2;
-        let cols_buf = gpu.alloc_buffer(strip_buf_bytes)?;
+        let cols_buf = scratch.cols_buf(gpu, strip_buf_bytes)?;
 
         let cache_t = cache.map_or(0, |c| c.t);
         let cache_buf = cache.map(|c| &c.buf);
 
-        let batch = gpu.begin_batch()?;
         for ot in 0..t_out {
             let mut oh = 0;
             while oh < h_out {
@@ -316,14 +421,14 @@ impl VaeConv {
                     cache_t: u32::try_from(cache_t).unwrap_or(0),
                 };
                 let cols_slice = cols_buf.subslice(0, strip_rows * k_total * 2)?;
-                gpu.im2col_3d_bf16(&batch, x.buf.as_slice(), cache_buf, cols_slice, params)?;
+                gpu.im2col_3d_bf16(batch, x.buf.as_slice(), cache_buf, cols_slice, params)?;
 
                 let out_row_offset = (ot * h_out + oh) * w_out;
                 let out_slice = out
                     .buf
                     .subslice(out_row_offset * self.c_out * 2, strip_rows * self.c_out * 2)?;
-                gpu.ops().linear_bf16(
-                    &batch,
+                gpu.linear_bf16_in_batch(
+                    batch,
                     cols_slice,
                     &self.weight,
                     Some(&self.bias),
@@ -331,41 +436,66 @@ impl VaeConv {
                     strip_rows,
                     k_total,
                     self.c_out,
-                    true,
                 )?;
                 oh += rows_h;
             }
         }
-        batch.commit_and_wait()?;
         Ok(out)
     }
 
-    /// Runs causal 3D conv while updating `feat_cache[feat_idx]` identically to `vae2_1.py` /
-    /// `vae2_2.py`.
-    fn forward_cached(
+    /// Executes this convolution in a standalone `ScopedBatch` and waits for completion.
+    fn forward(
         &self,
         gpu: &WanGpu,
+        scratch: &mut VaeScratch,
+        x: &VaeTensor,
+        cache: Option<&VaeTensor>,
+    ) -> Result<VaeTensor> {
+        let mut batch = gpu.begin_batch()?;
+        let out = self.forward_in_batch(gpu, &mut batch, scratch, x, cache)?;
+        batch.commit_and_wait()?;
+        scratch.release_retired();
+        Ok(out)
+    }
+
+    /// Encodes causal 3D conv and GPU-side temporal cache update into `batch`, returning `(out,
+    /// old_cache_slot)` so the caller keeps `old_cache_slot` alive until `batch.commit_and_wait()`.
+    fn forward_cached_in_batch(
+        &self,
+        gpu: &WanGpu,
+        batch: &mut ScopedBatch,
+        scratch: &mut VaeScratch,
         x: &VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
         feat_idx: &mut usize,
-    ) -> Result<VaeTensor> {
+    ) -> Result<(VaeTensor, FeatCacheSlot)> {
         let idx = *feat_idx;
         *feat_idx += 1;
-
-        let mut next_cache = x.last_frames(gpu, CACHE_T)?;
-        if next_cache.t < CACHE_T
-            && let FeatCacheSlot::Frames(prev) = &feat_cache[idx]
-        {
-            let prev_last = prev.last_frames(gpu, 1)?;
-            next_cache = VaeTensor::concat_t(gpu, &prev_last, &next_cache)?;
-        }
 
         let prev_ref = match &feat_cache[idx] {
             FeatCacheSlot::Frames(prev) => Some(prev),
             FeatCacheSlot::Empty | FeatCacheSlot::Rep => None,
         };
-        let out = self.forward(gpu, x, prev_ref)?;
-        feat_cache[idx] = FeatCacheSlot::Frames(next_cache);
+        let next_cache = x.build_next_cache_in_batch(gpu, batch, prev_ref, false)?;
+        let out = self.forward_in_batch(gpu, batch, scratch, x, prev_ref)?;
+        let old_slot = std::mem::replace(&mut feat_cache[idx], FeatCacheSlot::Frames(next_cache));
+        Ok((out, old_slot))
+    }
+
+    /// Runs causal 3D conv in a standalone `ScopedBatch` while updating `feat_cache[feat_idx]`.
+    fn forward_cached(
+        &self,
+        gpu: &WanGpu,
+        scratch: &mut VaeScratch,
+        x: &VaeTensor,
+        feat_cache: &mut [FeatCacheSlot],
+        feat_idx: &mut usize,
+    ) -> Result<VaeTensor> {
+        let mut batch = gpu.begin_batch()?;
+        let (out, _old_slot) =
+            self.forward_cached_in_batch(gpu, &mut batch, scratch, x, feat_cache, feat_idx)?;
+        batch.commit_and_wait()?;
+        scratch.release_retired();
         Ok(out)
     }
 }
@@ -415,19 +545,23 @@ impl ResidualBlock {
     fn forward(
         &self,
         gpu: &WanGpu,
+        scratch: &mut VaeScratch,
         x: &VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
         feat_idx: &mut usize,
     ) -> Result<VaeTensor> {
-        let h_skip = match &self.shortcut {
-            Some(sc) => sc.forward(gpu, x, None)?,
-            None => x.clone_gpu(gpu)?,
+        let mut batch = gpu.begin_batch()?;
+
+        // Borrow `&x.buf` directly when `shortcut` is `None` (zero GPU/PCIe copy!).
+        let skip_owned = match &self.shortcut {
+            Some(sc) => Some(sc.forward_in_batch(gpu, &mut batch, scratch, x, None)?),
+            None => None,
         };
+        let skip_buf = skip_owned.as_ref().map_or(&x.buf, |s| &s.buf);
 
         // norm1 + SiLU
         let normed1 = VaeTensor::alloc(gpu, x.t, x.h, x.w, x.c)?;
         let rows1 = x.t * x.h * x.w;
-        let batch = gpu.begin_batch()?;
         gpu.rmsnorm_bf16(
             &batch,
             x.buf.as_slice(),
@@ -443,16 +577,14 @@ impl ResidualBlock {
             normed1.buf.as_slice(),
             rows1 * x.c,
         )?;
-        batch.commit_and_wait()?;
 
-        // conv1 (causal cached)
-        let h1 = self
+        // conv1 (causal cached) — keep `_old_cache1` alive until `batch.commit_and_wait()`.
+        let (h1, _old_cache1) = self
             .conv1
-            .forward_cached(gpu, &normed1, feat_cache, feat_idx)?;
+            .forward_cached_in_batch(gpu, &mut batch, scratch, &normed1, feat_cache, feat_idx)?;
 
         // norm2 + SiLU
         let rows2 = h1.t * h1.h * h1.w;
-        let batch = gpu.begin_batch()?;
         gpu.rmsnorm_bf16(
             &batch,
             h1.buf.as_slice(),
@@ -464,21 +596,22 @@ impl ResidualBlock {
         )?;
         gpu.ops()
             .silu_bf16(&batch, h1.buf.as_slice(), h1.buf.as_slice(), rows2 * h1.c)?;
-        batch.commit_and_wait()?;
 
-        // conv2 (causal cached)
-        let out = self.conv2.forward_cached(gpu, &h1, feat_cache, feat_idx)?;
+        // conv2 (causal cached) — keep `_old_cache2` alive until `batch.commit_and_wait()`.
+        let (out, _old_cache2) = self
+            .conv2
+            .forward_cached_in_batch(gpu, &mut batch, scratch, &h1, feat_cache, feat_idx)?;
 
-        // out += h_skip
-        let batch = gpu.begin_batch()?;
+        // out += skip_buf
         gpu.add_bf16(
             &batch,
             out.buf.as_slice(),
-            h_skip.buf.as_slice(),
+            skip_buf.as_slice(),
             out.buf.as_slice(),
             out.t * out.h * out.w * out.c,
         )?;
         batch.commit_and_wait()?;
+        scratch.release_retired();
         Ok(out)
     }
 }
@@ -516,7 +649,7 @@ impl AttentionBlock {
         let attn = VaeTensor::alloc(gpu, x.t, x.h, x.w, c)?;
         let out = VaeTensor::alloc(gpu, x.t, x.h, x.w, c)?;
 
-        let batch = gpu.begin_batch()?;
+        let mut batch = gpu.begin_batch()?;
         gpu.rmsnorm_bf16(
             &batch,
             x.buf.as_slice(),
@@ -526,8 +659,8 @@ impl AttentionBlock {
             c,
             VAE_RMS_EPS,
         )?;
-        gpu.ops().linear_bf16(
-            &batch,
+        gpu.linear_bf16_in_batch(
+            &mut batch,
             norm.buf.as_slice(),
             &self.to_qkv.weight,
             Some(&self.to_qkv.bias),
@@ -535,15 +668,14 @@ impl AttentionBlock {
             x.t * hw,
             c,
             3 * c,
-            true,
         )?;
         for ti in 0..x.t {
             let qkv_slice = qkv.buf.subslice(ti * hw * 3 * c * 2, hw * 3 * c * 2)?;
             let attn_slice = attn.buf.subslice(ti * hw * c * 2, hw * c * 2)?;
             gpu.vae_attn_bf16(&batch, qkv_slice, attn_slice, hw, c)?;
         }
-        gpu.ops().linear_bf16(
-            &batch,
+        gpu.linear_bf16_in_batch(
+            &mut batch,
             attn.buf.as_slice(),
             &self.proj.weight,
             Some(&self.proj.bias),
@@ -551,7 +683,6 @@ impl AttentionBlock {
             x.t * hw,
             c,
             c,
-            true,
         )?;
         gpu.add_bf16(
             &batch,
@@ -623,14 +754,15 @@ impl ResampleBlock {
     fn forward(
         &self,
         gpu: &WanGpu,
+        scratch: &mut VaeScratch,
         x: &VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
         feat_idx: &mut usize,
     ) -> Result<VaeTensor> {
         match self.mode {
             ResampleMode::Upsample2d => {
+                let mut batch = gpu.begin_batch()?;
                 let up = VaeTensor::alloc(gpu, x.t, x.h * 2, x.w * 2, x.c)?;
-                let batch = gpu.begin_batch()?;
                 gpu.upsample_2x_nhwc_bf16(
                     &batch,
                     x.buf.as_slice(),
@@ -640,41 +772,40 @@ impl ResampleBlock {
                     x.w,
                     x.c,
                 )?;
+                let out = self
+                    .resample_conv
+                    .forward_in_batch(gpu, &mut batch, scratch, &up, None)?;
                 batch.commit_and_wait()?;
-                self.resample_conv.forward(gpu, &up, None)
+                scratch.release_retired();
+                Ok(out)
             }
             ResampleMode::Upsample3d => {
                 let idx = *feat_idx;
                 *feat_idx += 1;
 
-                let x_time = match &feat_cache[idx] {
+                let mut batch = gpu.begin_batch()?;
+                let (_tc_out_keep, _old_cache_keep, x_time_owned) = match &feat_cache[idx] {
                     FeatCacheSlot::Empty => {
                         feat_cache[idx] = FeatCacheSlot::Rep;
-                        x.clone_gpu(gpu)?
+                        (None, None, None)
                     }
                     FeatCacheSlot::Rep | FeatCacheSlot::Frames(_) => {
-                        let mut next_cache = x.last_frames(gpu, CACHE_T)?;
-                        if next_cache.t < CACHE_T {
-                            let pad_frame = match &feat_cache[idx] {
-                                FeatCacheSlot::Frames(prev) => prev.last_frames(gpu, 1)?,
-                                FeatCacheSlot::Rep | FeatCacheSlot::Empty => {
-                                    VaeTensor::zeroed(gpu, 1, x.h, x.w, x.c)?
-                                }
-                            };
-                            next_cache = VaeTensor::concat_t(gpu, &pad_frame, &next_cache)?;
-                        }
-                        let tc = self.time_conv.as_ref().ok_or_else(|| {
-                            WanError::Weight("upsample3d missing time_conv".to_owned())
-                        })?;
                         let prev_ref = match &feat_cache[idx] {
                             FeatCacheSlot::Frames(prev) => Some(prev),
                             FeatCacheSlot::Rep | FeatCacheSlot::Empty => None,
                         };
-                        let tc_out = tc.forward(gpu, x, prev_ref)?;
-                        feat_cache[idx] = FeatCacheSlot::Frames(next_cache);
+                        let next_cache =
+                            x.build_next_cache_in_batch(gpu, &batch, prev_ref, true)?;
+                        let tc = self.time_conv.as_ref().ok_or_else(|| {
+                            WanError::Weight("upsample3d missing time_conv".to_owned())
+                        })?;
+                        let tc_out = tc.forward_in_batch(gpu, &mut batch, scratch, x, prev_ref)?;
+                        let old_slot = std::mem::replace(
+                            &mut feat_cache[idx],
+                            FeatCacheSlot::Frames(next_cache),
+                        );
 
                         let unshuffled = VaeTensor::alloc(gpu, x.t * 2, x.h, x.w, x.c)?;
-                        let batch = gpu.begin_batch()?;
                         gpu.time_unshuffle_2x_nhwc_bf16(
                             &batch,
                             tc_out.buf.as_slice(),
@@ -683,13 +814,12 @@ impl ResampleBlock {
                             x.h * x.w,
                             x.c,
                         )?;
-                        batch.commit_and_wait()?;
-                        unshuffled
+                        (Some(tc_out), Some(old_slot), Some(unshuffled))
                     }
                 };
+                let x_time = x_time_owned.as_ref().unwrap_or(x);
 
                 let up = VaeTensor::alloc(gpu, x_time.t, x_time.h * 2, x_time.w * 2, x_time.c)?;
-                let batch = gpu.begin_batch()?;
                 gpu.upsample_2x_nhwc_bf16(
                     &batch,
                     x_time.buf.as_slice(),
@@ -699,29 +829,44 @@ impl ResampleBlock {
                     x_time.w,
                     x_time.c,
                 )?;
+                let out = self
+                    .resample_conv
+                    .forward_in_batch(gpu, &mut batch, scratch, &up, None)?;
                 batch.commit_and_wait()?;
-                self.resample_conv.forward(gpu, &up, None)
+                scratch.release_retired();
+                Ok(out)
             }
-            ResampleMode::Downsample2d => self.resample_conv.forward(gpu, x, None),
+            ResampleMode::Downsample2d => self.resample_conv.forward(gpu, scratch, x, None),
             ResampleMode::Downsample3d => {
-                let s_out = self.resample_conv.forward(gpu, x, None)?;
+                let mut batch = gpu.begin_batch()?;
+                let s_out = self
+                    .resample_conv
+                    .forward_in_batch(gpu, &mut batch, scratch, x, None)?;
                 let idx = *feat_idx;
                 *feat_idx += 1;
 
                 match &feat_cache[idx] {
                     FeatCacheSlot::Empty => {
-                        feat_cache[idx] = FeatCacheSlot::Frames(s_out.clone_gpu(gpu)?);
+                        let cached = s_out.clone_gpu_in_batch(gpu, &batch)?;
+                        feat_cache[idx] = FeatCacheSlot::Frames(cached);
+                        batch.commit_and_wait()?;
+                        scratch.release_retired();
                         Ok(s_out)
                     }
                     FeatCacheSlot::Frames(prev) => {
-                        let prev_last = prev.last_frames(gpu, 1)?;
-                        let next_cache = s_out.last_frames(gpu, 1)?;
-                        let cat = VaeTensor::concat_t(gpu, &prev_last, &s_out)?;
+                        let prev_last = prev.last_frames_in_batch(gpu, &batch, 1)?;
+                        let next_cache = s_out.last_frames_in_batch(gpu, &batch, 1)?;
+                        let cat = VaeTensor::concat_t_in_batch(gpu, &batch, &prev_last, &s_out)?;
                         let tc = self.time_conv.as_ref().ok_or_else(|| {
                             WanError::Weight("downsample3d missing time_conv".to_owned())
                         })?;
-                        let out = tc.forward(gpu, &cat, None)?;
-                        feat_cache[idx] = FeatCacheSlot::Frames(next_cache);
+                        let out = tc.forward_in_batch(gpu, &mut batch, scratch, &cat, None)?;
+                        let _old_slot = std::mem::replace(
+                            &mut feat_cache[idx],
+                            FeatCacheSlot::Frames(next_cache),
+                        );
+                        batch.commit_and_wait()?;
+                        scratch.release_retired();
                         Ok(out)
                     }
                     FeatCacheSlot::Rep => Err(WanError::InvalidInput(
@@ -954,20 +1099,21 @@ impl EncoderStage {
     fn forward(
         &self,
         gpu: &WanGpu,
-        x: &VaeTensor,
+        scratch: &mut VaeScratch,
+        x: VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
         feat_idx: &mut usize,
     ) -> Result<VaeTensor> {
         let shortcut = match self.avg_shortcut {
-            Some((out_c, ft, fs)) => Some(avg_down_3d(gpu, x, out_c, ft, fs)?),
+            Some((out_c, ft, fs)) => Some(avg_down_3d(gpu, &x, out_c, ft, fs)?),
             None => None,
         };
-        let mut h = x.clone_gpu(gpu)?;
+        let mut h = x;
         for rb in &self.res_blocks {
-            h = rb.forward(gpu, &h, feat_cache, feat_idx)?;
+            h = rb.forward(gpu, scratch, &h, feat_cache, feat_idx)?;
         }
         if let Some(rs) = &self.resample {
-            h = rs.forward(gpu, &h, feat_cache, feat_idx)?;
+            h = rs.forward(gpu, scratch, &h, feat_cache, feat_idx)?;
         }
         if let Some(sc) = shortcut {
             let batch = gpu.begin_batch()?;
@@ -1017,21 +1163,22 @@ impl DecoderStage {
     fn forward(
         &self,
         gpu: &WanGpu,
-        x: &VaeTensor,
+        scratch: &mut VaeScratch,
+        x: VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
         feat_idx: &mut usize,
         first_chunk: bool,
     ) -> Result<VaeTensor> {
         let shortcut = match self.dup_shortcut {
-            Some((out_c, ft, fs)) => Some(dup_up_3d(gpu, x, out_c, ft, fs, first_chunk)?),
+            Some((out_c, ft, fs)) => Some(dup_up_3d(gpu, &x, out_c, ft, fs, first_chunk)?),
             None => None,
         };
-        let mut h = x.clone_gpu(gpu)?;
+        let mut h = x;
         for rb in &self.res_blocks {
-            h = rb.forward(gpu, &h, feat_cache, feat_idx)?;
+            h = rb.forward(gpu, scratch, &h, feat_cache, feat_idx)?;
         }
         if let Some(rs) = &self.resample {
-            h = rs.forward(gpu, &h, feat_cache, feat_idx)?;
+            h = rs.forward(gpu, scratch, &h, feat_cache, feat_idx)?;
         }
         if let Some(sc) = shortcut {
             let batch = gpu.begin_batch()?;
@@ -1373,22 +1520,27 @@ impl WanVae {
     fn run_encoder_chunk(
         &self,
         gpu: &WanGpu,
+        scratch: &mut VaeScratch,
         chunk: &VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
     ) -> Result<VaeTensor> {
         let mut feat_idx = 0usize;
-        let mut h = self
-            .enc_conv1
-            .forward_cached(gpu, chunk, feat_cache, &mut feat_idx)?;
+        let mut h =
+            self.enc_conv1
+                .forward_cached(gpu, scratch, chunk, feat_cache, &mut feat_idx)?;
         for stage in &self.enc_stages {
-            h = stage.forward(gpu, &h, feat_cache, &mut feat_idx)?;
+            h = stage.forward(gpu, scratch, h, feat_cache, &mut feat_idx)?;
         }
-        h = self.enc_mid_0.forward(gpu, &h, feat_cache, &mut feat_idx)?;
+        h = self
+            .enc_mid_0
+            .forward(gpu, scratch, &h, feat_cache, &mut feat_idx)?;
         h = self.enc_mid_1.forward(gpu, &h)?;
-        h = self.enc_mid_2.forward(gpu, &h, feat_cache, &mut feat_idx)?;
+        h = self
+            .enc_mid_2
+            .forward(gpu, scratch, &h, feat_cache, &mut feat_idx)?;
 
         let rows = h.t * h.h * h.w;
-        let batch = gpu.begin_batch()?;
+        let mut batch = gpu.begin_batch()?;
         gpu.rmsnorm_bf16(
             &batch,
             h.buf.as_slice(),
@@ -1400,32 +1552,44 @@ impl WanVae {
         )?;
         gpu.ops()
             .silu_bf16(&batch, h.buf.as_slice(), h.buf.as_slice(), rows * h.c)?;
+        let (out, _old_slot) = self.enc_head_conv.forward_cached_in_batch(
+            gpu,
+            &mut batch,
+            scratch,
+            &h,
+            feat_cache,
+            &mut feat_idx,
+        )?;
         batch.commit_and_wait()?;
-
-        self.enc_head_conv
-            .forward_cached(gpu, &h, feat_cache, &mut feat_idx)
+        scratch.release_retired();
+        Ok(out)
     }
 
     fn run_decoder_chunk(
         &self,
         gpu: &WanGpu,
+        scratch: &mut VaeScratch,
         chunk: &VaeTensor,
         feat_cache: &mut [FeatCacheSlot],
         first_chunk: bool,
     ) -> Result<VaeTensor> {
         let mut feat_idx = 0usize;
-        let mut h = self
-            .dec_conv1
-            .forward_cached(gpu, chunk, feat_cache, &mut feat_idx)?;
-        h = self.dec_mid_0.forward(gpu, &h, feat_cache, &mut feat_idx)?;
+        let mut h =
+            self.dec_conv1
+                .forward_cached(gpu, scratch, chunk, feat_cache, &mut feat_idx)?;
+        h = self
+            .dec_mid_0
+            .forward(gpu, scratch, &h, feat_cache, &mut feat_idx)?;
         h = self.dec_mid_1.forward(gpu, &h)?;
-        h = self.dec_mid_2.forward(gpu, &h, feat_cache, &mut feat_idx)?;
+        h = self
+            .dec_mid_2
+            .forward(gpu, scratch, &h, feat_cache, &mut feat_idx)?;
         for stage in &self.dec_stages {
-            h = stage.forward(gpu, &h, feat_cache, &mut feat_idx, first_chunk)?;
+            h = stage.forward(gpu, scratch, h, feat_cache, &mut feat_idx, first_chunk)?;
         }
 
         let rows = h.t * h.h * h.w;
-        let batch = gpu.begin_batch()?;
+        let mut batch = gpu.begin_batch()?;
         gpu.rmsnorm_bf16(
             &batch,
             h.buf.as_slice(),
@@ -1437,10 +1601,17 @@ impl WanVae {
         )?;
         gpu.ops()
             .silu_bf16(&batch, h.buf.as_slice(), h.buf.as_slice(), rows * h.c)?;
+        let (out, _old_slot) = self.dec_head_conv.forward_cached_in_batch(
+            gpu,
+            &mut batch,
+            scratch,
+            &h,
+            feat_cache,
+            &mut feat_idx,
+        )?;
         batch.commit_and_wait()?;
-
-        self.dec_head_conv
-            .forward_cached(gpu, &h, feat_cache, &mut feat_idx)
+        scratch.release_retired();
+        Ok(out)
     }
 
     /// Encodes a video clip of RGB24 frames (`num_frames == 1 || (num_frames - 1) % 4 == 0`) into
@@ -1504,6 +1675,7 @@ impl WanVae {
             (rgb_f32, h_px, w_px, 3)
         };
 
+        let mut scratch = VaeScratch::default();
         let mut feat_cache: Vec<FeatCacheSlot> = (0..self.enc_cache_count())
             .map(|_| FeatCacheSlot::Empty)
             .collect();
@@ -1526,7 +1698,7 @@ impl WanVae {
                 w: w_in,
                 c: c_in,
             };
-            let out_chunk = self.run_encoder_chunk(gpu, &chunk, &mut feat_cache)?;
+            let out_chunk = self.run_encoder_chunk(gpu, &mut scratch, &chunk, &mut feat_cache)?;
             enc_out = Some(match enc_out {
                 None => out_chunk,
                 Some(prev) => VaeTensor::concat_t(gpu, &prev, &out_chunk)?,
@@ -1535,7 +1707,9 @@ impl WanVae {
 
         let enc_tensor =
             enc_out.ok_or_else(|| WanError::InvalidInput("empty encoder output".to_owned()))?;
-        let moments = self.quant_conv.forward(gpu, &enc_tensor, None)?;
+        let moments = self
+            .quant_conv
+            .forward(gpu, &mut scratch, &enc_tensor, None)?;
         let t_lat = moments.t;
         let h_lat = moments.h;
         let w_lat = moments.w;
@@ -1598,6 +1772,7 @@ impl WanVae {
             }
         }
 
+        let mut scratch = VaeScratch::default();
         let z_tensor = VaeTensor {
             buf: gpu.buffer_from_f32_as_bf16(&z_nhwc)?,
             t: t_lat,
@@ -1605,22 +1780,32 @@ impl WanVae {
             w: w_lat,
             c: z_dim,
         };
-        let post_z = self.post_quant_conv.forward(gpu, &z_tensor, None)?;
+        let post_z = self
+            .post_quant_conv
+            .forward(gpu, &mut scratch, &z_tensor, None)?;
 
         let mut feat_cache: Vec<FeatCacheSlot> = (0..self.dec_cache_count())
             .map(|_| FeatCacheSlot::Empty)
             .collect();
 
-        let frame_bytes = h_lat * w_lat * z_dim * 2;
+        let frame_elems = h_lat * w_lat * z_dim;
+        let frame_bytes = frame_elems * 2;
         let mut frames = Vec::with_capacity(1 + (t_lat.saturating_sub(1)) * 4);
         let ps = self.cfg.patch_size;
 
         for ti in 0..t_lat {
-            let mut chunk = VaeTensor::alloc(gpu, 1, h_lat, w_lat, z_dim)?;
-            let slice_bytes: Vec<u8> = post_z.buf.read_vec(ti * frame_bytes, frame_bytes)?;
-            chunk.buf.write_bytes(0, &slice_bytes)?;
+            let chunk = VaeTensor::alloc(gpu, 1, h_lat, w_lat, z_dim)?;
+            let batch = gpu.begin_batch()?;
+            gpu.copy_u16(
+                &batch,
+                post_z.buf.subslice(ti * frame_bytes, frame_bytes)?,
+                chunk.buf.as_slice(),
+                frame_elems,
+            )?;
+            batch.commit_and_wait()?;
 
-            let dec_chunk = self.run_decoder_chunk(gpu, &chunk, &mut feat_cache, ti == 0)?;
+            let dec_chunk =
+                self.run_decoder_chunk(gpu, &mut scratch, &chunk, &mut feat_cache, ti == 0)?;
             let dec_f32 = gpu.read_bf16_as_f32(
                 &dec_chunk.buf,
                 dec_chunk.t * dec_chunk.h * dec_chunk.w * dec_chunk.c,

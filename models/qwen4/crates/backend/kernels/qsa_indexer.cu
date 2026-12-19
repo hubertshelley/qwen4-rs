@@ -447,7 +447,7 @@ Q4_KERNEL qsa_indexer_update_blocks_batched_native(Q4_GRID_PARAM, const bfloat* 
     );
 }
 
-// 5a. INT8 split block-key update (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2).
+// 5a. INT8 split block-key update (`clade:DES-458`, Phase 2).
 Q4_KERNEL qsa_indexer_update_blocks_q8_native(Q4_GRID_PARAM, const bfloat* __restrict__ proj_all,
                                               const bfloat* __restrict__ k_norm_w,
                                               bfloat* __restrict__ pending_k,

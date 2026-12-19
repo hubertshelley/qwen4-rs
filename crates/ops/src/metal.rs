@@ -404,7 +404,7 @@ impl SharedBf16Ops {
     /// `y[m, n] = (x[m, k] @ weight_fp8[n, k]^T) * scale + bias[n]`.
     ///
     /// Decodes 1-byte `F8E4M3` weights on-the-fly in Metal threadgroup memory without duplicating
-    /// weights to BF16 (`specs/wan-2.2-fp8-design.md`, §2.1).
+    /// weights to BF16 (`clade:DES-460`, §2.1).
     ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on bounds violation.

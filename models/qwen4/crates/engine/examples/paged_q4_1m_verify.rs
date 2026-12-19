@@ -1,5 +1,5 @@
 //! Real-hardware Phase 4 verification of Qwen4 1M Paged Q4 + INT8 Indexer + NVMe Cold-Page KV
-//! (`specs/qwen4-1m-paged-qsa-kv-design.md`) on `Qwen4-35B-A3B-oQ4e-mtp`:
+//! (`clade:DES-458`) on `Qwen4-35B-A3B-oQ4e-mtp`:
 //!   1. Short-context throughput comparison: default `ContiguousBf16` vs zero-sync `PagedQ4Nvme`.
 //!   2. Long-context (~5.5K tokens > 2048 sparse threshold) Needle-in-a-Haystack with forced NVMe
 //!      spill (`hot_tokens = 1024`, >80% KV evicted to SSD) + Lightning MTP (`K=2`).

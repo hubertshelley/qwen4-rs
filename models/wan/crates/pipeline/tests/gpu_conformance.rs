@@ -541,11 +541,11 @@ fn test_should_match_cpu_fp32_reference_for_wan_dit_block_fp8_on_gpu() {
     let ckpt = dir.path().join("wan_mini_fp8.safetensors");
     write_safetensors(&ckpt, &tensors);
 
-    // Run GPU DiT forward pass on `(t_lat=2, h_lat=4, w_lat=4)` -> `seq_len = 2 * 2 * 2 = 8`
-    // (or `t_lat=2, h_lat=8, w_lat=8` -> `seq_len = 32` to also exercise SM89 cuBLASLt `m >= 16`!).
-    let (t_lat, h_lat, w_lat) = (2, 8, 8);
-    let (gt, gh, gw) = (2, 4, 4);
-    let seq_len = gt * gh * gw; // 32 (>= 16 -> exercises cuBLASLt FP8 Tensor Cores on L40S!)
+    // Run GPU DiT forward pass on `(t_lat=4, h_lat=8, w_lat=8)` -> `seq_len = 4 * 4 * 4 = 64`
+    // to exercise both SM89 cuBLASLt FP8 (`m >= 16`) and SM80 dequant+cuBLASLt BF16 (`m >= 64`)!
+    let (t_lat, h_lat, w_lat) = (4, 8, 8);
+    let (gt, gh, gw) = (4, 4, 4);
+    let seq_len = gt * gh * gw; // 64 (>= 64 -> exercises SM80+ cuBLASLt fast path!)
     let text_len = 16;
     let latent_in = det_vec(100, cfg.in_dim * t_lat * h_lat * w_lat, 0.7);
     let text_in = det_vec(101, text_len * cfg.text_dim, 0.5);
@@ -1139,6 +1139,266 @@ fn test_should_match_cpu_fp32_reference_for_umt5_encoder_fp8_on_gpu() {
         cos > 0.997,
         "UMT5 FP8 GPU vs CPU cosine similarity too low: cos={cos:.6}"
     );
+}
+
+#[test]
+fn test_should_match_cpu_fp32_reference_for_large_tile_fa2_and_fp8_nax_on_gpu() {
+    let backend = Arc::new(ActiveBackend::open().expect("open GPU backend"));
+    let gpu = WanGpu::from_shared(backend).expect("WanGpu::from_shared");
+
+    // 1. Exercise `wan_sdpa_fa2_bf16` with non-multiple-of-64/32 tail rows & keys (`l_q=97, l_k=83,
+    //    heads=4, head_dim=128`) and verify cosine similarity > 0.9995 against FP32 CPU SDPA.
+    let (l_q, l_k, heads, hd) = (97usize, 83usize, 4usize, 128usize);
+    let q_f32 = det_vec(901, l_q * heads * hd, 0.35);
+    let k_f32 = det_vec(902, l_k * heads * hd, 0.35);
+    let v_f32 = det_vec(903, l_k * heads * hd, 0.35);
+    let scale = (hd as f32).sqrt().recip();
+
+    let q_buf = gpu.buffer_from_f32_as_bf16(&q_f32).unwrap();
+    let k_buf = gpu.buffer_from_f32_as_bf16(&k_f32).unwrap();
+    let v_buf = gpu.buffer_from_f32_as_bf16(&v_f32).unwrap();
+    let out_buf = gpu.alloc_buffer(l_q * heads * hd * 2).unwrap();
+
+    let batch = gpu.begin_batch().unwrap();
+    gpu.sdpa_bf16(
+        &batch,
+        q_buf.as_slice(),
+        k_buf.as_slice(),
+        v_buf.as_slice(),
+        None,
+        None,
+        out_buf.as_slice(),
+        l_q,
+        l_k,
+        heads,
+        hd,
+        scale,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+
+    let gpu_sdpa = gpu.read_bf16_as_f32(&out_buf, l_q * heads * hd).unwrap();
+    let cpu_sdpa_ref = cpu_sdpa(&q_f32, &k_f32, &v_f32, None, l_q, l_k, heads, hd, scale);
+    let cos_sdpa = cosine_sim(&gpu_sdpa, &cpu_sdpa_ref);
+    let l2_sdpa = rel_l2(&gpu_sdpa, &cpu_sdpa_ref);
+    assert!(
+        cos_sdpa > 0.9995 && l2_sdpa < 0.03,
+        "Large-tile FA2 SDPA mismatch: cos={cos_sdpa:.6}, rel_l2={l2_sdpa:.6}"
+    );
+
+    // 2. Exercise `fp8_gemm_nax_bf16` (M=160, N=192, K=128 -> exercises 128x128 full tiles + tail
+    //    tiles, both per-tensor and per-channel FP8 scales + bias).
+    let (m, n, k) = (160usize, 192usize, 128usize);
+    let x_f32 = det_vec(904, m * k, 0.4);
+    let w_f32 = det_vec(905, n * k, 0.25);
+    let b_f32 = det_vec(906, n, 0.1);
+    let (w_q, w_scale) = quantize_f32_to_f8e4m3_per_tensor(&w_f32);
+    let w_deq = dequantize_f8e4m3_to_f32(&w_q, w_scale);
+    let cpu_y = cpu_linear(&x_f32, &w_deq, Some(&b_f32), m, k, n);
+
+    let x_buf = gpu.buffer_from_f32_as_bf16(&x_f32).unwrap();
+    let w_buf = gpu.buffer_from_slice(&w_q).unwrap();
+    let s_buf = gpu.buffer_from_slice(&[w_scale]).unwrap();
+    let b_buf = gpu.buffer_from_f32_as_bf16(&b_f32).unwrap();
+    let y_buf = gpu.alloc_buffer(m * n * 2).unwrap();
+
+    let batch = gpu.begin_batch().unwrap();
+    gpu.ops()
+        .linear_fp8_bf16(
+            &batch,
+            x_buf.as_slice(),
+            &w_buf,
+            &s_buf,
+            Some(&b_buf),
+            y_buf.as_slice(),
+            m,
+            k,
+            n,
+            false,
+        )
+        .unwrap();
+    batch.commit_and_wait().unwrap();
+
+    let gpu_y = gpu.read_bf16_as_f32(&y_buf, m * n).unwrap();
+    let cos_gemm = cosine_sim(&gpu_y, &cpu_y);
+    let l2_gemm = rel_l2(&gpu_y, &cpu_y);
+    assert!(
+        cos_gemm > 0.9995 && l2_gemm < 0.02,
+        "Large-tile FP8 NAX GEMM mismatch: cos={cos_gemm:.6}, rel_l2={l2_gemm:.6}"
+    );
+
+    // 2b. Verify `wan_copy_u16` on both 16-byte aligned and non-16-byte aligned slices.
+    {
+        let src_vals: Vec<u16> = (0..4109u16)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let src_buf = gpu.buffer_from_slice(&src_vals).unwrap();
+        let dst_buf = gpu.alloc_buffer(src_vals.len() * 2).unwrap();
+        let batch = gpu.begin_batch().unwrap();
+        // Aligned full copy (offset 0, 4109 elements with non-8 tail)
+        gpu.copy_u16(
+            &batch,
+            src_buf.as_slice(),
+            dst_buf.as_slice(),
+            src_vals.len(),
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_full = gpu.read_device_u16(&dst_buf, 0, src_vals.len()).unwrap();
+        assert_eq!(
+            got_full, src_vals,
+            "wan_copy_u16 aligned full copy mismatch"
+        );
+
+        // Unaligned subslice copy (offset 6 bytes = 3 u16s, count 1027 u16s)
+        let dst_unaligned = gpu.alloc_buffer(2048 * 2).unwrap();
+        let batch = gpu.begin_batch().unwrap();
+        gpu.copy_u16(
+            &batch,
+            src_buf.subslice(6, 1027 * 2).unwrap(),
+            dst_unaligned.subslice(10, 1027 * 2).unwrap(),
+            1027,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_sub = gpu.read_device_u16(&dst_unaligned, 10, 1027).unwrap();
+        assert_eq!(
+            got_sub,
+            src_vals[3..3 + 1027],
+            "wan_copy_u16 unaligned subslice copy mismatch"
+        );
+    }
+
+    // 3. On CUDA, also verify multi-block vectorized dynamic FP8 quantization (`count=16384`,
+    //    `scale_out=2048 B`) matches CPU per-tensor F8E4M3 quantization.
+    #[cfg(feature = "cuda")]
+    {
+        let count = 16_384usize;
+        let src_f32 = det_vec(907, count, 12.5);
+        let src_buf = gpu.buffer_from_f32_as_bf16(&src_f32).unwrap();
+        let scale_buf = gpu.alloc_buffer(2048).unwrap();
+        let dst_fp8 = gpu.alloc_buffer(count).unwrap();
+        let batch = gpu.begin_batch().unwrap();
+        gpu.ops()
+            .bf16_quant_to_fp8_dynamic(
+                &batch,
+                src_buf.as_slice(),
+                scale_buf.as_slice(),
+                dst_fp8.as_slice(),
+                count,
+            )
+            .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_scale = gpu.read_device_f32(&scale_buf, 0, 1).unwrap();
+        let got_q = gpu.read_device_u8(&dst_fp8, 0, count).unwrap();
+        let restored = dequantize_f8e4m3_to_f32(&got_q, got_scale[0]);
+        let cos_q = cosine_sim(&restored, &src_f32);
+        assert!(
+            cos_q > 0.998 && got_scale[0] > 0.0,
+            "Multi-block dynamic FP8 quant mismatch: cos={cos_q:.6}, scale={}",
+            got_scale[0]
+        );
+
+        // 4. Verify SM80 dequant + cublasLtMatmul BF16 FP8 path (with device-pointer alpha + bias).
+        let y_fast = gpu.alloc_buffer(m * n * 2).unwrap();
+        let ran = gpu
+            .try_sm80_fp8_via_cublaslt_bf16(&x_buf, &w_buf, &s_buf, Some(&b_buf), &y_fast, m, n, k)
+            .unwrap();
+        if ran {
+            let sync_b = gpu.begin_batch().unwrap();
+            sync_b.commit_and_wait().unwrap();
+            let got_fast = gpu.read_bf16_as_f32(&y_fast, m * n).unwrap();
+            let cos_fast = cosine_sim(&got_fast, &cpu_y);
+            let l2_fast = rel_l2(&got_fast, &cpu_y);
+            assert!(
+                cos_fast > 0.9995 && l2_fast < 0.02,
+                "SM80 FP8-via-cublasLt BF16 mismatch: cos={cos_fast:.6}, rel_l2={l2_fast:.6}, \
+                 scale={w_scale}, got={:?}, cpu={:?}",
+                &got_fast[..8],
+                &cpu_y[..8]
+            );
+
+            // 4b. Verify real A14B shapes (M=8064, K=5120, N=5120 / 13824, M=512) against
+            //     `linear_fp8_bf16` reference to catch any cublasLt split-K / scale / scratch bug!
+            for &(bm, bk, bn) in &[
+                (512usize, 5120usize, 5120usize),
+                (8064, 5120, 5120),
+                (8064, 5120, 13824),
+                (8064, 13824, 5120),
+            ] {
+                let bx = det_vec(910 + bn as u64, bm * bk, 0.3);
+                let bw = det_vec(920 + bk as u64, bn * bk, 0.12);
+                let bb = det_vec(930 + bm as u64, bn, 0.08);
+                let (bw_q, bw_s) = quantize_f32_to_f8e4m3_per_tensor(&bw);
+                let bx_buf = gpu.buffer_from_f32_as_bf16(&bx).unwrap();
+                let bw_buf = gpu.buffer_from_slice(&bw_q).unwrap();
+                let bs_buf = gpu.buffer_from_slice(&[bw_s]).unwrap();
+                let bb_buf = gpu.buffer_from_f32_as_bf16(&bb).unwrap();
+                let by_ref = gpu.alloc_buffer(bm * bn * 2).unwrap();
+                let by_fast = gpu.alloc_buffer(bm * bn * 2).unwrap();
+
+                let b0 = gpu.begin_batch().unwrap();
+                gpu.ops()
+                    .linear_fp8_bf16(
+                        &b0,
+                        bx_buf.as_slice(),
+                        &bw_buf,
+                        &bs_buf,
+                        Some(&bb_buf),
+                        by_ref.as_slice(),
+                        bm,
+                        bk,
+                        bn,
+                        false,
+                    )
+                    .unwrap();
+                b0.commit_and_wait().unwrap();
+
+                let ran2 = gpu
+                    .try_sm80_fp8_via_cublaslt_bf16(
+                        &bx_buf,
+                        &bw_buf,
+                        &bs_buf,
+                        Some(&bb_buf),
+                        &by_fast,
+                        bm,
+                        bn,
+                        bk,
+                    )
+                    .unwrap();
+                assert!(
+                    ran2,
+                    "expected try_sm80_fp8_via_cublaslt_bf16 for {bm}x{bk}->{bn}"
+                );
+                let b1 = gpu.begin_batch().unwrap();
+                b1.commit_and_wait().unwrap();
+
+                let ref_vals = gpu.read_bf16_as_f32(&by_ref, bm * bn).unwrap();
+                let fast_vals = gpu.read_bf16_as_f32(&by_fast, bm * bn).unwrap();
+                let c = cosine_sim(
+                    &fast_vals[..65536.min(fast_vals.len())],
+                    &ref_vals[..65536.min(ref_vals.len())],
+                );
+                let l = rel_l2(
+                    &fast_vals[..65536.min(fast_vals.len())],
+                    &ref_vals[..65536.min(ref_vals.len())],
+                );
+                let tail_start = fast_vals.len().saturating_sub(65536);
+                let c_tail = cosine_sim(&fast_vals[tail_start..], &ref_vals[tail_start..]);
+                let l_tail = rel_l2(&fast_vals[tail_start..], &ref_vals[tail_start..]);
+                eprintln!(
+                    "[A14B SHAPE {bm}x{bk}->{bn}] head(cos={c:.6}, l2={l:.6}) \
+                     tail(cos={c_tail:.6}, l2={l_tail:.6}) fast={:?} ref={:?}",
+                    &fast_vals[..4],
+                    &ref_vals[..4]
+                );
+                assert!(
+                    c > 0.999 && l < 0.02 && c_tail > 0.999 && l_tail < 0.02,
+                    "A14B shape {bm}x{bk}->{bn} MISMATCH!"
+                );
+            }
+        }
+    }
 }
 
 #[test]

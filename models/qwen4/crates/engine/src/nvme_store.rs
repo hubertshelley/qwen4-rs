@@ -1,5 +1,5 @@
 //! NVMe Cold Page Store for 1M-context Qwen4 Paged Q4 QSA KV caching
-//! (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 3).
+//! (`clade:DES-458`, Phase 3).
 //!
 //! Stores evicted `40 KiB` (10 × 4 KiB sector aligned) Group-32 Q4 KV pages in a private (`0600`)
 //! session spill file with:

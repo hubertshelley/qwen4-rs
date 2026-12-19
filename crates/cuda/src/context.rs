@@ -286,7 +286,7 @@ impl CudaContext {
     }
 
     /// Executes native SM89+ `cublasLtMatmul` with `CUDA_R_8F_E4M3` inputs, FP32 accumulation, and
-    /// `CUDA_R_16BF` output on the context's stream (`specs/wan-2.2-fp8-design.md`, §2.1).
+    /// `CUDA_R_16BF` output on the context's stream (`clade:DES-460`, §2.1).
     ///
     /// Returns `Ok(true)` when executed on `cublasLt` FP8 Tensor Cores, or `Ok(false)` when
     /// `libcublasLt.so` is unavailable or the device is pre-SM89 (caller should fall back to
@@ -369,7 +369,7 @@ impl CudaContext {
                 None => return Ok(false),
             }
         }
-        let Some(handle) = guard.as_ref() else {
+        let Some(handle) = guard.as_mut() else {
             return Ok(false);
         };
         handle.fp8_gemm_bf16(
@@ -378,6 +378,107 @@ impl CudaContext {
             w_fp8.device_ptr(),
             x_scale.device_ptr(),
             w_scale.device_ptr(),
+            bias_bf16.map(|b| b.device_ptr()),
+            out_bf16.device_ptr(),
+            m,
+            n,
+            k,
+        )?;
+        Ok(true)
+    }
+
+    /// Executes SM80+ `cublasLtMatmul` with `CUDA_R_16BF` inputs, FP32 accumulation, and
+    /// `CUDA_R_16BF` output on the context's in-order stream (260+ TFLOP/s on A100 SM80).
+    ///
+    /// When `alpha_dev` is `Some`, multiplies the FP32 accumulator by `alpha_dev[0]` directly in
+    /// hardware (`CUBLASLT_POINTER_MODE_DEVICE`, zero host sync).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on bounds violation or cuBLASLt execution failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_cublaslt_bf16_gemm_bf16(
+        &self,
+        x_bf16: CudaView<'_>,
+        w_bf16: CudaView<'_>,
+        bias_bf16: Option<CudaView<'_>>,
+        out_bf16: CudaView<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        if self.compute_capability < (8, 0)
+            || !k.is_multiple_of(8)
+            || !n.is_multiple_of(8)
+            || m == 0
+            || n == 0
+            || k == 0
+        {
+            return Ok(false);
+        }
+        let x_need = m
+            .checked_mul(k)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_bf16_gemm_bf16",
+                reason: "x_bf16 size overflow".to_owned(),
+            })?;
+        let w_need = n
+            .checked_mul(k)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_bf16_gemm_bf16",
+                reason: "w_bf16 size overflow".to_owned(),
+            })?;
+        let y_need = m
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_bf16_gemm_bf16",
+                reason: "out_bf16 size overflow".to_owned(),
+            })?;
+        if x_bf16.len_bytes() < x_need
+            || w_bf16.len_bytes() < w_need
+            || out_bf16.len_bytes() < y_need
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "cublaslt_bf16_gemm_bf16",
+                reason: "device buffer too small for BF16 GEMM dimensions".to_owned(),
+            });
+        }
+        if let Some(b) = bias_bf16 {
+            let b_need = n.checked_mul(2).ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "cublaslt_bf16_gemm_bf16",
+                reason: "bias size overflow".to_owned(),
+            })?;
+            if b.len_bytes() < b_need {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "cublaslt_bf16_gemm_bf16",
+                    reason: "bias buffer too small".to_owned(),
+                });
+            }
+        }
+
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+
+        let mut guard = self
+            .cublaslt
+            .lock()
+            .map_err(|_| BackendError::Execution("cublasLt handle mutex poisoned".to_owned()))?;
+        if guard.is_none() {
+            match CublasLtFp8::try_new()? {
+                Some(h) => *guard = Some(h),
+                None => return Ok(false),
+            }
+        }
+        let Some(handle) = guard.as_mut() else {
+            return Ok(false);
+        };
+        handle.bf16_gemm_bf16(
+            &self.stream,
+            x_bf16.device_ptr(),
+            w_bf16.device_ptr(),
             bias_bf16.map(|b| b.device_ptr()),
             out_bf16.device_ptr(),
             m,

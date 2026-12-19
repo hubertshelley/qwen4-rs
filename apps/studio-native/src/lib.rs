@@ -1,6 +1,6 @@
 //! Native Tensa Studio, written in Rust: `nsh.json` `"root"` names [`App`].
 //! It talks to a `tensa serve` over HTTP and server-sent events and shows
-//! what the web Studio shows; see `specs/native-studio-design.md`.
+//! what the web Studio shows; see `clade:DES-459`.
 
 pub mod api;
 pub mod audio;

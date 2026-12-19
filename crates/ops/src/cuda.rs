@@ -128,11 +128,15 @@ pub struct SharedBf16Ops {
     f32_to_bf16: CudaKernel,
     bf16_to_f32: CudaKernel,
     fp8_e4m3_to_bf16: CudaKernel,
+    fp8_e4m3_to_bf16_scaled_vec8: CudaKernel,
     fp8_e4m3_to_f32: CudaKernel,
     bf16_to_fp8_e4m3: CudaKernel,
     bf16_absmax_fp8_scale: CudaKernel,
+    bf16_absmax_fp8_partial: CudaKernel,
+    bf16_to_fp8_e4m3_from_partial: CudaKernel,
     fp8_gemv_bf16: CudaKernel,
     fp8_gemm_bf16: CudaKernel,
+    fp8_gemm_nax_bf16: Option<CudaKernel>,
 }
 
 impl std::fmt::Debug for SharedBf16Ops {
@@ -215,11 +219,19 @@ impl SharedBf16Ops {
             f32_to_bf16: lib.pipeline("f32_to_bf16")?,
             bf16_to_f32: lib.pipeline("bf16_to_f32")?,
             fp8_e4m3_to_bf16: lib.pipeline("fp8_e4m3_to_bf16")?,
+            fp8_e4m3_to_bf16_scaled_vec8: lib.pipeline("fp8_e4m3_to_bf16_scaled_vec8")?,
             fp8_e4m3_to_f32: lib.pipeline("fp8_e4m3_to_f32")?,
             bf16_to_fp8_e4m3: lib.pipeline("bf16_to_fp8_e4m3")?,
             bf16_absmax_fp8_scale: lib.pipeline("bf16_absmax_fp8_scale")?,
+            bf16_absmax_fp8_partial: lib.pipeline("bf16_absmax_fp8_partial")?,
+            bf16_to_fp8_e4m3_from_partial: lib.pipeline("bf16_to_fp8_e4m3_from_partial")?,
             fp8_gemv_bf16: lib.pipeline("fp8_gemv_bf16")?,
             fp8_gemm_bf16: lib.pipeline("fp8_gemm_bf16")?,
+            fp8_gemm_nax_bf16: if use_tc {
+                Some(lib.pipeline("fp8_gemm_nax_bf16")?)
+            } else {
+                None
+            },
             lib,
             dummy_buf,
         })
@@ -408,6 +420,22 @@ impl SharedBf16Ops {
             batch.set_bytes(7, &has_bias);
             batch.set_bytes(8, &scale_mode);
             batch.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        } else if let Some(nax) = &self.fp8_gemm_nax_bf16
+            && m >= 32
+            && n >= 32
+        {
+            batch.set_pipeline(nax);
+            batch.set_slice(0, x);
+            batch.set_buffer(1, weight_fp8, 0);
+            batch.set_buffer(2, scales, 0);
+            batch.set_buffer(3, bias_buf, 0);
+            batch.set_slice(4, y);
+            batch.set_bytes(5, &m_u);
+            batch.set_bytes(6, &k_u);
+            batch.set_bytes(7, &n_u);
+            batch.set_bytes(8, &has_bias);
+            batch.set_bytes(9, &scale_mode);
+            batch.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
         } else {
             batch.set_pipeline(&self.fp8_gemm_bf16);
             batch.set_slice(0, x);
@@ -428,6 +456,10 @@ impl SharedBf16Ops {
     /// Quantizes BF16 `[count]` into FP8 (`F8E4M3`) using dynamic per-tensor absmax scaling
     /// (`scale_buf[0] = max(|x|) / 448.0`), ready for `cublasLtMatmul` FP8 Tensor Cores.
     ///
+    /// When `scale_out` provides `>= 1040` bytes (`>= 260` `f32`s), uses a multi-block vectorized
+    /// reduction (`bf16_absmax_fp8_partial` + `bf16_to_fp8_e4m3_from_partial`) that saturates all
+    /// SMs; otherwise falls back to single-block vectorized `bf16_absmax_fp8_scale`.
+    ///
     /// # Errors
     /// Returns [`BackendError::InvalidArgs`] on overflow.
     pub fn bf16_quant_to_fp8_dynamic(
@@ -442,18 +474,39 @@ impl SharedBf16Ops {
             return Ok(());
         }
         let c_u = to_u32("bf16_quant_to_fp8.count", count)?;
-        batch.set_pipeline(&self.bf16_absmax_fp8_scale);
-        batch.set_slice(0, src_bf16);
-        batch.set_slice(1, scale_out);
-        batch.set_bytes(2, &c_u);
-        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
+        let vec_threads = count.div_ceil(8);
+        if scale_out.len() >= 1040 && count >= 4096 {
+            let num_blocks = count.div_ceil(8192).clamp(1, 256);
+            let nb_u = to_u32("bf16_quant_to_fp8.num_blocks", num_blocks)?;
+            batch.set_pipeline(&self.bf16_absmax_fp8_partial);
+            batch.set_slice(0, src_bf16);
+            batch.set_slice(1, scale_out);
+            batch.set_bytes(2, &c_u);
+            batch.set_bytes(3, &nb_u);
+            batch.dispatch_threadgroups((num_blocks, 1, 1), (256, 1, 1));
 
-        batch.set_pipeline(&self.bf16_to_fp8_e4m3);
-        batch.set_slice(0, src_bf16);
-        batch.set_slice(1, scale_out);
-        batch.set_slice(2, dst_fp8);
-        batch.set_bytes(3, &c_u);
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+            let quant_blocks = vec_threads.div_ceil(256);
+            batch.set_pipeline(&self.bf16_to_fp8_e4m3_from_partial);
+            batch.set_slice(0, src_bf16);
+            batch.set_slice(1, scale_out);
+            batch.set_slice(2, dst_fp8);
+            batch.set_bytes(3, &c_u);
+            batch.set_bytes(4, &nb_u);
+            batch.dispatch_threadgroups((quant_blocks, 1, 1), (256, 1, 1));
+        } else {
+            batch.set_pipeline(&self.bf16_absmax_fp8_scale);
+            batch.set_slice(0, src_bf16);
+            batch.set_slice(1, scale_out);
+            batch.set_bytes(2, &c_u);
+            batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
+
+            batch.set_pipeline(&self.bf16_to_fp8_e4m3);
+            batch.set_slice(0, src_bf16);
+            batch.set_slice(1, scale_out);
+            batch.set_slice(2, dst_fp8);
+            batch.set_bytes(3, &c_u);
+            batch.dispatch_threads((vec_threads, 1, 1), (256.min(vec_threads), 1, 1));
+        }
         Ok(())
     }
 
@@ -1007,6 +1060,45 @@ impl SharedBf16Ops {
         batch.set_slice(1, dst);
         batch.set_bytes(2, &n_u);
         batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1));
+        Ok(())
+    }
+
+    /// Vectorized 128-bit per-tensor-scaled OCP `F8E4M3` -> `BF16` dequantization (`count`
+    /// elements, `dst[i] = f8e4m3(src[i]) * scales[0]`) for pairing with standard host-alpha SM80
+    /// `cublasLtMatmul` BF16 Tensor Cores (`265+ TFLOP/s`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] on bounds mismatch.
+    pub fn dequant_fp8_to_bf16_scaled(
+        &self,
+        batch: &ScopedBatch,
+        src_fp8: BufferSlice<'_>,
+        scales: &SharedBuffer,
+        dst_bf16: BufferSlice<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if src_fp8.byte_len() < count || dst_bf16.byte_len() < count * 2 || scales.byte_len() < 4 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dequant_fp8_to_bf16_scaled",
+                reason: format!(
+                    "buffer too small for count={count}: src={} B, dst={} B, scales={} B",
+                    src_fp8.byte_len(),
+                    dst_bf16.byte_len(),
+                    scales.byte_len()
+                ),
+            });
+        }
+        let n_u = to_u32("dequant_fp8_to_bf16_scaled.count", count)?;
+        let vec8_threads = count.div_ceil(8);
+        batch.set_pipeline(&self.fp8_e4m3_to_bf16_scaled_vec8);
+        batch.set_slice(0, src_fp8);
+        batch.set_buffer(1, scales, 0);
+        batch.set_slice(2, dst_bf16);
+        batch.set_bytes(3, &n_u);
+        batch.dispatch_threads((vec8_threads, 1, 1), (256.min(vec8_threads), 1, 1));
         Ok(())
     }
 }

@@ -88,6 +88,30 @@ impl<B: Backend> ModelRuntime<B> {
         Ok(SharedBuffer { inner })
     }
 
+    /// Allocates a device-resident [`SharedBuffer`] of at least `byte_len` bytes (minimum 16).
+    ///
+    /// On CUDA this uses the stream-ordered memory pool (`cuMemAllocAsync` / `cuMemFreeAsync`),
+    /// avoiding UVM page faults and legacy `cuMemFree` device stalls; on Metal unified memory it
+    /// aliases regular shared allocations.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Allocation`] if allocation fails.
+    pub fn alloc_device_buffer(&self, byte_len: usize) -> Result<SharedBuffer<B>> {
+        let size = byte_len.max(16);
+        let inner = self.shared.alloc_buffer(size, Placement::Device)?;
+        Ok(SharedBuffer { inner })
+    }
+
+    /// Allocates a zero-initialized device-resident [`SharedBuffer`] of at least `byte_len` bytes.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Allocation`] or [`BackendError::Execution`] on failure.
+    pub fn alloc_zeroed_device_buffer(&self, byte_len: usize) -> Result<SharedBuffer<B>> {
+        let size = byte_len.max(16);
+        let inner = self.shared.alloc_zeroed_buffer(size, Placement::Device)?;
+        Ok(SharedBuffer { inner })
+    }
+
     /// Allocates a host-visible [`SharedBuffer`] initialized with `bytes`.
     ///
     /// # Errors
@@ -107,6 +131,44 @@ impl<B: Backend> ModelRuntime<B> {
     pub fn buffer_from_slice<T: Copy>(&self, slice: &[T]) -> Result<SharedBuffer<B>> {
         let inner = self.shared.buffer_from_slice(slice)?;
         Ok(SharedBuffer { inner })
+    }
+
+    /// Allocates a device-resident [`SharedBuffer`] initialized from host slice `slice` via async
+    /// DMA (`cuMemAllocAsync` + `cuMemcpyHtoDAsync` on CUDA).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if allocation or upload fails.
+    pub fn device_buffer_from_slice<T: Copy>(&self, slice: &[T]) -> Result<SharedBuffer<B>> {
+        let inner = self.shared.device_buffer_from_slice(slice)?;
+        Ok(SharedBuffer { inner })
+    }
+
+    /// Uploads host slice `slice` into an existing device or host [`SharedBuffer`] via
+    /// stream-ordered DMA without reallocating.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on bounds mismatch or upload failure.
+    pub fn write_device_slice<T: Copy>(
+        &self,
+        buf: &mut SharedBuffer<B>,
+        slice: &[T],
+    ) -> Result<()> {
+        self.shared.write_device_slice(&mut buf.inner, slice)
+    }
+
+    /// Copies `dst.len()` bytes from `buf` at `byte_offset` into host slice `dst` (works for both
+    /// `Placement::Device` and `Placement::Host` buffers).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on bounds mismatch or readback failure.
+    pub fn read_device_bytes_at(
+        &self,
+        buf: &SharedBuffer<B>,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.shared
+            .read_device_bytes_at(&buf.inner, byte_offset, dst)
     }
 
     /// Creates a new incremental [`ResidencyBuilder`] attached to the shared context on commit.
@@ -193,6 +255,12 @@ impl<B: Backend> SharedBuffer<B> {
     #[must_use]
     pub const fn inner(&self) -> &B::Buffer {
         &self.inner
+    }
+
+    /// Mutable underlying backend buffer reference.
+    #[must_use]
+    pub const fn inner_mut(&mut self) -> &mut B::Buffer {
+        &mut self.inner
     }
 
     /// Mutable byte slice over `[0..byte_len]` for zero-copy `pread`.

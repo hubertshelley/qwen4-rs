@@ -85,7 +85,7 @@ App.test.tsx          the macOS screenshots (needs `nsh` and a server)
 
 ## Status
 
-Phases 0–3 of `specs/native-studio-impl-plan.md`:
+Phases 0–3 of `clade:PLAN-110`:
 
 - **Shell**: the rail of tabs, the telemetry bar (device, memory, models,
   jobs, stream state) and the user menu; light and dark.

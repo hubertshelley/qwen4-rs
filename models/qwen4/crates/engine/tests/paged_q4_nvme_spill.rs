@@ -1,6 +1,6 @@
 //! Phase 3 integration tests: 32× NVMe cold-page spill parity (`hot_tokens = 256`,
 //! `kv_len = 8,192`) and real-GPU 1M-context (`1,048,576` tokens) `< 1 GiB` memory accounting +
-//! zero temp-file leak verification (`specs/qwen4-1m-paged-qsa-kv-design.md`).
+//! zero temp-file leak verification (`clade:DES-458`).
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
 //! Paged QSA KV cache page table, LRU hot-slot allocator, and virtual->physical token remapper
-//! (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 1).
+//! (`clade:DES-458`, Phase 1).
 //!
 //! Each logical KV page holds [`PAGE_TOKENS`] = 64 consecutive tokens (an exact multiple of the
 //! QSA sparse indexer block ratio `r = 4`, i.e., 16 indexer blocks per page). A [`PageTable`]

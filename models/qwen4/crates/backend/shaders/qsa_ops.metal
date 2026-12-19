@@ -1146,7 +1146,7 @@ kernel void qsa_fill_dense_paged_indices_native(
 }
 
 // ---------------------------------------------------------------------------
-// 9. Group-32 Affine Q4 Paged KV Cache Kernels (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2)
+// 9. Group-32 Affine Q4 Paged KV Cache Kernels (`clade:DES-458`, Phase 2)
 //    Each 64-token physical page is one contiguous 40,960-byte (10,240 uint32_t) slice (for HK=2,
 //    D=256, G=32 -> 8 groups/head):
 //      [0 .. k_data_words)                        : K_data  [HK, 64, 32] uint32 (8 nibbles/word)

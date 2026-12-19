@@ -1,5 +1,5 @@
 //! Architecture configurations and generation request types for Wan 2.2 (`Wan2.2-I2V-A14B`,
-//! `Wan2.2-T2V-A14B`, and `Wan2.2-TI2V-5B`, `specs/wan-2.2-fp8-design.md`, §2.2).
+//! `Wan2.2-T2V-A14B`, and `Wan2.2-TI2V-5B`, `clade:DES-460`, §2.2).
 
 use std::path::PathBuf;
 

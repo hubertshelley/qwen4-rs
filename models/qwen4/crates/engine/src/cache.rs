@@ -654,7 +654,7 @@ pub enum LayerCache<B: Backend> {
         offset: u32,
     },
     /// Paged QSA KV hot pool (`[HK, hot_tokens, D]` BF16) + compact sparse `IndexerCache` +
-    /// host/GPU logical->physical page table (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 1).
+    /// host/GPU logical->physical page table (`clade:DES-458`, Phase 1).
     QsaPaged {
         /// Key hot-pool cache `[HK, hot_tokens, D]` (BF16).
         k_pool: B::Buffer,
@@ -674,7 +674,7 @@ pub enum LayerCache<B: Backend> {
         offset: u32,
     },
     /// Paged Group-32 Q4 QSA KV hot pool (`40 KiB/page` for `HK=2, D=256`) + INT8 split
-    /// `IndexerCache` (`block_keys_i8` + `block_scales`) (`specs/qwen4-1m-paged-qsa-kv-design.md`,
+    /// `IndexerCache` (`block_keys_i8` + `block_scales`) (`clade:DES-458`,
     /// Phase 2).
     QsaPagedQ4 {
         /// Contiguous Q4 physical page pool (`[hot_pages, page_bytes]`).
@@ -807,7 +807,7 @@ impl<B: Backend> ModelCache<B> {
     }
 
     /// Allocates a single paged QSA layer cache slot (`PagedBf16`, `PagedQ4`, or `PagedQ4Nvme`,
-    /// `specs/qwen4-1m-paged-qsa-kv-design.md`, Phases 1–3).
+    /// `clade:DES-458`, Phases 1–3).
     ///
     /// # Errors
     ///

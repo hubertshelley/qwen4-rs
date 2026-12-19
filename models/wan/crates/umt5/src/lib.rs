@@ -1,5 +1,5 @@
 //! UMT5-XXL 24-layer encoder (`google/umt5-xxl`, `d_model=4096, d_ff=10240, heads=64, d_kv=64`)
-//! for Wan 2.2 text conditioning (`specs/wan-2.2-fp8-design.md`, §2.2).
+//! for Wan 2.2 text conditioning (`clade:DES-460`, §2.2).
 //!
 //! Supports both single-file ComfyUI FP8/FP16 checkpoints
 //! (`umt5_xxl_fp8_e4m3fn_scaled.safetensors`, `umt5_xxl_fp16.safetensors`) and sharded Diffusers
@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use half::bf16;
 use tensa_core::SafetensorsRepo;
 use tokenizers::Tokenizer;
-use wan_core::{Result, SharedBuffer, WanError, WanGpu, WanLinear, WanUmt5Config};
+use wan_core::{
+    LoraMergeScratch, PreloadedLinear, Result, SharedBuffer, WanError, WanGpu, WanLinear,
+    WanUmt5Config,
+};
 
 /// One UMT5 encoder transformer block (RMSNorm + Self-Attention with per-layer relative position
 /// bias + RMSNorm + Gated-GELU FFN).
@@ -36,10 +39,9 @@ struct Umt5Block {
 pub struct WanUmt5Encoder {
     cfg: WanUmt5Config,
     tokenizer: Tokenizer,
-    /// Token embedding table `[vocab_size, d_model]` kept on CPU (`Vec<u16>` BF16) so 256K×4096
-    /// (~2.1 GB) does not occupy GPU VRAM on 48 GB L40S, while gathering `<= 512` tokens takes
-    /// `< 0.5 ms`!
-    embed_bf16_cpu: Vec<u16>,
+    /// Token embedding table `[vocab_size, d_model]` kept on CPU as raw little-endian BF16 bytes
+    /// (~2.1 GB), avoiding both VRAM overhead and a 1B-element CPU copy loop on load.
+    embed_bf16_raw: Vec<u8>,
     blocks: Vec<Umt5Block>,
     final_norm: SharedBuffer,
 }
@@ -120,55 +122,153 @@ impl WanUmt5Encoder {
         })?;
         let repo = SafetensorsRepo::open_files(weight_paths)?;
 
-        // Load embedding table onto host CPU as BF16 (`shared.weight` or
-        // `encoder.embed_tokens.weight`).
+        // Pre-read `shared.weight` (2.1 GB raw BF16 bytes, zero element-wise copy) AND all 24
+        // UMT5 transformer blocks concurrently across 5 I/O threads while the GPU thread streams
+        // async DMA uploads into `Placement::Device` memory!
         let embed_key = ["shared.weight", "encoder.embed_tokens.weight"]
             .into_iter()
             .find(|k| repo.contains(k))
             .ok_or_else(|| {
                 WanError::Weight("missing UMT5 token embedding `shared.weight`".to_owned())
             })?;
-        let embed_f32 = repo.load_f32_vec(embed_key)?;
-        let embed_bf16_cpu: Vec<u16> = embed_f32
-            .into_iter()
-            .map(|v| bf16::from_f32(v).to_bits())
-            .collect();
+        let embed_meta = repo.meta(embed_key).ok_or_else(|| {
+            WanError::Weight(format!("missing metadata for UMT5 embedding `{embed_key}`"))
+        })?;
+        let embed_is_bf16 = embed_meta.dtype == safetensors::Dtype::BF16;
 
-        let mut blocks = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            let p = format!("encoder.block.{i}");
-            let attn_norm_f32 = repo.load_f32_vec(&format!("{p}.layer.0.layer_norm.weight"))?;
-            let attn_norm = gpu.buffer_from_f32_as_bf16(&attn_norm_f32)?;
-
-            let sa = format!("{p}.layer.0.SelfAttention");
-            let q = WanLinear::load(gpu, &repo, &format!("{sa}.q"), None)?;
-            let k = WanLinear::load(gpu, &repo, &format!("{sa}.k"), None)?;
-            let v = WanLinear::load(gpu, &repo, &format!("{sa}.v"), None)?;
-            let o = WanLinear::load(gpu, &repo, &format!("{sa}.o"), None)?;
-            let rel_bias_weight =
-                repo.load_f32_vec(&format!("{sa}.relative_attention_bias.weight"))?;
-
-            let ffn_norm_f32 = repo.load_f32_vec(&format!("{p}.layer.1.layer_norm.weight"))?;
-            let ffn_norm = gpu.buffer_from_f32_as_bf16(&ffn_norm_f32)?;
-
-            let ff = format!("{p}.layer.1.DenseReluDense");
-            let wi_0 = WanLinear::load(gpu, &repo, &format!("{ff}.wi_0"), None)?;
-            let wi_1 = WanLinear::load(gpu, &repo, &format!("{ff}.wi_1"), None)?;
-            let wo = WanLinear::load(gpu, &repo, &format!("{ff}.wo"), None)?;
-
-            blocks.push(Umt5Block {
-                attn_norm,
-                q,
-                k,
-                v,
-                o,
-                rel_bias_weight,
-                ffn_norm,
-                wi_0,
-                wi_1,
-                wo,
-            });
+        struct PreloadedUmt5Block {
+            idx: usize,
+            attn_norm: Vec<f32>,
+            q: PreloadedLinear,
+            k: PreloadedLinear,
+            v: PreloadedLinear,
+            o: PreloadedLinear,
+            rel_bias_weight: Vec<f32>,
+            ffn_norm: Vec<f32>,
+            wi_0: PreloadedLinear,
+            wi_1: PreloadedLinear,
+            wo: PreloadedLinear,
         }
+
+        let num_layers = cfg.num_layers;
+        let mut slots: Vec<Option<Umt5Block>> = (0..num_layers).map(|_| None).collect();
+        let mut lora_scratch = LoraMergeScratch::default();
+        let next_layer = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<PreloadedUmt5Block>>(4);
+        let num_workers = 4usize.min(num_layers.max(1));
+
+        let embed_bf16_raw: Vec<u8> = std::thread::scope(|s| -> Result<Vec<u8>> {
+            let repo_ref = &repo;
+            let embed_handle = s.spawn(move || -> Result<Vec<u8>> {
+                if embed_is_bf16 {
+                    let (_, raw) = repo_ref.read_vec(embed_key)?;
+                    Ok(raw)
+                } else {
+                    let embed_f32 = repo_ref.load_f32_vec(embed_key)?;
+                    let mut raw = Vec::with_capacity(embed_f32.len() * 2);
+                    for v in embed_f32 {
+                        raw.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+                    }
+                    Ok(raw)
+                }
+            });
+
+            for _ in 0..num_workers {
+                let tx_w = tx.clone();
+                let counter = &next_layer;
+                s.spawn(move || {
+                    loop {
+                        let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= num_layers {
+                            break;
+                        }
+                        let res = (|| -> Result<PreloadedUmt5Block> {
+                            let p = format!("encoder.block.{i}");
+                            let sa = format!("{p}.layer.0.SelfAttention");
+                            let ff = format!("{p}.layer.1.DenseReluDense");
+                            Ok(PreloadedUmt5Block {
+                                idx: i,
+                                attn_norm: repo_ref
+                                    .load_f32_vec(&format!("{p}.layer.0.layer_norm.weight"))?,
+                                q: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{sa}.q"),
+                                    None,
+                                )?,
+                                k: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{sa}.k"),
+                                    None,
+                                )?,
+                                v: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{sa}.v"),
+                                    None,
+                                )?,
+                                o: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{sa}.o"),
+                                    None,
+                                )?,
+                                rel_bias_weight: repo_ref.load_f32_vec(&format!(
+                                    "{sa}.relative_attention_bias.weight"
+                                ))?,
+                                ffn_norm: repo_ref
+                                    .load_f32_vec(&format!("{p}.layer.1.layer_norm.weight"))?,
+                                wi_0: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{ff}.wi_0"),
+                                    None,
+                                )?,
+                                wi_1: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{ff}.wi_1"),
+                                    None,
+                                )?,
+                                wo: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{ff}.wo"),
+                                    None,
+                                )?,
+                            })
+                        })();
+                        if tx_w.send(res).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for item in rx {
+                let pb = item?;
+                let block = Umt5Block {
+                    attn_norm: gpu.buffer_from_f32_as_bf16(&pb.attn_norm)?,
+                    q: pb.q.upload_async(gpu, &mut lora_scratch)?,
+                    k: pb.k.upload_async(gpu, &mut lora_scratch)?,
+                    v: pb.v.upload_async(gpu, &mut lora_scratch)?,
+                    o: pb.o.upload_async(gpu, &mut lora_scratch)?,
+                    rel_bias_weight: pb.rel_bias_weight,
+                    ffn_norm: gpu.buffer_from_f32_as_bf16(&pb.ffn_norm)?,
+                    wi_0: pb.wi_0.upload_async(gpu, &mut lora_scratch)?,
+                    wi_1: pb.wi_1.upload_async(gpu, &mut lora_scratch)?,
+                    wo: pb.wo.upload_async(gpu, &mut lora_scratch)?,
+                };
+                slots[pb.idx] = Some(block);
+            }
+            embed_handle
+                .join()
+                .map_err(|_| WanError::Weight("UMT5 embedding loader thread panicked".to_owned()))?
+        })?;
+        lora_scratch.finish(gpu)?;
+
+        let blocks: Vec<Umt5Block> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.ok_or_else(|| WanError::Weight(format!("missing loaded UMT5 block {i}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let final_norm_f32 = repo.load_f32_vec("encoder.final_layer_norm.weight")?;
         let final_norm = gpu.buffer_from_f32_as_bf16(&final_norm_f32)?;
@@ -182,7 +282,7 @@ impl WanUmt5Encoder {
         Ok(Self {
             cfg,
             tokenizer,
-            embed_bf16_cpu,
+            embed_bf16_raw,
             blocks,
             final_norm,
         })
@@ -227,12 +327,13 @@ impl WanUmt5Encoder {
         let d = self.cfg.d_model;
         let d_ff = self.cfg.d_ff;
 
-        // Gather active token embeddings `[active_len, d_model]` from CPU table.
-        let mut h_init = vec![0u16; active_len * d];
+        // Gather active token embeddings `[active_len, d_model]` directly from raw BF16 bytes.
+        let row_bytes = d * 2;
+        let mut h_init = vec![0u8; active_len * row_bytes];
         for (pos, &tok) in ids.iter().enumerate() {
             let tid = (tok as usize).min(self.cfg.vocab_size.saturating_sub(1));
-            let src = &self.embed_bf16_cpu[tid * d..(tid + 1) * d];
-            h_init[pos * d..(pos + 1) * d].copy_from_slice(src);
+            let src = &self.embed_bf16_raw[tid * row_bytes..(tid + 1) * row_bytes];
+            h_init[pos * row_bytes..(pos + 1) * row_bytes].copy_from_slice(src);
         }
 
         let x_buf = gpu.buffer_from_slice(&h_init)?;
@@ -245,6 +346,7 @@ impl WanUmt5Encoder {
         let ff0_buf = gpu.alloc_buffer(active_len * d_ff * 2)?;
         let ff1_buf = gpu.alloc_buffer(active_len * d_ff * 2)?;
 
+        let mut rel_bias_bufs = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
             let rel_bias = build_umt5_rel_pos_bias(
                 &block.rel_bias_weight,
@@ -253,9 +355,11 @@ impl WanUmt5Encoder {
                 self.cfg.relative_attention_num_buckets,
                 self.cfg.relative_attention_max_distance,
             );
-            let rel_bias_buf = gpu.buffer_from_slice(&rel_bias)?;
+            rel_bias_bufs.push(gpu.buffer_from_slice(&rel_bias)?);
+        }
 
-            let batch = gpu.begin_batch()?;
+        let batch = gpu.begin_batch()?;
+        for (block, rel_bias_buf) in self.blocks.iter().zip(&rel_bias_bufs) {
             // 1. Self-Attention sub-layer (T5 RMSNorm -> Q/K/V -> unscaled SDPA + rel_bias -> O +
             //    residual)
             gpu.rmsnorm_bf16(
@@ -294,7 +398,7 @@ impl WanUmt5Encoder {
                 k_buf.as_slice(),
                 v_buf.as_slice(),
                 None,
-                Some(&rel_bias_buf),
+                Some(rel_bias_buf),
                 attn_buf.as_slice(),
                 active_len,
                 active_len,
@@ -363,27 +467,22 @@ impl WanUmt5Encoder {
                 x_buf.as_slice(),
                 active_len * d,
             )?;
-            batch.commit_and_wait()?;
         }
 
-        // Final RMSNorm over active tokens.
-        let batch = gpu.begin_batch()?;
+        // Final RMSNorm over active tokens + GPU-side zero-padding to `[max_seq_len, d]`
+        // (zero CPU roundtrip, single synchronization for all 24 layers!).
+        let padded_buf = gpu.alloc_zeroed_buffer(self.cfg.max_seq_len * d * 2)?;
         gpu.rmsnorm_bf16(
             &batch,
             x_buf.as_slice(),
             &self.final_norm,
-            norm_buf.as_slice(),
+            padded_buf.subslice(0, active_len * d * 2)?,
             active_len,
             d,
             self.cfg.layer_norm_epsilon,
         )?;
         batch.commit_and_wait()?;
-
-        // Zero-pad `[active_len, d]` -> `[max_seq_len, d]` (exact Wan DiT text conditioning shape).
-        let active_bits: Vec<u16> = norm_buf.read_vec(0, active_len * d)?;
-        let mut padded = vec![0u16; self.cfg.max_seq_len * d];
-        padded[..active_len * d].copy_from_slice(&active_bits);
-        gpu.buffer_from_slice(&padded)
+        Ok(padded_buf)
     }
 
     /// Total GPU memory held by UMT5 encoder weights.

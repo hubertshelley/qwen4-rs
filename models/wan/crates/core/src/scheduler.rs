@@ -1,5 +1,5 @@
 //! FlowMatch Euler & FlowMatch UniPC-BH2 schedulers + Wan 2.2 MoE SNR expert switching
-//! (`specs/wan-2.2-fp8-design.md`, §2.2).
+//! (`clade:DES-460`, §2.2).
 //!
 //! Matches Diffusers `UniPCMultistepScheduler(use_flow_sigmas=True, flow_shift=shift,
 //! prediction_type="flow_prediction", solver_order=2, solver_type="bh2")` and `FlowMatchEuler`.

@@ -13251,7 +13251,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 }
 
 /// Encodes one QSA attention block backed by `LayerCache::QsaPagedQ4` with an attached
-/// [`crate::NvmeColdStore`] (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 3).
+/// [`crate::NvmeColdStore`] (`clade:DES-458`, Phase 3).
 ///
 /// - **Zero-sync fast path**: while `!page_table.has_spilled()` (all written tokens fit in the GPU
 ///   hot pool), runs in the existing single `batch` with zero `commit_and_wait()` and zero disk IO.

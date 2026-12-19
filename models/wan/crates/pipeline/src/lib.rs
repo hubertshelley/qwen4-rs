@@ -1,7 +1,7 @@
 //! End-to-end Wan 2.2 T2V / I2V generation pipeline (`Wan2.2-I2V-A14B` FP8, `Wan2.2-T2V-A14B`
 //! FP8, and `Wan2.2-TI2V-5B`) with VRAM-budgeted stage lifecycle (`UMT5 -> VAE enc -> MoE DiT ->
 //! VAE dec -> H.264 MP4`), LightX2V distilled LoRA merging, progress callbacks, and cooperative
-//! cancellation (`specs/wan-2.2-fp8-design.md`, §2.2–§2.3).
+//! cancellation (`clade:DES-460`, §2.2–§2.3).
 #![forbid(unsafe_code)]
 
 pub mod muxer;
@@ -16,6 +16,7 @@ use std::{
 };
 
 pub use muxer::mux_rgb_frames_to_mp4;
+use tensa_core::Backend;
 use wan_core::{
     ActiveBackend, FlowMatchScheduler, Result, RgbFrame, WanDitConfig, WanError, WanExpertSlot,
     WanGenerationRequest, WanGpu, WanModelPaths, WanUmt5Config, WanVaeConfig, WanVariant,
@@ -269,11 +270,23 @@ fn collect_files_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Optional cached sub-modules held between requests when VRAM headroom allows.
+/// Cached sub-modules held between requests when GPU VRAM headroom allows (fully cleared by
+/// [`WanPipeline::evict_cache`] so idle eviction reclaims GPU memory back to `0 MiB`).
 #[derive(Debug, Default)]
 struct CachedComponents {
     vae: Option<WanVae>,
+    umt5: Option<WanUmt5Encoder>,
+    dit: Option<(f32, WanDualExpertDit)>,
 }
+
+/// Minimum GPU VRAM (36 GiB) to keep both LoRA-merged 14B DiT experts (~26.8 GiB) resident across
+/// requests (A100-40GB, L40S-48GB, H100-80GB, G4-96GB, 64 GB+ Apple Silicon).
+const DUAL_EXPERT_RESIDENT_MIN_VRAM: u64 = 36 * 1024 * 1024 * 1024;
+
+/// Minimum GPU VRAM (38 GiB) to also keep UMT5-XXL (~4.3 GiB) resident alongside both DiT experts
+/// (~31.4 GiB total weights + ~3.3 GiB shared scratch = ~34.7 GiB < 39.5 GiB on A100-40GB /
+/// L40S-48GB / H100-80GB / G4-96GB / 64 GB+ Apple Silicon).
+const UMT5_RESIDENT_MIN_VRAM: u64 = 38 * 1024 * 1024 * 1024;
 
 /// Thread-safe Wan 2.2 T2V / I2V generation pipeline sharing a single [`ActiveBackend`] (Metal on
 /// macOS, CUDA on NVIDIA L40S / Ada / Hopper).
@@ -375,6 +388,24 @@ impl WanPipeline {
     pub fn evict_cache(&self) {
         if let Ok(mut guard) = self.cache.lock() {
             guard.vae = None;
+            guard.umt5 = None;
+            guard.dit = None;
+        }
+        self.gpu.clear_scratch();
+    }
+
+    fn take_or_load_vae(&self) -> Result<WanVae> {
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(vae) = guard.vae.take()
+        {
+            return Ok(vae);
+        }
+        WanVae::load(&self.gpu, self.vae_cfg.clone(), &self.paths.vae_path)
+    }
+
+    fn store_vae(&self, vae: WanVae) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.vae = Some(vae);
         }
     }
 
@@ -415,8 +446,15 @@ impl WanPipeline {
         let guidance_low = req.guidance_scale_low.unwrap_or(req.guidance_scale);
         let need_cfg = guidance_high > 1.0 + 1e-4 || guidance_low > 1.0 + 1e-4;
 
+        let total_vram = self
+            .gpu
+            .shared_backend()
+            .recommended_max_working_set_bytes();
+        let keep_dual_dit = total_vram >= DUAL_EXPERT_RESIDENT_MIN_VRAM;
+        let keep_umt5 = total_vram >= UMT5_RESIDENT_MIN_VRAM;
+
         // ------------------------------------------------------------------
-        // Stage A: UMT5-XXL text encoding -> evict immediately
+        // Stage A: UMT5-XXL text encoding (cached on >=44 GiB GPUs, evicted otherwise)
         // ------------------------------------------------------------------
         on_progress(WanProgress {
             stage: "Encoding prompt (UMT5-XXL)".to_owned(),
@@ -426,12 +464,20 @@ impl WanPipeline {
         });
         let t_text = Instant::now();
         let (pos_embed_buf, neg_embed_buf) = {
-            let umt5 = WanUmt5Encoder::load(
-                &self.gpu,
-                self.umt5_cfg.clone(),
-                &self.paths.umt5_paths,
-                &self.paths.tokenizer_path,
-            )?;
+            let cached_umt5 = self
+                .cache
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.umt5.take());
+            let umt5 = match cached_umt5 {
+                Some(u) => u,
+                None => WanUmt5Encoder::load(
+                    &self.gpu,
+                    self.umt5_cfg.clone(),
+                    &self.paths.umt5_paths,
+                    &self.paths.tokenizer_path,
+                )?,
+            };
             let pos = umt5.encode(&self.gpu, &req.prompt)?;
             check_cancel(cancel)?;
             let neg = if need_cfg {
@@ -439,14 +485,16 @@ impl WanPipeline {
             } else {
                 None
             };
+            if keep_umt5 && let Ok(mut guard) = self.cache.lock() {
+                guard.umt5 = Some(umt5);
+            }
             (pos, neg)
-            // `umt5` drops here, immediately reclaiming ~6.5 GiB GPU + 2.1 GiB CPU!
         };
         let text_encode_ms = u64::try_from(t_text.elapsed().as_millis()).unwrap_or(u64::MAX);
         check_cancel(cancel)?;
 
         // ------------------------------------------------------------------
-        // Stage B: Optional I2V first-frame conditioning via 3D VAE encoder
+        // Stage B: Optional I2V first-frame conditioning via cached 3D VAE (242 MiB)
         // ------------------------------------------------------------------
         let mut i2v_a14b_cond: Option<(Vec<f32>, Vec<f32>)> = None; // (mask[4,t,h,w], cond[16,t,h,w])
         let mut ti2v_5b_anchor: Option<Vec<f32>> = None; // [48, 1, h, w]
@@ -459,52 +507,58 @@ impl WanPipeline {
                 fraction: 0.08,
             });
             let resized = resize_center_crop_rgb(first_frame, req.width, req.height)?;
-            let vae = WanVae::load(&self.gpu, self.vae_cfg.clone(), &self.paths.vae_path)?;
-            match self.paths.variant {
-                WanVariant::I2vA14b => {
-                    // Build `num_frames` clip: frame 0 = conditioning image, frames 1.. = neutral
-                    // 128 (~0.0).
-                    let neutral = RgbFrame {
-                        width: req.width,
-                        height: req.height,
-                        rgb: vec![128u8; req.width * req.height * 3],
-                    };
-                    let mut clip = Vec::with_capacity(req.num_frames);
-                    clip.push(resized);
-                    for _ in 1..req.num_frames {
-                        clip.push(neutral.clone());
+            let vae = self.take_or_load_vae()?;
+            let enc_res = (|| -> Result<()> {
+                match self.paths.variant {
+                    WanVariant::I2vA14b => {
+                        // Build `num_frames` clip: frame 0 = conditioning image, frames 1.. =
+                        // neutral 128 (~0.0).
+                        let neutral = RgbFrame {
+                            width: req.width,
+                            height: req.height,
+                            rgb: vec![128u8; req.width * req.height * 3],
+                        };
+                        let mut clip = Vec::with_capacity(req.num_frames);
+                        clip.push(resized);
+                        for _ in 1..req.num_frames {
+                            clip.push(neutral.clone());
+                        }
+                        let (cond_lat, ct, ch, cw) = vae.encode_frames(&self.gpu, &clip)?;
+                        if (ct, ch, cw) != (t_lat, h_lat, w_lat) {
+                            return Err(WanError::InvalidInput(format!(
+                                "I2V encoded latent ({ct},{ch},{cw}) != expected \
+                                 ({t_lat},{h_lat},{w_lat})"
+                            )));
+                        }
+                        // Official Wan 2.2 I2V mask: 4 channels, `1.0` at `ti == 0`, `0.0` at
+                        // `ti > 0`.
+                        let mut mask = vec![0.0_f32; 4 * t_lat * h_lat * w_lat];
+                        for mc in 0..4 {
+                            let base = (mc * t_lat) * h_lat * w_lat;
+                            mask[base..base + h_lat * w_lat].fill(1.0);
+                        }
+                        i2v_a14b_cond = Some((mask, cond_lat));
                     }
-                    let (cond_lat, ct, ch, cw) = vae.encode_frames(&self.gpu, &clip)?;
-                    if (ct, ch, cw) != (t_lat, h_lat, w_lat) {
-                        return Err(WanError::InvalidInput(format!(
-                            "I2V encoded latent ({ct},{ch},{cw}) != expected \
-                             ({t_lat},{h_lat},{w_lat})"
-                        )));
+                    WanVariant::Ti2v5b => {
+                        let (z0, _, ch, cw) = vae.encode_frames(&self.gpu, &[resized])?;
+                        if (ch, cw) != (h_lat, w_lat) {
+                            return Err(WanError::InvalidInput(format!(
+                                "TI2V-5B anchor latent ({ch},{cw}) != expected ({h_lat},{w_lat})"
+                            )));
+                        }
+                        ti2v_5b_anchor = Some(z0);
                     }
-                    // Official Wan 2.2 I2V mask: 4 channels, `1.0` at `ti == 0`, `0.0` at `ti > 0`.
-                    let mut mask = vec![0.0_f32; 4 * t_lat * h_lat * w_lat];
-                    for mc in 0..4 {
-                        let base = (mc * t_lat) * h_lat * w_lat;
-                        mask[base..base + h_lat * w_lat].fill(1.0);
+                    WanVariant::T2vA14b => {
+                        tracing::warn!(
+                            "first_frame provided for T2V-A14B checkpoint; ignoring image \
+                             conditioning"
+                        );
                     }
-                    i2v_a14b_cond = Some((mask, cond_lat));
                 }
-                WanVariant::Ti2v5b => {
-                    let (z0, _, ch, cw) = vae.encode_frames(&self.gpu, &[resized])?;
-                    if (ch, cw) != (h_lat, w_lat) {
-                        return Err(WanError::InvalidInput(format!(
-                            "TI2V-5B anchor latent ({ch},{cw}) != expected ({h_lat},{w_lat})"
-                        )));
-                    }
-                    ti2v_5b_anchor = Some(z0);
-                }
-                WanVariant::T2vA14b => {
-                    tracing::warn!(
-                        "first_frame provided for T2V-A14B checkpoint; ignoring image conditioning"
-                    );
-                }
-            }
-            // Drop VAE before loading 14B DiT to keep peak VRAM < 22 GiB on 48 GB L40S.
+                Ok(())
+            })();
+            self.store_vae(vae);
+            enc_res?;
         } else if self.paths.variant == WanVariant::I2vA14b {
             // T2V fallback on I2V checkpoint: zero mask & zero conditioning latent.
             let mask = vec![0.0_f32; 4 * t_lat * h_lat * w_lat];
@@ -531,100 +585,133 @@ impl WanPipeline {
         let text_len = self.umt5_cfg.max_seq_len;
 
         {
-            let mut dit = WanDualExpertDit::new(
-                self.dit_cfg.clone(),
-                self.paths.dit_high_paths.clone(),
-                self.paths.dit_low_paths.clone(),
-                self.paths.lora_high_path.clone(),
-                self.paths.lora_low_path.clone(),
-                req.lora_strength,
-            );
+            let cached_dit = if keep_dual_dit {
+                self.cache.lock().ok().and_then(|mut guard| {
+                    let matches = guard
+                        .dit
+                        .as_ref()
+                        .is_some_and(|(s, _)| (s - req.lora_strength).abs() < 1e-6);
+                    if matches {
+                        guard.dit.take().map(|(_, d)| d)
+                    } else {
+                        guard.dit = None;
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let mut dit = cached_dit.unwrap_or_else(|| {
+                WanDualExpertDit::new(
+                    self.dit_cfg.clone(),
+                    self.paths.dit_high_paths.clone(),
+                    self.paths.dit_low_paths.clone(),
+                    self.paths.lora_high_path.clone(),
+                    self.paths.lora_low_path.clone(),
+                    req.lora_strength,
+                )
+                .with_keep_both_resident(keep_dual_dit)
+            });
 
-            for (step_idx, &sigma) in sigmas.iter().enumerate().take(req.steps) {
-                check_cancel(cancel)?;
-                let timestep = sigma * 1000.0;
-                let expert = select_moe_expert(timestep, self.dit_cfg.boundary_ratio);
-                let expert_label = match expert {
-                    WanExpertSlot::HighNoise => "high-noise",
-                    WanExpertSlot::LowNoise => "low-noise",
-                };
-                on_progress(WanProgress {
-                    stage: format!(
-                        "Denoising step {}/{} ({expert_label})",
-                        step_idx + 1,
-                        req.steps
-                    ),
-                    step: step_idx,
-                    total_steps: req.steps,
-                    fraction: 0.12 + 0.73 * (step_idx as f32 / req.steps as f32),
-                });
+            let denoise_res = (|| -> Result<()> {
+                for (step_idx, &sigma) in sigmas.iter().enumerate().take(req.steps) {
+                    check_cancel(cancel)?;
+                    let timestep = sigma * 1000.0;
+                    let expert = select_moe_expert(timestep, self.dit_cfg.boundary_ratio);
+                    let expert_label = match expert {
+                        WanExpertSlot::HighNoise => "high-noise",
+                        WanExpertSlot::LowNoise => "low-noise",
+                    };
+                    on_progress(WanProgress {
+                        stage: format!(
+                            "Denoising step {}/{} ({expert_label})",
+                            step_idx + 1,
+                            req.steps
+                        ),
+                        step: step_idx,
+                        total_steps: req.steps,
+                        fraction: 0.12 + 0.73 * (step_idx as f32 / req.steps as f32),
+                    });
 
-                // Build DiT input `[in_dim, t_lat, h_lat, w_lat]`.
-                let dit_in = if let Some((mask, cond)) = &i2v_a14b_cond {
-                    let mut combined =
-                        Vec::with_capacity(self.dit_cfg.in_dim * t_lat * h_lat * w_lat);
-                    combined.extend_from_slice(&latents);
-                    combined.extend_from_slice(mask);
-                    combined.extend_from_slice(cond);
-                    combined
-                } else {
-                    latents.clone()
-                };
+                    // Build DiT input `[in_dim, t_lat, h_lat, w_lat]`.
+                    let dit_in = if let Some((mask, cond)) = &i2v_a14b_cond {
+                        let mut combined =
+                            Vec::with_capacity(self.dit_cfg.in_dim * t_lat * h_lat * w_lat);
+                        combined.extend_from_slice(&latents);
+                        combined.extend_from_slice(mask);
+                        combined.extend_from_slice(cond);
+                        combined
+                    } else {
+                        latents.clone()
+                    };
 
-                let first_frame_zero_t = ti2v_5b_anchor.is_some();
-                let vel_cond = dit.forward_for_timestep_with_options(
-                    &self.gpu,
-                    &dit_in,
-                    t_lat,
-                    h_lat,
-                    w_lat,
-                    timestep,
-                    &pos_embed_buf,
-                    text_len,
-                    first_frame_zero_t,
-                )?;
+                    let first_frame_zero_t = ti2v_5b_anchor.is_some();
+                    let vel_cond = dit.forward_for_timestep_with_options(
+                        &self.gpu,
+                        &dit_in,
+                        t_lat,
+                        h_lat,
+                        w_lat,
+                        timestep,
+                        &pos_embed_buf,
+                        text_len,
+                        first_frame_zero_t,
+                    )?;
 
-                let cfg_scale = match expert {
-                    WanExpertSlot::HighNoise => guidance_high,
-                    WanExpertSlot::LowNoise => guidance_low,
-                };
-                let velocity =
-                    if let (Some(neg_buf), true) = (&neg_embed_buf, cfg_scale > 1.0 + 1e-4) {
-                        check_cancel(cancel)?;
-                        let vel_uncond = dit.forward_for_timestep_with_options(
-                            &self.gpu,
-                            &dit_in,
+                    let cfg_scale = match expert {
+                        WanExpertSlot::HighNoise => guidance_high,
+                        WanExpertSlot::LowNoise => guidance_low,
+                    };
+                    let velocity =
+                        if let (Some(neg_buf), true) = (&neg_embed_buf, cfg_scale > 1.0 + 1e-4) {
+                            check_cancel(cancel)?;
+                            let vel_uncond = dit.forward_for_timestep_with_options(
+                                &self.gpu,
+                                &dit_in,
+                                t_lat,
+                                h_lat,
+                                w_lat,
+                                timestep,
+                                neg_buf,
+                                text_len,
+                                first_frame_zero_t,
+                            )?;
+                            vel_uncond
+                                .iter()
+                                .zip(&vel_cond)
+                                .map(|(&vu, &vc)| vu + cfg_scale * (vc - vu))
+                                .collect()
+                        } else {
+                            vel_cond
+                        };
+
+                    scheduler.step(step_idx, &velocity, &mut latents)?;
+
+                    // Re-anchor first latent frame for TI2V-5B I2V.
+                    if let Some(anchor) = &ti2v_5b_anchor {
+                        apply_ti2v_first_frame_anchor(
+                            &mut latents,
+                            anchor,
+                            out_c,
                             t_lat,
                             h_lat,
                             w_lat,
-                            timestep,
-                            neg_buf,
-                            text_len,
-                            first_frame_zero_t,
-                        )?;
-                        vel_uncond
-                            .iter()
-                            .zip(&vel_cond)
-                            .map(|(&vu, &vc)| vu + cfg_scale * (vc - vu))
-                            .collect()
-                    } else {
-                        vel_cond
-                    };
-
-                scheduler.step(step_idx, &velocity, &mut latents)?;
-
-                // Re-anchor first latent frame for TI2V-5B I2V.
-                if let Some(anchor) = &ti2v_5b_anchor {
-                    apply_ti2v_first_frame_anchor(&mut latents, anchor, out_c, t_lat, h_lat, w_lat);
+                        );
+                    }
                 }
+                Ok(())
+            })();
+
+            if keep_dual_dit && let Ok(mut guard) = self.cache.lock() {
+                guard.dit = Some((req.lora_strength, dit));
             }
-            // `dit` drops here, freeing 14B expert weights before 3D VAE decoding!
+            denoise_res?;
         }
         let denoise_ms = u64::try_from(t_denoise.elapsed().as_millis()).unwrap_or(u64::MAX);
         check_cancel(cancel)?;
 
         // ------------------------------------------------------------------
-        // Stage D: Causal 3D VAE decode -> H.264 MP4 mux
+        // Stage D: Causal 3D VAE decode (reusing cached 242 MiB VAE) -> H.264 MP4 mux
         // ------------------------------------------------------------------
         on_progress(WanProgress {
             stage: "Decoding 3D video latents (VAE)".to_owned(),
@@ -634,8 +721,10 @@ impl WanPipeline {
         });
         let t_vae = Instant::now();
         let frames = {
-            let vae = WanVae::load(&self.gpu, self.vae_cfg.clone(), &self.paths.vae_path)?;
-            vae.decode_latents(&self.gpu, &latents, t_lat, h_lat, w_lat)?
+            let vae = self.take_or_load_vae()?;
+            let dec_res = vae.decode_latents(&self.gpu, &latents, t_lat, h_lat, w_lat);
+            self.store_vae(vae);
+            dec_res?
         };
         let vae_decode_ms = u64::try_from(t_vae.elapsed().as_millis()).unwrap_or(u64::MAX);
         check_cancel(cancel)?;

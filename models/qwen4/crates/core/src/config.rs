@@ -363,7 +363,7 @@ impl FromStr for RuntimeProfile {
 pub const DEFAULT_PAGED_KV_THRESHOLD: u32 = 32_768;
 
 /// Activation policy for 1M-context paged Group-32 Q4 + INT8 indexer + NVMe cold-page KV caching
-/// (`specs/qwen4-1m-paged-qsa-kv-design.md`).
+/// (`clade:DES-458`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PagedKvPolicy {

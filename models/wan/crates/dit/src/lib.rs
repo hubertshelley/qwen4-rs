@@ -1,15 +1,19 @@
 //! Wan 2.2 3D Diffusion Transformer (`Wan2.2-I2V-A14B`, `Wan2.2-T2V-A14B`, `Wan2.2-TI2V-5B`) with
 //! native FP8 (`F8E4M3`) projections, 3D Factorized RoPE, AdaLN-Zero modulation, Cross-Attention,
-//! and MoE high-noise / low-noise expert switching (`specs/wan-2.2-fp8-design.md`, §2.2).
+//! and MoE high-noise / low-noise expert switching (`clade:DES-460`, §2.2).
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use half::bf16;
 use tensa_core::SafetensorsRepo;
 use wan_core::{
-    Result, SharedBuffer, WanDitConfig, WanError, WanExpertSlot, WanGpu, WanLinear, WanLoraSet,
-    build_wan_rope_3d_tables, select_moe_expert, sinusoidal_timestep_embedding,
+    LoraMergeScratch, PreloadedLinear, Result, SharedBuffer, WanDitConfig, WanError, WanExpertSlot,
+    WanGpu, WanLinear, WanLoraSet, build_wan_rope_3d_tables, select_moe_expert,
+    sinusoidal_timestep_embedding,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -19,7 +23,8 @@ fn encode_split_adaln(
     x_buf: &SharedBuffer,
     out_buf: &SharedBuffer,
     mod_t: &SharedBuffer,
-    mod_zero: Option<&SharedBuffer>,
+    mod_base_bytes: usize,
+    mod_zero: Option<(&SharedBuffer, usize)>,
     shift_slot: usize,
     scale_slot: usize,
     seq_len: usize,
@@ -27,14 +32,14 @@ fn encode_split_adaln(
     d: usize,
     eps: f32,
 ) -> Result<()> {
-    let shift_t = mod_t.subslice(shift_slot * d * 4, d * 4)?;
-    let scale_t = mod_t.subslice(scale_slot * d * 4, d * 4)?;
-    if let Some(mz) = mod_zero
+    let shift_t = mod_t.subslice(mod_base_bytes + shift_slot * d * 4, d * 4)?;
+    let scale_t = mod_t.subslice(mod_base_bytes + scale_slot * d * 4, d * 4)?;
+    if let Some((mz, mz_base)) = mod_zero
         && zero_prefix > 0
         && zero_prefix < seq_len
     {
-        let shift_z = mz.subslice(shift_slot * d * 4, d * 4)?;
-        let scale_z = mz.subslice(scale_slot * d * 4, d * 4)?;
+        let shift_z = mz.subslice(mz_base + shift_slot * d * 4, d * 4)?;
+        let scale_z = mz.subslice(mz_base + scale_slot * d * 4, d * 4)?;
         let z_bytes = zero_prefix * d * 2;
         let r_bytes = (seq_len - zero_prefix) * d * 2;
         gpu.adaln_modulate_bf16(
@@ -79,18 +84,19 @@ fn encode_split_gate(
     x_buf: &SharedBuffer,
     h_buf: &SharedBuffer,
     mod_t: &SharedBuffer,
-    mod_zero: Option<&SharedBuffer>,
+    mod_base_bytes: usize,
+    mod_zero: Option<(&SharedBuffer, usize)>,
     gate_slot: usize,
     seq_len: usize,
     zero_prefix: usize,
     d: usize,
 ) -> Result<()> {
-    let gate_t = mod_t.subslice(gate_slot * d * 4, d * 4)?;
-    if let Some(mz) = mod_zero
+    let gate_t = mod_t.subslice(mod_base_bytes + gate_slot * d * 4, d * 4)?;
+    if let Some((mz, mz_base)) = mod_zero
         && zero_prefix > 0
         && zero_prefix < seq_len
     {
-        let gate_z = mz.subslice(gate_slot * d * 4, d * 4)?;
+        let gate_z = mz.subslice(mz_base + gate_slot * d * 4, d * 4)?;
         let z_bytes = zero_prefix * d * 2;
         let r_bytes = (seq_len - zero_prefix) * d * 2;
         gpu.gate_residual_bf16(
@@ -173,12 +179,33 @@ impl WanDitBlock {
         layer_idx: usize,
         lora: Option<&WanLoraSet>,
     ) -> Result<Self> {
+        let mut scratch = LoraMergeScratch::default();
+        let block = Self::load_with_scratch(gpu, repo, layer_idx, lora, &mut scratch)?;
+        scratch.finish(gpu)?;
+        Ok(block)
+    }
+
+    /// Loads block `layer_idx`, reusing GPU LoRA merge scratch buffers across blocks.
+    ///
+    /// # Errors
+    /// Returns [`WanError::Weight`] if any required tensor is missing.
+    pub fn load_with_scratch(
+        gpu: &WanGpu,
+        repo: &SafetensorsRepo,
+        layer_idx: usize,
+        lora: Option<&WanLoraSet>,
+        scratch: &mut LoraMergeScratch,
+    ) -> Result<Self> {
         let p = format!("blocks.{layer_idx}");
         let modulation = repo.load_f32_vec(&format!("{p}.modulation"))?;
-        let self_q = WanLinear::load(gpu, repo, &format!("{p}.self_attn.q"), lora)?;
-        let self_k = WanLinear::load(gpu, repo, &format!("{p}.self_attn.k"), lora)?;
-        let self_v = WanLinear::load(gpu, repo, &format!("{p}.self_attn.v"), lora)?;
-        let self_o = WanLinear::load(gpu, repo, &format!("{p}.self_attn.o"), lora)?;
+        let self_q =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.self_attn.q"), lora, scratch)?;
+        let self_k =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.self_attn.k"), lora, scratch)?;
+        let self_v =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.self_attn.v"), lora, scratch)?;
+        let self_o =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.self_attn.o"), lora, scratch)?;
         let self_norm_q = gpu.buffer_from_f32_as_bf16(
             &repo.load_f32_vec(&format!("{p}.self_attn.norm_q.weight"))?,
         )?;
@@ -191,10 +218,14 @@ impl WanDitBlock {
         let norm3_bias =
             gpu.buffer_from_f32_as_bf16(&repo.load_f32_vec(&format!("{p}.norm3.bias"))?)?;
 
-        let cross_q = WanLinear::load(gpu, repo, &format!("{p}.cross_attn.q"), lora)?;
-        let cross_k = WanLinear::load(gpu, repo, &format!("{p}.cross_attn.k"), lora)?;
-        let cross_v = WanLinear::load(gpu, repo, &format!("{p}.cross_attn.v"), lora)?;
-        let cross_o = WanLinear::load(gpu, repo, &format!("{p}.cross_attn.o"), lora)?;
+        let cross_q =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.cross_attn.q"), lora, scratch)?;
+        let cross_k =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.cross_attn.k"), lora, scratch)?;
+        let cross_v =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.cross_attn.v"), lora, scratch)?;
+        let cross_o =
+            WanLinear::load_with_scratch(gpu, repo, &format!("{p}.cross_attn.o"), lora, scratch)?;
         let cross_norm_q = gpu.buffer_from_f32_as_bf16(
             &repo.load_f32_vec(&format!("{p}.cross_attn.norm_q.weight"))?,
         )?;
@@ -202,8 +233,8 @@ impl WanDitBlock {
             &repo.load_f32_vec(&format!("{p}.cross_attn.norm_k.weight"))?,
         )?;
 
-        let ffn_0 = WanLinear::load(gpu, repo, &format!("{p}.ffn.0"), lora)?;
-        let ffn_2 = WanLinear::load(gpu, repo, &format!("{p}.ffn.2"), lora)?;
+        let ffn_0 = WanLinear::load_with_scratch(gpu, repo, &format!("{p}.ffn.0"), lora, scratch)?;
+        let ffn_2 = WanLinear::load_with_scratch(gpu, repo, &format!("{p}.ffn.2"), lora, scratch)?;
 
         Ok(Self {
             modulation,
@@ -228,7 +259,7 @@ impl WanDitBlock {
 
     /// Runs one Wan 2.2 transformer block in-place on `x_buf` (`[seq_len, dim]` BF16) given
     /// `ctx_buf` (`[text_len, dim]` BF16), precomputed 3D RoPE tables, and `e0` (`[6, dim]` FP32
-    /// timestep projection).
+    /// timestep projection), waiting for completion.
     ///
     /// # Errors
     /// Returns [`WanError`] on GPU execution failure.
@@ -249,11 +280,6 @@ impl WanDitBlock {
         scratch: &WanDitScratch,
     ) -> Result<()> {
         let d = cfg.dim;
-        let ffn_d = cfg.ffn_dim;
-        let scale = (cfg.head_dim as f32).sqrt().recip();
-
-        // Compute block modulation vectors `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp,
-        // gate_mlp)` = `self.modulation + e0` in FP32 and upload `[6, dim]` once.
         let mut mod_vecs = vec![0.0_f32; 6 * d];
         for i in 0..6 * d {
             mod_vecs[i] = self.modulation[i] + e0_f32[i];
@@ -269,9 +295,51 @@ impl WanDitBlock {
             }
             _ => None,
         };
+        self.forward_in_place_preuploaded(
+            gpu,
+            cfg,
+            x_buf,
+            ctx_buf,
+            cos_buf,
+            sin_buf,
+            &mod_buf,
+            0,
+            mod_zero_buf.as_ref().map(|b| (b, 0)),
+            zero_prefix,
+            seq_len,
+            text_len,
+            scratch,
+            true,
+        )
+    }
+
+    /// Runs one Wan 2.2 transformer block using pre-uploaded modulation buffers. When `sync` is
+    /// `false`, submits all kernels asynchronously onto the stream so all 30/40 blocks pipeline
+    /// without per-layer host synchronization stalls.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_in_place_preuploaded(
+        &self,
+        gpu: &WanGpu,
+        cfg: &WanDitConfig,
+        x_buf: &SharedBuffer,
+        ctx_buf: &SharedBuffer,
+        cos_buf: &SharedBuffer,
+        sin_buf: &SharedBuffer,
+        mod_buf: &SharedBuffer,
+        mod_base_bytes: usize,
+        mod_zero_buf: Option<(&SharedBuffer, usize)>,
+        zero_prefix: usize,
+        seq_len: usize,
+        text_len: usize,
+        scratch: &WanDitScratch,
+        sync: bool,
+    ) -> Result<()> {
+        let d = cfg.dim;
+        let ffn_d = cfg.ffn_dim;
+        let scale = (cfg.head_dim as f32).sqrt().recip();
 
         #[cfg(feature = "cuda")]
-        if gpu.has_native_fp8_tensor_cores() {
+        if gpu.has_native_fp8_tensor_cores() || seq_len >= 64 {
             return self.forward_in_place_cuda_fp8(
                 gpu,
                 cfg,
@@ -279,12 +347,14 @@ impl WanDitBlock {
                 ctx_buf,
                 cos_buf,
                 sin_buf,
-                &mod_buf,
-                mod_zero_buf.as_ref(),
+                mod_buf,
+                mod_base_bytes,
+                mod_zero_buf,
                 zero_prefix,
                 seq_len,
                 text_len,
                 scratch,
+                sync,
             );
         }
 
@@ -297,8 +367,9 @@ impl WanDitBlock {
             &batch,
             x_buf,
             &scratch.norm,
-            &mod_buf,
-            mod_zero_buf.as_ref(),
+            mod_buf,
+            mod_base_bytes,
+            mod_zero_buf,
             0,
             1,
             seq_len,
@@ -389,8 +460,9 @@ impl WanDitBlock {
             &batch,
             x_buf,
             &scratch.proj,
-            &mod_buf,
-            mod_zero_buf.as_ref(),
+            mod_buf,
+            mod_base_bytes,
+            mod_zero_buf,
             2,
             seq_len,
             zero_prefix,
@@ -482,8 +554,9 @@ impl WanDitBlock {
             &batch,
             x_buf,
             &scratch.norm,
-            &mod_buf,
-            mod_zero_buf.as_ref(),
+            mod_buf,
+            mod_base_bytes,
+            mod_zero_buf,
             3,
             4,
             seq_len,
@@ -516,15 +589,20 @@ impl WanDitBlock {
             &batch,
             x_buf,
             &scratch.proj,
-            &mod_buf,
-            mod_zero_buf.as_ref(),
+            mod_buf,
+            mod_base_bytes,
+            mod_zero_buf,
             5,
             seq_len,
             zero_prefix,
             d,
         )?;
 
-        batch.commit_and_wait()?;
+        if sync {
+            batch.commit_and_wait()?;
+        } else {
+            let _ = batch.commit_async();
+        }
         Ok(())
     }
 
@@ -539,11 +617,13 @@ impl WanDitBlock {
         cos_buf: &SharedBuffer,
         sin_buf: &SharedBuffer,
         mod_buf: &SharedBuffer,
-        mod_zero_buf: Option<&SharedBuffer>,
+        mod_base_bytes: usize,
+        mod_zero_buf: Option<(&SharedBuffer, usize)>,
         zero_prefix: usize,
         seq_len: usize,
         text_len: usize,
         scratch: &WanDitScratch,
+        sync: bool,
     ) -> Result<()> {
         let d = cfg.dim;
         let ffn_d = cfg.ffn_dim;
@@ -558,6 +638,7 @@ impl WanDitBlock {
             x_buf,
             &scratch.norm,
             mod_buf,
+            mod_base_bytes,
             mod_zero_buf,
             0,
             1,
@@ -566,13 +647,15 @@ impl WanDitBlock {
             d,
             cfg.eps,
         )?;
-        gpu.ops().bf16_quant_to_fp8_dynamic(
-            &batch,
-            scratch.norm.as_slice(),
-            scratch.x_scale.as_slice(),
-            scratch.x_fp8.as_slice(),
-            seq_len * d,
-        )?;
+        if gpu.has_native_fp8_tensor_cores() {
+            gpu.ops().bf16_quant_to_fp8_dynamic(
+                &batch,
+                scratch.norm.as_slice(),
+                scratch.x_scale.as_slice(),
+                scratch.x_fp8.as_slice(),
+                seq_len * d,
+            )?;
+        }
         let _ = batch.commit_async();
 
         self.self_q.forward_fast_fp8_prequantized(
@@ -670,6 +753,7 @@ impl WanDitBlock {
             x_buf,
             &scratch.proj,
             mod_buf,
+            mod_base_bytes,
             mod_zero_buf,
             2,
             seq_len,
@@ -697,15 +781,17 @@ impl WanDitBlock {
             seq_len,
         )?;
 
-        let batch = gpu.begin_batch()?;
-        gpu.ops().bf16_quant_to_fp8_dynamic(
-            &batch,
-            ctx_buf.as_slice(),
-            scratch.x_scale.as_slice(),
-            scratch.x_fp8.as_slice(),
-            text_len * d,
-        )?;
-        let _ = batch.commit_async();
+        if gpu.has_native_fp8_tensor_cores() {
+            let batch = gpu.begin_batch()?;
+            gpu.ops().bf16_quant_to_fp8_dynamic(
+                &batch,
+                ctx_buf.as_slice(),
+                scratch.x_scale.as_slice(),
+                scratch.x_fp8.as_slice(),
+                text_len * d,
+            )?;
+            let _ = batch.commit_async();
+        }
 
         self.cross_k.forward_fast_fp8_prequantized(
             gpu,
@@ -783,6 +869,7 @@ impl WanDitBlock {
             x_buf,
             &scratch.norm,
             mod_buf,
+            mod_base_bytes,
             mod_zero_buf,
             3,
             4,
@@ -827,13 +914,18 @@ impl WanDitBlock {
             x_buf,
             &scratch.proj,
             mod_buf,
+            mod_base_bytes,
             mod_zero_buf,
             5,
             seq_len,
             zero_prefix,
             d,
         )?;
-        batch.commit_and_wait()?;
+        if sync {
+            batch.commit_and_wait()?;
+        } else {
+            let _ = batch.commit_async();
+        }
         Ok(())
     }
 
@@ -911,11 +1003,30 @@ impl WanDitScratch {
             ctx_v: gpu.alloc_buffer(text_len * d * 2)?,
             ffn: gpu.alloc_buffer(seq_len * cfg.ffn_dim * 2)?,
             #[cfg(feature = "cuda")]
-            x_fp8: gpu.alloc_buffer(seq_len.max(text_len) * d.max(cfg.ffn_dim))?,
+            x_fp8: if gpu.has_native_fp8_tensor_cores() {
+                gpu.alloc_buffer(seq_len.max(text_len) * d.max(cfg.ffn_dim))?
+            } else {
+                gpu.alloc_buffer(16)?
+            },
+            // 2048 B accommodates scale_out[0] + up to 256 partial block absmaxes for multi-block
+            // vectorized dynamic FP8 quantization (`bf16_absmax_fp8_partial`).
             #[cfg(feature = "cuda")]
-            x_scale: gpu.alloc_buffer(16)?,
+            x_scale: gpu.alloc_buffer(2048)?,
         })
     }
+}
+
+/// Reusable per-shape scratch and 3D RoPE tables cached across denoising steps of a loaded
+/// [`WanDitModel`] expert (automatically freed when the expert drops).
+#[derive(Debug)]
+struct DitExecCache {
+    gt: usize,
+    gh: usize,
+    gw: usize,
+    text_len: usize,
+    cos_buf: SharedBuffer,
+    sin_buf: SharedBuffer,
+    scratch: WanDitScratch,
 }
 
 /// Complete single-expert Wan 2.2 DiT model (either high-noise expert, low-noise expert, or
@@ -935,6 +1046,7 @@ pub struct WanDitModel {
     /// Final head modulation `[2, dim]` (`shift, scale`).
     head_modulation: Vec<f32>,
     head_proj: WanLinear,
+    exec_cache: Arc<Mutex<Option<DitExecCache>>>,
 }
 
 impl WanDitModel {
@@ -959,19 +1071,175 @@ impl WanDitModel {
         let patch_proj =
             WanLinear::from_f32_as_bf16(gpu, &patch_w_f32, Some(&patch_b_f32), cfg.dim, patch_in)?;
 
-        let time_embed_0 = WanLinear::load(gpu, &repo, "time_embedding.0", lora)?;
-        let time_embed_2 = WanLinear::load(gpu, &repo, "time_embedding.2", lora)?;
-        let time_proj = WanLinear::load(gpu, &repo, "time_projection.1", lora)?;
-        let text_embed_0 = WanLinear::load(gpu, &repo, "text_embedding.0", lora)?;
-        let text_embed_2 = WanLinear::load(gpu, &repo, "text_embedding.2", lora)?;
+        let mut lora_scratch = LoraMergeScratch::default();
+        let time_embed_0 =
+            WanLinear::load_with_scratch(gpu, &repo, "time_embedding.0", lora, &mut lora_scratch)?;
+        let time_embed_2 =
+            WanLinear::load_with_scratch(gpu, &repo, "time_embedding.2", lora, &mut lora_scratch)?;
+        let time_proj =
+            WanLinear::load_with_scratch(gpu, &repo, "time_projection.1", lora, &mut lora_scratch)?;
+        let text_embed_0 =
+            WanLinear::load_with_scratch(gpu, &repo, "text_embedding.0", lora, &mut lora_scratch)?;
+        let text_embed_2 =
+            WanLinear::load_with_scratch(gpu, &repo, "text_embedding.2", lora, &mut lora_scratch)?;
 
-        let mut blocks = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
-            blocks.push(WanDitBlock::load(gpu, &repo, i, lora)?);
+        // Multi-threaded producer-consumer loader: 4 CPU reader threads `pread` raw safetensors
+        // weights and prepare LoRA `(up_bf16, down_t_bf16)` concurrently while the GPU thread
+        // streams async DMA uploads + GPU LoRA merges with zero per-tensor host stalls!
+        struct PreloadedDitBlock {
+            idx: usize,
+            modulation: Vec<f32>,
+            self_q: PreloadedLinear,
+            self_k: PreloadedLinear,
+            self_v: PreloadedLinear,
+            self_o: PreloadedLinear,
+            self_norm_q: Vec<f32>,
+            self_norm_k: Vec<f32>,
+            norm3_weight: Vec<f32>,
+            norm3_bias: Vec<f32>,
+            cross_q: PreloadedLinear,
+            cross_k: PreloadedLinear,
+            cross_v: PreloadedLinear,
+            cross_o: PreloadedLinear,
+            cross_norm_q: Vec<f32>,
+            cross_norm_k: Vec<f32>,
+            ffn_0: PreloadedLinear,
+            ffn_2: PreloadedLinear,
         }
 
+        let num_layers = cfg.num_layers;
+        let mut block_slots: Vec<Option<WanDitBlock>> = (0..num_layers).map(|_| None).collect();
+        let next_layer = std::sync::atomic::AtomicUsize::new(0);
+        // Bounded channel depth 2 caps host staging RAM to ~700 MiB while keeping GPU fed.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<PreloadedDitBlock>>(2);
+        let num_workers = 4usize.min(num_layers.max(1));
+
+        std::thread::scope(|s| -> Result<()> {
+            for _ in 0..num_workers {
+                let tx_w = tx.clone();
+                let repo_ref = &repo;
+                let counter = &next_layer;
+                s.spawn(move || {
+                    loop {
+                        let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= num_layers {
+                            break;
+                        }
+                        let res = (|| -> Result<PreloadedDitBlock> {
+                            let p = format!("blocks.{i}");
+                            Ok(PreloadedDitBlock {
+                                idx: i,
+                                modulation: repo_ref.load_f32_vec(&format!("{p}.modulation"))?,
+                                self_q: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.self_attn.q"),
+                                    lora,
+                                )?,
+                                self_k: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.self_attn.k"),
+                                    lora,
+                                )?,
+                                self_v: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.self_attn.v"),
+                                    lora,
+                                )?,
+                                self_o: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.self_attn.o"),
+                                    lora,
+                                )?,
+                                self_norm_q: repo_ref
+                                    .load_f32_vec(&format!("{p}.self_attn.norm_q.weight"))?,
+                                self_norm_k: repo_ref
+                                    .load_f32_vec(&format!("{p}.self_attn.norm_k.weight"))?,
+                                norm3_weight: repo_ref
+                                    .load_f32_vec(&format!("{p}.norm3.weight"))?,
+                                norm3_bias: repo_ref.load_f32_vec(&format!("{p}.norm3.bias"))?,
+                                cross_q: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.cross_attn.q"),
+                                    lora,
+                                )?,
+                                cross_k: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.cross_attn.k"),
+                                    lora,
+                                )?,
+                                cross_v: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.cross_attn.v"),
+                                    lora,
+                                )?,
+                                cross_o: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.cross_attn.o"),
+                                    lora,
+                                )?,
+                                cross_norm_q: repo_ref
+                                    .load_f32_vec(&format!("{p}.cross_attn.norm_q.weight"))?,
+                                cross_norm_k: repo_ref
+                                    .load_f32_vec(&format!("{p}.cross_attn.norm_k.weight"))?,
+                                ffn_0: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.ffn.0"),
+                                    lora,
+                                )?,
+                                ffn_2: PreloadedLinear::read_from_repo(
+                                    repo_ref,
+                                    &format!("{p}.ffn.2"),
+                                    lora,
+                                )?,
+                            })
+                        })();
+                        if tx_w.send(res).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            for item in rx {
+                let pb = item?;
+                let block = WanDitBlock {
+                    modulation: pb.modulation,
+                    self_q: pb.self_q.upload_async(gpu, &mut lora_scratch)?,
+                    self_k: pb.self_k.upload_async(gpu, &mut lora_scratch)?,
+                    self_v: pb.self_v.upload_async(gpu, &mut lora_scratch)?,
+                    self_o: pb.self_o.upload_async(gpu, &mut lora_scratch)?,
+                    self_norm_q: gpu.buffer_from_f32_as_bf16(&pb.self_norm_q)?,
+                    self_norm_k: gpu.buffer_from_f32_as_bf16(&pb.self_norm_k)?,
+                    norm3_weight: gpu.buffer_from_f32_as_bf16(&pb.norm3_weight)?,
+                    norm3_bias: gpu.buffer_from_f32_as_bf16(&pb.norm3_bias)?,
+                    cross_q: pb.cross_q.upload_async(gpu, &mut lora_scratch)?,
+                    cross_k: pb.cross_k.upload_async(gpu, &mut lora_scratch)?,
+                    cross_v: pb.cross_v.upload_async(gpu, &mut lora_scratch)?,
+                    cross_o: pb.cross_o.upload_async(gpu, &mut lora_scratch)?,
+                    cross_norm_q: gpu.buffer_from_f32_as_bf16(&pb.cross_norm_q)?,
+                    cross_norm_k: gpu.buffer_from_f32_as_bf16(&pb.cross_norm_k)?,
+                    ffn_0: pb.ffn_0.upload_async(gpu, &mut lora_scratch)?,
+                    ffn_2: pb.ffn_2.upload_async(gpu, &mut lora_scratch)?,
+                };
+                block_slots[pb.idx] = Some(block);
+            }
+            Ok(())
+        })?;
+
+        let blocks: Vec<WanDitBlock> = block_slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.ok_or_else(|| WanError::Weight(format!("missing loaded DiT block {i}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let head_modulation = repo.load_f32_vec("head.modulation")?;
-        let head_proj = WanLinear::load(gpu, &repo, "head.head", lora)?;
+        let head_proj =
+            WanLinear::load_with_scratch(gpu, &repo, "head.head", lora, &mut lora_scratch)?;
+        // Single GPU synchronization for all 400+ async LoRA merges before releasing scratch!
+        lora_scratch.finish(gpu)?;
 
         tracing::info!(
             variant = ?cfg.variant,
@@ -993,7 +1261,16 @@ impl WanDitModel {
             blocks,
             head_modulation,
             head_proj,
+            exec_cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Replaces the execution scratch cache with a shared handle (used by [`WanDualExpertDit`]
+    /// so `HighNoise` and `LowNoise` experts reuse a single scratch + 3D RoPE allocation).
+    #[must_use]
+    fn with_shared_exec_cache(mut self, exec_cache: Arc<Mutex<Option<DitExecCache>>>) -> Self {
+        self.exec_cache = exec_cache;
+        self
     }
 
     /// Model configuration.
@@ -1217,32 +1494,80 @@ impl WanDitModel {
             (None, None)
         };
 
-        // 4. 3D Factorized RoPE tables `[seq_len, head_dim / 2]`.
-        let (cos_tbl, sin_tbl) =
-            build_wan_rope_3d_tables(gt, gh, gw, self.cfg.head_dim, self.cfg.rope_theta)?;
-        let cos_buf = gpu.buffer_from_slice(&cos_tbl)?;
-        let sin_buf = gpu.buffer_from_slice(&sin_tbl)?;
+        // 4. Reuse cached 3D RoPE tables + scratch buffers across denoising steps.
+        let mut cache_guard = self
+            .exec_cache
+            .lock()
+            .map_err(|_| WanError::InvalidInput("DiT exec_cache mutex poisoned".to_owned()))?;
+        let needs_alloc = cache_guard
+            .as_ref()
+            .is_none_or(|c| c.gt != gt || c.gh != gh || c.gw != gw || c.text_len != text_len);
+        if needs_alloc {
+            let (cos_tbl, sin_tbl) =
+                build_wan_rope_3d_tables(gt, gh, gw, self.cfg.head_dim, self.cfg.rope_theta)?;
+            let cos_buf = gpu.buffer_from_slice(&cos_tbl)?;
+            let sin_buf = gpu.buffer_from_slice(&sin_tbl)?;
+            let scratch = WanDitScratch::alloc(gpu, &self.cfg, seq_len, text_len)?;
+            *cache_guard = Some(DitExecCache {
+                gt,
+                gh,
+                gw,
+                text_len,
+                cos_buf,
+                sin_buf,
+                scratch,
+            });
+        }
+        let exec = cache_guard
+            .as_ref()
+            .ok_or_else(|| WanError::InvalidInput("DiT exec_cache missing".to_owned()))?;
 
-        // 5. Run all 30/40 Wan transformer blocks.
-        let scratch = WanDitScratch::alloc(gpu, &self.cfg, seq_len, text_len)?;
+        // 5. Upload all block modulation vectors in ONE contiguous GPU buffer and pipeline all
+        //    30/40 transformer blocks asynchronously without per-layer host sync bubbles!
+        let layer_mod_elems = 6 * d;
+        let layer_mod_bytes = layer_mod_elems * 4;
+        let mut all_mods = Vec::with_capacity(self.blocks.len() * layer_mod_elems);
         for block in &self.blocks {
-            block.forward_in_place(
+            for i in 0..layer_mod_elems {
+                all_mods.push(block.modulation[i] + e0_f32[i]);
+            }
+        }
+        let all_mods_buf = gpu.buffer_from_slice(&all_mods)?;
+        let all_mods_zero_buf = match &e0_zero_f32 {
+            Some(ez) if zero_prefix > 0 && zero_prefix < seq_len => {
+                let mut mz = Vec::with_capacity(self.blocks.len() * layer_mod_elems);
+                for block in &self.blocks {
+                    for i in 0..layer_mod_elems {
+                        mz.push(block.modulation[i] + ez[i]);
+                    }
+                }
+                Some(gpu.buffer_from_slice(&mz)?)
+            }
+            _ => None,
+        };
+
+        for (layer_idx, block) in self.blocks.iter().enumerate() {
+            let mod_off = layer_idx * layer_mod_bytes;
+            block.forward_in_place_preuploaded(
                 gpu,
                 &self.cfg,
                 &x_buf,
                 &ctx_buf,
-                &cos_buf,
-                &sin_buf,
-                &e0_f32,
-                e0_zero_f32.as_deref(),
+                &exec.cos_buf,
+                &exec.sin_buf,
+                &all_mods_buf,
+                mod_off,
+                all_mods_zero_buf.as_ref().map(|b| (b, mod_off)),
                 zero_prefix,
                 seq_len,
                 text_len,
-                &scratch,
+                &exec.scratch,
+                false,
             )?;
         }
 
-        // 6. Final head: AdaLN(x, head_modulation + e) -> head.head -> unpatchify.
+        // 6. Final head: AdaLN(x, head_modulation + e) -> head.head -> unpatchify (single final
+        //    host sync).
         let mut head_mod_t = vec![0.0_f32; 2 * d];
         for i in 0..d {
             head_mod_t[i] = self.head_modulation[i] + e_f32[i];
@@ -1269,9 +1594,10 @@ impl WanDitModel {
             gpu,
             &batch,
             &x_buf,
-            &scratch.norm,
+            &exec.scratch.norm,
             &head_mod_buf,
-            head_mod_zero_buf.as_ref(),
+            0,
+            head_mod_zero_buf.as_ref().map(|b| (b, 0)),
             0,
             1,
             seq_len,
@@ -1282,7 +1608,7 @@ impl WanDitModel {
         self.head_proj.forward(
             gpu,
             &batch,
-            scratch.norm.as_slice(),
+            exec.scratch.norm.as_slice(),
             out_patches_buf.as_slice(),
             seq_len,
         )?;
@@ -1319,9 +1645,12 @@ impl WanDitModel {
     }
 }
 
-/// MoE Dual-Expert manager for Wan 2.2 A14B (`HighNoise` + `LowNoise` switching at `t_switch`),
-/// keeping at most ONE 14B FP8 expert (~14 GB) resident in GPU VRAM at a time so the full pipeline
-/// fits comfortably inside a single 48 GB NVIDIA L40S GPU.
+/// MoE Dual-Expert manager for Wan 2.2 A14B (`HighNoise` + `LowNoise` switching at `t_switch`).
+///
+/// When `keep_both_resident` is `false` (< 36 GiB VRAM), keeps at most ONE 14B FP8 expert (~13.4
+/// GiB) resident at a time and drops the outgoing expert before loading the next. When
+/// `keep_both_resident` is `true` (>= 36 GiB VRAM, e.g. A100-40GB / L40S-48GB / H100 / G4), keeps
+/// both LoRA-merged experts resident (~26.8 GiB total) for zero-reload switching across requests.
 #[derive(Debug)]
 pub struct WanDualExpertDit {
     cfg: WanDitConfig,
@@ -1330,14 +1659,18 @@ pub struct WanDualExpertDit {
     lora_high_path: Option<PathBuf>,
     lora_low_path: Option<PathBuf>,
     lora_strength: f32,
-    active_slot: Option<WanExpertSlot>,
-    active_model: Option<WanDitModel>,
+    keep_both_resident: bool,
+    high_model: Option<WanDitModel>,
+    low_model: Option<WanDitModel>,
+    /// Single reusable activation scratch + 3D RoPE cache shared across both experts (~3.3 GiB
+    /// saved at 81 frames when both 14B experts stay VRAM-resident on 40 GB A100).
+    shared_exec_cache: Arc<Mutex<Option<DitExecCache>>>,
 }
 
 impl WanDualExpertDit {
-    /// Creates a lazy dual-expert manager (weights load on demand and swap cleanly at `t_switch`).
+    /// Creates a lazy dual-expert manager (streams one expert at a time by default).
     #[must_use]
-    pub const fn new(
+    pub fn new(
         cfg: WanDitConfig,
         high_paths: Vec<PathBuf>,
         low_paths: Vec<PathBuf>,
@@ -1352,9 +1685,19 @@ impl WanDualExpertDit {
             lora_high_path,
             lora_low_path,
             lora_strength,
-            active_slot: None,
-            active_model: None,
+            keep_both_resident: false,
+            high_model: None,
+            low_model: None,
+            shared_exec_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Configures whether both `HighNoise` and `LowNoise` experts may stay resident simultaneously
+    /// in VRAM (`true` on GPUs with >= 36 GiB VRAM).
+    #[must_use]
+    pub const fn with_keep_both_resident(mut self, keep_both: bool) -> Self {
+        self.keep_both_resident = keep_both;
+        self
     }
 
     /// Selects the required expert for `timestep`, swapping GPU residency cleanly when crossing
@@ -1411,10 +1754,16 @@ impl WanDualExpertDit {
         } else {
             wanted
         };
-        if self.active_slot != Some(effective) || self.active_model.is_none() {
-            // Drop the outgoing expert FIRST so peak GPU VRAM never doubles during swap!
-            self.active_model = None;
-            self.active_slot = None;
+        let is_loaded = match effective {
+            WanExpertSlot::HighNoise => self.high_model.is_some(),
+            WanExpertSlot::LowNoise => self.low_model.is_some(),
+        };
+        if !is_loaded {
+            if !self.keep_both_resident {
+                // Drop the outgoing expert FIRST so peak GPU VRAM never doubles during swap!
+                self.high_model = None;
+                self.low_model = None;
+            }
 
             let (paths, lora_path) = match effective {
                 WanExpertSlot::HighNoise => (&self.high_paths, self.lora_high_path.as_deref()),
@@ -1429,17 +1778,22 @@ impl WanDualExpertDit {
             tracing::info!(
                 expert = ?effective,
                 timestep,
+                keep_both_resident = self.keep_both_resident,
                 "loading Wan 2.2 DiT expert onto GPU"
             );
-            let loaded = WanDitModel::load(gpu, self.cfg.clone(), paths, lora.as_ref())?;
-            self.active_model = Some(loaded);
-            self.active_slot = Some(effective);
+            let loaded = WanDitModel::load(gpu, self.cfg.clone(), paths, lora.as_ref())?
+                .with_shared_exec_cache(Arc::clone(&self.shared_exec_cache));
+            match effective {
+                WanExpertSlot::HighNoise => self.high_model = Some(loaded),
+                WanExpertSlot::LowNoise => self.low_model = Some(loaded),
+            }
         }
 
-        let model = self
-            .active_model
-            .as_ref()
-            .ok_or_else(|| WanError::Weight("active DiT expert unexpectedly missing".to_owned()))?;
+        let model = match effective {
+            WanExpertSlot::HighNoise => self.high_model.as_ref(),
+            WanExpertSlot::LowNoise => self.low_model.as_ref(),
+        }
+        .ok_or_else(|| WanError::Weight("active DiT expert unexpectedly missing".to_owned()))?;
         model.forward_with_options(
             gpu,
             latent_in,
@@ -1453,17 +1807,21 @@ impl WanDualExpertDit {
         )
     }
 
-    /// Drops the currently resident expert to immediately release GPU memory.
+    /// Drops all resident experts and shared activation scratch to immediately release GPU memory.
     pub fn evict(&mut self) {
-        self.active_model = None;
-        self.active_slot = None;
+        self.high_model = None;
+        self.low_model = None;
+        if let Ok(mut guard) = self.shared_exec_cache.lock() {
+            *guard = None;
+        }
     }
 
     /// Currently resident GPU memory bytes (`0` when evicted).
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        self.active_model
+        self.high_model
             .as_ref()
             .map_or(0, WanDitModel::memory_bytes)
+            + self.low_model.as_ref().map_or(0, WanDitModel::memory_bytes)
     }
 }

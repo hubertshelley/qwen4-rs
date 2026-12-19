@@ -1,5 +1,5 @@
 //! Core configurations, FlowMatch UniPC/Euler scheduler, 3D RoPE, distilled LoRA loader, and
-//! dual-backend Metal/CUDA compute primitives for Wan 2.2 (`specs/wan-2.2-fp8-design.md`).
+//! dual-backend Metal/CUDA compute primitives for Wan 2.2 (`clade:DES-460`).
 #![forbid(unsafe_code)]
 
 pub mod config;
@@ -15,8 +15,8 @@ pub use config::{
 };
 pub use error::{Result, WanError};
 pub use gpu::{
-    ActiveBackend, ActiveKernel, ActiveRuntime, BufferSlice, ScopedBatch, SharedBuffer,
-    WanConv3dParams, WanGpu, WanIm2Col3dParams, WanLinear,
+    ActiveBackend, ActiveKernel, ActiveRuntime, BufferSlice, LoraMergeScratch, PreloadedLinear,
+    ScopedBatch, SharedBuffer, WanConv3dParams, WanGpu, WanIm2Col3dParams, WanLinear,
 };
 pub use lora::{WanLoraDelta, WanLoraSet};
 pub use rope::{build_wan_rope_3d_tables, sinusoidal_timestep_embedding, wan_rope_axis_dims};

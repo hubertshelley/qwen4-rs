@@ -460,7 +460,7 @@ kernel void qsa_indexer_update_blocks_batched_native(
 }
 
 // ---------------------------------------------------------------------------
-// 5. INT8 Split Block Keys (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2)
+// 5. INT8 Split Block Keys (`clade:DES-458`, Phase 2)
 //    Halves 1M-context indexer memory from 640 MiB (BF16) -> 325 MiB (INT8 + BF16 scale)
 //    and doubles block-scoring memory bandwidth.
 //      - `block_keys_i8`:     [max_blocks, head_dim]  (int8_t, 128 B / block)

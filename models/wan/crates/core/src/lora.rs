@@ -1,5 +1,5 @@
 //! Distilled LoRA safetensors loader and load-time weight merger for Wan 2.2 (LightX2V / CausVid
-//! 4–8 step distillation LoRAs, `specs/wan-2.2-fp8-design.md`, §2.2).
+//! 4–8 step distillation LoRAs, `clade:DES-460`, §2.2).
 //!
 //! Supports both ComfyUI (`diffusion_model.{key}.{lora_down.weight, lora_up.weight, alpha}`) and
 //! Diffusers (`transformer.{key}.{lora_A.weight, lora_B.weight}`) key layouts, merging
@@ -9,7 +9,7 @@
 use std::{collections::HashMap, path::Path};
 
 use half::bf16;
-use tensa_core::{SafetensorsRepo, f8e4m3_to_f32, quantize_f32_to_f8e4m3_per_tensor};
+use tensa_core::{SafetensorsRepo, f8e4m3_to_f32};
 
 use crate::error::{Result, WanError};
 
@@ -130,6 +130,12 @@ impl WanLoraSet {
         self.adapters.is_empty()
     }
 
+    /// Global LoRA merge strength multiplier.
+    #[must_use]
+    pub const fn strength(&self) -> f32 {
+        self.strength
+    }
+
     /// Looks up the adapter matching canonical module prefix `prefix` (e.g.,
     /// `"blocks.0.self_attn.q"`).
     #[must_use]
@@ -159,18 +165,43 @@ impl WanLoraSet {
             return;
         }
         let r = delta.rank;
-        for o in 0..out_dim {
-            let up_row = &delta.up[o * r..(o + 1) * r];
-            let w_row = &mut weight_bf16[o * in_dim..(o + 1) * in_dim];
-            for (i, w_cell) in w_row.iter_mut().enumerate() {
-                let mut acc = 0.0_f32;
-                for k in 0..r {
-                    acc += up_row[k] * delta.down[k * in_dim + i];
-                }
-                let merged = bf16::from_bits(*w_cell).to_f32() + coeff * acc;
-                *w_cell = bf16::from_f32(merged).to_bits();
+        let down = &delta.down;
+        let up = &delta.up;
+        let num_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(out_dim.div_ceil(32).max(1));
+
+        std::thread::scope(|scope| {
+            let rows_per_chunk = out_dim.div_ceil(num_threads);
+            for (chunk_idx, w_chunk) in weight_bf16.chunks_mut(rows_per_chunk * in_dim).enumerate()
+            {
+                let row_start = chunk_idx * rows_per_chunk;
+                scope.spawn(move || {
+                    let mut row_acc = vec![0.0_f32; in_dim];
+                    for (local_o, w_row) in w_chunk.chunks_exact_mut(in_dim).enumerate() {
+                        let o = row_start + local_o;
+                        let up_row = &up[o * r..(o + 1) * r];
+                        for (dst, &wb) in row_acc.iter_mut().zip(w_row.iter()) {
+                            *dst = bf16::from_bits(wb).to_f32();
+                        }
+                        for (k, &u_val) in up_row.iter().enumerate() {
+                            let scale_k = coeff * u_val;
+                            if scale_k == 0.0 {
+                                continue;
+                            }
+                            let down_row = &down[k * in_dim..(k + 1) * in_dim];
+                            for (dst, &d_val) in row_acc.iter_mut().zip(down_row.iter()) {
+                                *dst = d_val.mul_add(scale_k, *dst);
+                            }
+                        }
+                        for (wb, &val) in w_row.iter_mut().zip(row_acc.iter()) {
+                            *wb = bf16::from_f32(val).to_bits();
+                        }
+                    }
+                });
             }
-        }
+        });
     }
 
     /// Merges the adapter for `prefix` (if present) into a per-tensor scaled `F8E4M3` weight
@@ -195,20 +226,92 @@ impl WanLoraSet {
             return None;
         }
         let r = delta.rank;
-        let mut merged = vec![0.0_f32; out_dim * in_dim];
-        for o in 0..out_dim {
-            let up_row = &delta.up[o * r..(o + 1) * r];
-            let src_row = &weight_fp8[o * in_dim..(o + 1) * in_dim];
-            let dst_row = &mut merged[o * in_dim..(o + 1) * in_dim];
-            for i in 0..in_dim {
-                let mut acc = 0.0_f32;
-                for k in 0..r {
-                    acc += up_row[k] * delta.down[k * in_dim + i];
-                }
-                dst_row[i] = f8e4m3_to_f32(src_row[i]) * scale + coeff * acc;
-            }
+        let down = &delta.down;
+        let up = &delta.up;
+
+        // Precompute 256-entry scaled FP8 -> F32 lookup table once per matrix.
+        let mut lut = [0.0_f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = f8e4m3_to_f32(i as u8) * scale;
         }
-        Some(quantize_f32_to_f8e4m3_per_tensor(&merged))
+
+        let num_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(out_dim.div_ceil(32).max(1));
+        let rows_per_chunk = out_dim.div_ceil(num_threads);
+
+        let mut merged = vec![0.0_f32; out_dim * in_dim];
+        let mut chunk_maxes = vec![0.0_f32; num_threads];
+
+        // Pass 1: parallel cache-friendly outer-product accumulation + fused absmax reduction.
+        std::thread::scope(|scope| {
+            for (chunk_idx, ((dst_chunk, src_chunk), max_slot)) in merged
+                .chunks_mut(rows_per_chunk * in_dim)
+                .zip(weight_fp8.chunks(rows_per_chunk * in_dim))
+                .zip(chunk_maxes.iter_mut())
+                .enumerate()
+            {
+                let row_start = chunk_idx * rows_per_chunk;
+                let lut_ref = &lut;
+                scope.spawn(move || {
+                    let mut local_max = 0.0_f32;
+                    for (local_o, (dst_row, src_row)) in dst_chunk
+                        .chunks_exact_mut(in_dim)
+                        .zip(src_chunk.chunks_exact(in_dim))
+                        .enumerate()
+                    {
+                        let o = row_start + local_o;
+                        let up_row = &up[o * r..(o + 1) * r];
+                        for (dst, &b) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *dst = lut_ref[usize::from(b)];
+                        }
+                        for (k, &u_val) in up_row.iter().enumerate() {
+                            let scale_k = coeff * u_val;
+                            if scale_k == 0.0 {
+                                continue;
+                            }
+                            let down_row = &down[k * in_dim..(k + 1) * in_dim];
+                            for (dst, &d_val) in dst_row.iter_mut().zip(down_row.iter()) {
+                                *dst = d_val.mul_add(scale_k, *dst);
+                            }
+                        }
+                        for &v in dst_row.iter() {
+                            let av = v.abs();
+                            if av > local_max {
+                                local_max = av;
+                            }
+                        }
+                    }
+                    *max_slot = local_max;
+                });
+            }
+        });
+
+        let amax = chunk_maxes.into_iter().fold(0.0_f32, f32::max);
+        let new_scale = if amax > 0.0 {
+            amax / tensa_core::F8E4M3_MAX
+        } else {
+            1.0
+        };
+        let inv_scale = 1.0 / new_scale;
+
+        // Pass 2: parallel quantization to F8E4M3.
+        let mut out_fp8 = vec![0u8; out_dim * in_dim];
+        std::thread::scope(|scope| {
+            for (dst_chunk, src_chunk) in out_fp8
+                .chunks_mut(rows_per_chunk * in_dim)
+                .zip(merged.chunks(rows_per_chunk * in_dim))
+            {
+                scope.spawn(move || {
+                    for (dst, &v) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
+                        *dst = tensa_core::f32_to_f8e4m3(v * inv_scale);
+                    }
+                });
+            }
+        });
+
+        Some((out_fp8, new_scale))
     }
 }
 
@@ -268,7 +371,7 @@ mod tests {
             strength: 1.0,
         };
         let base_f32 = vec![0.1_f32; 16];
-        let (base_fp8, base_scale) = quantize_f32_to_f8e4m3_per_tensor(&base_f32);
+        let (base_fp8, base_scale) = tensa_core::quantize_f32_to_f8e4m3_per_tensor(&base_f32);
         let (merged_fp8, merged_scale) = set
             .merge_into_fp8("blocks.0.self_attn.q", &base_fp8, base_scale, 4, 4)
             .expect("merge");

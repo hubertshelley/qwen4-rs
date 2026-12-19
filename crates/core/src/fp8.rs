@@ -1,5 +1,5 @@
 //! IEEE / OCP FP8 E4M3FN (`torch.float8_e4m3fn`) dtype, bit-exact conversion utilities, and
-//! per-tensor / per-channel scaled FP8 weight metadata (`specs/wan-2.2-fp8-design.md`, §2.1).
+//! per-tensor / per-channel scaled FP8 weight metadata (`clade:DES-460`, §2.1).
 //!
 //! Layout of `F8E4M3` (`float8_e4m3fn`):
 //! - 1 sign bit (`bit 7`)
@@ -223,7 +223,7 @@ pub enum Fp8ScaleGranularity {
 }
 
 /// Device-resident FP8 (`F8E4M3`) linear projection weight with `f32` dequantization scale(s) and
-/// optional activation scale & bias (`specs/wan-2.2-fp8-design.md`, §2.1).
+/// optional activation scale & bias (`clade:DES-460`, §2.1).
 #[derive(Debug)]
 pub struct Fp8Weight<B: Backend> {
     /// Packed `F8E4M3` matrix `[out_features, in_features]` (1 byte/elem).

@@ -2439,7 +2439,7 @@ impl<B: Backend> Qwen4Kernels<B> {
     }
 
     /// Encodes Group-32 affine Q4 paged Q/K RMSNorm + partial NeoX RoPE + indirect 40 KiB
-    /// physical page write (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2).
+    /// physical page write (`clade:DES-458`, Phase 2).
     ///
     /// # Errors
     ///
@@ -3928,7 +3928,7 @@ impl<B: Backend> Qwen4Kernels<B> {
     }
 
     /// Encodes Group-32 affine Q4 indexed GQA SDPA + fused output `mul_sigmoid` gate with an
-    /// explicit `sel_k` column count per query row (`specs/qwen4-1m-paged-qsa-kv-design.md`,
+    /// explicit `sel_k` column count per query row (`clade:DES-458`,
     /// Phase 2).
     ///
     /// # Errors

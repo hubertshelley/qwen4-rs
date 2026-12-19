@@ -817,7 +817,7 @@ __device__ __forceinline__ uint quantize_pack_8(const float v[8], float& out_sca
 
 }  // namespace qsa_q4_detail
 
-// 9a. Group-32 Affine Q4 Paged KV Write (`specs/qwen4-1m-paged-qsa-kv-design.md`, Phase 2).
+// 9a. Group-32 Affine Q4 Paged KV Write (`clade:DES-458`, Phase 2).
 Q4_KERNEL qsa_qk_norm_rope_kv_write_q4_paged_native(Q4_GRID_PARAM,
                                                     const bfloat* __restrict__ proj_all,
                                                     const bfloat* __restrict__ q_w,
