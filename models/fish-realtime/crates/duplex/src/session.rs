@@ -1,15 +1,15 @@
 //! Pure-Rust full-duplex voice session state machine (`DuplexSession`, `clade:RFC-134`).
 //!
 //! Coordinates sample-clock timing, ATD turn events (`EV_TAKEN`, `EV_EAGER`, `EV_RESUMED`,
-//! `EV_TURN_END`), speculative draft generation, instant barge-in cancellation, and synchronized
-//! audio/transcript playout.
+//! `EV_TURN_END`), multi-speaker (third-party) speech tracking, speculative draft generation,
+//! instant barge-in cancellation, and synchronized audio/transcript playout.
 
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-use fish_atd::TurnToken;
+use fish_atd::{ChunkResult, TurnToken};
 use fish_audio_encoder::{CHUNK_OVERHANG_SAMPLES, CHUNK_SAMPLES};
 use uuid::Uuid;
 
@@ -83,6 +83,8 @@ pub struct DuplexSession {
     /// Whether the active generation has finished emitting all sentences to
     /// [`PlayoutSynchronizer`].
     generation_finished: bool,
+    /// Whether ATD currently classifies caller-side audio as third-party (non-user) speech.
+    third_party_speaking: bool,
     playout: PlayoutSynchronizer,
 }
 
@@ -112,6 +114,7 @@ impl DuplexSession {
             active_cancel: None,
             response_announced: false,
             generation_finished: false,
+            third_party_speaking: false,
             playout: PlayoutSynchronizer::new(),
         };
         (session, created)
@@ -170,6 +173,13 @@ impl DuplexSession {
     #[must_use]
     pub fn is_assistant_playing(&self) -> bool {
         self.phase == DuplexPhase::AssistantSpeaking && self.playout.is_playing()
+    }
+
+    /// Returns `true` when ATD currently classifies caller-side audio as third-party (non-user)
+    /// speech — i.e. another person is speaking near the caller.
+    #[must_use]
+    pub const fn is_third_party_speaking(&self) -> bool {
+        self.third_party_speaking
     }
 
     /// Applies a `session.update` payload and returns `session.updated`.
@@ -239,7 +249,26 @@ impl DuplexSession {
     }
 
     /// Applies one decoded ATD [`TurnToken`] and returns resulting orchestration actions.
+    ///
+    /// This is the token-only entry point. Prefer [`Self::on_atd_chunk`] whenever the full
+    /// [`ChunkResult`] is available, so third-party detections carry their ATD confidence.
     pub fn on_atd_token(&mut self, token: TurnToken) -> Vec<DuplexAction> {
+        self.on_atd_result(token, None)
+    }
+
+    /// Applies one full ATD [`ChunkResult`] (decoded turn token plus the 8-way turn probability
+    /// distribution) and returns resulting orchestration actions.
+    ///
+    /// Besides the turn events handled by [`Self::on_atd_token`], this tracks multi-speaker
+    /// (third-party) speech: entering `<|background_third_party|>` emits
+    /// `input_audio_buffer.third_party_speech_started` with the class posterior `confidence`,
+    /// and leaving it emits `input_audio_buffer.third_party_speech_stopped`. Third-party audio
+    /// never opens a caller turn and never interrupts the assistant.
+    pub fn on_atd_chunk(&mut self, chunk: &ChunkResult) -> Vec<DuplexAction> {
+        self.on_atd_result(chunk.decoded_token, Some(&chunk.probs))
+    }
+
+    fn on_atd_result(&mut self, token: TurnToken, probs: Option<&[f32; 8]>) -> Vec<DuplexAction> {
         let mut actions = Vec::new();
         match token {
             TurnToken::EvTaken => {
@@ -292,6 +321,26 @@ impl DuplexSession {
             | TurnToken::BgSpeak
             | TurnToken::BgThirdParty
             | TurnToken::EvBackchannel => {}
+        }
+        // Multi-speaker (third-party) tracking: ATD's `<|background_third_party|>` class marks
+        // bounded non-user audio. Surface segment boundaries without touching turn logic.
+        if token == TurnToken::BgThirdParty {
+            if !self.third_party_speaking {
+                self.third_party_speaking = true;
+                actions.push(DuplexAction::SendEvent(
+                    ServerEvent::ThirdPartySpeechStarted {
+                        audio_start_ms: self.clock_ms(),
+                        confidence: probs.map(|p| p[TurnToken::BgThirdParty.index()]),
+                    },
+                ));
+            }
+        } else if self.third_party_speaking {
+            self.third_party_speaking = false;
+            actions.push(DuplexAction::SendEvent(
+                ServerEvent::ThirdPartySpeechStopped {
+                    audio_end_ms: self.clock_ms(),
+                },
+            ));
         }
         actions
     }
@@ -542,5 +591,108 @@ mod tests {
         assert_eq!(status, "cancelled");
         assert!(!heard.is_empty());
         assert!(heard.len() < "This is a long sentence for barge-in testing.".len());
+    }
+
+    fn chunk_with(decoded: TurnToken, confidence: f32) -> ChunkResult {
+        let mut probs = [0.0_f32; 8];
+        probs[decoded.index()] = confidence;
+        ChunkResult {
+            chunk: 0,
+            engine_chunk: 0,
+            ctx_chunk: 0,
+            t_end_s: 0.32,
+            raw_token: decoded,
+            aggregated_token: decoded,
+            decoded_token: decoded,
+            aggregator_rule: None,
+            state_machine_rule: None,
+            logits: [0.0; 8],
+            probs,
+            step_ms: 0.0,
+            reset_due: None,
+        }
+    }
+
+    #[test]
+    fn test_should_emit_third_party_speech_started_and_stopped_from_atd_chunks() {
+        let (mut sess, _) = DuplexSession::new("fish-realtime1-mini+voxcpm2");
+        // Entering the third-party class emits one started event carrying ATD confidence.
+        let started = sess.on_atd_chunk(&chunk_with(TurnToken::BgThirdParty, 0.93));
+        assert!(sess.is_third_party_speaking());
+        assert_eq!(sess.phase(), DuplexPhase::Idle);
+        match started.as_slice() {
+            [
+                DuplexAction::SendEvent(ServerEvent::ThirdPartySpeechStarted {
+                    audio_start_ms,
+                    confidence,
+                }),
+            ] => {
+                assert_eq!(*audio_start_ms, 0);
+                let conf = confidence.unwrap_or_else(|| panic!("missing confidence"));
+                assert!((conf - 0.93).abs() < 1e-6, "conf={conf}");
+            }
+            other => panic!("expected ThirdPartySpeechStarted, got {other:?}"),
+        }
+        // Consecutive third-party chunks do not re-emit started.
+        let again = sess.on_atd_chunk(&chunk_with(TurnToken::BgThirdParty, 0.81));
+        assert!(again.is_empty(), "unexpected actions: {again:?}");
+        // Leaving the third-party class emits stopped and clears the flag.
+        let stopped = sess.on_atd_chunk(&chunk_with(TurnToken::BgSilent, 0.9));
+        assert!(!sess.is_third_party_speaking());
+        match stopped.as_slice() {
+            [DuplexAction::SendEvent(ServerEvent::ThirdPartySpeechStopped { audio_end_ms })] => {
+                assert_eq!(*audio_end_ms, 0);
+            }
+            other => panic!("expected ThirdPartySpeechStopped, got {other:?}"),
+        }
+        // A new third-party segment re-emits started.
+        let restarted = sess.on_atd_chunk(&chunk_with(TurnToken::BgThirdParty, 0.77));
+        assert!(sess.is_third_party_speaking());
+        assert!(restarted.iter().any(|a| matches!(
+            a,
+            DuplexAction::SendEvent(ServerEvent::ThirdPartySpeechStarted { .. })
+        )));
+    }
+
+    #[test]
+    fn test_should_not_treat_third_party_speech_as_user_turn_or_barge_in() {
+        let (mut sess, _) = DuplexSession::new("fish-realtime1-mini+voxcpm2");
+        let _ = sess.on_atd_token(TurnToken::EvTaken);
+        let start = sess.on_atd_token(TurnToken::EvTurnEnd);
+        let (gen_id, cancel) = start
+            .iter()
+            .find_map(|a| match a {
+                DuplexAction::StartGeneration {
+                    generation_id,
+                    cancel,
+                    ..
+                } => Some((*generation_id, Arc::clone(cancel))),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected StartGeneration"));
+        let _ = sess.on_talker_chunk(TalkerAudioChunk {
+            generation_id: gen_id,
+            sentence_text: Some("Assistant reply in progress.".to_owned()),
+            pcm_24k: vec![0.1; 4800],
+            is_sentence_end: true,
+        });
+        assert!(sess.is_assistant_playing());
+        // Third-party speech while the assistant is playing must not barge in or start a turn.
+        let actions = sess.on_atd_chunk(&chunk_with(TurnToken::BgThirdParty, 0.96));
+        assert_eq!(sess.phase(), DuplexPhase::AssistantSpeaking);
+        assert!(sess.is_assistant_playing());
+        assert!(!cancel.load(Ordering::Acquire));
+        assert!(sess.is_third_party_speaking());
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            DuplexAction::SendEvent(ServerEvent::ThirdPartySpeechStarted {
+                confidence: Some(_),
+                ..
+            })
+        )));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            DuplexAction::CancelGeneration { .. } | DuplexAction::StartGeneration { .. }
+        )));
     }
 }

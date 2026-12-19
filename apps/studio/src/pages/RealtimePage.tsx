@@ -7,6 +7,7 @@ import {
   Radio,
   Square,
   Upload,
+  Users,
   Volume2,
   Wrench,
 } from "lucide-react";
@@ -23,7 +24,7 @@ type CallState = "disconnected" | "connecting" | "idle" | "user_speaking" | "ass
 interface TimelineItem {
   id: string;
   ts: string;
-  kind: "system" | "user" | "assistant" | "tool" | "error";
+  kind: "system" | "user" | "assistant" | "tool" | "error" | "speaker";
   label: string;
   detail: string;
 }
@@ -82,6 +83,7 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
   const [micLevel, setMicLevel] = useState(0);
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [liveTranscript, setLiveTranscript] = useState("");
+  const [thirdPartyActive, setThirdPartyActive] = useState(false);
   const [audioChatBusy, setAudioChatBusy] = useState(false);
   const [audioChatPrompt, setAudioChatPrompt] = useState("");
   const [audioChatResult, setAudioChatResult] = useState<AudioChatResult | null>(null);
@@ -134,6 +136,7 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
     }
     nextPlayTimeRef.current = 0;
     setMicLevel(0);
+    setThirdPartyActive(false);
     setCallState("disconnected");
   }, []);
 
@@ -212,6 +215,22 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
               break;
             case "input_audio_buffer.speech_stopped":
               appendEvent("user", "Turn End", `t=${msg.audio_end_ms} ms (ATD EV_TURN_END)`);
+              break;
+            case "input_audio_buffer.third_party_speech_started":
+              setThirdPartyActive(true);
+              appendEvent(
+                "speaker",
+                "Third-Party Speech",
+                `t=${msg.audio_start_ms} ms${
+                  typeof msg.confidence === "number"
+                    ? ` (confidence ${Math.round(msg.confidence * 100)}%)`
+                    : ""
+                }`,
+              );
+              break;
+            case "input_audio_buffer.third_party_speech_stopped":
+              setThirdPartyActive(false);
+              appendEvent("speaker", "Third-Party Speech End", `t=${msg.audio_end_ms} ms`);
               break;
             case "response.created":
               setCallState("assistant_speaking");
@@ -358,9 +377,17 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
               Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B Speech-In) + VoxCPM2 Streaming TTS
             </p>
           </div>
-          <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${badgeTone}`}>
-            <Activity className="h-3.5 w-3.5" />
-            <span>{callState.replace("_", " ").toUpperCase()}</span>
+          <div className="flex flex-wrap items-center gap-2">
+            {thirdPartyActive && (
+              <div className="inline-flex items-center gap-2 rounded-full border border-fuchsia-500/30 bg-fuchsia-500/15 px-3 py-1 text-xs font-medium text-fuchsia-700 dark:text-fuchsia-300">
+                <Users className="h-3.5 w-3.5" />
+                <span>THIRD PARTY SPEAKING</span>
+              </div>
+            )}
+            <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${badgeTone}`}>
+              <Activity className="h-3.5 w-3.5" />
+              <span>{callState.replace("_", " ").toUpperCase()}</span>
+            </div>
           </div>
         </div>
 
@@ -535,7 +562,8 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
           <h2 className="text-sm font-semibold">Duplex Event Timeline</h2>
           {timeline.length === 0 ? (
             <p className="mt-2 text-xs opacity-55">
-              Start a call to see live ATD turn events, eager drafts, barge-ins, and heard transcripts.
+              Start a call to see live ATD turn events, third-party speech detection, eager drafts,
+              barge-ins, and heard transcripts.
             </p>
           ) : (
             <div className="mt-3 space-y-2">

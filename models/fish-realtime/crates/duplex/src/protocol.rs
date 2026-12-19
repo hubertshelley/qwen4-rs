@@ -84,6 +84,23 @@ pub enum ServerEvent {
         /// Audio clock offset in milliseconds.
         audio_end_ms: u64,
     },
+    /// Emitted when ATD classifies caller-side audio as third-party (non-user) speech, i.e.
+    /// someone other than the primary caller is speaking nearby (`<|background_third_party|>`).
+    #[serde(rename = "input_audio_buffer.third_party_speech_started")]
+    ThirdPartySpeechStarted {
+        /// Audio clock offset in milliseconds.
+        audio_start_ms: u64,
+        /// ATD posterior probability for the third-party class on the detecting chunk
+        /// (`0.0..=1.0`); omitted when only a decoded turn token was supplied.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confidence: Option<f32>,
+    },
+    /// Emitted when a third-party speech segment ends (ATD leaves the third-party class).
+    #[serde(rename = "input_audio_buffer.third_party_speech_stopped")]
+    ThirdPartySpeechStopped {
+        /// Audio clock offset in milliseconds.
+        audio_end_ms: u64,
+    },
     /// Emitted when an assistant response starts playing to the caller.
     #[serde(rename = "response.created")]
     ResponseCreated {
@@ -143,4 +160,54 @@ pub struct ErrorBody {
     pub code: &'static str,
     /// Human-readable description.
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_should_serialize_third_party_speech_events_with_stable_wire_names() {
+        let started = ServerEvent::ThirdPartySpeechStarted {
+            audio_start_ms: 640,
+            confidence: Some(0.75),
+        };
+        let value = serde_json::to_value(&started).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some("input_audio_buffer.third_party_speech_started")
+        );
+        assert_eq!(
+            value
+                .get("audio_start_ms")
+                .and_then(serde_json::Value::as_u64),
+            Some(640)
+        );
+        let confidence = value
+            .get("confidence")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_else(|| panic!("missing confidence: {value}"));
+        assert!((confidence - 0.75).abs() < 1e-6);
+        // Token-only path: confidence is omitted on the wire when unknown.
+        let token_only = ServerEvent::ThirdPartySpeechStarted {
+            audio_start_ms: 0,
+            confidence: None,
+        };
+        let value = serde_json::to_value(&token_only).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            value.get("confidence").is_none(),
+            "confidence must be omitted when unknown: {value}"
+        );
+        let stopped = ServerEvent::ThirdPartySpeechStopped { audio_end_ms: 1280 };
+        let value = serde_json::to_value(&stopped).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some("input_audio_buffer.third_party_speech_stopped")
+        );
+        assert_eq!(
+            value
+                .get("audio_end_ms")
+                .and_then(serde_json::Value::as_u64),
+            Some(1280)
+        );
+    }
 }

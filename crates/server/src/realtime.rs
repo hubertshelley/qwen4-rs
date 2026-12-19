@@ -1,6 +1,9 @@
 //! Fish Audio Realtime1-Mini full-duplex voice agent server plugin (`WS /v1/realtime`,
 //! `WS /v1/atd/session`, and `POST /v1/realtime/chat`) reusing `VoxCPM2` for low-latency streaming
 //! speech output (`clade:RFC-134`).
+//!
+//! `WS /v1/realtime` also surfaces ATD's multi-speaker (third-party) classification as
+//! `input_audio_buffer.third_party_speech_{started,stopped}` events.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -472,7 +475,7 @@ async fn handle_realtime_ws(socket: WebSocket, state: RealtimeRouterState) {
                                 step_ms = step_res.step_ms,
                                 "ATD step"
                             );
-                            for action in duplex.on_atd_token(step_res.decoded_token) {
+                            for action in duplex.on_atd_chunk(&step_res) {
                                 match action {
                                     DuplexAction::SendEvent(ev) => {
                                         commit_history_on_done(&ev, &mut history, &mut pending_user_audio, &mut pending_tool_calls);
