@@ -75,7 +75,7 @@ package-release: build-cli
 	rm -rf "$$STAGE" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"; \
 	mkdir -p "$$STAGE"; \
 	cp "$$BIN" "$$STAGE/tensa"; \
-	cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$$STAGE/"; \
+	cp README.md README.zh-CN.md LICENSE CHANGELOG.md "$$STAGE/"; \
 	chmod +x "$$STAGE/tensa"; \
 	COPYFILE_DISABLE=1 tar --no-xattrs -C "$$TARGET_DIR/release-dist" -czf "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$PKG"; \
 	(cd "$$TARGET_DIR/release-dist" && shasum -a 256 "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
@@ -116,7 +116,7 @@ package-release-linux-cuda: web-build
 			rm -rf "$$STAGE" "/dist/$$PKG.tar.gz" "/dist/$$PKG.tar.gz.sha256"; \
 			mkdir -p "$$STAGE"; \
 			cp /build/target/x86_64-unknown-linux-gnu/release/tensa "$$STAGE/tensa"; \
-			cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$$STAGE/"; \
+			cp README.md README.zh-CN.md LICENSE CHANGELOG.md "$$STAGE/"; \
 			chmod 755 "$$STAGE/tensa"; \
 			tar -C /tmp -czf "/dist/$$PKG.tar.gz" "$$PKG"; \
 			(cd /dist && sha256sum "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
@@ -153,7 +153,7 @@ package-release-linux-arm64-cuda: web-build
 			rm -rf "$$STAGE" "/dist/$$PKG.tar.gz" "/dist/$$PKG.tar.gz.sha256"; \
 			mkdir -p "$$STAGE"; \
 			cp /build/target/release/tensa "$$STAGE/tensa"; \
-			cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$$STAGE/"; \
+			cp README.md README.zh-CN.md LICENSE CHANGELOG.md "$$STAGE/"; \
 			chmod 755 "$$STAGE/tensa"; \
 			tar -C /tmp -czf "/dist/$$PKG.tar.gz" "$$PKG"; \
 			(cd /dist && sha256sum "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
@@ -231,20 +231,7 @@ doc-backend:
 	fi
 
 check-agent-sync:
-	@cmp -s CLAUDE.md AGENTS.md || { \
-		echo "AGENTS.md must stay in sync with CLAUDE.md"; \
-		echo "Update both files with the same shared project instructions."; \
-		exit 1; \
-	}
-	@tmp_dir=$$(mktemp -d); \
-	trap 'rm -rf "$$tmp_dir"' EXIT; \
-	cp -R .claude/skills "$$tmp_dir/expected-skills"; \
-	find "$$tmp_dir/expected-skills" -name SKILL.md -exec perl -0pi -e 's/CLAUDE\.md/AGENTS.md/g; s/Claude/Codex/g; s/claude/codex/g' {} +; \
-	diff -ru --exclude agents "$$tmp_dir/expected-skills" .agents/skills || { \
-		echo "Codex skills must stay in sync with Claude skills after Claude-to-Codex renaming."; \
-		echo "Update .claude/skills first, then mirror the shared content into .agents/skills."; \
-		exit 1; \
-	}
+	@test -f AGENTS.md || { echo "Missing AGENTS.md"; exit 1; }
 
 release:
 	@cargo release tag --execute

@@ -5,7 +5,7 @@
 # tensa
 
 [![Release](https://img.shields.io/github/v/release/tyrchen/tensa?color=D97757&label=release)](https://github.com/tyrchen/tensa/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20NAX-141413)](https://tyrchen.github.io/tensa/)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-SM80%2B%20Tensor%20Cores-76B900)](https://tyrchen.github.io/tensa/)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust-toolchain.toml)
@@ -408,6 +408,6 @@ tensa/
 
 ## 许可证
 
-MIT License — 详见 [LICENSE.md](LICENSE.md)。
+MIT + NO CLAUDE（`MITNC-1.0`）— 详见 [LICENSE](LICENSE)。
 
 Copyright © 2025–2026 Tyr Chen

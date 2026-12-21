@@ -152,7 +152,7 @@ jobs:
           rm -rf dist
           mkdir -p "$STAGE"
           cp target/release/tensa "$STAGE/tensa"
-          cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$STAGE/"
+          cp README.md README.zh-CN.md LICENSE CHANGELOG.md "$STAGE/"
           chmod 755 "$STAGE/tensa"
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/${PKG}.tar.gz" "$PKG"
           (cd dist && $SHA_CMD "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
