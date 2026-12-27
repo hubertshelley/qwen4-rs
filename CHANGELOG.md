@@ -2,6 +2,29 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.16.0] - 2026-12-27
+
+Hybrid Mamba-2 + MoE inference & NVIDIA H100 Tensor Core release introducing native **Nemotron-H (`Cascade-3-30B-A3B`)** inference with Apple Metal 4.1 NAX & NVIDIA CUDA SM75–SM90+ Tensor Core kernels (`tensa-nemotron`, `#222`) alongside major A100/H100 CUDA vision/training breakthroughs (**11.46× speedup**, beating PyTorch 2.14.1 + cuDNN by **1.25×–1.60×**, `#225`, `#226`, `#227`) — publishing **42 public `tensa-*` crates**.
+
+### Added — Native Nemotron-H (`Cascade-3-30B-A3B`) Hybrid Mamba-2 + ReLU² MoE Engine (`tensa-nemotron`, `tensa-ops`, `#222`)
+- **Dual-Backend Hybrid Operators in `tensa-ops`**:
+  - Promoted `SharedMamba2Ops` (causal `conv1d+SiLU`, `T=1` SSM step, 4-stage bounded-scratch Chunked SSD, `MambaRMSNormGated`), `SharedMoeRouterOps` (single-dispatch fused BF16 linear + Sigmoid-Bias Top-K router eliminating 46 dispatches/barriers per decode token), `SharedRelu2MoeOps` (BF16, ModelOpt NVFP4 ungrouped/grouped, MXFP8, and MLX-Affine Q4/Q8 ungrouped/grouped with 32-token CSR grouped Metal 4.1 NAX `matmul2d` and `uint4` 128-bit vectorized QMV/MoE), and `SharedNopeAttnOps` (NoPE GQA FlashAttention-2 with BF16 and 4-bit Hadamard RotQ4 KV + Split-KV FlashDecoding) across Apple Metal 2/3/4.1 NAX and NVIDIA CUDA SM75–SM90+.
+- **Multi-Dialect `tensa-nemotron` Engine & Server/Studio Integration**:
+  - Supports BF16, MLX-4bit/8bit, and ModelOpt NVFP4 checkpoints with RFC-159 validated `CheckpointRoot`/`FileName` loading, turn-boundary `PrefixCache` snapshots, zero-replay hybrid Mamba-2 speculative decoding (`k=3` / `k=4` rolling SSM state rollback + GPU Top-K sampling), and full OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic (`/v1/messages` with `input_tokens` & `cache_read_input_tokens`), CLI, and Studio wiring.
+  - **Apple M5 Pro (Metal 4.1 NAX, `Cascade-3-30B-A3B-MLX-4bit`)**: Prefill **`1,351.5 tok/s`** (`qmm_nax_4b_bn64`), single-step decode up to **`82.5 tok/s`** (`12.12 ms/tok`), GPU Top-K + zero-replay speculative decode up to **`91.01 tok/s`** (`1.86×` on structured/edit workloads with 100% greedy parity), warm `PrefixCache` TTFT **`138.9 ms`**, and **0-byte** steady-state unload leak.
+  - **NVIDIA CUDA (SM75–SM90+, `CUDA 13.0`, `libnvrtc.so.13`)**: SM80+ Tensor Core FA2/MoE/NVFP4 kernels, 128-bit `uint4` QMV/LM-Head, and opt-in concurrent CUDA Graph DAG execution (`TENSA_CUDA_GRAPHS=1`), verified across `compute_75/80/89/90` with 26/26 real GPU conformance & parity tests passing.
+
+### Performance — NVIDIA A100/H100 Tensor Cores, HBM3 Residency, Vision FA2 & PTX Cache (`tensa-cuda`, `tensa-ops`, `#225`, `#226`, `#227`)
+- **11.46× H100 Speedup & Beats PyTorch + cuDNN (`#225`, `#226`)**:
+  - Lowered `Placement::Host` threshold from `512 KiB` to `4 KiB` with async `cuMemPrefetchAsync` so LoRA weights/grads and activations stay HBM3-resident (`3.35 TB/s`) instead of traversing PCIe.
+  - Enabled default TF32 Tensor Cores on SM80+ (opt-out `TENSA_CUDA_TF32=0`) with cached `cuBLASLt` execution plans, tiled convolutions, and register-resident FlashAttention-2 — accelerating 16-block 128×128 UNet LoRA (`B=4, r=32`) on NVIDIA H100 80GB HBM3 from **`247.52 ms -> 21.61 ms`** (`46.28 step/s`, **11.46×**), beating PyTorch 2.14.1 + cuDNN (`26.97–34.53 ms`) by **1.25×–1.60×**.
+- **On-Disk PTX Cache, Async Memory Pool & Vision FA2 Wave 1 (`#227`)**:
+  - Added content-addressed on-disk PTX caching (`TENSA_CUDA_CACHE_DIR` / `$XDG_CACHE_HOME/tensa/ptx`) cutting cold NVRTC startup from `~105s` to `<1s`, set `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD=u64::MAX` to prevent allocator thrashing across batches, and added opt-in `TENSA_CUDA_PROFILE_KERNELS=1` event profiling.
+  - Vectorized `float4` loads, `ldmatrix.x2` row-major `sK`/`sV`, SFU `ex2.approx.ftz.f32`, dedicated `d256` forward/backward FA2 kernels with LSE persistence, and optimized conv/deform `col2im` & GPU loss/reduce ops.
+
+### Fixed
+- **CUDA Source Hygiene (`#224`)**: Removed invalid `.x` on scalar `thread_index_in_threadgroup()` in `crates/ops/cuda/vision_f32.cu` and added static CUDA source hygiene regression tests (`cuda_source_hygiene`).
+
 ## [0.15.0] - 2026-12-27
 
 Platform-wide structured output & multimodal inference release introducing the model-independent `tensa-guidance` constrained-decoding crate (shared across Qwen4 and Gemma 4 with Metal/CUDA logit masking and atomic validated JSON delivery, `#220`), native **Inkling-2 (`inkling2_loop`)** looped MoE multimodal engine (`#217`), native **Fun-CosyVoice 3.0** bi-streaming GPU TTS (`#211`), pure-Rust **F5-TTS v1** with hot-swappable LoRA voices (`#214`, `#215`), and unified hardened checkpoint downloading in `tensa-hub` (`#218`, `#219`) — publishing **41 public `tensa-*` crates**.

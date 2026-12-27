@@ -297,7 +297,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 41 public tensa crates (23 platform + 18 consolidated model crates)
+# Publish all 42 public tensa crates (21 platform + 21 model/backbone crates)
 # in strict topological order (`clade:RFC-157`, `clade:RFC-159`).
 crates = [
     # Foundation & core compute
