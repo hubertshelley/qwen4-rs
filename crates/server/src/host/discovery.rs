@@ -40,6 +40,8 @@ pub enum Family {
     VoxCpm,
     /// IndexTTS speech synthesis.
     IndexTts,
+    /// Fun-CosyVoice 3.0 speech synthesis and bi-streaming (`clade:DES-526`).
+    CosyVoice3,
     /// F5-TTS v1 speech synthesis and LoRA voice cloning.
     F5Tts,
     /// ACE Music.
@@ -74,6 +76,7 @@ impl Family {
             Self::CohereAsr => "cohere-asr",
             Self::VoxCpm => "voxcpm",
             Self::IndexTts => "index-tts",
+            Self::CosyVoice3 => "cosyvoice3",
             Self::F5Tts => "f5-tts",
             Self::AceMusic => "ace-music",
             Self::Ltx => "ltx",

@@ -12,7 +12,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "dep:tensa-gemma4",
     "dep:uuid",
@@ -42,6 +42,10 @@ indextts = [
     "dep:secrecy",
     "dep:tempfile",
     "dep:tensa-index-tts",
+]
+cosyvoice3 = [
+    "tts",
+    "dep:tensa-cosyvoice3",
 ]
 f5tts = [
     "tts",
@@ -108,6 +112,7 @@ cuda = [
     "tensa-cohere-asr?/cuda",
     "tensa-voxcpm?/cuda",
     "tensa-index-tts?/cuda",
+    "tensa-cosyvoice3?/cuda",
     "tensa-audio-train?/cuda",
     "tensa-f5-tts?/cuda",
     "tensa-tensor?/cuda",
@@ -146,6 +151,7 @@ tensa-ace-music = { workspace = true, optional = true }
 tensa-audio-train = { workspace = true, optional = true }
 tensa-cohere-asr = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-cosyvoice3 = { workspace = true, optional = true }
 tensa-embedding-gemma2 = { workspace = true, optional = true }
 tensa-f5-tts = { workspace = true, optional = true }
 tensa-fish-realtime = { workspace = true, optional = true }
@@ -198,6 +204,10 @@ required-features = ["qwen4"]
 [[test]]
 name = "train_api_integration"
 required-features = ["train"]
+
+[[test]]
+name = "cosyvoice3_server_integration"
+required-features = ["cosyvoice3", "realtime"]
 
 [[example]]
 name = "multi_agent_bench"
