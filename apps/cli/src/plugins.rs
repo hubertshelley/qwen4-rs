@@ -88,6 +88,22 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .into(),
         );
     }
+    #[cfg(feature = "inkling2")]
+    if let Some(dir) = args.inkling2_model_dir.clone().or_else(|| {
+        INKLING2_DISCOVERY_REPOS
+            .iter()
+            .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
+    }) {
+        models.push(
+            host::Inkling2::new(&args.inkling2_model_id, dir)
+                .kv_bits(args.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
+                .max_context(args.inkling2_max_context)
+                .requant(args.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
+                .mtp(!args.inkling2_no_mtp)
+                .vision(!args.inkling2_no_vision)
+                .into(),
+        );
+    }
     #[cfg(feature = "asr")]
     if let Some(dir) = args
         .asr_model_dir
@@ -304,6 +320,9 @@ const GEMMA4_DISCOVERY_REPOS: &[&str] = &[
     "google/gemma-4-12B-it",
     "google/gemma-4-31B-it",
 ];
+
+#[cfg(feature = "inkling2")]
+const INKLING2_DISCOVERY_REPOS: &[&str] = &["thinkingmachines/Inkling-2-Mini"];
 
 #[cfg(feature = "tts")]
 fn resolve_voxcpm(explicit: Option<&str>) -> Option<(String, Option<PathBuf>)> {

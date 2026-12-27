@@ -33,6 +33,8 @@ pub enum Family {
     Gemma4,
     /// Qwen 4 chat.
     Qwen4,
+    /// Inkling 2 looped MoE chat.
+    Inkling2,
     /// Cohere Transcribe.
     CohereAsr,
     /// VoxCPM speech synthesis.
@@ -72,6 +74,7 @@ impl Family {
         match self {
             Self::Gemma4 => "gemma4",
             Self::Qwen4 => "qwen4",
+            Self::Inkling2 => "inkling2",
             Self::CohereAsr => "cohere-asr",
             Self::VoxCpm => "voxcpm",
             Self::IndexTts => "index-tts",

@@ -20,8 +20,12 @@ pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod infer;
+pub mod kv_rot;
+pub mod lowbit;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
+pub mod nvfp;
+mod nvfp_moe_grouped;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
@@ -60,10 +64,24 @@ pub use infer::{
     InferQkRopeParams, InferQuantParams, InferSparseBiasEntry, InferSparseBiasParams,
     InferSwiGluParams, SharedInferOps,
 };
+pub use kv_rot::{
+    KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,
+    is_valid_kv_rot_head_dim, kv_rot_4b_group_size,
+};
+pub use lowbit::{
+    BlockHadamardParams, LowBitMode, Q2EoraMatParams, Q2EoraMoeParams, Q2EoraQuantizedMatrix,
+    SharedLowBitOps, block_hadamard_ortho_rot_f32_inplace, is_valid_hadamard_block_size,
+    quantize_matrix_q2_eora_cpu, rademacher_sign,
+};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "cuda"))]
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use nvfp::{
+    Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
+    QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
+};
+pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
