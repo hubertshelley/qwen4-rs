@@ -53,19 +53,137 @@ pub(super) fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         DetectedDatasetKind::Asr => "nano".to_owned(),
         _ => plan.recommended_model.clone(),
     });
+    let deployment = super::dispatch::parse_deployment_target(&args.deployment)?;
+    let approx_params = if chosen_model.contains("3b") || chosen_model.contains("4b") {
+        3_000_000_000_u64
+    } else if chosen_model.contains("7b") || chosen_model.contains("8b") {
+        7_000_000_000_u64
+    } else if chosen_model.contains("1.7b") || chosen_model.contains("1.5b") {
+        1_700_000_000_u64
+    } else {
+        600_000_000_u64
+    };
+    let (smart_rec, compute_plan) = super::dispatch::plan_auto_compute(
+        &SmartTrainRequest {
+            dataset_kind: kind,
+            num_examples: approx_rows,
+            p95_seq_len: plan.max_seq_len,
+            model_params: approx_params,
+            local_vram_bytes: vram_budget as u64,
+            deployment,
+            has_online_teacher: args.teacher.is_some(),
+            has_offline_teacher_cache: args.teacher_cache.is_some(),
+            supports_fp8: false,
+        },
+        &args.compute,
+    )?;
 
     {
         let mut out = io::stdout().lock();
         writeln!(
             out,
-            "tensa train auto | detected={kind:?} | model={chosen_model} | data={}",
+            "tensa train auto | detected={kind:?} | method={:?} | compute={:?} | \
+             model={chosen_model} | data={}",
+            smart_rec.method,
+            compute_plan.target,
             data_path.display()
         )?;
-        writeln!(out, "  plan: {}", plan.rationale)?;
+        writeln!(out, "  advisor: {}", smart_rec.rationale)?;
+        writeln!(out, "  compute: {}", compute_plan.rationale)?;
+        writeln!(out, "  plan   : {}", plan.rationale)?;
     }
 
     if args.dry_run {
         return Ok(());
+    }
+
+    if !matches!(compute_plan.target, ComputeTarget::Local) {
+        let method_tag = match smart_rec.method {
+            RecommendedMethod::FullBf16 => "full_ft",
+            RecommendedMethod::FullQatQ4 | RecommendedMethod::FullQatQ8 => "full_qat",
+            RecommendedMethod::Distill1MibOnline | RecommendedMethod::Distill1MibOffline => {
+                "distill"
+            }
+            RecommendedMethod::Dpo => "dpo",
+            RecommendedMethod::Grpo => "grpo",
+            _ => "sft_lora",
+        };
+        return super::dispatch::dispatch_remote_training(
+            &compute_plan,
+            &chosen_model,
+            &data_path,
+            &args.out,
+            method_tag,
+            smart_rec.epochs,
+            smart_rec.lr,
+        );
+    }
+
+    if matches!(
+        smart_rec.method,
+        RecommendedMethod::Distill1MibOnline | RecommendedMethod::Distill1MibOffline
+    ) {
+        return super::dispatch::run_train_distill_cli(super::dispatch::TrainDistillArgs {
+            model: chosen_model,
+            teacher: args.teacher,
+            teacher_cache: args.teacher_cache,
+            data: data_path,
+            out: args.out,
+            top_k: 32,
+            temperature: 2.0,
+            alpha: 0.5,
+            ce_weight: None,
+            epochs: args.epochs.unwrap_or(smart_rec.epochs),
+            batch: smart_rec.batch_size,
+            lr: smart_rec.lr,
+            max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
+            qat_bits: smart_rec.qat_bits,
+            qat_group_size: 64,
+            export_quantized: smart_rec.qat_bits.is_some(),
+            fp8: smart_rec.fp8,
+            seed: args.seed,
+        });
+    }
+
+    if matches!(
+        smart_rec.method,
+        RecommendedMethod::FullBf16 | RecommendedMethod::FullQatQ4 | RecommendedMethod::FullQatQ8
+    ) {
+        let qat_bits = smart_rec.qat_bits.and_then(|b| u8::try_from(b).ok());
+        run_train_full(TrainFullArgs {
+            model: chosen_model.clone(),
+            data: data_path,
+            out: args.out.clone(),
+            checkpoint_dir: args.checkpoint_dir,
+            resume: args.resume,
+            save_every: args.save_every_steps as u64,
+            optim_8bit: smart_rec.optim_8bit,
+            freeze_embeddings: false,
+            epochs: args.epochs.unwrap_or(smart_rec.epochs),
+            batch: smart_rec.batch_size,
+            max_seq_len: args.max_seq_len.unwrap_or(smart_rec.max_seq_len),
+            system: args.system,
+            lr: smart_rec.lr,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            max_examples: 0,
+            qat_bits,
+            qat_group_size: 64,
+            qat_scheme: "mlx_affine".to_owned(),
+            qat_exclude: "embed_tokens,lm_head".to_owned(),
+            export_quantized: qat_bits.is_some(),
+            sync_audit: false,
+            seed: args.seed,
+            plan: false,
+            plan_json: false,
+        })?;
+        return maybe_push_to_hub(
+            args.push_to_hub.as_deref(),
+            &args.out,
+            false,
+            args.private,
+            &format!("Upload tensa Full-FT/QAT model ({chosen_model})"),
+        );
     }
 
     let push_repo = args.push_to_hub.clone();
