@@ -38,6 +38,14 @@ fn main() {
     }
     if train {
         include_files.push("train_bf16.metal".to_owned());
+        include_files.push("qat_ste.metal".to_owned());
+        include_files.push("optim_fused.metal".to_owned());
+        include_files.push("distill_kl.metal".to_owned());
+        include_files.push("moe_train.metal".to_owned());
+        include_files.push("gemma4_bwd.metal".to_owned());
+        include_files.push("mamba2_bwd.metal".to_owned());
+        include_files.push("gdn_bwd.metal".to_owned());
+        include_files.push("fp8_train.metal".to_owned());
     }
     if train_vision {
         include_files.push("vision_f32.metal".to_owned());

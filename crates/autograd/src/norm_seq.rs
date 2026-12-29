@@ -107,17 +107,14 @@ pub fn layer_norm<B: PrimBackend>(
     eps: f32,
 ) -> Result<Variable<B>> {
     if x.dtype() != DType::F32 {
-        let mean = x.mean_dim(-1, true)?;
-        let centered = x.sub(&mean)?;
-        let var = centered.square()?.mean_dim(-1, true)?;
-        let mut y = centered.mul(&var.add_scalar(eps)?.rsqrt()?)?;
-        if let Some(w) = weight {
-            y = y.mul(w)?;
-        }
-        if let Some(b) = bias {
-            y = y.add(b)?;
-        }
-        return Ok(y);
+        // Compute LayerNorm in F32 via the fused single-pass path (stable under autocast BF16/F16)
+        // and cast back to the input compute dtype.
+        let orig_dtype = x.dtype();
+        let x32 = x.to_dtype(DType::F32)?;
+        let w32 = weight.map(|w| w.to_dtype(DType::F32)).transpose()?;
+        let b32 = bias.map(|b| b.to_dtype(DType::F32)).transpose()?;
+        let y32 = layer_norm(&x32, w32.as_ref(), b32.as_ref(), eps)?;
+        return y32.to_dtype(orig_dtype);
     }
     let w_data = weight.map(Variable::data);
     let b_data = bias.map(Variable::data);
@@ -445,14 +442,50 @@ pub fn sdpa_general<B: PrimBackend>(
             "sdpa_general expects 4D [B, H, S, D] tensors".to_owned(),
         ));
     }
-    let (b, h_q, s_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
-    let (h_kv, s_kv) = (k.dims()[1], k.dims()[2]);
+    let (h_q, d) = (q.dims()[1], q.dims()[3]);
+    let h_kv = k.dims()[1];
     if !h_q.is_multiple_of(h_kv) {
         return Err(AutogradError::InvalidGrad(format!(
             "sdpa_general h_q={h_q} not divisible by h_kv={h_kv}"
         )));
     }
     let sc = scale.unwrap_or_else(|| 1.0 / (d as f32).sqrt());
+
+    let orig_dtype = q.dtype();
+    if let Some(target) = crate::amp::autocast_compute_dtype()
+        && orig_dtype == DType::F32
+    {
+        let qc = crate::amp::autocast_var(q, target)?;
+        let kc = crate::amp::autocast_var(k, target)?;
+        let vc = crate::amp::autocast_var(v, target)?;
+        let q32 = qc.to_dtype(DType::F32)?;
+        let k32 = kc.to_dtype(DType::F32)?;
+        let v32 = vc.to_dtype(DType::F32)?;
+        let b32 = attn_bias.map(|ab| ab.to_dtype(DType::F32)).transpose()?;
+        let out32 = sdpa_general_f32(&q32, &k32, &v32, b32.as_ref(), is_causal, sc)?;
+        return out32.to_dtype(target);
+    }
+    if orig_dtype != DType::F32 {
+        let q32 = q.to_dtype(DType::F32)?;
+        let k32 = k.to_dtype(DType::F32)?;
+        let v32 = v.to_dtype(DType::F32)?;
+        let b32 = attn_bias.map(|ab| ab.to_dtype(DType::F32)).transpose()?;
+        let out32 = sdpa_general_f32(&q32, &k32, &v32, b32.as_ref(), is_causal, sc)?;
+        return out32.to_dtype(orig_dtype);
+    }
+    sdpa_general_f32(q, k, v, attn_bias, is_causal, sc)
+}
+
+fn sdpa_general_f32<B: PrimBackend>(
+    q: &Variable<B>,
+    k: &Variable<B>,
+    v: &Variable<B>,
+    attn_bias: Option<&Variable<B>>,
+    is_causal: bool,
+    sc: f32,
+) -> Result<Variable<B>> {
+    let (b, h_q, s_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
+    let (h_kv, s_kv) = (k.dims()[1], k.dims()[2]);
 
     // Fast path 1: Hardware-GEMM Fused Attention (Metal 4 NAX 7.1 TFLOP/s / CUDA cuBLASLt / CPU
     // AMX) + single-pass fused causal softmax & softmax backward for short/mid sequences
@@ -756,7 +789,8 @@ pub fn gru_forward<B: PrimBackend>(
     Ok((Variable::cat(&refs, 1)?, h))
 }
 
-/// Differentiable Mamba / State-Space Model (SSM) selective scan:
+/// Differentiable Mamba / State-Space Model (SSM) selective scan backed by the fused zero-sync
+/// chunked SSD GPU/CPU kernel ([`tensa_ops::SharedMamba2BwdOps::chunked_ssd_fwd`] / `bwd`):
 /// - `u: [B, T, D]`, `delta: [B, T, D]` (> 0), `a_neg: [D, N]` (< 0), `b_mat: [B, T, N]`, `c_mat:
 ///   [B, T, N]`, `d_skip: [D]`.
 /// - Discretized recurrence: `h_t = exp(delta_t * A) * h_{t-1} + delta_t * B_t * u_t`, `y_t =
@@ -764,7 +798,7 @@ pub fn gru_forward<B: PrimBackend>(
 ///
 /// # Errors
 /// Propagates shape or execution errors.
-pub fn selective_scan_ssm<B: PrimBackend>(
+pub fn selective_scan_ssm<B: PrimBackend + tensa_ops::TrainBackend>(
     u: &Variable<B>,
     delta: &Variable<B>,
     a_neg: &Variable<B>,
@@ -777,29 +811,13 @@ pub fn selective_scan_ssm<B: PrimBackend>(
             "selective_scan_ssm expects u/delta [B,T,D] and a_neg [D,N]".to_owned(),
         ));
     }
-    let (batch, t_len, d_dim) = (u.dims()[0], u.dims()[1], u.dims()[2]);
-    let n_state = a_neg.dims()[1];
-    let mut h = Variable::constant(Tensor::zeros(
-        u.device(),
-        [batch, d_dim, n_state],
-        DType::F32,
-    )?);
-    let mut ys = Vec::with_capacity(t_len);
-
-    for t in 0..t_len {
-        let u_t = u.narrow(1, t, 1)?.squeeze(Some(1))?; // [B, D]
-        let dt_t = delta.narrow(1, t, 1)?.squeeze(Some(1))?; // [B, D]
-        let b_t = b_mat.narrow(1, t, 1)?.squeeze(Some(1))?.unsqueeze(1)?; // [B, 1, N]
-        let c_t = c_mat.narrow(1, t, 1)?.squeeze(Some(1))?.unsqueeze(1)?; // [B, 1, N]
-
-        let dt_a = dt_t.unsqueeze(2)?.mul(a_neg)?.exp()?; // [B, D, N]
-        let dt_b_u = dt_t.mul(&u_t)?.unsqueeze(2)?.mul(&b_t)?; // [B, D, N]
-        h = h.mul(&dt_a)?.add(&dt_b_u)?;
-        let y_t = h.mul(&c_t)?.sum_dim(-1, false)?.add(&u_t.mul(d_skip)?)?; // [B, D]
-        ys.push(y_t.unsqueeze(1)?);
-    }
-    let refs: Vec<&Variable<B>> = ys.iter().collect();
-    Variable::cat(&refs, 1)
+    let ops = Arc::new(u.device().backend().load_mamba2_bwd_ops()?);
+    let u_4d = u.unsqueeze(3)?; // [B, T, D, 1]
+    let b_4d = b_mat.unsqueeze(2)?; // [B, T, 1, N]
+    let c_4d = c_mat.unsqueeze(2)?; // [B, T, 1, N]
+    let y_4d =
+        crate::families::mamba2_chunked_ssd(ops, &u_4d, delta, a_neg, &b_4d, &c_4d, d_skip, 16)?;
+    y_4d.squeeze(Some(3))
 }
 
 // ================================================================================================
@@ -816,16 +834,17 @@ pub struct MoeOutput<B: tensa_core::Backend> {
     pub aux_loss: Variable<B>,
 }
 
-/// Differentiable Sparse Top-K Mixture-of-Experts FFN:
+/// Differentiable Sparse Top-K Mixture-of-Experts FFN backed by zero-sync GPU Grouped-MoE kernels
+/// ([`tensa_ops::SharedMoeTrainOps`]):
 /// - `x: [N, D]`, `router_logits: [N, E]`, `expert_w1: &[Variable<B>]` (`E` matrices `[H, D]`),
 ///   `expert_w2: &[Variable<B>]` (`E` matrices `[D, H]`), `top_k: usize`.
-/// - Dispatches ONLY active tokens per expert (sparse grouped GEMM!) and computes exact gradients
-///   for `x`, `router_logits`, and every activated expert weight, plus the auxiliary load-balance
-///   loss.
+/// - Dispatches ONLY active tokens per expert via GPU-constructed homogeneous expert tiles (zero
+///   D2H host synchronization, zero dense `E*N` expert work) and computes exact gradients for `x`,
+///   `router_logits`, every activated expert weight, and Switch auxiliary load-balance loss.
 ///
 /// # Errors
 /// Propagates shape or execution errors.
-pub fn moe_grouped_ffn<B: PrimBackend>(
+pub fn moe_grouped_ffn<B: PrimBackend + tensa_ops::TrainBackend>(
     x: &Variable<B>,
     router_logits: &Variable<B>,
     expert_w1: &[Variable<B>],
@@ -837,7 +856,6 @@ pub fn moe_grouped_ffn<B: PrimBackend>(
             "moe_grouped_ffn expects x [N, D] and router_logits [N, E]".to_owned(),
         ));
     }
-    let n_tokens = x.dims()[0];
     let n_experts = router_logits.dims()[1];
     if expert_w1.len() != n_experts
         || expert_w2.len() != n_experts
@@ -848,139 +866,33 @@ pub fn moe_grouped_ffn<B: PrimBackend>(
             "moe_grouped_ffn invalid expert count {n_experts} or top_k={top_k}"
         )));
     }
-    let probs = router_logits.softmax(-1)?; // [N, E]
-    let (_top_vals, top_idx_t) = probs.data().topk(top_k, -1, true)?;
-    let top_idx_host = top_idx_t.to_vec_i32()?;
-
-    // Group active token positions per expert and compute load-balancing fraction f_e
-    let mut expert_tokens: Vec<Vec<usize>> = vec![Vec::new(); n_experts];
-    let mut f_counts = vec![0.0_f32; n_experts];
-    for t in 0..n_tokens {
-        for k in 0..top_k {
-            let e = top_idx_host[t * top_k + k] as usize;
-            expert_tokens[e].push(t);
-            f_counts[e] += 1.0;
-        }
-    }
-    let total_assignments = (n_tokens * top_k).max(1) as f32;
-    for fc in &mut f_counts {
-        *fc /= total_assignments;
-    }
-    let f_vec = Variable::constant(Tensor::from_slice_f32(x.device(), &f_counts, [n_experts])?);
-    let p_mean = probs.mean_dim(0, false)?; // [E]
-    let aux_loss = f_vec
-        .mul(&p_mean)?
-        .sum_all()?
-        .mul_scalar(n_experts as f32)?;
-
-    // Gather differentiable top-k routing weights and normalize them across the K selected experts
-    let selected_probs = probs.gather(1, &top_idx_t)?; // [N, K]
-    let norm_denom = selected_probs.sum_dim(1, true)?.add_scalar(1e-9)?;
-    let norm_weights = selected_probs.div(&norm_denom)?; // [N, K]
-
-    // Sparse dispatch per expert: gather only tokens routed to expert `e`, run FFN, scatter back
-    let mut acc = Variable::constant(x.data().zeros_like()?);
-    for (e, tok_list) in expert_tokens.iter().enumerate() {
-        if tok_list.is_empty() {
-            continue;
-        }
-        let idx_i32: Vec<i32> = tok_list.iter().map(|&t| t as i32).collect();
-        let idx_t = Tensor::from_slice_i32(x.device(), &idx_i32, [tok_list.len()])?;
-        let x_e = x.index_select(0, &idx_t)?; // [M_e, D]
-        let h_e = x_e.linear(&expert_w1[e], None)?.silu()?;
-        let y_e = h_e.linear(&expert_w2[e], None)?; // [M_e, D]
-
-        // Extract exact routing gate scalar for each (token, expert) pair
-        let mut gate_cols = Vec::with_capacity(tok_list.len());
-        for &t in tok_list {
-            let mut k_pos = 0;
-            for k in 0..top_k {
-                if top_idx_host[t * top_k + k] as usize == e {
-                    k_pos = k;
-                    break;
-                }
-            }
-            gate_cols.push(norm_weights.narrow(0, t, 1)?.narrow(1, k_pos, 1)?);
-        }
-        let g_refs: Vec<&Variable<B>> = gate_cols.iter().collect();
-        let gate_e = Variable::cat(&g_refs, 0)?; // [M_e, 1]
-        let weighted_y = y_e.mul(&gate_e)?;
-
-        // Differentiable scatter-add back into [N, D]
-        let scattered = scatter_add_rows(&weighted_y, &idx_t, n_tokens)?;
-        acc = acc.add(&scattered)?;
-    }
-
+    let ops = Arc::new(x.device().backend().load_moe_train_ops()?);
+    let w1_refs: Vec<&Variable<B>> = expert_w1.iter().collect();
+    let w2_refs: Vec<&Variable<B>> = expert_w2.iter().collect();
+    let w1_stacked = Variable::stack(&w1_refs, 0)?;
+    let w2_stacked = Variable::stack(&w2_refs, 0)?;
+    let out = crate::moe::grouped_moe_ffn(
+        ops,
+        x,
+        router_logits,
+        None,
+        &w1_stacked,
+        &w2_stacked,
+        top_k,
+        true,
+        crate::moe::MoeActivation::Silu,
+    )?;
     Ok(MoeOutput {
-        output: acc,
-        aux_loss,
+        output: out.output,
+        aux_loss: out.aux_loss,
     })
 }
 
-fn scatter_add_rows<B: PrimBackend>(
-    src: &Variable<B>,
-    indices: &Tensor<B>,
-    num_rows: usize,
-) -> Result<Variable<B>> {
-    let cols = src.dims()[1];
-    let zeros = Tensor::zeros(src.device(), [num_rows, cols], src.dtype())?;
-    let out = zeros.index_add(0, indices, src.data())?;
-    let gnode = (is_grad_enabled() && src.requires_grad()).then(|| {
-        let idx = indices.clone();
-        Arc::new(GradNode::new(
-            "scatter_add_rows",
-            vec![src.clone()],
-            move |g| Ok(vec![Some(g.index_select(0, &idx)?)]),
-        ))
-    });
-    Ok(Variable::from_op(out, gnode))
-}
-
 // ================================================================================================
-// QAT (Straight-Through Estimator) & DoRA (Weight-Decomposed Low-Rank Adaptation)
+// QAT (re-exported from `crate::qat`) & DoRA (Weight-Decomposed Low-Rank Adaptation)
 // ================================================================================================
 
-/// Quantization-Aware Training (QAT) affine fake-quantization with Straight-Through Estimator
-/// (`STE`): forward rounds & clamps to `[qmin, qmax]`, backward passes gradient straight through
-/// inside the clamp range and zeroes outside.
-///
-/// # Errors
-/// Propagates execution errors.
-pub fn fake_quantize_ste<B: PrimBackend>(
-    x: &Variable<B>,
-    scale: f32,
-    zero_point: f32,
-    qmin: i32,
-    qmax: i32,
-) -> Result<Variable<B>> {
-    if scale <= 0.0 || !scale.is_finite() {
-        return Err(AutogradError::InvalidGrad(
-            "fake_quantize_ste scale must be positive finite".to_owned(),
-        ));
-    }
-    let lo = qmin as f32;
-    let hi = qmax as f32;
-    let x_v = x.data().to_vec_f32()?;
-    let mut q_v = Vec::with_capacity(x_v.len());
-    let mut mask_v = Vec::with_capacity(x_v.len());
-    for &v in &x_v {
-        let q = (v / scale + zero_point).round();
-        let in_range = q >= lo && q <= hi;
-        mask_v.push(if in_range { 1.0_f32 } else { 0.0_f32 });
-        let qc = q.clamp(lo, hi);
-        q_v.push((qc - zero_point) * scale);
-    }
-    let out = Tensor::from_slice_f32(x.device(), &q_v, x.shape().clone())?;
-    let mask_t = Tensor::from_slice_f32(x.device(), &mask_v, x.shape().clone())?;
-    let gnode = (is_grad_enabled() && x.requires_grad()).then(|| {
-        Arc::new(GradNode::new(
-            "fake_quantize_ste",
-            vec![x.clone()],
-            move |g| Ok(vec![Some(g.mul(&Variable::constant(mask_t.clone()))?)]),
-        ))
-    });
-    Ok(Variable::from_op(out, gnode))
-}
+pub use crate::qat::fake_quantize_ste;
 
 /// Differentiable Weight-Decomposed Low-Rank Adaptation (`DoRA`, Liu et al. 2024):
 /// `W_eff = magnitude * (W_base + scaling * (lora_b @ lora_a)) / ||W_base + scaling * B @ A||_row`,
@@ -1057,24 +969,11 @@ pub fn stft_diff<B: PrimBackend>(
             let scaled_g = g.data().mul(&w_t)?;
             // Exact adjoint of rfft on each frame: N * irfft(scaled_g)
             let frame_grads = scaled_g.irfft(Some(n_fft))?.mul_scalar(n_fft as f32)?;
-            let fg_h = frame_grads.to_vec_f32()?;
-            let mut dx = vec![0.0_f32; batch * sig_len];
-            for b in 0..batch {
-                for f in 0..frames {
-                    let f_off = (b * frames + f) * n_fft;
-                    let start = b * sig_len + f * hop_length;
-                    for j in 0..n_fft {
-                        if start + j < (b + 1) * sig_len {
-                            dx[start + j] += fg_h[f_off + j] * win[j];
-                        }
-                    }
-                }
-            }
-            Ok(vec![Some(Variable::constant(Tensor::from_slice_f32(
-                g.device(),
-                &dx,
-                orig_dims.clone(),
-            )?))])
+            let win_t = Tensor::from_slice_f32(g.device(), &win, [n_fft])?;
+            let dx = frame_grads
+                .overlap_add_1d(&win_t, batch, frames, n_fft, hop_length, sig_len)?
+                .reshape(orig_dims.clone())?;
+            Ok(vec![Some(Variable::constant(dx))])
         }))
     });
     Ok(Variable::from_op(out, gnode))

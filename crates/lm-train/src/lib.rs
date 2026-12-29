@@ -17,22 +17,31 @@
 #![deny(unsafe_code)]
 
 pub mod alignment;
+pub mod backbone_registry;
 pub mod checkpoint;
+pub mod composable;
 pub mod config;
 pub mod data;
 mod decoder;
+pub mod dus;
 pub mod error;
 pub mod eval;
 pub mod full;
+pub mod gemma4_train;
 pub mod infer;
 pub mod inspect;
 pub mod job;
 pub mod lora;
 pub mod merge;
+pub mod merge_ensemble;
 pub mod model;
 pub mod moe_recipes;
+pub mod multimodal;
+pub mod nemotron_train;
 pub mod plan;
+pub mod qwen4_train;
 pub mod recipe_config;
+pub mod recipe_v2;
 pub mod recipes;
 pub mod reward;
 pub mod rl;
@@ -45,14 +54,30 @@ pub use alignment::{
     DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
     kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
 };
-pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
-pub use config::{CausalLmConfig, CausalLmFamily};
+pub use backbone_registry::{
+    BackboneCapabilities, BackboneFamily, BackboneRegistry, TrainableBackbone,
+};
+pub use checkpoint::{
+    TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir, write_atomic_dir_with,
+};
+pub use composable::{
+    AnchorSelfKlLoss, ChunkedTopkKdLoss, CompositeLoss, KtoLoss, LogZAnchorLoss, LossContext,
+    LossOutput, LossTerm, OfflineTopkCacheTeacher, OfflineTopkRecord, OnlineChunkedTeacher,
+    OrpoLoss, PairwiseMarginLoss, ParamGroupRule, QatModuleRule, QatModuleSpec, QatRecipe,
+    QatRuleAction, QatSchemeConfig, ResolvedParamGroupPolicy, SftCceLoss, SimPoLoss,
+    SubspaceWeightGroup, SubspaceWeightTable, TeacherProvider, TeacherTopKBatch, VocabIndexMap,
+    WeightedDpoLoss, glob_match,
+};
+pub use config::{CausalLmConfig, CausalLmFamily, LayerAttnKind, LayerAttnSpec};
 pub use data::{
     CausalExample, ChatMessage, DatasetSamplePreview, DetectedDatasetKind, DpoExample,
     GrpoPromptExample, count_parquet_rows, detect_dataset_kind, load_dpo_dataset, load_dpo_jsonl,
     load_grpo_dataset, load_grpo_jsonl, load_sft_dataset, load_sft_jsonl,
     load_sft_jsonl_with_template, pack_examples_by_token_budget, pack_indices_by_token_budget,
     preview_dataset_samples, tokenize_chat_messages,
+};
+pub use dus::{
+    DusLayerSource, DusReport, DusSpec, apply_dus_to_safetensors, verify_dus_step0_identity,
 };
 pub use error::{LmTrainError, Result};
 pub use eval::{
@@ -61,7 +86,15 @@ pub use eval::{
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
-pub use full::{CausalFullConfig, CausalFullTrainer};
+pub use full::{
+    CausalFullConfig, CausalFullTrainer, ChunkedDistillConfig, DeviceTeacherTopK, DistillStepStats,
+    EmbeddedSpan, EmbeddedSpanBackwardOutput, FullWeightSnapshot, TeacherForwardScratch,
+    extract_teacher_topk_from_model_1mib, extract_teacher_topk_with_scratch_1mib,
+};
+pub use gemma4_train::{
+    Gemma4DecoderLayer, Gemma4TrainConfig, Gemma4TrainModel, Gemma4VisionTrainConfig,
+    Gemma4VisionTrainTower,
+};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
     CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
@@ -79,16 +112,33 @@ pub use lora::{
     LoraTarget, OptimStepStats, SplitMix64, read_peft_adapter_metadata,
 };
 pub use merge::{MergeReport, merge_peft_to_safetensors};
+pub use merge_ensemble::{
+    DareConfig, EnsembleMergeReport, TiesConfig, merge_dare, merge_model_soup, merge_ties,
+};
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
 pub use moe_recipes::{
     DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
 };
+pub use multimodal::{
+    AuTAudioTower, AuTAudioTowerConfig, ModalityEncoder, MultimodalProjector, MultimodalWrapper,
+    MultimodalWrapperConfig, NamedTrainableParam, PolicyLinear,
+};
+pub use nemotron_train::{NemotronBlockKind, NemotronTrainConfig, NemotronTrainModel};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
 };
+pub use qwen4_train::{
+    Qwen4LayerKind, Qwen4TrainConfig, Qwen4TrainModel, Qwen4VisionTrainConfig,
+    Qwen4VisionTrainTower,
+};
 pub use recipe_config::{
     MAX_SWEEP_TRIALS, SweepGrid, SweepReport, SweepTrialOutcome, SweepTrialSpec, TrainRecipeConfig,
+};
+pub use recipe_v2::{
+    DataSpecV2, DistSpecV2, GraphSpecV2, LossTermSpecV2, ModelSpecV2, OptimizerSpecV2,
+    PrecisionSpecV2, ProfileSpecV2, SubmodulePolicy, TRAIN_RECIPE_SCHEMA_VERSION, TeacherSpecV2,
+    TrainLoopSpecV2, TrainMethodV2, TrainRecipeV2,
 };
 pub use recipes::{
     CartridgeConfig, CartridgeExample, CartridgeStepStats, CartridgeTrainer, ModelRouter,

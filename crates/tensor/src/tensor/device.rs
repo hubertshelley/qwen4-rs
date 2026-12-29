@@ -177,6 +177,43 @@ impl<B: PrimBackend> Device<B> {
         Ok(())
     }
 
+    /// Enqueues a custom fused kernel callback (`CustomFunction`, `SharedTrainOps`, `SharedQatOps`)
+    /// directly onto this device's lazy command queue with exact RAW/WAW/WAR hazard tracking and
+    /// zero forced `commit_and_wait()` stalls (`clade:DES-545` §3.1, `clade:PLAN-125` PR-3.2).
+    ///
+    /// Materialized buffer views for `reads` and `writes` are passed into `encode` at flush time
+    /// so closures never capture duplicate `Arc<PooledBuffer<B>>` references.
+    ///
+    /// # Errors
+    /// Propagates command encoding or execution errors.
+    pub fn enqueue_custom<F>(
+        &self,
+        reads: &[&crate::Tensor<B>],
+        writes: &[&crate::Tensor<B>],
+        encode: F,
+    ) -> Result<()>
+    where
+        F: for<'a> Fn(&mut B::Batch, &[B::View<'a>], &[B::View<'a>]) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    {
+        for t in reads.iter().chain(writes.iter()) {
+            if !self.same_queue(t.device()) {
+                t.device().flush()?;
+            }
+        }
+        let read_bufs = reads.iter().map(|t| Arc::clone(t.storage())).collect();
+        let write_bufs = writes.iter().map(|t| Arc::clone(t.storage())).collect();
+        self.enqueue(QueuedPrim::Ext(
+            crate::prim_ops::ext::ExtQueuedPrim::Custom {
+                reads: read_bufs,
+                writes: write_bufs,
+                encode: Arc::new(encode),
+            },
+        ))
+    }
+
     pub(crate) fn enqueue(&self, op: QueuedPrim<B>) -> Result<()> {
         if !self.use_batching {
             let mut cmd = self.backend.begin_batch()?;
@@ -222,10 +259,26 @@ impl<B: PrimBackend> Device<B> {
         self.allocator.stats()
     }
 
-    /// Releases all idle cached device buffers back to the OS / driver.
+    /// Releases all idle cached and event-tagged deferred device buffers back to the OS / driver.
     pub fn trim_cache(&self) {
         let _ = self.flush();
         self.allocator.trim();
+    }
+
+    /// Non-blocking reclamation of completed event-tagged deferred allocator buffers.
+    #[must_use]
+    pub fn reclaim_deferred(&self) -> usize {
+        self.allocator.reclaim_completed()
+    }
+
+    /// Synchronizes the compute stream and reclaims all event-tagged deferred buffers into the
+    /// free list (returns reclaimed bytes).
+    ///
+    /// # Errors
+    /// Propagates flush or backend synchronization errors.
+    pub fn sync_and_reclaim(&self) -> Result<usize> {
+        self.flush()?;
+        self.allocator.sync_and_reclaim()
     }
 
     /// Resets the device Philox-4x32-10 PRNG seed (offset resets to `0`).

@@ -18,24 +18,29 @@ use cudarc::{
     cublaslt::sys::{self, cublasComputeType_t, cublasLtHandle_t, cudaDataType_t},
     driver::{CudaStream, sys as cu_sys},
 };
-use tensa_core::{BackendError, DType, GemmDescriptor, GemmLayout, Result, StridedBmmDescriptor};
+use tensa_core::{
+    BackendError, DType, Fp8GemmDescriptor, GemmDescriptor, GemmLayout, Result,
+    StridedBmmDescriptor,
+};
 
-/// Workspace allocated once per `CublasLtFp8` handle for cuBLASLt heuristic algorithm search (32
-/// MiB).
+/// Per-stream cuBLASLt workspace slice size (16 MiB). Four isolated slices (`64 MiB` total) allow
+/// up to 4 concurrent streams / CUDA Graph branches to execute split-K cuBLASLt GEMMs in parallel
+/// without racing on shared workspace memory.
+const CUBLASLT_WORKSPACE_SLOTS: usize = 4;
 const CUBLASLT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum top-K heuristic tactics evaluated during one-time shape autotuning.
-const AUTOTUNE_TOP_K: usize = 8;
+const AUTOTUNE_TOP_K: usize = 24;
 /// Maximum temporary device slab size (256 MiB) allocated during one-time tactic benchmarking.
 const AUTOTUNE_MAX_SLAB_BYTES: usize = 256 * 1024 * 1024;
 
 fn cublaslt_autotune_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("TENSA_CUDA_AUTOTUNE").is_ok_and(|v| {
+        // Default ON for large training GEMMs on SM80+ (caches fastest tactic on disk/RAM);
+        // set `TENSA_CUDA_AUTOTUNE=0` or `false` to opt out.
+        std::env::var("TENSA_CUDA_AUTOTUNE").map_or(true, |v| {
             let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("full")
+            !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
         })
     })
 }
@@ -58,7 +63,7 @@ fn cublaslt_cache_path(major: i32, minor: i32, lib_version: usize) -> Option<Pat
         }
         PathBuf::from(home).join(".cache").join("tensa")
     };
-    Some(base.join(format!("cublaslt_v{lib_version}_sm{major}{minor}.txt")))
+    Some(base.join(format!("cublaslt_v{lib_version}_r9_sm{major}{minor}.txt")))
 }
 
 fn format_tactic_key(key: GeneralAlgoKey, ct: cublasComputeType_t) -> String {
@@ -136,6 +141,22 @@ type AlgoKey = (usize, usize, usize, bool);
 /// Cache key for general training GEMM heuristic selection.
 type GeneralAlgoKey = (GemmLayout, DType, DType, usize, usize, usize, bool, bool);
 
+/// Cache key for mixed-precision FP8 Tensor Core GEMM plans (`F8E4M3` / `F8E5M2`, `clade:DES-545`
+/// §2.2 #3, `clade:PLAN-125` PR-6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Fp8ExPlanKey {
+    layout: GemmLayout,
+    a_dtype: DType,
+    b_dtype: DType,
+    out_dtype: DType,
+    m: usize,
+    n: usize,
+    k: usize,
+    has_bias: bool,
+    fast_accum: bool,
+    has_amax: bool,
+}
+
 /// Cache key for strided-batched FP32/TF32 GEMM plans (`clade:DES-539` §1A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StridedBmmPlanKey {
@@ -200,6 +221,7 @@ pub(crate) struct CublasLtFp8 {
     bf16_algo_cache: HashMap<AlgoKey, sys::cublasLtMatmulAlgo_t>,
     general_plan_cache: HashMap<GeneralAlgoKey, CachedGeneralPlan>,
     strided_bmm_plan_cache: HashMap<StridedBmmPlanKey, CachedGeneralPlan>,
+    fp8_ex_plan_cache: HashMap<Fp8ExPlanKey, CachedGeneralPlan>,
 }
 
 // SAFETY: Access to `CublasLtFp8` is serialized under a `Mutex` on `CudaContext`, and cuBLASLt
@@ -231,6 +253,7 @@ impl Drop for CublasLtFp8 {
         // Destroy cached descriptors before destroying the cuBLASLt handle.
         self.general_plan_cache.clear();
         self.strided_bmm_plan_cache.clear();
+        self.fp8_ex_plan_cache.clear();
         // SAFETY: `workspace_ptr`, `pref`, and `handle` were created on the active CUDA context
         // and are destroyed once on drop.
         #[allow(unsafe_code)]
@@ -283,17 +306,19 @@ impl CublasLtFp8 {
         let autotune = compute_capability >= (8, 0) && cublaslt_autotune_enabled();
 
         let mut workspace_ptr: cu_sys::CUdeviceptr = 0;
-        // SAFETY: allocates a contiguous 32 MiB device workspace owned by `Self`.
+        let total_workspace_bytes = CUBLASLT_WORKSPACE_BYTES * CUBLASLT_WORKSPACE_SLOTS;
+        // SAFETY: allocates `CUBLASLT_WORKSPACE_SLOTS` contiguous 16 MiB device workspace slices
+        // owned by `Self`.
         #[allow(unsafe_code)]
         let alloc_st =
-            unsafe { cu_sys::cuMemAlloc_v2(&raw mut workspace_ptr, CUBLASLT_WORKSPACE_BYTES) };
+            unsafe { cu_sys::cuMemAlloc_v2(&raw mut workspace_ptr, total_workspace_bytes) };
         if alloc_st != cu_sys::CUresult::CUDA_SUCCESS {
             #[allow(unsafe_code)]
             unsafe {
                 let _ = sys::cublasLtDestroy(handle);
             }
             return Err(BackendError::CreationFailed(format!(
-                "cuMemAlloc_v2 for cublasLt workspace ({CUBLASLT_WORKSPACE_BYTES} B) failed: \
+                "cuMemAlloc_v2 for cublasLt workspace ({total_workspace_bytes} B) failed: \
                  {alloc_st:?}"
             )));
         }
@@ -312,6 +337,14 @@ impl CublasLtFp8 {
                     sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                     (&raw const ws_bytes).cast::<c_void>(),
                     std::mem::size_of_val(&ws_bytes),
+                );
+                let red_mask: u32 =
+                    sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_MASK as u32;
+                let _ = sys::cublasLtMatmulPreferenceSetAttribute(
+                    pref,
+                    sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    (&raw const red_mask).cast::<c_void>(),
+                    std::mem::size_of_val(&red_mask),
                 );
                 st2 == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
             }
@@ -343,6 +376,7 @@ impl CublasLtFp8 {
             bf16_algo_cache: HashMap::new(),
             general_plan_cache: HashMap::new(),
             strided_bmm_plan_cache: HashMap::new(),
+            fp8_ex_plan_cache: HashMap::new(),
         }))
     }
 
@@ -815,6 +849,15 @@ impl CublasLtFp8 {
         }
     }
 
+    #[inline]
+    const fn workspace_slice(&self, ws_slot: usize) -> (*mut c_void, usize) {
+        let offset = (ws_slot % CUBLASLT_WORKSPACE_SLOTS) * self.workspace_bytes;
+        (
+            (self.workspace_ptr + offset as u64) as *mut c_void,
+            self.workspace_bytes,
+        )
+    }
+
     /// Executes a general row-major training/inference GEMM (`NT`, `NN`, or `TN`) for `BF16`,
     /// `F16`, or `F32` inputs and `BF16`/`F16`/`F32` outputs with arbitrary `alpha`/`beta` and
     /// optional fused bias epilogue (`clade:DES-497`, M0-PR3).
@@ -822,6 +865,7 @@ impl CublasLtFp8 {
     pub(crate) fn gemm_general(
         &mut self,
         stream: &CudaStream,
+        ws_slot: usize,
         a_ptr: cu_sys::CUdeviceptr,
         b_ptr: cu_sys::CUdeviceptr,
         a_scale_ptr: Option<cu_sys::CUdeviceptr>,
@@ -1100,7 +1144,9 @@ impl CublasLtFp8 {
                                 && cap_status
                                     != cu_sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
 
-                            if self.autotune && n_cands > 1 && !capturing {
+                            let gemm_ops = (desc.m as u128) * (desc.n as u128) * (desc.k as u128);
+                            if self.autotune && n_cands > 1 && !capturing && gemm_ops >= 64_000_000
+                            {
                                 let in_elem = desc.in_dtype.byte_size();
                                 let out_elem = desc.out_dtype.byte_size();
                                 let bytes_a = (a_rows as usize)
@@ -1141,42 +1187,127 @@ impl CublasLtFp8 {
                                         if ev_ok {
                                             let tune_alpha: f32 = 1.0;
                                             let tune_beta: f32 = 0.0;
-                                            let mut best_ms = f32::INFINITY;
+                                            let mut candidates: Vec<sys::cublasLtMatmulAlgo_t> =
+                                                Vec::with_capacity(n_cands + 12);
                                             for cand in heurs.iter().take(n_cands) {
                                                 let c = cand.assume_init();
                                                 if c.state
-                                                    != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
-                                                    || c.workspaceSize > self.workspace_bytes
+                                                    == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                    && c.workspaceSize <= self.workspace_bytes
                                                 {
-                                                    continue;
+                                                    candidates.push(c.algo);
                                                 }
-                                                let warm = sys::cublasLtMatmul(
-                                                    self.handle,
-                                                    matmul_desc,
-                                                    (&raw const tune_alpha).cast::<c_void>(),
-                                                    tmp_a as *const c_void,
-                                                    a_desc,
-                                                    tmp_b as *const c_void,
-                                                    b_desc,
-                                                    (&raw const tune_beta).cast::<c_void>(),
-                                                    tmp_d as *const c_void,
-                                                    d_desc,
-                                                    tmp_d as *mut c_void,
-                                                    d_desc,
-                                                    &raw const c.algo,
-                                                    self.workspace_ptr as *mut c_void,
-                                                    self.workspace_bytes,
-                                                    stream.cu_stream().cast(),
-                                                );
-                                                if warm
-                                                    != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
-                                                {
+                                            }
+                                            // For genuinely low-CTA tiles (such as CCE
+                                            // `1024x992x2048` / `1024x2048x992` and Distill
+                                            // `256x3840x2048` / `256x2048x3840`, `m*n <= 2.5M`)
+                                            // that under-fill 188-SM Blackwell GPUs at `splitK=1`,
+                                            // benchmark `COMPUTE_TYPE` Split-K `{2, 3, 4, 6, 8}`
+                                            // (avoiding `INPLACE` atomics that contend under
+                                            // multi-stream E2E overlap).
+                                            if desc.m.saturating_mul(desc.n) <= 2_500_000
+                                                && desc.k >= 512
+                                            {
+                                                let base_count = candidates.len().min(6);
+                                                let red_scheme: u32 =
+                                                    sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                                                        as u32;
+                                                for idx in 0..base_count {
+                                                    let base_algo = candidates[idx];
+                                                    for split_k in
+                                                        [2_i32, 3_i32, 4_i32, 6_i32, 8_i32]
+                                                    {
+                                                        if (desc.k as i32) < split_k * 128 {
+                                                            continue;
+                                                        }
+                                                        let mut sk_algo = base_algo;
+                                                        let st1 = sys::cublasLtMatmulAlgoConfigSetAttribute(
+                                                            &raw mut sk_algo,
+                                                            sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                            (&raw const split_k).cast::<c_void>(),
+                                                            std::mem::size_of_val(&split_k),
+                                                        );
+                                                        let st2 = sys::cublasLtMatmulAlgoConfigSetAttribute(
+                                                            &raw mut sk_algo,
+                                                            sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                            (&raw const red_scheme).cast::<c_void>(),
+                                                            std::mem::size_of_val(&red_scheme),
+                                                        );
+                                                        if st1
+                                                            != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                            || st2
+                                                                != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let mut chk = std::mem::MaybeUninit::<
+                                                            sys::cublasLtMatmulHeuristicResult_t,
+                                                        >::zeroed(
+                                                        );
+                                                        let st_chk = sys::cublasLtMatmulAlgoCheck(
+                                                            self.handle,
+                                                            matmul_desc,
+                                                            a_desc,
+                                                            b_desc,
+                                                            d_desc,
+                                                            d_desc,
+                                                            &raw const sk_algo,
+                                                            chk.as_mut_ptr(),
+                                                        );
+                                                        if st_chk
+                                                            == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                        {
+                                                            let res_chk = chk.assume_init();
+                                                            if res_chk.state
+                                                                == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                                && res_chk.workspaceSize
+                                                                    <= self.workspace_bytes
+                                                            {
+                                                                candidates.push(sk_algo);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            let mut best_ms = f32::INFINITY;
+                                            let (tune_ws_ptr, tune_ws_bytes) =
+                                                self.workspace_slice(ws_slot);
+                                            for algo in candidates {
+                                                let mut warm_ok = true;
+                                                for _ in 0..2 {
+                                                    let warm = sys::cublasLtMatmul(
+                                                        self.handle,
+                                                        matmul_desc,
+                                                        (&raw const tune_alpha).cast::<c_void>(),
+                                                        tmp_a as *const c_void,
+                                                        a_desc,
+                                                        tmp_b as *const c_void,
+                                                        b_desc,
+                                                        (&raw const tune_beta).cast::<c_void>(),
+                                                        tmp_d as *const c_void,
+                                                        d_desc,
+                                                        tmp_d as *mut c_void,
+                                                        d_desc,
+                                                        &raw const algo,
+                                                        tune_ws_ptr,
+                                                        tune_ws_bytes,
+                                                        stream.cu_stream().cast(),
+                                                    );
+                                                    if warm
+                                                        != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                                                    {
+                                                        warm_ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if !warm_ok {
                                                     continue;
                                                 }
                                                 let _ =
                                                     cu_sys::cuEventRecord(ev0, stream.cu_stream());
                                                 let mut ok = true;
-                                                for _ in 0..3 {
+                                                for _ in 0..8 {
                                                     let s = sys::cublasLtMatmul(
                                                         self.handle,
                                                         matmul_desc,
@@ -1190,15 +1321,15 @@ impl CublasLtFp8 {
                                                         d_desc,
                                                         tmp_d as *mut c_void,
                                                         d_desc,
-                                                        &raw const c.algo,
-                                                        self.workspace_ptr as *mut c_void,
-                                                        self.workspace_bytes,
+                                                        &raw const algo,
+                                                        tune_ws_ptr,
+                                                        tune_ws_bytes,
                                                         stream.cu_stream().cast(),
                                                     );
                                                     if s != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                                                    ok = false;
-                                                    break;
-                                                }
+                                                        ok = false;
+                                                        break;
+                                                    }
                                                 }
                                                 if !ok {
                                                     continue;
@@ -1217,7 +1348,7 @@ impl CublasLtFp8 {
                                                     && ms < best_ms
                                                 {
                                                     best_ms = ms;
-                                                    chosen = c.algo;
+                                                    chosen = algo;
                                                 }
                                             }
                                         }
@@ -1323,6 +1454,7 @@ impl CublasLtFp8 {
 
             let host_alpha: f32 = desc.alpha;
             let host_beta: f32 = desc.beta;
+            let (ws_ptr, ws_bytes) = self.workspace_slice(ws_slot);
             check(
                 "Matmul",
                 sys::cublasLtMatmul(
@@ -1339,8 +1471,8 @@ impl CublasLtFp8 {
                     c_ptr as *mut c_void,
                     plan.d_desc,
                     &raw const plan.algo,
-                    self.workspace_ptr as *mut c_void,
-                    self.workspace_bytes,
+                    ws_ptr,
+                    ws_bytes,
                     stream.cu_stream().cast(),
                 ),
             )?;
@@ -1358,6 +1490,7 @@ impl CublasLtFp8 {
     pub(crate) fn strided_bmm_f32(
         &mut self,
         stream: &CudaStream,
+        ws_slot: usize,
         a_ptr: cu_sys::CUdeviceptr,
         b_ptr: cu_sys::CUdeviceptr,
         c_ptr: cu_sys::CUdeviceptr,
@@ -1645,12 +1778,388 @@ impl CublasLtFp8 {
                         c_p as *mut c_void,
                         plan.d_desc,
                         &raw const plan.algo,
-                        self.workspace_ptr as *mut c_void,
+                        self.workspace_slice(ws_slot).0,
                         self.workspace_bytes,
                         stream.cu_stream().cast(),
                     ),
                 )?;
             }
+            Ok(())
+        }
+    }
+
+    /// Executes a general mixed-precision FP8 Tensor Core GEMM (`F8E4M3` / `F8E5M2`) with
+    /// configurable `fast_accum` and optional device FP32 `amax_d` output (`clade:DES-545` §2.2
+    /// #3, `clade:PLAN-125` PR-6.2).
+    ///
+    /// Row-major `C[M, N] = alpha * (op(A) * a_scale) @ (op(B) * b_scale) + beta * C (+ bias)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fp8_gemm_ex(
+        &mut self,
+        stream: &CudaStream,
+        ws_slot: usize,
+        a_ptr: cu_sys::CUdeviceptr,
+        b_ptr: cu_sys::CUdeviceptr,
+        a_scale_ptr: cu_sys::CUdeviceptr,
+        b_scale_ptr: cu_sys::CUdeviceptr,
+        bias_ptr: Option<cu_sys::CUdeviceptr>,
+        c_ptr: cu_sys::CUdeviceptr,
+        amax_d_ptr: Option<cu_sys::CUdeviceptr>,
+        desc: Fp8GemmDescriptor,
+    ) -> Result<()> {
+        let map_fp8_dt = |dt: DType| -> Result<cudaDataType_t> {
+            match dt {
+                DType::F8E4M3 => Ok(cudaDataType_t::CUDA_R_8F_E4M3),
+                DType::F8E5M2 => Ok(cudaDataType_t::CUDA_R_8F_E5M2),
+                other => Err(BackendError::InvalidArgs {
+                    kernel: "cublaslt_fp8_gemm_ex",
+                    reason: format!("expected FP8 operand dtype, got {other:?}"),
+                }),
+            }
+        };
+        let map_out_dt = |dt: DType| -> Result<cudaDataType_t> {
+            match dt {
+                DType::BF16 => Ok(cudaDataType_t::CUDA_R_16BF),
+                DType::F16 => Ok(cudaDataType_t::CUDA_R_16F),
+                DType::F32 => Ok(cudaDataType_t::CUDA_R_32F),
+                DType::F8E4M3 => Ok(cudaDataType_t::CUDA_R_8F_E4M3),
+                DType::F8E5M2 => Ok(cudaDataType_t::CUDA_R_8F_E5M2),
+                other => Err(BackendError::InvalidArgs {
+                    kernel: "cublaslt_fp8_gemm_ex",
+                    reason: format!("unsupported FP8 GEMM output dtype {other:?}"),
+                }),
+            }
+        };
+
+        let base = desc.base;
+        let a_dt = desc.a_dtype();
+        let b_dt = desc.effective_b_dtype();
+        let a_cu_dt = map_fp8_dt(b_dt)?; // Col-major A_cu = row-major B
+        let b_cu_dt = map_fp8_dt(a_dt)?; // Col-major B_cu = row-major A
+        let d_cu_dt = map_out_dt(base.out_dtype)?;
+
+        let m_i64 = i64::try_from(base.m).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_ex",
+            reason: format!("m={} overflows i64", base.m),
+        })?;
+        let n_i64 = i64::try_from(base.n).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_ex",
+            reason: format!("n={} overflows i64", base.n),
+        })?;
+        let k_i64 = i64::try_from(base.k).map_err(|_| BackendError::InvalidArgs {
+            kernel: "cublaslt_fp8_gemm_ex",
+            reason: format!("k={} overflows i64", base.k),
+        })?;
+
+        let check = |op: &'static str, st: sys::cublasStatus_t| -> Result<()> {
+            if st == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                Ok(())
+            } else {
+                Err(BackendError::Execution(format!(
+                    "cublasLt fp8_gemm_ex {op} failed with status {st:?} ({desc:?})"
+                )))
+            }
+        };
+
+        let key = Fp8ExPlanKey {
+            layout: base.layout,
+            a_dtype: a_dt,
+            b_dtype: b_dt,
+            out_dtype: base.out_dtype,
+            m: base.m,
+            n: base.n,
+            k: base.k,
+            has_bias: bias_ptr.is_some(),
+            fast_accum: desc.fast_accum,
+            has_amax: amax_d_ptr.is_some(),
+        };
+
+        // SAFETY: All device pointers have been bounds-checked by the caller, cached descriptors
+        // are destroyed on Drop before `self.handle`, and `stream` belongs to this CUDA context.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.fp8_ex_plan_cache.contains_key(&key) {
+                let mut matmul_desc: sys::cublasLtMatmulDesc_t = ptr::null_mut();
+                let mut a_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+                let mut b_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+                let mut d_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+
+                let build_res = (|| -> Result<sys::cublasLtMatmulAlgo_t> {
+                    check(
+                        "MatmulDescCreate",
+                        sys::cublasLtMatmulDescCreate(
+                            &raw mut matmul_desc,
+                            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                            cudaDataType_t::CUDA_R_32F,
+                        ),
+                    )?;
+                    let (op_a, op_b, a_rows, a_cols, b_rows, b_cols) = match base.layout {
+                        // Row-major A[M,K] @ B[N,K]^T -> Col-major B[K,N]^T @ A[K,M]
+                        GemmLayout::Nt => (1_i32, 0_i32, k_i64, n_i64, k_i64, m_i64),
+                        // Row-major A[M,K] @ B[K,N]   -> Col-major B[N,K]   @ A[K,M]
+                        GemmLayout::Nn => (0_i32, 0_i32, n_i64, k_i64, k_i64, m_i64),
+                        // Row-major A[K,M]^T @ B[K,N] -> Col-major B[N,K]   @ A[M,K]^T
+                        GemmLayout::Tn => (0_i32, 1_i32, n_i64, k_i64, m_i64, k_i64),
+                    };
+                    let fast_accum_i8: i8 = i8::from(desc.fast_accum);
+                    let a_cu_scale_void = b_scale_ptr as *const c_void;
+                    let b_cu_scale_void = a_scale_ptr as *const c_void;
+
+                    check(
+                        "TRANSA",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                            (&raw const op_a).cast::<c_void>(),
+                            std::mem::size_of_val(&op_a),
+                        ),
+                    )?;
+                    check(
+                        "TRANSB",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                            (&raw const op_b).cast::<c_void>(),
+                            std::mem::size_of_val(&op_b),
+                        ),
+                    )?;
+                    check(
+                        "FAST_ACCUM",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                            (&raw const fast_accum_i8).cast::<c_void>(),
+                            std::mem::size_of_val(&fast_accum_i8),
+                        ),
+                    )?;
+                    check(
+                        "A_SCALE_POINTER",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                            (&raw const a_cu_scale_void).cast::<c_void>(),
+                            std::mem::size_of_val(&a_cu_scale_void),
+                        ),
+                    )?;
+                    check(
+                        "B_SCALE_POINTER",
+                        sys::cublasLtMatmulDescSetAttribute(
+                            matmul_desc,
+                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                            (&raw const b_cu_scale_void).cast::<c_void>(),
+                            std::mem::size_of_val(&b_cu_scale_void),
+                        ),
+                    )?;
+                    if let Some(bp) = bias_ptr {
+                        let epilogue = sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                        let bias_void = bp as *const c_void;
+                        let bias_dt = match base.out_dtype {
+                            DType::F32 => cudaDataType_t::CUDA_R_32F,
+                            DType::F16 => cudaDataType_t::CUDA_R_16F,
+                            _ => cudaDataType_t::CUDA_R_16BF,
+                        };
+                        check(
+                            "EPILOGUE",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                (&raw const epilogue).cast::<c_void>(),
+                                std::mem::size_of_val(&epilogue),
+                            ),
+                        )?;
+                        check(
+                            "BIAS_POINTER",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                (&raw const bias_void).cast::<c_void>(),
+                                std::mem::size_of_val(&bias_void),
+                            ),
+                        )?;
+                        check(
+                            "BIAS_DATA_TYPE",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                (&raw const bias_dt).cast::<c_void>(),
+                                std::mem::size_of_val(&bias_dt),
+                            ),
+                        )?;
+                    }
+                    if let Some(ap) = amax_d_ptr {
+                        let amax_void = ap as *const c_void;
+                        check(
+                            "AMAX_D_POINTER",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_AMAX_D_POINTER,
+                                (&raw const amax_void).cast::<c_void>(),
+                                std::mem::size_of_val(&amax_void),
+                            ),
+                        )?;
+                    }
+
+                    check(
+                        "LayoutA",
+                        sys::cublasLtMatrixLayoutCreate(
+                            &raw mut a_desc,
+                            a_cu_dt,
+                            a_rows as u64,
+                            a_cols as u64,
+                            a_rows,
+                        ),
+                    )?;
+                    check(
+                        "LayoutB",
+                        sys::cublasLtMatrixLayoutCreate(
+                            &raw mut b_desc,
+                            b_cu_dt,
+                            b_rows as u64,
+                            b_cols as u64,
+                            b_rows,
+                        ),
+                    )?;
+                    check(
+                        "LayoutD",
+                        sys::cublasLtMatrixLayoutCreate(
+                            &raw mut d_desc,
+                            d_cu_dt,
+                            n_i64 as u64,
+                            m_i64 as u64,
+                            n_i64,
+                        ),
+                    )?;
+
+                    let mut heur =
+                        std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
+                    let mut returned: i32 = 0;
+                    check(
+                        "AlgoGetHeuristic",
+                        sys::cublasLtMatmulAlgoGetHeuristic(
+                            self.handle,
+                            matmul_desc,
+                            a_desc,
+                            b_desc,
+                            d_desc,
+                            d_desc,
+                            self.pref,
+                            1,
+                            heur.as_mut_ptr(),
+                            &raw mut returned,
+                        ),
+                    )?;
+                    if returned <= 0 {
+                        return Err(BackendError::Execution(format!(
+                            "cublasLt found no FP8 algorithm for {desc:?}"
+                        )));
+                    }
+                    Ok(heur.assume_init().algo)
+                })();
+
+                match build_res {
+                    Ok(algo) => {
+                        self.fp8_ex_plan_cache.insert(
+                            key,
+                            CachedGeneralPlan {
+                                matmul_desc,
+                                a_desc,
+                                b_desc,
+                                d_desc,
+                                algo,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        if !d_desc.is_null() {
+                            let _ = sys::cublasLtMatrixLayoutDestroy(d_desc);
+                        }
+                        if !b_desc.is_null() {
+                            let _ = sys::cublasLtMatrixLayoutDestroy(b_desc);
+                        }
+                        if !a_desc.is_null() {
+                            let _ = sys::cublasLtMatrixLayoutDestroy(a_desc);
+                        }
+                        if !matmul_desc.is_null() {
+                            let _ = sys::cublasLtMatmulDescDestroy(matmul_desc);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            let plan = self.fp8_ex_plan_cache.get(&key).ok_or_else(|| {
+                BackendError::Execution("cublasLt fp8_ex plan missing".to_owned())
+            })?;
+            // Update dynamic per-call device pointers on the cached descriptor.
+            let a_cu_scale_void = b_scale_ptr as *const c_void;
+            let b_cu_scale_void = a_scale_ptr as *const c_void;
+            check(
+                "A_SCALE_POINTER(update)",
+                sys::cublasLtMatmulDescSetAttribute(
+                    plan.matmul_desc,
+                    sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                    (&raw const a_cu_scale_void).cast::<c_void>(),
+                    std::mem::size_of_val(&a_cu_scale_void),
+                ),
+            )?;
+            check(
+                "B_SCALE_POINTER(update)",
+                sys::cublasLtMatmulDescSetAttribute(
+                    plan.matmul_desc,
+                    sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                    (&raw const b_cu_scale_void).cast::<c_void>(),
+                    std::mem::size_of_val(&b_cu_scale_void),
+                ),
+            )?;
+            if let Some(bp) = bias_ptr {
+                let bias_void = bp as *const c_void;
+                check(
+                    "BIAS_POINTER(update)",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        plan.matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                        (&raw const bias_void).cast::<c_void>(),
+                        std::mem::size_of_val(&bias_void),
+                    ),
+                )?;
+            }
+            if let Some(ap) = amax_d_ptr {
+                let amax_void = ap as *const c_void;
+                check(
+                    "AMAX_D_POINTER(update)",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        plan.matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_AMAX_D_POINTER,
+                        (&raw const amax_void).cast::<c_void>(),
+                        std::mem::size_of_val(&amax_void),
+                    ),
+                )?;
+            }
+
+            let host_alpha: f32 = base.alpha;
+            let host_beta: f32 = base.beta;
+            let (ws_ptr, ws_bytes) = self.workspace_slice(ws_slot);
+            check(
+                "Matmul",
+                sys::cublasLtMatmul(
+                    self.handle,
+                    plan.matmul_desc,
+                    (&raw const host_alpha).cast::<c_void>(),
+                    b_ptr as *const c_void,
+                    plan.a_desc,
+                    a_ptr as *const c_void,
+                    plan.b_desc,
+                    (&raw const host_beta).cast::<c_void>(),
+                    c_ptr as *const c_void,
+                    plan.d_desc,
+                    c_ptr as *mut c_void,
+                    plan.d_desc,
+                    &raw const plan.algo,
+                    ws_ptr,
+                    ws_bytes,
+                    stream.cu_stream().cast(),
+                ),
+            )?;
             Ok(())
         }
     }

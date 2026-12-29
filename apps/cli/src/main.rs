@@ -838,6 +838,12 @@ enum Command {
         /// Optional path to write updated `.safetensors` weights after training.
         #[arg(long)]
         out_weights: Option<PathBuf>,
+        /// Optional path to a JSONL dataset file (`tensa-data` `StatefulDataLoader`).
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        /// Optional mini-batch size when `--dataset` is provided.
+        #[arg(long)]
+        batch_size: Option<usize>,
         /// Target compute device (`auto`, `cpu`, `metal`, `cuda`).
         #[arg(long, default_value = "auto")]
         device: String,
@@ -853,6 +859,34 @@ enum Command {
         /// Deterministic Philox PRNG seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Optional path to write a Perfetto / Chrome Trace JSON timeline (`--profile
+        /// trace.json`).
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Enable autograd `--detect-anomaly` to pinpoint the first `NaN`/`Inf` op and source
+        /// line.
+        #[arg(long, default_value_t = false)]
+        detect_anomaly: bool,
+    },
+    /// Verify layer-by-layer forward & gradient parity of an imported PyTorch `torch.export`
+    /// model against a golden PyTorch `.safetensors` reference file.
+    #[cfg(feature = "train")]
+    ImportVerify {
+        /// Path to exported `.tensa_ir.json` graph file.
+        #[arg(long)]
+        ir: PathBuf,
+        /// Path to `.safetensors` model weights.
+        #[arg(long)]
+        weights: PathBuf,
+        /// Path to PyTorch golden reference `.safetensors` file.
+        #[arg(long)]
+        ref_pt: PathBuf,
+        /// Maximum allowed elementwise absolute error.
+        #[arg(long, default_value_t = 1e-3)]
+        tol: f64,
+        /// Target compute device (`auto`, `cpu`, `metal`, `cuda`).
+        #[arg(long, default_value = "auto")]
+        device: String,
     },
     /// Dataset tools: inspect & clean (`tensa data inspect`), synthesize (`tensa data synth`), or
     /// pre-tokenize into `mmap`-ready `*.tok.safetensors` (`tensa data pack`).
@@ -1354,21 +1388,28 @@ async fn main() -> Result<()> {
             ir,
             weights,
             out_weights,
+            dataset,
+            batch_size,
             device,
             optimizer,
             steps,
             lr,
             seed,
+            profile,
+            detect_anomaly,
         } => {
             use tensa_server_builtins::universal_train::{
                 ComputeDeviceKind, UniversalImportTrainRequest, UniversalOptimizerKind,
                 run_imported_training,
             };
             let dev_kind = match device.to_ascii_lowercase().as_str() {
+                "auto" => ComputeDeviceKind::Auto,
                 "cpu" => ComputeDeviceKind::Cpu,
                 "metal" => ComputeDeviceKind::Metal,
                 "cuda" => ComputeDeviceKind::Cuda,
-                _ => ComputeDeviceKind::Auto,
+                other => anyhow::bail!(
+                    "unknown --device '{other}': expected one of auto, cpu, metal, cuda"
+                ),
             };
             let opt_kind = match optimizer.to_ascii_lowercase().as_str() {
                 "sgd" => UniversalOptimizerKind::Sgd,
@@ -1381,12 +1422,16 @@ async fn main() -> Result<()> {
                 ir_path: Some(ir),
                 weights_path: weights,
                 out_weights_path: out_weights,
+                dataset_path: dataset,
+                batch_size,
                 device: dev_kind,
                 optimizer: opt_kind,
                 steps,
                 lr,
                 weight_decay: 0.0,
                 seed,
+                profile_path: profile,
+                detect_anomaly,
             };
             let report = tokio::task::spawn_blocking(move || run_imported_training(&req))
                 .await
@@ -1394,6 +1439,50 @@ async fn main() -> Result<()> {
                 .map_err(anyhow::Error::msg)?;
             let mut out = io::stdout().lock();
             writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+            Ok(())
+        }
+        #[cfg(feature = "train")]
+        Command::ImportVerify {
+            ir,
+            weights,
+            ref_pt,
+            tol,
+            device,
+        } => {
+            use tensa_server_builtins::universal_train::{
+                ComputeDeviceKind, UniversalImportVerifyRequest, run_imported_verify,
+            };
+            let dev_kind = match device.to_ascii_lowercase().as_str() {
+                "auto" => ComputeDeviceKind::Auto,
+                "cpu" => ComputeDeviceKind::Cpu,
+                "metal" => ComputeDeviceKind::Metal,
+                "cuda" => ComputeDeviceKind::Cuda,
+                other => anyhow::bail!(
+                    "unknown --device '{other}': expected one of auto, cpu, metal, cuda"
+                ),
+            };
+            let req = UniversalImportVerifyRequest {
+                ir_path: ir,
+                weights_path: weights,
+                ref_path: ref_pt,
+                tol,
+                device: dev_kind,
+            };
+            let report = tokio::task::spawn_blocking(move || run_imported_verify(&req))
+                .await
+                .context("import-verify worker panicked")?
+                .map_err(anyhow::Error::msg)?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+            if !report.all_passed {
+                anyhow::bail!(
+                    "import-verify failed: {}",
+                    report.failure_summary.unwrap_or_else(|| format!(
+                        "worst_max_abs_err={:.3e} > tol={:.3e}",
+                        report.worst_max_abs_err, report.tolerance
+                    ))
+                );
+            }
             Ok(())
         }
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))

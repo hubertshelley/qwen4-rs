@@ -13,7 +13,7 @@
 //! every launch after a barrier waits for all launches before it. Other batches become a chain.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
@@ -72,6 +72,7 @@ pub(crate) struct StreamBatchKey {
     pub(crate) param_offsets: Vec<usize>,
     pub(crate) args: Vec<u64>,
     pub(crate) blas_ops: Vec<BlasOpKey>,
+    pub(crate) stream_events: Vec<(usize, usize, DagEvent)>,
 }
 
 impl StreamBatchKey {
@@ -80,6 +81,7 @@ impl StreamBatchKey {
         param_offsets: &[usize],
         args: &[u64],
         blas_ops: &[BlasOpKey],
+        stream_events: &[(usize, usize, DagEvent)],
     ) -> u64 {
         let mut h = DefaultHasher::new();
         launches.len().hash(&mut h);
@@ -89,6 +91,7 @@ impl StreamBatchKey {
             (l.function as usize, l.grid, l.block, l.params.clone()).hash(&mut h);
         }
         blas_ops.hash(&mut h);
+        stream_events.hash(&mut h);
         h.finish()
     }
 
@@ -99,12 +102,14 @@ impl StreamBatchKey {
         param_offsets: &[usize],
         args: &[u64],
         blas_ops: &[BlasOpKey],
+        stream_events: &[(usize, usize, DagEvent)],
     ) -> bool {
         self.hash == hash
             && self.launches == launches
             && self.param_offsets == param_offsets
             && self.args == args
             && self.blas_ops == blas_ops
+            && self.stream_events == stream_events
     }
 }
 
@@ -511,6 +516,7 @@ impl GraphCache {
     /// Checks whether a batch containing `cuBLASLt` ops (or > `MAX_GRAPH_LAUNCHES` launches)
     /// matches a cached stream-captured graph and replays it, or requests capture on the 2nd
     /// exact sighting.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_stream_graph(
         &mut self,
         hash: u64,
@@ -518,6 +524,7 @@ impl GraphCache {
         param_offsets: &[usize],
         args: &[u64],
         blas_ops: &[BlasOpKey],
+        stream_events: &[(usize, usize, DagEvent)],
         stream: sys::CUstream,
     ) -> Result<StreamGraphAction> {
         let total_ops = launches.len().saturating_add(blas_ops.len());
@@ -527,11 +534,10 @@ impl GraphCache {
         {
             return Ok(StreamGraphAction::RunEager);
         }
-        if let Some(index) = self
-            .stream_entries
-            .iter()
-            .rposition(|e| e.key.matches(hash, launches, param_offsets, args, blas_ops))
-        {
+        if let Some(index) = self.stream_entries.iter().rposition(|e| {
+            e.key
+                .matches(hash, launches, param_offsets, args, blas_ops, stream_events)
+        }) {
             let entry = self.stream_entries.remove(index);
             // SAFETY: `entry.exec` is live and `stream` belongs to its context.
             #[allow(unsafe_code)]
@@ -659,6 +665,187 @@ impl Drop for GraphCache {
             // The entries are destroyed right after this; a failed bind leaves nothing better to
             // do.
             let _ = self.ctx.bind_to_thread();
+        }
+    }
+}
+
+struct OwnedStepGraph {
+    graph: sys::CUgraph,
+    exec: sys::CUgraphExec,
+}
+
+// SAFETY: `CUgraph` / `CUgraphExec` handles belong to `StepGraphPool`'s `DriverContext` and are
+// accessed exclusively under a `Mutex` on `CudaContext`.
+#[allow(unsafe_code)]
+unsafe impl Send for OwnedStepGraph {}
+
+impl Drop for OwnedStepGraph {
+    fn drop(&mut self) {
+        // SAFETY: Handles are owned by this entry and destroyed exactly once.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.exec.is_null() {
+                let _ = result::graph::exec_destroy(self.exec);
+                self.exec = ptr::null_mut();
+            }
+            if !self.graph.is_null() {
+                let _ = result::graph::destroy(self.graph);
+                self.graph = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Manages explicitly captured whole-step CUDA graphs owned by `tensa-graph::StepRunner`
+/// (`clade:DES-545` §2.2, `clade:PLAN-125` PR-6.1).
+pub(crate) struct StepGraphPool {
+    ctx: Arc<DriverContext>,
+    entries: HashMap<u64, OwnedStepGraph>,
+    next_id: u64,
+    capturing: bool,
+}
+
+// SAFETY: Access is serialized behind a `Mutex` on `CudaContext`.
+#[allow(unsafe_code)]
+unsafe impl Send for StepGraphPool {}
+
+impl fmt::Debug for StepGraphPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepGraphPool")
+            .field("active_graphs", &self.entries.len())
+            .field("capturing", &self.capturing)
+            .finish()
+    }
+}
+
+impl StepGraphPool {
+    pub(crate) fn new(ctx: Arc<DriverContext>) -> Self {
+        Self {
+            ctx,
+            entries: HashMap::new(),
+            next_id: 1,
+            capturing: false,
+        }
+    }
+
+    pub(crate) fn begin_capture(&mut self, stream: sys::CUstream) -> Result<()> {
+        if self.capturing {
+            return Err(BackendError::Execution(
+                "nested whole-step CUDA graph capture is not supported".to_owned(),
+            ));
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(driver("cuCtxSetCurrent"))?;
+        // SAFETY: `ctx` is bound and `stream` is valid; thread-local capture isolates other host
+        // threads while recording the full forward+backward+optimizer step.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuStreamBeginCapture_v2(
+                stream,
+                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+        }
+        .result()
+        .map_err(driver("cuStreamBeginCapture_v2"))?;
+        self.capturing = true;
+        Ok(())
+    }
+
+    pub(crate) fn end_capture(&mut self, stream: sys::CUstream) -> Result<u64> {
+        if !self.capturing {
+            return Err(BackendError::InvalidArgs {
+                kernel: "StepGraphPool::end_capture",
+                reason: "no active whole-step CUDA graph capture".to_owned(),
+            });
+        }
+        self.capturing = false;
+        self.ctx
+            .bind_to_thread()
+            .map_err(driver("cuCtxSetCurrent"))?;
+        let mut graph: sys::CUgraph = ptr::null_mut();
+        // SAFETY: `cuStreamBeginCapture_v2` succeeded earlier on `stream`.
+        #[allow(unsafe_code)]
+        unsafe { sys::cuStreamEndCapture(stream, &raw mut graph) }
+            .result()
+            .map_err(driver("cuStreamEndCapture"))?;
+        if graph.is_null() {
+            return Err(BackendError::Execution(
+                "cuStreamEndCapture returned null CUgraph".to_owned(),
+            ));
+        }
+        // SAFETY: `graph` is a valid captured CUDA graph.
+        #[allow(unsafe_code)]
+        let exec =
+            match unsafe { result::graph::instantiate(graph, sys::CUgraphInstantiate_flags(0)) } {
+                Ok(e) => e,
+                Err(err) => {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = result::graph::destroy(graph);
+                    }
+                    return Err(driver("cuGraphInstantiate")(err));
+                }
+            };
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.entries.insert(id, OwnedStepGraph { graph, exec });
+        Ok(id)
+    }
+
+    pub(crate) fn abort_capture(&mut self, stream: sys::CUstream) {
+        if !self.capturing {
+            return;
+        }
+        self.capturing = false;
+        if self.ctx.bind_to_thread().is_ok() {
+            let mut graph: sys::CUgraph = ptr::null_mut();
+            // SAFETY: Always end an in-progress stream capture and destroy the partial graph so
+            // `stream` returns cleanly to normal execution mode.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = sys::cuStreamEndCapture(stream, &raw mut graph);
+                if !graph.is_null() {
+                    let _ = result::graph::destroy(graph);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn replay(&self, handle: u64, stream: sys::CUstream) -> Result<()> {
+        if self.capturing {
+            return Err(BackendError::Execution(
+                "cannot replay whole-step CUDA graph while capture is active".to_owned(),
+            ));
+        }
+        let entry = self
+            .entries
+            .get(&handle)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "StepGraphPool::replay",
+                reason: format!("unknown step graph handle {handle}"),
+            })?;
+        self.ctx
+            .bind_to_thread()
+            .map_err(driver("cuCtxSetCurrent"))?;
+        // SAFETY: `entry.exec` is live and `stream` belongs to `self.ctx`.
+        #[allow(unsafe_code)]
+        unsafe { result::graph::launch(entry.exec, stream) }.map_err(driver("cuGraphLaunch"))
+    }
+
+    pub(crate) fn destroy(&mut self, handle: u64) {
+        if self.entries.contains_key(&handle) {
+            let _ = self.ctx.bind_to_thread();
+            self.entries.remove(&handle);
+        }
+    }
+}
+
+impl Drop for StepGraphPool {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let _ = self.ctx.bind_to_thread();
+            self.entries.clear();
         }
     }
 }

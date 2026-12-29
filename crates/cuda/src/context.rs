@@ -2,8 +2,12 @@
 //! [`tensa_core::Backend`] implementation (`clade:RFC-109`, `clade:DES-439`).
 
 use std::{
+    collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, atomic::AtomicUsize},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use cudarc::driver::{
@@ -11,14 +15,15 @@ use cudarc::driver::{
 };
 use tensa_core::{
     Backend, BackendError, BatchOptions, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
-    DeviceView, GemmDescriptor, KernelLibrary, Placement, ResidencySet, Result,
+    DeviceView, GemmDescriptor, KernelLibrary, PinnedHostBuffer, PinnedHostStorage, Placement,
+    ResidencySet, Result, record_d2h_sync,
 };
 
 use crate::{
     batch::{BatchStorage, CommandBatch},
     buffer::{Allocation, CudaBuffer, CudaView},
     cublaslt::CublasLtFp8,
-    graph::GraphCache,
+    graph::{GraphCache, StepGraphPool},
     library,
 };
 
@@ -400,18 +405,336 @@ impl Drop for StreamSyncEvents {
     }
 }
 
+/// Page-locked portable host buffer backed by `cuMemHostAlloc(CU_MEMHOSTALLOC_PORTABLE)`
+/// for zero-stall asynchronous H2D / D2H DMA on `transfer_stream` (`clade:DES-545` §2.1).
+///
+/// Tracks an optional in-flight transfer completion [`CudaStreamEvent`] so mutable host writes
+/// (`as_mut_bytes`) and teardown (`Drop` -> `cuMemFreeHost`) automatically synchronize any pending
+/// H2D DMA before touching or freeing the page-locked allocation.
+struct CudaPinnedStorage {
+    ctx: Arc<DriverContext>,
+    ptr: *mut u8,
+    len: usize,
+    in_flight_h2d: Mutex<Option<CudaStreamEvent>>,
+}
+
+// SAFETY: `CudaPinnedStorage` owns an exclusive page-locked host allocation freed only on `Drop`,
+// and protects its in-flight DMA fence behind a `Mutex`.
+#[allow(unsafe_code)]
+unsafe impl Send for CudaPinnedStorage {}
+// SAFETY: `&CudaPinnedStorage` exposes only immutable byte reads (race-free with concurrent GPU
+// DMA reads) and records DMA fences under `in_flight_h2d: Mutex<...>`.
+#[allow(unsafe_code)]
+unsafe impl Sync for CudaPinnedStorage {}
+
+impl fmt::Debug for CudaPinnedStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaPinnedStorage")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CudaPinnedStorage {
+    fn alloc(ctx: Arc<DriverContext>, len: usize) -> Result<Self> {
+        ctx.bind_to_thread()
+            .map_err(|err| BackendError::Allocation(format!("cuCtxSetCurrent failed: {err}")))?;
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `ctx` is bound; allocates `len > 0` portable page-locked host bytes.
+        #[allow(unsafe_code)]
+        let st =
+            unsafe { sys::cuMemHostAlloc(&raw mut raw_ptr, len, sys::CU_MEMHOSTALLOC_PORTABLE) };
+        if st != sys::CUresult::CUDA_SUCCESS || raw_ptr.is_null() {
+            return Err(BackendError::Allocation(format!(
+                "cuMemHostAlloc(PORTABLE, {len} B) failed: {st:?}"
+            )));
+        }
+        // SAFETY: `raw_ptr` is newly allocated for `len` writable bytes.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::write_bytes(raw_ptr.cast::<u8>(), 0, len);
+        }
+        Ok(Self {
+            ctx,
+            ptr: raw_ptr.cast::<u8>(),
+            len,
+            in_flight_h2d: Mutex::new(None),
+        })
+    }
+
+    fn record_in_flight_h2d(&self, ev: CudaStreamEvent) -> Result<()> {
+        let mut guard = self.in_flight_h2d.lock().map_err(|_| {
+            BackendError::Execution("CudaPinnedStorage in-flight mutex poisoned".to_owned())
+        })?;
+        *guard = Some(ev);
+        Ok(())
+    }
+
+    fn wait_in_flight_h2d(&self) {
+        if let Ok(mut guard) = self.in_flight_h2d.lock()
+            && let Some(ev) = guard.take()
+        {
+            let _ = ev.synchronize();
+        }
+    }
+}
+
+impl PinnedHostStorage for CudaPinnedStorage {
+    fn len_bytes(&self) -> usize {
+        self.len
+    }
+
+    fn is_page_locked(&self) -> bool {
+        true
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` owns `self.len` initialized bytes for the lifetime of `self`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr, self.len)
+        }
+    }
+
+    fn as_mut_bytes(&mut self) -> &mut [u8] {
+        // Ensure any in-flight H2D DMA reading `self.ptr` finishes before mutating host bytes.
+        self.wait_in_flight_h2d();
+        // SAFETY: exclusive `&mut self` access over `self.len` initialized bytes with no pending
+        // DMA readers.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr, self.len)
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for CudaPinnedStorage {
+    fn drop(&mut self) {
+        self.wait_in_flight_h2d();
+        if !self.ptr.is_null() && self.ctx.bind_to_thread().is_ok() {
+            // SAFETY: `self.ptr` was allocated via `cuMemHostAlloc`, all pending H2D DMA readers
+            // have completed, and it has not yet been freed.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = sys::cuMemFreeHost(self.ptr.cast::<std::ffi::c_void>());
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII guard returned by [`CudaContext::begin_step_capture`]; automatically aborts capture on
+/// drop if [`CudaContext::end_step_capture`] was not called so the compute stream never remains
+/// stuck in capture mode (`clade:DES-545` §2.2, `clade:PLAN-125` PR-6.1).
+pub struct StepCaptureGuard<'a> {
+    ctx: &'a CudaContext,
+    active: bool,
+}
+
+impl fmt::Debug for StepCaptureGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepCaptureGuard")
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
+impl Drop for StepCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.ctx.abort_step_graph_capture();
+        }
+    }
+}
+
+/// Manages lightweight `CUevent` completion tokens backing `CachingAllocator`'s event-tagged
+/// deferred free list (`clade:DES-545` §2.2).
+struct CompletionEventPool {
+    ctx: Arc<DriverContext>,
+    events: HashMap<u64, sys::CUevent>,
+    next_token: u64,
+}
+
+// SAFETY: Access is serialized behind a `Mutex` on `CudaContext`.
+#[allow(unsafe_code)]
+unsafe impl Send for CompletionEventPool {}
+
+impl CompletionEventPool {
+    fn new(ctx: Arc<DriverContext>) -> Self {
+        Self {
+            ctx,
+            events: HashMap::new(),
+            next_token: 1,
+        }
+    }
+
+    fn record(&mut self, stream: sys::CUstream) -> Result<u64> {
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let mut ev: sys::CUevent = std::ptr::null_mut();
+        let flags = sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32;
+        // SAFETY: `ctx` is bound and `stream` is valid.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuEventCreate(&raw mut ev, flags)
+                .result()
+                .map_err(|err| BackendError::Execution(format!("cuEventCreate failed: {err}")))?;
+            if let Err(err) = sys::cuEventRecord(ev, stream).result() {
+                let _ = sys::cuEventDestroy_v2(ev);
+                return Err(BackendError::Execution(format!(
+                    "cuEventRecord failed: {err}"
+                )));
+            }
+        }
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.events.insert(token, ev);
+        Ok(token)
+    }
+
+    fn is_ready(&mut self, token: u64) -> bool {
+        let Some(&ev) = self.events.get(&token) else {
+            return true;
+        };
+        if self.ctx.bind_to_thread().is_err() {
+            return false;
+        }
+        // SAFETY: `ev` is a live `CUevent` owned by `self.events`.
+        #[allow(unsafe_code)]
+        let st = unsafe { sys::cuEventQuery(ev) };
+        if st == sys::CUresult::CUDA_SUCCESS {
+            if let Some(owned) = self.events.remove(&token) {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cuEventDestroy_v2(owned);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_event(&mut self, token: u64) -> Option<sys::CUevent> {
+        self.events.remove(&token)
+    }
+
+    fn reinsert_event(&mut self, token: u64, ev: sys::CUevent) {
+        self.events.insert(token, ev);
+    }
+}
+
+impl Drop for CompletionEventPool {
+    fn drop(&mut self) {
+        if !self.events.is_empty() && self.ctx.bind_to_thread().is_ok() {
+            for (_, ev) in self.events.drain() {
+                if !ev.is_null() {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventDestroy_v2(ev);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Auxiliary CUDA streams and lightweight non-timing events enabling true multi-stream
+/// fork/join concurrency (`parallel_branch_begin` / `next` / `join`) for both eager submission
+/// and CUDA Graph stream capture (including concurrent `cuBLASLt` GEMMs).
+pub(crate) struct BranchStreams {
+    ctx: Arc<DriverContext>,
+    pub(crate) aux: [Arc<CudaStream>; 3],
+    pub(crate) fork_event: sys::CUevent,
+    pub(crate) join_events: [sys::CUevent; 3],
+}
+
+// SAFETY: `CUstream` / `CUevent` handles belong to `ctx` and are used only on the single owning
+// `CommandBatch::submit_eager` stream submission path.
+#[allow(unsafe_code)]
+unsafe impl Send for BranchStreams {}
+#[allow(unsafe_code)]
+unsafe impl Sync for BranchStreams {}
+
+impl BranchStreams {
+    fn new(ctx: Arc<DriverContext>) -> Result<Self> {
+        let aux = [
+            ctx.new_stream().map_err(creation("cuStreamCreate(aux0)"))?,
+            ctx.new_stream().map_err(creation("cuStreamCreate(aux1)"))?,
+            ctx.new_stream().map_err(creation("cuStreamCreate(aux2)"))?,
+        ];
+        let flags = sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32;
+        let mut fork_event = std::ptr::null_mut();
+        let mut join_events = [std::ptr::null_mut(); 3];
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuEventCreate(&raw mut fork_event, flags)
+                .result()
+                .map_err(creation("cuEventCreate(fork)"))?;
+            for ev in &mut join_events {
+                if let Err(err) = sys::cuEventCreate(ev, flags).result() {
+                    let _ = sys::cuEventDestroy_v2(fork_event);
+                    for prev in &join_events {
+                        if !prev.is_null() {
+                            let _ = sys::cuEventDestroy_v2(*prev);
+                        }
+                    }
+                    return Err(creation("cuEventCreate(join)")(err));
+                }
+            }
+        }
+        Ok(Self {
+            ctx,
+            aux,
+            fork_event,
+            join_events,
+        })
+    }
+}
+
+impl Drop for BranchStreams {
+    fn drop(&mut self) {
+        if self.ctx.bind_to_thread().is_ok() {
+            #[allow(unsafe_code)]
+            unsafe {
+                if !self.fork_event.is_null() {
+                    let _ = sys::cuEventDestroy_v2(self.fork_event);
+                    self.fork_event = std::ptr::null_mut();
+                }
+                for ev in &mut self.join_events {
+                    if !ev.is_null() {
+                        let _ = sys::cuEventDestroy_v2(*ev);
+                        *ev = std::ptr::null_mut();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shared NVIDIA CUDA execution context: compute stream, dedicated async transfer stream,
 /// `cuBLASLt` Tensor Core handle, pinned H2D staging ring, and CUDA graph cache.
 pub struct CudaContext {
     // Dropped first: the cached graphs reference loaded modules' functions.
     graphs: Arc<Mutex<GraphCache>>,
+    step_graphs: Mutex<StepGraphPool>,
+    completion_events: Mutex<CompletionEventPool>,
+    step_capturing: Arc<AtomicBool>,
     batch_pool: Arc<Mutex<Option<BatchStorage>>>,
     cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
     pinned_ring: Mutex<PinnedStagingRing>,
     sync_events: StreamSyncEvents,
+    branch_streams: Arc<BranchStreams>,
     ctx: Arc<DriverContext>,
     stream: Arc<CudaStream>,
     transfer_stream: Arc<CudaStream>,
+    ordinal: usize,
     cublaslt_enabled: bool,
     allow_tf32: bool,
     device_name: String,
@@ -524,19 +847,25 @@ impl CudaContext {
             Err(_) => compute_capability.0 >= 8,
         };
         let sync_events = StreamSyncEvents::new(Arc::clone(&ctx))?;
+        let branch_streams = Arc::new(BranchStreams::new(Arc::clone(&ctx))?);
         let pinned_ring = Mutex::new(PinnedStagingRing::empty(Arc::clone(&ctx)));
         Ok(Self {
             graphs: Arc::new(Mutex::new(GraphCache::new(
                 Arc::clone(&ctx),
                 graphs_enabled,
             ))),
+            step_graphs: Mutex::new(StepGraphPool::new(Arc::clone(&ctx))),
+            completion_events: Mutex::new(CompletionEventPool::new(Arc::clone(&ctx))),
+            step_capturing: Arc::new(AtomicBool::new(false)),
             batch_pool: Arc::new(Mutex::new(None)),
             cublaslt: Arc::new(Mutex::new(None)),
             pinned_ring,
             sync_events,
+            branch_streams,
             ctx,
             stream,
             transfer_stream,
+            ordinal,
             cublaslt_enabled,
             allow_tf32,
             device_name,
@@ -809,6 +1138,7 @@ impl CudaContext {
         };
         handle.gemm_general(
             &self.stream,
+            0,
             a.device_ptr(),
             b.device_ptr(),
             None,
@@ -923,31 +1253,49 @@ impl CudaContext {
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::InvalidArgs`] on range overflow or a CUDA driver error.
+    /// Returns [`BackendError::InvalidArgs`] on range overflow,
+    /// [`BackendError::UnexpectedHostSync`] under strict `SyncAuditMode::Error`, or a CUDA driver
+    /// error.
     pub fn read_device_bytes_async(
         &self,
         buf: &CudaBuffer,
         byte_offset: usize,
         dst: &mut [u8],
     ) -> Result<CudaStreamEvent> {
+        self.read_device_bytes_async_checked(
+            buf,
+            byte_offset,
+            dst,
+            "CudaContext::read_device_bytes_async",
+        )
+    }
+
+    fn read_device_bytes_async_checked(
+        &self,
+        buf: &CudaBuffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+        caller: &'static str,
+    ) -> Result<CudaStreamEvent> {
         if !dst.is_empty() {
             let end =
                 byte_offset
                     .checked_add(dst.len())
                     .ok_or_else(|| BackendError::InvalidArgs {
-                        kernel: "CudaContext::read_device_bytes_async",
+                        kernel: caller,
                         reason: "byte range overflow".to_owned(),
                     })?;
             if end > buf.len_bytes() {
                 return Err(BackendError::InvalidArgs {
-                    kernel: "CudaContext::read_device_bytes_async",
+                    kernel: caller,
                     reason: format!("range {byte_offset}..{end} exceeds {}", buf.len_bytes()),
                 });
             }
+            let src_ptr = buf.slice(byte_offset, dst.len())?.device_ptr();
+            record_d2h_sync(dst.len(), caller)?;
             self.ctx
                 .bind_to_thread()
                 .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
-            let src_ptr = buf.slice(byte_offset, dst.len())?.device_ptr();
             // SAFETY: `src_ptr` is bounds-checked within `buf`; `dst` is valid for `dst.len()`
             // writable bytes; `transfer_stream` belongs to this bound CUDA context.
             #[allow(unsafe_code)]
@@ -963,6 +1311,66 @@ impl CudaContext {
             .map_err(|e| BackendError::Execution(format!("cuMemcpyDtoHAsync_v2 failed: {e}")))?;
         }
         self.record_transfer_event()
+    }
+
+    fn read_device_bytes_sync_checked(
+        &self,
+        buf: &CudaBuffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+        caller: &'static str,
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = byte_offset
+            .checked_add(dst.len())
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: caller,
+                reason: "byte range overflow".to_owned(),
+            })?;
+        if end > buf.len_bytes() {
+            return Err(BackendError::InvalidArgs {
+                kernel: caller,
+                reason: format!(
+                    "range {byte_offset}..{end} exceeds buffer capacity {} bytes",
+                    buf.len_bytes()
+                ),
+            });
+        }
+        if buf.allocation().placement() == Placement::Host {
+            let bytes = buf.as_bytes()?;
+            let Some(slot) = bytes.get(byte_offset..end) else {
+                return Err(BackendError::InvalidArgs {
+                    kernel: caller,
+                    reason: format!("range {byte_offset}..{end} out of bounds"),
+                });
+            };
+            record_d2h_sync(dst.len(), caller)?;
+            dst.copy_from_slice(slot);
+            return Ok(());
+        }
+        let ptr = buf
+            .view()
+            .device_ptr()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: caller,
+                reason: "device pointer offset overflow".to_owned(),
+            })?;
+        record_d2h_sync(dst.len(), caller)?;
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        // SAFETY: `buf` owns a live device allocation covering `byte_offset..end`, caller has
+        // synchronized prior GPU writes, and `dst` is a valid writable host slice of `dst.len()`.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast::<std::ffi::c_void>(), ptr, dst.len())
+        }
+        .result()
+        .map_err(|err| BackendError::Execution(format!("cuMemcpyDtoH failed: {err}")))?;
+        Ok(())
     }
 
     /// Blocks until all in-flight asynchronous transfers on `transfer_stream` finish.
@@ -1027,6 +1435,49 @@ impl CudaContext {
             module,
             source_bytes: source.len(),
         })
+    }
+
+    /// Begins explicit whole-step CUDA Graph stream capture on the compute stream, returning an
+    /// RAII [`StepCaptureGuard`] that automatically aborts capture on error/early-return
+    /// (`clade:DES-545` §2.2, `clade:PLAN-125` PR-6.1).
+    ///
+    /// # Errors
+    /// Propagates driver capture errors.
+    pub fn begin_step_capture(&self) -> Result<StepCaptureGuard<'_>> {
+        <Self as Backend>::begin_step_graph_capture(self)?;
+        Ok(StepCaptureGuard {
+            ctx: self,
+            active: true,
+        })
+    }
+
+    /// Ends an active whole-step CUDA Graph capture started by [`Self::begin_step_capture`],
+    /// instantiates the executable graph, and returns its opaque handle.
+    ///
+    /// # Errors
+    /// Propagates stream-end or graph-instantiation driver errors.
+    pub fn end_step_capture(&self, mut guard: StepCaptureGuard<'_>) -> Result<u64> {
+        if !std::ptr::eq(self, guard.ctx) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CudaContext::end_step_capture",
+                reason: "StepCaptureGuard belongs to a different CudaContext".to_owned(),
+            });
+        }
+        guard.active = false;
+        <Self as Backend>::end_step_graph_capture(self)
+    }
+
+    /// Replays a previously captured whole-step executable graph handle on the compute stream.
+    ///
+    /// # Errors
+    /// Propagates driver launch errors or invalid handle errors.
+    pub fn replay_step_graph(&self, handle: u64) -> Result<()> {
+        <Self as Backend>::replay_step_graph(self, handle)
+    }
+
+    /// Destroys a previously captured whole-step executable graph handle.
+    pub fn destroy_step_graph(&self, handle: u64) {
+        <Self as Backend>::destroy_step_graph(self, handle);
     }
 }
 
@@ -1419,18 +1870,51 @@ impl Backend for CudaContext {
         byte_offset: usize,
         dst: &mut [u8],
     ) -> Result<()> {
-        if dst.is_empty() {
+        self.read_device_bytes_sync_checked(
+            buf,
+            byte_offset,
+            dst,
+            "CudaContext::read_device_bytes_at",
+        )
+    }
+
+    fn open_ordinal(ordinal: usize) -> Result<Self> {
+        Self::with_ordinal(ordinal)
+    }
+
+    fn device_ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    fn alloc_pinned_host(&self, byte_len: usize) -> Result<PinnedHostBuffer> {
+        if byte_len == 0 {
+            return Ok(PinnedHostBuffer::zeroed_pageable(0));
+        }
+        let storage = CudaPinnedStorage::alloc(Arc::clone(&self.ctx), byte_len)?;
+        Ok(PinnedHostBuffer::from_storage(Box::new(storage)))
+    }
+
+    fn write_device_bytes_pinned_async(
+        &self,
+        buf: &mut CudaBuffer,
+        byte_offset: usize,
+        src: &PinnedHostBuffer,
+        byte_len: usize,
+    ) -> Result<()> {
+        let slice = src.slice_checked(byte_len, "CudaContext::write_device_bytes_pinned_async")?;
+        if slice.is_empty() {
             return Ok(());
         }
-        let end = byte_offset
-            .checked_add(dst.len())
-            .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "CudaContext::read_device_bytes_at",
-                reason: "byte range overflow".to_owned(),
-            })?;
+        let end =
+            byte_offset
+                .checked_add(slice.len())
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "CudaContext::write_device_bytes_pinned_async",
+                    reason: "byte range overflow".to_owned(),
+                })?;
         if end > buf.len_bytes() {
             return Err(BackendError::InvalidArgs {
-                kernel: "CudaContext::read_device_bytes_at",
+                kernel: "CudaContext::write_device_bytes_pinned_async",
                 reason: format!(
                     "range {byte_offset}..{end} exceeds buffer capacity {} bytes",
                     buf.len_bytes()
@@ -1438,36 +1922,82 @@ impl Backend for CudaContext {
             });
         }
         if buf.allocation().placement() == Placement::Host {
-            let bytes = buf.as_bytes()?;
-            let Some(slot) = bytes.get(byte_offset..end) else {
+            let bytes = buf.as_mut_bytes()?;
+            let Some(slot) = bytes.get_mut(byte_offset..end) else {
                 return Err(BackendError::InvalidArgs {
-                    kernel: "CudaContext::read_device_bytes_at",
+                    kernel: "CudaContext::write_device_bytes_pinned_async",
                     reason: format!("range {byte_offset}..{end} out of bounds"),
                 });
             };
-            dst.copy_from_slice(slot);
+            slot.copy_from_slice(slice);
             return Ok(());
         }
-        self.ctx
-            .bind_to_thread()
-            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        let Some(cuda_pinned) = src.downcast_storage_ref::<CudaPinnedStorage>() else {
+            return <Self as Backend>::write_device_bytes_async(self, buf, byte_offset, slice);
+        };
         let ptr = buf
             .view()
             .device_ptr()
             .checked_add(byte_offset as u64)
             .ok_or_else(|| BackendError::InvalidArgs {
-                kernel: "CudaContext::read_device_bytes_at",
+                kernel: "CudaContext::write_device_bytes_pinned_async",
                 reason: "device pointer offset overflow".to_owned(),
             })?;
-        // SAFETY: `buf` owns a live device allocation covering `byte_offset..end`, caller has
-        // synchronized prior GPU writes, and `dst` is a valid writable host slice of `dst.len()`.
+        self.ctx
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        // SAFETY: `cuda_pinned` is page-locked (`CU_MEMHOSTALLOC_PORTABLE`) and valid for
+        // `slice.len()` bytes; `ptr` is bounds-checked within `buf`; we record a completion fence
+        // into `cuda_pinned` immediately after launch so `as_mut_bytes` / `Drop` cannot race with
+        // in-flight H2D DMA.
         #[allow(unsafe_code)]
         unsafe {
-            sys::cuMemcpyDtoH_v2(dst.as_mut_ptr().cast::<std::ffi::c_void>(), ptr, dst.len())
+            sys::cuMemcpyHtoDAsync_v2(
+                ptr,
+                slice.as_ptr().cast::<std::ffi::c_void>(),
+                slice.len(),
+                self.transfer_stream.cu_stream(),
+            )
         }
         .result()
-        .map_err(|err| BackendError::Execution(format!("cuMemcpyDtoH failed: {err}")))?;
+        .map_err(|err| {
+            BackendError::Execution(format!("cuMemcpyHtoDAsync_v2(pinned) failed: {err}"))
+        })?;
+        let fence = self.record_transfer_event()?;
+        cuda_pinned.record_in_flight_h2d(fence)?;
         Ok(())
+    }
+
+    fn read_device_bytes_pinned_async(
+        &self,
+        buf: &CudaBuffer,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuffer,
+        byte_len: usize,
+    ) -> Result<()> {
+        let is_pinned = dst.is_page_locked();
+        let slice =
+            dst.slice_mut_checked(byte_len, "CudaContext::read_device_bytes_pinned_async")?;
+        if slice.is_empty() {
+            return Ok(());
+        }
+        if buf.allocation().placement() == Placement::Host || !is_pinned {
+            return self.read_device_bytes_sync_checked(
+                buf,
+                byte_offset,
+                slice,
+                "CudaContext::read_device_bytes_pinned_async",
+            );
+        }
+        // Synchronize the pinned D2H transfer event before releasing `&mut PinnedHostBuffer` back
+        // to safe callers (preserves full pinned-DMA PCIe throughput with zero data races).
+        let event = self.read_device_bytes_async_checked(
+            buf,
+            byte_offset,
+            slice,
+            "CudaContext::read_device_bytes_pinned_async",
+        )?;
+        event.synchronize()
     }
 
     fn alloc_filled_u32_buffer(
@@ -1559,7 +2089,9 @@ impl Backend for CudaContext {
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
         Ok(CommandBatch::new(
             Arc::clone(&self.stream),
+            Arc::clone(&self.branch_streams),
             Arc::clone(&self.graphs),
+            Arc::clone(&self.step_capturing),
             Arc::clone(&self.batch_pool),
             Arc::clone(&self.cublaslt),
             self.compute_capability,
@@ -1567,6 +2099,117 @@ impl Backend for CudaContext {
             self.allow_tf32,
             opts,
         ))
+    }
+
+    fn supports_whole_step_graph(&self) -> bool {
+        true
+    }
+
+    fn begin_step_graph_capture(&self) -> Result<()> {
+        let mut pool = self
+            .step_graphs
+            .lock()
+            .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        pool.begin_capture(self.stream.cu_stream())?;
+        self.step_capturing.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn end_step_graph_capture(&self) -> Result<u64> {
+        let mut pool = self
+            .step_graphs
+            .lock()
+            .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        let res = pool.end_capture(self.stream.cu_stream());
+        // Clear `step_capturing` ONLY after `cuStreamEndCapture` completes while still holding the
+        // `step_graphs` lock so concurrent batches cannot race into nested capture.
+        self.step_capturing.store(false, Ordering::Release);
+        res
+    }
+
+    fn abort_step_graph_capture(&self) {
+        if let Ok(mut pool) = self.step_graphs.lock() {
+            pool.abort_capture(self.stream.cu_stream());
+            self.step_capturing.store(false, Ordering::Release);
+        } else {
+            self.step_capturing.store(false, Ordering::Release);
+        }
+    }
+
+    fn replay_step_graph(&self, handle: u64) -> Result<()> {
+        let pool = self
+            .step_graphs
+            .lock()
+            .map_err(|_| BackendError::Execution("step_graphs mutex poisoned".to_owned()))?;
+        pool.replay(handle, self.stream.cu_stream())
+    }
+
+    fn destroy_step_graph(&self, handle: u64) {
+        if let Ok(mut pool) = self.step_graphs.lock() {
+            pool.destroy(handle);
+        }
+    }
+
+    fn record_completion_token(&self) -> Result<u64> {
+        // Never record standalone pool events while capturing a CUDA graph.
+        if self.step_capturing.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let mut pool = self
+            .completion_events
+            .lock()
+            .map_err(|_| BackendError::Execution("completion_events mutex poisoned".to_owned()))?;
+        pool.record(self.stream.cu_stream())
+    }
+
+    fn is_completion_token_ready(&self, token: u64) -> bool {
+        if token == 0 {
+            return true;
+        }
+        self.completion_events
+            .lock()
+            .is_ok_and(|mut pool| pool.is_ready(token))
+    }
+
+    fn wait_completion_token(&self, token: u64) -> Result<()> {
+        if token == 0 {
+            return Ok(());
+        }
+        // Take the event handle under the mutex and release the lock BEFORE blocking in
+        // `cuEventSynchronize` so other threads can record/poll events without contention.
+        let ev = {
+            let mut pool = self.completion_events.lock().map_err(|_| {
+                BackendError::Execution("completion_events mutex poisoned".to_owned())
+            })?;
+            pool.take_event(token)
+        };
+        let Some(ev) = ev else {
+            return Ok(());
+        };
+        if let Err(err) = self.ctx.bind_to_thread() {
+            // Re-insert so the event handle is never leaked on bind failure.
+            if let Ok(mut pool) = self.completion_events.lock() {
+                pool.reinsert_event(token, ev);
+            }
+            return Err(BackendError::Execution(format!(
+                "cuCtxSetCurrent failed: {err}"
+            )));
+        }
+        // SAFETY: `ev` was exclusively removed from `completion_events`, `self.ctx` is bound, and
+        // `ev` is destroyed unconditionally.
+        #[allow(unsafe_code)]
+        let res = unsafe {
+            let sync_res = sys::cuEventSynchronize(ev).result();
+            let _ = sys::cuEventDestroy_v2(ev);
+            sync_res
+        };
+        res.map_err(|err| BackendError::Execution(format!("cuEventSynchronize failed: {err}")))
+    }
+
+    fn synchronize_device(&self) -> Result<()> {
+        self.stream
+            .synchronize()
+            .map_err(|err| BackendError::Execution(format!("cuStreamSynchronize failed: {err}")))
     }
 
     fn wire_buffers(&self, buffers: &[&CudaBuffer]) -> Result<CudaResidencySet> {

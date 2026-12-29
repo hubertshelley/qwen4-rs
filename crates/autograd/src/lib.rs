@@ -4,17 +4,28 @@
 #![forbid(unsafe_code)]
 
 pub mod adaln;
+pub mod amp;
+pub mod anomaly;
 pub mod audio;
 pub mod context;
 pub mod conv_pool;
 pub mod custom;
 pub mod error;
+pub mod families;
+pub mod fp8;
 pub mod fused_blocks;
+pub mod moe;
 pub mod norm_seq;
 pub mod pool_grid;
+pub mod qat;
 pub mod variable;
 
 pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
+pub use amp::{autocast_compute_dtype, autocast_var, cached_autocast_tensor, clear_autocast_cache};
+pub use anomaly::{
+    AnomalyDetectGuard, check_tensor_finite, detect_anomaly, is_anomaly_detection_enabled,
+    set_anomaly_detection,
+};
 pub use audio::{
     FusedAdaIn1dFn, FusedAdaIn1dLeakyReluFn, FusedSnake1dFn, FusedStftFn, MelSpecConfig, adain1d,
     mel_spectrogram, multi_res_stft_loss, snake1d,
@@ -29,10 +40,18 @@ pub use custom::{
     apply_custom,
 };
 pub use error::{AutogradError, Result};
-pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
-pub use norm_seq::{
-    MoeOutput, batch_norm, dora_linear, fake_quantize_ste, group_norm, gru_forward, layer_norm,
-    lstm_forward, moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general,
-    selective_scan_ssm, spectral_norm, stft_diff, swiglu, weight_norm,
+pub use families::{
+    axial_rope_2d, clamp_act, gdn_chunked, hc_mix, mamba2_chunked_ssd, mamba2_conv1d_silu,
+    mamba2_grouped_rmsnorm_gated, partial_rope, qsa_sparse_attn,
 };
+pub use fp8::{Fp8LinearConfig, Fp8LinearState, Fp8ScaleSnapshot, LinearFp8Fn, linear_fp8};
+pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
+pub use moe::{GroupedMoeOutput, MoeActivation, grouped_moe_ffn};
+pub use norm_seq::{
+    MoeOutput, batch_norm, dora_linear, group_norm, gru_forward, layer_norm, lstm_forward,
+    moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general, selective_scan_ssm,
+    spectral_norm, stft_diff, swiglu, weight_norm,
+};
+pub use qat::{FusedGroupQatSteFn, fake_quantize_group_ste, fake_quantize_ste};
+pub use tensa_ops::{QatScheme, TrainBackend};
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};

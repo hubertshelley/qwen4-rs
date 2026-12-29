@@ -7944,6 +7944,7 @@ dependencies = [
  "tensa-cpu",
  "tensa-cuda",
  "tensa-data",
+ "tensa-dist",
  "tensa-graph",
  "tensa-guidance",
  "tensa-import",
@@ -8013,9 +8014,12 @@ name = "tensa-autograd"
 version = "0.17.1"
 dependencies = [
  "anyhow",
+ "serde_json",
+ "tempfile",
  "tensa-conformance",
  "tensa-core",
  "tensa-cpu",
+ "tensa-cuda",
  "tensa-metal",
  "tensa-ops",
  "tensa-tensor",
@@ -8096,9 +8100,13 @@ name = "tensa-conformance"
 version = "0.17.1"
 dependencies = [
  "anyhow",
+ "half",
  "serde",
  "serde_json",
  "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-ops",
 ]
 
 [[package]]
@@ -8179,11 +8187,33 @@ dependencies = [
  "hound",
  "image",
  "lance",
+ "parquet",
+ "rayon",
  "serde",
  "serde_json",
+ "symphonia 0.5.5",
  "tempfile",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-tensor",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "tensa-dist"
+version = "0.17.1"
+dependencies = [
+ "libloading",
+ "serde",
+ "serde_json",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-nn",
+ "tensa-optim",
+ "tensa-tensor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8329,13 +8359,16 @@ version = "0.17.1"
 dependencies = [
  "anyhow",
  "blake3",
+ "half",
  "rayon",
+ "tempfile",
  "tensa-autograd",
  "tensa-conformance",
  "tensa-core",
  "tensa-cpu",
  "tensa-cuda",
  "tensa-metal",
+ "tensa-ops",
  "tensa-tensor",
  "thiserror 2.0.21",
 ]
@@ -8382,6 +8415,7 @@ dependencies = [
  "tensa-autograd",
  "tensa-core",
  "tensa-cpu",
+ "tensa-graph",
  "tensa-metal",
  "tensa-nn",
  "tensa-optim",
@@ -8592,6 +8626,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-nn",
+ "tensa-ops",
  "tensa-tensor",
  "thiserror 2.0.21",
 ]

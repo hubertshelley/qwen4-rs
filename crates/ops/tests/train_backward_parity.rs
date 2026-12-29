@@ -2044,3 +2044,455 @@ fn test_should_match_fp64_reference_for_causal_lm_forward_helpers() {
          (lse={lse_err:.6}) | sdpa_decode={dec_err:.6}"
     );
 }
+
+#[test]
+fn test_should_match_sdpa_fa2_bwd_large_causal_gqa_with_and_without_lse() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0xFA20_B00D);
+
+    // Non-multiple-of-64 sequence lengths (`137` for serial GQA FA2, `263` for SPLIT_H GQA FA2)
+    // test both interior full-valid tiles and boundary causal masked tiles across `d64` and `d128`,
+    // with `has_lse=0`, `has_lse=1`, and `accumulate_kv=1`.
+    for (label, s, nh, kvh, hd) in [
+        (
+            "FA2_Causal_GQA_d64_s137",
+            137_usize,
+            8_usize,
+            2_usize,
+            64_usize,
+        ),
+        (
+            "FA2_Causal_GQA_d128_s137",
+            137_usize,
+            8_usize,
+            2_usize,
+            128_usize,
+        ),
+        (
+            "FA2_Causal_GQA_SplitH_d64_s263",
+            263_usize,
+            8_usize,
+            2_usize,
+            64_usize,
+        ),
+        (
+            "FA2_Causal_GQA_SplitH_d128_s263",
+            263_usize,
+            8_usize,
+            2_usize,
+            128_usize,
+        ),
+    ] {
+        let q = rng.bf16_vec(s * nh * hd, 0.45);
+        let k = rng.bf16_vec(s * kvh * hd, 0.45);
+        let v = rng.bf16_vec(s * kvh * hd, 0.45);
+        let do_in = rng.bf16_vec(s * nh * hd, 0.45);
+        let scale = (hd as f32).sqrt().recip();
+
+        let p_base = SdpaBwdParams {
+            q_len: s as u32,
+            kv_len: s as u32,
+            n_heads: nh as u32,
+            kv_heads: kvh as u32,
+            head_dim: hd as u32,
+            mask_mode: SdpaMaskMode::Causal as u32,
+            split_or_window: 0,
+            accumulate_kv: 0,
+            scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let (o_bf16, exp_dq, exp_dk, exp_dv) = cpu_sdpa_fwd_and_bwd(&q, &k, &v, &do_in, &p_base);
+
+        let buf_q = dev.buffer_from_slice(&q).unwrap();
+        let buf_k = dev.buffer_from_slice(&k).unwrap();
+        let buf_v = dev.buffer_from_slice(&v).unwrap();
+        let buf_do = dev.buffer_from_slice(&do_in).unwrap();
+        let buf_o_ref = dev.buffer_from_slice(&o_bf16).unwrap();
+
+        // Case A: backward-only (`has_lse = 0`) recomputes LSE internally
+        {
+            let buf_dq = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_lse = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_delta = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dk = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dv = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+
+            let mut batch = dev.begin_batch().unwrap();
+            ops.sdpa_bwd_dq_lse_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o_ref.view(),
+                buf_do.view(),
+                buf_dq.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                &p_base,
+            )
+            .unwrap();
+            batch.barrier().unwrap();
+            ops.sdpa_bwd_dkv_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_do.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk.view(),
+                buf_dv.view(),
+                &p_base,
+            )
+            .unwrap();
+            batch.commit_and_wait().unwrap();
+
+            let err_dq = rel_l2_bf16(&buf_dq.to_vec::<bf16>().unwrap(), &exp_dq);
+            let err_dk = rel_l2_f32(&buf_dk.to_vec::<f32>().unwrap(), &exp_dk);
+            let err_dv = rel_l2_f32(&buf_dv.to_vec::<f32>().unwrap(), &exp_dv);
+            assert!(err_dq < 6e-3, "{label} (has_lse=0) dQ rel_l2={err_dq:.6}");
+            assert!(err_dk < 6e-3, "{label} (has_lse=0) dK rel_l2={err_dk:.6}");
+            assert!(err_dv < 6e-3, "{label} (has_lse=0) dV rel_l2={err_dv:.6}");
+        }
+
+        // Case B: fwd + bwd reusing forward `lse` (`has_lse = 1`)
+        {
+            let buf_o = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_lse = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dq = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_delta = dev
+                .alloc_zeroed_buffer(s * nh * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dk = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dv = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+
+            let fwd_p = tensa_ops::SdpaFwdParams {
+                q_len: s as u32,
+                kv_len: s as u32,
+                n_heads: nh as u32,
+                kv_heads: kvh as u32,
+                head_dim: hd as u32,
+                q_pos_offset: 0,
+                scale,
+                _pad: 0,
+            };
+            let mut p_reuse = p_base;
+            p_reuse._pad0 = 1;
+
+            let mut batch = dev.begin_batch().unwrap();
+            ops.sdpa_fwd_causal_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o.view(),
+                buf_lse.view(),
+                &fwd_p,
+            )
+            .unwrap();
+            batch.barrier().unwrap();
+            ops.sdpa_bwd_dq_lse_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o.view(),
+                buf_do.view(),
+                buf_dq.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                &p_reuse,
+            )
+            .unwrap();
+            batch.barrier().unwrap();
+            ops.sdpa_bwd_dkv_bf16(
+                &mut batch,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_do.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk.view(),
+                buf_dv.view(),
+                &p_reuse,
+            )
+            .unwrap();
+            batch.commit_and_wait().unwrap();
+
+            let err_dq = rel_l2_bf16(&buf_dq.to_vec::<bf16>().unwrap(), &exp_dq);
+            let err_dk = rel_l2_f32(&buf_dk.to_vec::<f32>().unwrap(), &exp_dk);
+            let err_dv = rel_l2_f32(&buf_dv.to_vec::<f32>().unwrap(), &exp_dv);
+            assert!(err_dq < 6e-3, "{label} (has_lse=1) dQ rel_l2={err_dq:.6}");
+            assert!(err_dk < 6e-3, "{label} (has_lse=1) dK rel_l2={err_dk:.6}");
+            assert!(err_dv < 6e-3, "{label} (has_lse=1) dV rel_l2={err_dv:.6}");
+
+            // Case C: `accumulate_kv = 1` adds a second identical pass into `buf_dk`/`buf_dv`.
+            let mut p_acc = p_reuse;
+            p_acc.accumulate_kv = 1;
+            let mut batch_acc = dev.begin_batch().unwrap();
+            ops.sdpa_bwd_dkv_bf16(
+                &mut batch_acc,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_do.view(),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk.view(),
+                buf_dv.view(),
+                &p_acc,
+            )
+            .unwrap();
+            batch_acc.commit_and_wait().unwrap();
+            let exp_dk2: Vec<f64> = exp_dk.iter().map(|v| v * 2.0).collect();
+            let exp_dv2: Vec<f64> = exp_dv.iter().map(|v| v * 2.0).collect();
+            let err_dk2 = rel_l2_f32(&buf_dk.to_vec::<f32>().unwrap(), &exp_dk2);
+            let err_dv2 = rel_l2_f32(&buf_dv.to_vec::<f32>().unwrap(), &exp_dv2);
+            assert!(err_dk2 < 6e-3, "{label} (acc_kv=1) dK rel_l2={err_dk2:.6}");
+            assert!(err_dv2 < 6e-3, "{label} (acc_kv=1) dV rel_l2={err_dv2:.6}");
+
+            // Case D: Single-pass 5-GEMM fused FA2 backward (`sdpa_bwd_bf16` with
+            // `dq_f32_scratch`), both `accumulate_kv = 0` and `accumulate_kv = 1`.
+            let buf_dq_fused = dev
+                .alloc_zeroed_buffer(s * nh * hd * 2, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dq_f32 = dev
+                .alloc_zeroed_buffer(s * nh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dk_fused = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let buf_dv_fused = dev
+                .alloc_zeroed_buffer(s * kvh * hd * 4, tensa_core::Placement::Host)
+                .unwrap();
+            let mut batch_f = dev.begin_batch().unwrap();
+            ops.sdpa_bwd_bf16(
+                &mut batch_f,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o.view(),
+                buf_do.view(),
+                buf_dq_fused.view(),
+                Some(buf_dq_f32.view()),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk_fused.view(),
+                buf_dv_fused.view(),
+                &p_reuse,
+            )
+            .unwrap();
+            batch_f.commit_and_wait().unwrap();
+            let err_dq_f = rel_l2_bf16(&buf_dq_fused.to_vec::<bf16>().unwrap(), &exp_dq);
+            let err_dk_f = rel_l2_f32(&buf_dk_fused.to_vec::<f32>().unwrap(), &exp_dk);
+            let err_dv_f = rel_l2_f32(&buf_dv_fused.to_vec::<f32>().unwrap(), &exp_dv);
+            assert!(
+                err_dq_f < 6e-3,
+                "{label} (fused 5-GEMM) dQ rel_l2={err_dq_f:.6}"
+            );
+            assert!(
+                err_dk_f < 6e-3,
+                "{label} (fused 5-GEMM) dK rel_l2={err_dk_f:.6}"
+            );
+            assert!(
+                err_dv_f < 6e-3,
+                "{label} (fused 5-GEMM) dV rel_l2={err_dv_f:.6}"
+            );
+
+            let mut batch_f2 = dev.begin_batch().unwrap();
+            ops.sdpa_bwd_bf16(
+                &mut batch_f2,
+                buf_q.view(),
+                buf_k.view(),
+                buf_v.view(),
+                buf_o.view(),
+                buf_do.view(),
+                buf_dq_fused.view(),
+                Some(buf_dq_f32.view()),
+                buf_lse.view(),
+                buf_delta.view(),
+                buf_dk_fused.view(),
+                buf_dv_fused.view(),
+                &p_acc,
+            )
+            .unwrap();
+            batch_f2.commit_and_wait().unwrap();
+            let err_dq_f2 = rel_l2_bf16(&buf_dq_fused.to_vec::<bf16>().unwrap(), &exp_dq);
+            let err_dk_f2 = rel_l2_f32(&buf_dk_fused.to_vec::<f32>().unwrap(), &exp_dk2);
+            let err_dv_f2 = rel_l2_f32(&buf_dv_fused.to_vec::<f32>().unwrap(), &exp_dv2);
+            assert!(
+                err_dq_f2 < 6e-3,
+                "{label} (fused 5-GEMM acc_kv=1) dQ rel_l2={err_dq_f2:.6}"
+            );
+            assert!(
+                err_dk_f2 < 6e-3,
+                "{label} (fused 5-GEMM acc_kv=1) dK rel_l2={err_dk_f2:.6}"
+            );
+            assert!(
+                err_dv_f2 < 6e-3,
+                "{label} (fused 5-GEMM acc_kv=1) dV rel_l2={err_dv_f2:.6}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_should_match_cce_multistream_parallel_and_pingpong() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0xCCE5_4321);
+
+    // `S=256, D=64, V=4113` with `CceScratch::with_defaults` triggers BOTH 4-stream parallel
+    // Pass-1 (`slot_cv=896`, 5 tiles across 4 streams) AND 3-stream ping-pong Pass-2
+    // (`pp_cv=1920`, 3 tiles) on CUDA, with non-multiple-of-128 tail and `CCE_IGNORE_INDEX` rows.
+    let s = 256_usize;
+    let d = 64_usize;
+    let v = 4113_usize;
+    let h = rng.bf16_vec(s * d, 0.35);
+    let w = rng.bf16_vec(v * d, 0.35);
+    let targets: Vec<u32> = (0..s)
+        .map(|i| {
+            if i % 37 == 0 {
+                CCE_IGNORE_INDEX
+            } else {
+                ((i * 197 + 13) % v) as u32
+            }
+        })
+        .collect();
+    let weights: Vec<f32> = (0..s).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
+
+    let buf_h = dev.buffer_from_slice(&h).unwrap();
+    let buf_w = dev.buffer_from_slice(&w).unwrap();
+    let buf_t = dev.buffer_from_slice(&targets).unwrap();
+    let buf_rw = dev.buffer_from_slice(&weights).unwrap();
+
+    let params = CceParams {
+        seq_len: s,
+        vocab: v,
+        hidden_dim: d,
+        mode: ReadoutLossMode::CrossEntropy,
+        softcap: 0.0,
+        temperature: 1.25,
+    };
+
+    // Reference: small sequential scratch (`chunk_s=64, chunk_v=1024`, 65,536 elems < 524,288
+    // parallel threshold -> forces sequential path while limiting BF16 dH re-rounding passes).
+    let small_scratch = CceScratch::allocate(dev.as_ref(), 64, 1024).unwrap();
+    let ref_dh = dev
+        .alloc_zeroed_buffer(s * d * 2, tensa_core::Placement::Host)
+        .unwrap();
+    let ref_dw = dev
+        .alloc_zeroed_buffer(v * d * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let ref_loss = dev
+        .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let ref_lp = dev
+        .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let mut b_ref = dev.begin_batch().unwrap();
+    ops.chunked_ce_bwd_bf16_ex(
+        &mut b_ref,
+        &buf_h,
+        &buf_w,
+        &buf_t,
+        &buf_rw,
+        &ref_dh,
+        Some(&ref_dw),
+        &ref_loss,
+        &ref_lp,
+        &small_scratch,
+        &params,
+        false,
+    )
+    .unwrap();
+    b_ref.commit_and_wait().unwrap();
+
+    // Multi-stream path: default scratch (`<= 2 MiB`)
+    let def_scratch = CceScratch::with_defaults(dev.as_ref()).unwrap();
+    let got_dh = dev
+        .alloc_zeroed_buffer(s * d * 2, tensa_core::Placement::Host)
+        .unwrap();
+    let got_dw = dev
+        .alloc_zeroed_buffer(v * d * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let got_loss = dev
+        .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let got_lp = dev
+        .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let mut b_got = dev.begin_batch().unwrap();
+    ops.chunked_ce_bwd_bf16_ex(
+        &mut b_got,
+        &buf_h,
+        &buf_w,
+        &buf_t,
+        &buf_rw,
+        &got_dh,
+        Some(&got_dw),
+        &got_loss,
+        &got_lp,
+        &def_scratch,
+        &params,
+        false,
+    )
+    .unwrap();
+    b_got.commit_and_wait().unwrap();
+
+    let ref_loss_f64: Vec<f64> = ref_loss
+        .to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let ref_lp_f64: Vec<f64> = ref_lp
+        .to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let ref_dh_f64: Vec<f64> = ref_dh
+        .to_vec::<bf16>()
+        .unwrap()
+        .into_iter()
+        .map(|x| f64::from(x.to_f32()))
+        .collect();
+    let ref_dw_f64: Vec<f64> = ref_dw
+        .to_vec::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(f64::from)
+        .collect();
+
+    let err_loss = rel_l2_f32(&got_loss.to_vec::<f32>().unwrap(), &ref_loss_f64);
+    let err_lp = rel_l2_f32(&got_lp.to_vec::<f32>().unwrap(), &ref_lp_f64);
+    let err_dh = rel_l2_bf16(&got_dh.to_vec::<bf16>().unwrap(), &ref_dh_f64);
+    let err_dw = rel_l2_f32(&got_dw.to_vec::<f32>().unwrap(), &ref_dw_f64);
+    assert!(err_loss < 2e-3, "CCE multistream loss rel_l2={err_loss:.6}");
+    assert!(err_lp < 2e-3, "CCE multistream logprob rel_l2={err_lp:.6}");
+    assert!(err_dh < 1e-2, "CCE multistream dH rel_l2={err_dh:.6}");
+    assert!(err_dw < 5e-3, "CCE multistream dW rel_l2={err_dw:.6}");
+}
