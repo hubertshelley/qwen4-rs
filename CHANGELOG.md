@@ -2,6 +2,26 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.18.0] - 2026-12-29
+
+Major platform release adding **native fused ASR sequence-transduction losses (CTC & unified unpruned/pruned RNN-T/TDT)**, **4D-VQ / 4D-RVQ STE QAT**, **pluggable `TensaHost` / standalone `tensa-studio`**, **Waves 1–4 single-GPU RL/QAT/MXFP8/NVFP4 training**, **Blackwell SM120a W4A4 FP4 Tensor Cores**, and **whole-step CUDA Graph capture** — publishing **46 public `tensa-*` crates**.
+
+### Added — Native Fused ASR Sequence Losses & 4D-VQ STE QAT (`tensa-ops`, `tensa-autograd`, `tensa-audio-train`, `#257`)
+- **`tensa-ops::seq_loss` (`SharedSeqLossOps`)** across CPU (`cpu_seq_loss.rs`), Apple Metal 2/3/4 (`seq_loss.metal`), and NVIDIA CUDA SM80+ (`seq_loss.cu`):
+  - **Fused CTC Loss (`ctc_loss_fwd_bwd_f32`)**: vectorized online log-softmax + 2-level checkpointed forward-backward log-space DP (`<= 31.1 KiB` shared memory, zero atomics, zero external scratch buffers) supporting arbitrary sequence lengths `T` and `U <= 512`.
+  - **Unified Pruned & Full RNN-T / TDT Loss (`tdt_loss_fwd_bwd_f32`)**: anti-diagonal wavefront-parallel (`k = t + u`) alpha/beta DP + coalesced fused token & duration gradient writeback supporting standard RNN-T (`num_durations = 0`), full TDT, pruned TDT with per-frame `offsets`, `sigma`, and differentiable `fastemit_lambda`.
+- **`tensa-ops::vq4d_qat` (`SharedQatOps` extension)** across CPU, Metal (`qat_ste.metal`), and CUDA (`qat_ste.cu`):
+  - **4D-VQ (2-bit) & 4D-RVQ (3-bit) STE QAT (`vq4d_ste_fwd_f32`, `vq4d_ste_bwd_codebook_f32`)**: shared-memory `float4` codebook caching (`K <= 256`, `<= 4 KiB`), deterministic zero-atomic codebook gradient reduction, and optional pinned `zero_centroid`.
+- **`tensa-autograd` & `tensa-audio-train` Bridges**:
+  - Added zero-sync `CustomFunction` ops `FusedCtcLossFn` / `ctc_loss`, `FusedTdtLossFn` / `tdt_loss`, and `FusedVq4dQatFn` / `fake_quantize_vq4d_ste` (verified via CPU/Metal finite-difference gradient checks & `SyncAuditGuard`) and re-exported them in `tensa-audio-train`.
+
+### Added — Pluggable `TensaHost`, Standalone `tensa-studio`, & Self-Evolving Training Waves 1–4 (`#237`–`#255`)
+- **Pluggable `TensaHost` & Opt-In `tensa-server-builtins` (`#252`, `#255`)**: Decoupled server hosting from built-in model adapters, extracted standalone `tensa-studio`, added Qwen4 `PrefillAccelerator`, and hardened `serve` startup discovery.
+- **Self-Evolving Training Stack (`#238`, `#239`, `#242`–`#248`)**: Shipped `tensa.artifact/1` sealing, Waves 1–4 (DAPO/GSPO/CISPO, SleepPool pause/resume co-location, Token Microscope, streaming GGUF v3 export, MXFP8/NVFP4 block-scaled training, FA4 conditional rescaling), AuT multimodal ASR & bidirectional listwise reranker training, and fused 1 MiB `LogZAnchor` regularizer.
+
+### Performance — NVIDIA SM80+/SM120a CUDA Kernels & Whole-Step CUDA Graphs (`#240`, `#241`, `#250`, `#253`, `#254`, `#256`)
+- Added SM80+ `128×128×32` Tensor Core fused QLoRA Q4/Q8 kernels (`#256`), whole-step CUDA Graph capture with zero-sync LoRA and single-barrier AdamW (`#254`), adaptive 16 MiB CCE/Distill and 96.5 KiB SM86/89/120 FA2 backward (`#253`), SM80 opt-in SMEM FA2 + fused MXFP8/NVFP4 (`#250`), Blackwell SM120a W4A4 FP4 Tensor Cores (`#241`), and two-tier pinned/HBM host buffers for `cuCheckpoint` compatibility (`#240`).
+
 ## [0.17.1] - 2026-12-28
 
 Maintenance and audio-training release adding **differentiable autograd Multi-Resolution STFT / Log-Mel losses**, a **zero-GPU client-side Chotu-TTS browser workbench** in Tensa Studio, and **NVIDIA Blackwell SM120 CUDA kernel optimizations**.
