@@ -8,8 +8,8 @@
 use std::{fmt, sync::Arc};
 
 use tensa_core::{
-    Backend, BackendError, DType, DeviceBuffer, DeviceKind, GemmDescriptor, GemmLayout,
-    KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
+    Backend, BackendError, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, Result as CoreResult,
 };
 use tensa_ops::{
     SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps, SharedNvfpOps,
@@ -66,6 +66,7 @@ pub struct NemotronOps<B: Backend> {
     embed_lookup_bf16: B::Kernel,
     rmsnorm_bf16: B::Kernel,
     add_rmsnorm_bf16: B::Kernel,
+    add_rmsnorm_fp4_bf16: Option<B::Kernel>,
     add_scaled_bf16: B::Kernel,
     f32_to_bf16: B::Kernel,
     bf16_to_f32: B::Kernel,
@@ -91,9 +92,11 @@ impl<B: Backend> NemotronOps<B> {
         let caps = dev.caps();
         let has_matrix = caps.has_matrix_units;
         let is_cuda = caps.kind == DeviceKind::Cuda;
+        let nvfp = SharedNvfpOps::from_library(dev, lib)?;
+        let has_sm120_w4a4 = nvfp.has_sm120_w4a4();
         Ok(Self {
             quant: SharedQuantOps::from_library(dev, lib)?,
-            nvfp: SharedNvfpOps::from_library(dev, lib)?,
+            nvfp,
             mamba2: SharedMamba2Ops::from_library(dev, lib)?,
             router: SharedMoeRouterOps::from_library(dev, lib)?,
             relu2_moe: SharedRelu2MoeOps::from_library(lib)?,
@@ -108,6 +111,9 @@ impl<B: Backend> NemotronOps<B> {
             embed_lookup_bf16: lib.kernel("embed_lookup_bf16")?,
             rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
             add_rmsnorm_bf16: lib.kernel("add_rmsnorm_bf16")?,
+            add_rmsnorm_fp4_bf16: has_sm120_w4a4
+                .then(|| lib.kernel("add_rmsnorm_fp4_bf16").ok())
+                .flatten(),
             add_scaled_bf16: lib.kernel("add_scaled_bf16")?,
             f32_to_bf16: lib.kernel("f32_to_bf16")?,
             bf16_to_f32: lib.kernel("bf16_to_f32")?,
@@ -175,6 +181,13 @@ impl<B: Backend> NemotronOps<B> {
         if m == 0 || k == 0 || n == 0 {
             return Ok(());
         }
+        if self
+            .quant
+            .linear_bf16_cuda(enc, x_bf16, w_bf16, y_bf16, m, k, n)?
+        {
+            return Ok(());
+        }
+
         let m_u = to_u32("linear_bf16.m", m)?;
         let k_u = to_u32("linear_bf16.k", k)?;
         let n_u = to_u32("linear_bf16.n", n)?;
@@ -201,57 +214,6 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(6, &n_u)?;
             enc.set_bytes(7, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))
-        } else if self.is_cuda {
-            // Prefill (m >= 16): route through cached `cuBLASLt` BF16 Tensor Core plans (`PR
-            // #225`). Decode / speculative verify (`m <= 4`) stay on pure NVRTC kernels so
-            // `GraphCache` captures the entire 52-layer step into a single CUDA Graph without
-            // cuBLASLt breaks.
-            if m >= 16
-                && enc.try_encode_gemm(
-                    B::reborrow(x_bf16),
-                    B::reborrow(w_bf16),
-                    None,
-                    B::reborrow(y_bf16),
-                    GemmDescriptor {
-                        layout: GemmLayout::Nt,
-                        in_dtype: DType::BF16,
-                        out_dtype: DType::BF16,
-                        m,
-                        n,
-                        k,
-                        alpha: 1.0,
-                        beta: 0.0,
-                    },
-                )?
-            {
-                return Ok(());
-            }
-            if let Some(ref nax) = self.bf16_gemm_nax
-                && m >= 64
-                && n >= 64
-            {
-                enc.set_kernel(nax)?;
-                enc.set_buffer(0, x_bf16)?;
-                enc.set_buffer(1, w_bf16)?;
-                enc.set_buffer(2, self.dummy_buf.view())?;
-                enc.set_buffer(3, y_bf16)?;
-                enc.set_bytes(4, &m_u)?;
-                enc.set_bytes(5, &k_u)?;
-                enc.set_bytes(6, &n_u)?;
-                enc.set_bytes(7, &has_bias)?;
-                enc.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1))
-            } else {
-                enc.set_kernel(&self.bf16_gemm)?;
-                enc.set_buffer(0, x_bf16)?;
-                enc.set_buffer(1, w_bf16)?;
-                enc.set_buffer(2, self.dummy_buf.view())?;
-                enc.set_buffer(3, y_bf16)?;
-                enc.set_bytes(4, &m_u)?;
-                enc.set_bytes(5, &k_u)?;
-                enc.set_bytes(6, &n_u)?;
-                enc.set_bytes(7, &has_bias)?;
-                enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
-            }
         } else if let Some(ref nax) = self.bf16_gemm_nax {
             enc.set_kernel(nax)?;
             enc.set_buffer(0, x_bf16)?;
@@ -341,6 +303,79 @@ impl<B: Backend> NemotronOps<B> {
         enc.set_bytes(6, &d_u)?;
         enc.set_bytes(7, &eps)?;
         enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))
+    }
+
+    /// Fused scaled residual add + RMSNorm + optional SM120a NVFP4 dynamic per-row quantization
+    /// into `fp4_out` (`[pk | sf | row_scale]`).
+    ///
+    /// Returns `Ok(true)` if `fp4_out` was populated in the fused pass, or `Ok(false)` when it
+    /// fell back to BF16-only [`Self::add_rmsnorm_bf16`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on overflow or undersized `fp4_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_opt_fp4_bf16(
+        &self,
+        enc: &mut B::Batch,
+        a_bf16: B::View<'_>,
+        b_bf16: B::View<'_>,
+        w_bf16: B::View<'_>,
+        res_out_bf16: B::View<'_>,
+        norm_out_bf16: B::View<'_>,
+        fp4_out: Option<B::View<'_>>,
+        scale: f32,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> CoreResult<bool> {
+        if rows == 0 {
+            return Ok(false);
+        }
+        let align256 = |n: usize| (n + 255) & !255;
+        let pk_len = align256(rows.saturating_mul(d / 2));
+        let sf_len = align256(rows.saturating_mul(d / 16));
+        let rs_len = align256(rows.saturating_mul(4));
+        let fp4_need = pk_len + sf_len + rs_len;
+        if let (Some(k_fp4), Some(fp4_buf)) = (&self.add_rmsnorm_fp4_bf16, fp4_out)
+            && self.nvfp.has_sm120_w4a4()
+            && d > 0
+            && d <= 4096
+            && d.is_multiple_of(64)
+            && fp4_buf.len_bytes() >= fp4_need
+        {
+            let d_u = to_u32("add_rmsnorm_fp4_bf16.d", d)?;
+            let out_pk = fp4_buf.subslice(0, pk_len)?;
+            let out_sf = fp4_buf.subslice(pk_len, sf_len)?;
+            let out_rs = fp4_buf.subslice(pk_len + sf_len, rs_len)?;
+            enc.set_kernel(k_fp4)?;
+            enc.set_buffer(0, a_bf16)?;
+            enc.set_buffer(1, b_bf16)?;
+            enc.set_buffer(2, w_bf16)?;
+            enc.set_buffer(3, res_out_bf16)?;
+            enc.set_buffer(4, norm_out_bf16)?;
+            enc.set_buffer(5, out_pk)?;
+            enc.set_buffer(6, out_sf)?;
+            enc.set_buffer(7, out_rs)?;
+            enc.set_bytes(8, &scale)?;
+            enc.set_bytes(9, &d_u)?;
+            enc.set_bytes(10, &eps)?;
+            enc.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
+            return Ok(true);
+        }
+        self.add_rmsnorm_bf16(
+            enc,
+            a_bf16,
+            b_bf16,
+            w_bf16,
+            res_out_bf16,
+            norm_out_bf16,
+            scale,
+            rows,
+            d,
+            eps,
+        )?;
+        Ok(false)
     }
 
     /// Encodes `dst = a + scale * b` in BF16 (supports `dst == a`).

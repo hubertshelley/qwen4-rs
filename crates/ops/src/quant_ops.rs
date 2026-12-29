@@ -7,8 +7,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, DeviceKind, DeviceView, KernelEncoder,
-    KernelLibrary, Placement, QuantView, Result,
+    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceKind, DeviceView,
+    GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result,
 };
 
 /// Maximum number of threadgroups launched by fused LM-head argmax pass 1.
@@ -32,6 +32,8 @@ pub struct SharedQuantOps<B: Backend> {
     qmv_lm_head_logits_4b: Option<B::Kernel>,
     qmv_affine_8b_smallm: B::Kernel,
     qmv_affine_4b_smallm: B::Kernel,
+    qmv_affine_4b_medm: Option<B::Kernel>,
+    qmm_affine_4b_m16_tc: Option<B::Kernel>,
     qmm_affine_8b: B::Kernel,
     qmm_affine_4b: B::Kernel,
     qmm_nax_8b: Option<B::Kernel>,
@@ -46,7 +48,21 @@ pub struct SharedQuantOps<B: Backend> {
     qmv_lm_head_argmax_bf16: B::Kernel,
     qmv_lm_head_argmax_8b: B::Kernel,
     qmv_lm_head_argmax_4b: B::Kernel,
+    qmv_lm_head_argmax_bf16_masked: Option<B::Kernel>,
+    qmv_lm_head_argmax_8b_masked: Option<B::Kernel>,
+    qmv_lm_head_argmax_4b_masked: Option<B::Kernel>,
     argmax_reduce_partials_f32: B::Kernel,
+    // Shared zero-cold-start dense BF16 GEMV / Tensor Core GEMM pipelines
+    // (`dense_bf16.{cu,metal}`).
+    bf16_gemv: B::Kernel,
+    bf16_gemv_nr2: Option<B::Kernel>,
+    bf16_gemv_smallm: B::Kernel,
+    bf16_gemv_medm: Option<B::Kernel>,
+    bf16_gemm_m16_tc: Option<B::Kernel>,
+    bf16_gemm_m16n16_tc: Option<B::Kernel>,
+    bf16_gemm_m16n8_tc: Option<B::Kernel>,
+    bf16_gemm: B::Kernel,
+    bf16_gemm_nax: Option<B::Kernel>,
     dummy_buf: B::Buffer,
 }
 
@@ -85,6 +101,10 @@ impl<B: Backend> SharedQuantOps<B> {
             qmv_lm_head_logits_4b: lib.kernel("qmv_lm_head_logits_4b").ok(),
             qmv_affine_8b_smallm: lib.kernel("qmv_affine_8b_smallm")?,
             qmv_affine_4b_smallm: lib.kernel("qmv_affine_4b_smallm")?,
+            qmv_affine_4b_medm: lib.kernel("qmv_affine_4b_medm").ok(),
+            qmm_affine_4b_m16_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("qmm_affine_4b_m16_tc").ok())
+                .flatten(),
             qmm_affine_8b: lib.kernel("qmm_affine_8b")?,
             qmm_affine_4b: lib.kernel("qmm_affine_4b")?,
             qmm_nax_8b: has_matrix_units
@@ -105,9 +125,239 @@ impl<B: Backend> SharedQuantOps<B> {
             qmv_lm_head_argmax_bf16: lib.kernel("qmv_lm_head_argmax_bf16")?,
             qmv_lm_head_argmax_8b: lib.kernel("qmv_lm_head_argmax_8b")?,
             qmv_lm_head_argmax_4b: lib.kernel("qmv_lm_head_argmax_4b")?,
+            qmv_lm_head_argmax_bf16_masked: lib.kernel("qmv_lm_head_argmax_bf16_masked").ok(),
+            qmv_lm_head_argmax_8b_masked: lib.kernel("qmv_lm_head_argmax_8b_masked").ok(),
+            qmv_lm_head_argmax_4b_masked: lib.kernel("qmv_lm_head_argmax_4b_masked").ok(),
             argmax_reduce_partials_f32: lib.kernel("argmax_reduce_partials_f32")?,
+            bf16_gemv: lib.kernel("bf16_gemv")?,
+            bf16_gemv_nr2: is_cuda.then(|| lib.kernel("bf16_gemv_nr2").ok()).flatten(),
+            bf16_gemv_smallm: lib.kernel("bf16_gemv_smallm")?,
+            bf16_gemv_medm: is_cuda.then(|| lib.kernel("bf16_gemv_medm").ok()).flatten(),
+            bf16_gemm_m16_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("bf16_gemm_m16_tc").ok())
+                .flatten(),
+            bf16_gemm_m16n16_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("bf16_gemm_m16n16_tc").ok())
+                .flatten(),
+            bf16_gemm_m16n8_tc: (is_cuda && has_matrix_units)
+                .then(|| lib.kernel("bf16_gemm_m16n8_tc").ok())
+                .flatten(),
+            bf16_gemm: lib.kernel("bf16_gemm")?,
+            bf16_gemm_nax: has_matrix_units
+                .then(|| lib.kernel("bf16_gemm_nax").ok())
+                .flatten(),
             dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Encodes dense BF16 linear `y[m, n] = x[m, k] @ w[n, k]^T` using `tensa`'s unified
+    /// zero-cold-start CUDA Tensor Core + GEMV schedule (`bf16_gemv_nr2` for `m == 1`,
+    /// `bf16_gemm_m16{,n16,n8}_tc` for `4 <= m <= 16`, `bf16_gemm_nax` / `bf16_gemm` for
+    /// variable-length prefill `m >= 17`, and pre-warmed `cuBLASLt` only for ultra-wide
+    /// `n >= 16384` such as `lm_head`).
+    ///
+    /// Returns `Ok(true)` when the CUDA path encoded the op, or `Ok(false)` on non-CUDA backends
+    /// so Metal callers retain their specialized Metal 4 NAX multi-tile / Split-K dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on dimension overflow or dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_cuda(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        w_bf16: B::View<'_>,
+        y_bf16: B::View<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<bool> {
+        if !self.is_cuda {
+            return Ok(false);
+        }
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(true);
+        }
+        let m_u = u32::try_from(m).map_err(|_| BackendError::InvalidArgs {
+            kernel: "SharedQuantOps::linear_bf16_cuda",
+            reason: format!("m ({m}) exceeds u32"),
+        })?;
+        let k_u = u32::try_from(k).map_err(|_| BackendError::InvalidArgs {
+            kernel: "SharedQuantOps::linear_bf16_cuda",
+            reason: format!("k ({k}) exceeds u32"),
+        })?;
+        let n_u = u32::try_from(n).map_err(|_| BackendError::InvalidArgs {
+            kernel: "SharedQuantOps::linear_bf16_cuda",
+            reason: format!("n ({n}) exceeds u32"),
+        })?;
+        let has_bias = 0u32;
+
+        // Pre-warmed `cuBLASLt` BF16 TC ONLY for ultra-wide matrices (`n >= 16384`, e.g. lm_head).
+        // All projection matrices (`n < 16384`) use zero-cold-start NVRTC TC kernels so unseen
+        // prompt lengths never trigger 58-81 ms `cuBLASLt` heuristic/JIT stalls, and decode
+        // buckets `m in 4..=16` run faster than `cuBLASLt` inside pure-kernel CUDA Graphs.
+        if m >= 4
+            && n >= 16_384
+            && enc.try_encode_gemm(
+                B::reborrow(x_bf16),
+                B::reborrow(w_bf16),
+                None,
+                B::reborrow(y_bf16),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
+            return Ok(true);
+        }
+
+        if m == 1 {
+            if n >= 1024
+                && let Some(ref nr2) = self.bf16_gemv_nr2
+            {
+                enc.set_kernel(nr2)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w_bf16)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, y_bf16)?;
+                enc.set_bytes(4, &k_u)?;
+                enc.set_bytes(5, &n_u)?;
+                enc.set_bytes(6, &has_bias)?;
+                enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))?;
+                return Ok(true);
+            }
+            enc.set_kernel(&self.bf16_gemv)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &k_u)?;
+            enc.set_bytes(5, &n_u)?;
+            enc.set_bytes(6, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (2..=3).contains(&m) {
+            enc.set_kernel(&self.bf16_gemv_smallm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (4..=16).contains(&m)
+            && (64..256).contains(&n)
+            && k.is_multiple_of(64)
+            && let Some(ref m16n8_tc) = self.bf16_gemm_m16n8_tc
+        {
+            enc.set_kernel(m16n8_tc)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(16), 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (4..=16).contains(&m)
+            && (256..3_072).contains(&n)
+            && k.is_multiple_of(64)
+            && let Some(ref m16n16_tc) = self.bf16_gemm_m16n16_tc
+        {
+            enc.set_kernel(m16n16_tc)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (4..=16).contains(&m)
+            && n >= 256
+            && k.is_multiple_of(64)
+            && let Some(ref m16_tc) = self.bf16_gemm_m16_tc
+        {
+            enc.set_kernel(m16_tc)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(16), 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if (7..=16).contains(&m)
+            && n < 16_384
+            && let Some(ref medm) = self.bf16_gemv_medm
+        {
+            enc.set_kernel(medm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+
+        if let Some(ref nax) = self.bf16_gemm_nax
+            && m >= 128
+            && n >= 512
+        {
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1))?;
+        } else {
+            enc.set_kernel(&self.bf16_gemm)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, y_bf16)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))?;
+        }
+        Ok(true)
     }
 
     /// Validates an affine Q4/Q5/Q6/Q8 weight view against input/output dimensions and buffer
@@ -284,7 +534,30 @@ impl<B: Backend> SharedQuantOps<B> {
             return batch.dispatch_threadgroups((n_s.div_ceil(rows_per_tg), 1, 1), (128, 1, 1));
         }
 
-        if (2..=4).contains(&m) {
+        if self.is_cuda
+            && w.bits == 4
+            && w.in_dim.is_multiple_of(64)
+            && w.group_size >= 32
+            && (((4..=32).contains(&m) && n_s >= 4096) || (9..=32).contains(&m))
+            && let Some(m16_tc) = self.qmm_affine_4b_m16_tc.as_ref()
+        {
+            batch.set_kernel(m16_tc)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_q)?;
+            batch.set_buffer(2, w.scales)?;
+            batch.set_buffer(3, w.biases)?;
+            batch.set_buffer(4, self.dummy_buf.view())?;
+            batch.set_buffer(5, out)?;
+            batch.set_bytes(6, &m)?;
+            batch.set_bytes(7, &w.in_dim)?;
+            batch.set_bytes(8, &w.out_dim)?;
+            batch.set_bytes(9, &w.group_size)?;
+            batch.set_bytes(10, &has_bias)?;
+            return batch
+                .dispatch_threadgroups((n_s.div_ceil(32), m_s.div_ceil(16), 1), (128, 1, 1));
+        }
+
+        if (2..=4).contains(&m) || (self.is_cuda && w.bits == 4 && (2..=8).contains(&m)) {
             let pso = if w.bits == 8 {
                 &self.qmv_affine_8b_smallm
             } else {
@@ -303,6 +576,26 @@ impl<B: Backend> SharedQuantOps<B> {
             batch.set_bytes(9, &w.group_size)?;
             batch.set_bytes(10, &has_bias)?;
             return batch.dispatch_threadgroups((n_s.div_ceil(8), 1, 1), (128, 1, 1));
+        }
+
+        if self.is_cuda
+            && w.bits == 4
+            && (9..=16).contains(&m)
+            && let Some(medm_pso) = self.qmv_affine_4b_medm.as_ref()
+        {
+            batch.set_kernel(medm_pso)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_q)?;
+            batch.set_buffer(2, w.scales)?;
+            batch.set_buffer(3, w.biases)?;
+            batch.set_buffer(4, self.dummy_buf.view())?;
+            batch.set_buffer(5, out)?;
+            batch.set_bytes(6, &m)?;
+            batch.set_bytes(7, &w.in_dim)?;
+            batch.set_bytes(8, &w.out_dim)?;
+            batch.set_bytes(9, &w.group_size)?;
+            batch.set_bytes(10, &has_bias)?;
+            return batch.dispatch_threadgroups((n_s.div_ceil(4), 1, 1), (128, 1, 1));
         }
 
         let use_nax = if self.is_cuda {
@@ -354,7 +647,11 @@ impl<B: Backend> SharedQuantOps<B> {
             batch.set_bytes(9, &w.group_size)?;
             batch.set_bytes(10, &has_bias)?;
             return if self.is_cuda {
-                batch.dispatch_threadgroups((n_s.div_ceil(128), m_s.div_ceil(128), 1), (256, 1, 1))
+                let m_tile = if w.bits == 4 { 64 } else { 128 };
+                batch.dispatch_threadgroups(
+                    (n_s.div_ceil(128), m_s.div_ceil(m_tile), 1),
+                    (256, 1, 1),
+                )
             } else {
                 batch.dispatch_threadgroups((n_s.div_ceil(32), m_s.div_ceil(32), 1), (128, 1, 1))
             };
@@ -819,6 +1116,147 @@ impl<B: Backend> SharedQuantOps<B> {
         }
         batch.dispatch_threadgroups((num_tgs, 1, 1), (128, 1, 1))?;
 
+        batch.barrier()?;
+        self.encode_argmax_reduce(batch, partial_vals, partial_idxs, out_idx, num_tgs_u32)
+    }
+
+    /// Returns `true` when fused `allow_mask` sparse LM-head argmax kernels are available for the
+    /// requested weight format (`bits = None` for BF16, `Some(4)` or `Some(8)` for affine Q4/Q8).
+    #[must_use]
+    pub const fn has_masked_lm_head_argmax(&self, bits: Option<u32>) -> bool {
+        match bits {
+            None => self.qmv_lm_head_argmax_bf16_masked.is_some(),
+            Some(8) => self.qmv_lm_head_argmax_8b_masked.is_some(),
+            Some(4) => self.qmv_lm_head_argmax_4b_masked.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Encodes 2-pass fused BF16 LM-head matvec + argmax with sparse `allow_mask` bit-skipping
+    /// (`clade:DES-541` #I8), skipping all HBM weight loads for disallowed vocabulary rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if unavailable or buffers are undersized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_argmax_bf16_masked(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        allow_mask: B::View<'_>,
+        partial_vals: B::View<'_>,
+        partial_idxs: B::View<'_>,
+        out_idx: B::View<'_>,
+        vocab: u32,
+        k: u32,
+    ) -> Result<()> {
+        const KERNEL: &str = "SharedQuantOps::lm_head_argmax_bf16_masked";
+        let Some(ref pso) = self.qmv_lm_head_argmax_bf16_masked else {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "masked BF16 LM-head argmax unavailable on this backend".to_owned(),
+            });
+        };
+        let mask_bytes = (vocab as usize).div_ceil(32) * 4;
+        let num_tgs = (vocab as usize)
+            .div_ceil(64)
+            .clamp(1, LM_HEAD_ARGMAX_MAX_TGS);
+        let num_tgs_u32 = u32::try_from(num_tgs).map_err(|_| BackendError::InvalidArgs {
+            kernel: KERNEL,
+            reason: "num_tgs exceeds u32".to_owned(),
+        })?;
+        if vocab == 0
+            || k == 0
+            || allow_mask.len_bytes() < mask_bytes
+            || partial_vals.len_bytes() < num_tgs * 4
+            || partial_idxs.len_bytes() < num_tgs * 4
+            || out_idx.len_bytes() < 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "buffer smaller than required masked LM-head argmax shape".to_owned(),
+            });
+        }
+        batch.set_kernel(pso)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w)?;
+        batch.set_buffer(2, allow_mask)?;
+        batch.set_buffer(3, B::reborrow(partial_vals))?;
+        batch.set_buffer(4, B::reborrow(partial_idxs))?;
+        batch.set_bytes(5, &k)?;
+        batch.set_bytes(6, &vocab)?;
+        batch.set_bytes(7, &num_tgs_u32)?;
+        batch.dispatch_threadgroups((num_tgs, 1, 1), (128, 1, 1))?;
+        batch.barrier()?;
+        self.encode_argmax_reduce(batch, partial_vals, partial_idxs, out_idx, num_tgs_u32)
+    }
+
+    /// Encodes 2-pass fused Q4/Q8 LM-head matvec + argmax with sparse `allow_mask` bit-skipping
+    /// (`clade:DES-541` #I8), skipping entire CTAs and weight rows denied by `tensa-guidance`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if unavailable or buffers are undersized.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_argmax_quantized_masked(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        allow_mask: B::View<'_>,
+        partial_vals: B::View<'_>,
+        partial_idxs: B::View<'_>,
+        out_idx: B::View<'_>,
+    ) -> Result<()> {
+        const KERNEL: &str = "SharedQuantOps::lm_head_argmax_quantized_masked";
+        Self::validate_quant_weight(KERNEL, w)?;
+        let pso = match w.bits {
+            8 => self.qmv_lm_head_argmax_8b_masked.as_ref(),
+            4 => self.qmv_lm_head_argmax_4b_masked.as_ref(),
+            _ => None,
+        };
+        let Some(pso) = pso else {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!(
+                    "masked Q{} LM-head argmax unavailable on this backend",
+                    w.bits
+                ),
+            });
+        };
+        let mask_bytes = (w.out_dim as usize).div_ceil(32) * 4;
+        let num_tgs = (w.out_dim as usize)
+            .div_ceil(64)
+            .clamp(1, LM_HEAD_ARGMAX_MAX_TGS);
+        let num_tgs_u32 = u32::try_from(num_tgs).map_err(|_| BackendError::InvalidArgs {
+            kernel: KERNEL,
+            reason: "num_tgs exceeds u32".to_owned(),
+        })?;
+        if x.len_bytes() < (w.in_dim as usize) * 2
+            || allow_mask.len_bytes() < mask_bytes
+            || partial_vals.len_bytes() < num_tgs * 4
+            || partial_idxs.len_bytes() < num_tgs * 4
+            || out_idx.len_bytes() < 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "buffer smaller than required masked LM-head argmax shape".to_owned(),
+            });
+        }
+        batch.set_kernel(pso)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w.w_q)?;
+        batch.set_buffer(2, w.scales)?;
+        batch.set_buffer(3, w.biases)?;
+        batch.set_buffer(4, allow_mask)?;
+        batch.set_buffer(5, B::reborrow(partial_vals))?;
+        batch.set_buffer(6, B::reborrow(partial_idxs))?;
+        batch.set_bytes(7, &w.in_dim)?;
+        batch.set_bytes(8, &w.out_dim)?;
+        batch.set_bytes(9, &w.group_size)?;
+        batch.set_bytes(10, &num_tgs_u32)?;
+        batch.dispatch_threadgroups((num_tgs, 1, 1), (128, 1, 1))?;
         batch.barrier()?;
         self.encode_argmax_reduce(batch, partial_vals, partial_idxs, out_idx, num_tgs_u32)
     }

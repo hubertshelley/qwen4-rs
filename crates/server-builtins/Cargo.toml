@@ -16,6 +16,7 @@ readme.workspace = true
 # Opt-in per model family so external hosts compile only the families they register (`clade:DES-566`).
 default = []
 gemma4 = [
+    "dep:flume",
     "dep:tensa-gemma4",
     "dep:uuid",
 ]
@@ -24,6 +25,7 @@ inkling2 = [
     "dep:uuid",
 ]
 nemotron = [
+    "dep:flume",
     "dep:tensa-nemotron",
     "dep:uuid",
 ]

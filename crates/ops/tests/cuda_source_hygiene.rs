@@ -35,12 +35,14 @@ const CUDA_FILES: &[&str] = &[
     "cuda/vision_train_f32.cu",
 ];
 
-/// Extracts non-static top-level `__device__` / `__global__` / `TENSA_KERNEL_BOUNDS` function names
-/// from a CUDA source file, ignoring comments and preprocessor lines.
+/// Extracts non-static top-level and namespace-level `__device__` / `__global__` /
+/// `TENSA_KERNEL_BOUNDS` function names (qualified by enclosing `namespace` when applicable) from
+/// a CUDA source file, ignoring comments and preprocessor lines.
 fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
     let mut defs = Vec::new();
     let mut in_block_comment = false;
     let mut brace_depth: usize = 0;
+    let mut ns_stack: Vec<(String, usize)> = Vec::new();
 
     for (idx, raw_line) in src.lines().enumerate() {
         let mut line = String::with_capacity(raw_line.len());
@@ -66,8 +68,18 @@ fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
         }
 
         let trimmed = line.trim();
-        let starts_at_top = brace_depth == 0;
-        if starts_at_top
+        let at_decl_scope = brace_depth == ns_stack.len();
+
+        if at_decl_scope
+            && let Some(rest) = trimmed.strip_prefix("namespace ")
+            && trimmed.contains('{')
+        {
+            let ns_name = rest
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|s| !s.is_empty())
+                .unwrap_or("anon");
+            ns_stack.push((ns_name.to_owned(), brace_depth + 1));
+        } else if at_decl_scope
             && !trimmed.is_empty()
             && !trimmed.starts_with('#')
             && !trimmed.ends_with(';')
@@ -77,13 +89,28 @@ fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
                 || trimmed.contains("TENSA_KERNEL_BOUNDS("))
             && let Some(name) = parse_function_name(trimmed)
         {
-            defs.push((name, idx + 1));
+            let qualified = if ns_stack.is_empty() {
+                name
+            } else {
+                let prefix = ns_stack
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                format!("{prefix}::{name}")
+            };
+            defs.push((qualified, idx + 1));
         }
 
         for ch in trimmed.chars() {
             match ch {
                 '{' => brace_depth += 1,
-                '}' => brace_depth = brace_depth.saturating_sub(1),
+                '}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    while ns_stack.last().is_some_and(|(_, d)| brace_depth < *d) {
+                        ns_stack.pop();
+                    }
+                }
                 _ => {}
             }
         }
@@ -191,6 +218,69 @@ fn test_should_not_index_scalar_thread_helpers_as_vectors() {
     assert!(
         violations.is_empty(),
         "Scalar CUDA thread helper indexed as vector (will fail NVRTC):\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+/// Architecture-gated SM120a-only kernels must wrap the entire `TENSA_KERNEL` /
+/// `TENSA_KERNEL_BOUNDS` declaration in `#if defined(TENSA_CUDA_SM120A)` rather than guarding
+/// inside the function body, so SM80/SM89/SM90 PTX never exports an empty no-op stub that
+/// `lib.kernel(...)` could resolve and silently dispatch.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_should_not_emit_empty_sm120a_stub_kernels() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+    for rel in CUDA_FILES {
+        let path = manifest_dir.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let mut brace_depth: usize = 0;
+        let mut in_kernel_sig = false;
+        let mut in_kernel_body = false;
+        let mut kernel_name = String::new();
+        for (idx, raw) in src.lines().enumerate() {
+            let trimmed = raw.trim();
+            if brace_depth == 0
+                && !trimmed.starts_with("//")
+                && (trimmed.contains("TENSA_KERNEL ") || trimmed.contains("TENSA_KERNEL_BOUNDS("))
+            {
+                in_kernel_sig = true;
+                kernel_name =
+                    parse_function_name(trimmed).unwrap_or_else(|| "<unknown>".to_owned());
+            }
+            if in_kernel_body && trimmed.starts_with("#if") && trimmed.contains("TENSA_CUDA_SM120A")
+            {
+                violations.push(format!(
+                    "{rel}:{}: kernel `{kernel_name}` guards TENSA_CUDA_SM120A inside its body \
+                     (would emit empty no-op stub on SM80/SM89/SM90)",
+                    idx + 1
+                ));
+            }
+            for ch in trimmed.chars() {
+                match ch {
+                    '{' => {
+                        if brace_depth == 0 && in_kernel_sig {
+                            in_kernel_body = true;
+                            in_kernel_sig = false;
+                        }
+                        brace_depth += 1;
+                    }
+                    '}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if brace_depth == 0 {
+                            in_kernel_body = false;
+                            in_kernel_sig = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "SM120a-only CUDA kernels must guard their entire declaration:\n  {}",
         violations.join("\n  ")
     );
 }

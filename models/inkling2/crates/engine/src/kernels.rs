@@ -195,6 +195,7 @@ pub struct Inkling2Kernels<B: Backend> {
     f32_to_bf16: B::Kernel,
     copy_f32: B::Kernel,
     mtp_kernels: Inkling2MtpKernels<B>,
+    quant_ops: Option<tensa_ops::SharedQuantOps<B>>,
     dummy_buf: B::Buffer,
 }
 
@@ -287,6 +288,8 @@ impl<B: Backend> Inkling2Kernels<B> {
             f32_to_bf16: lib.kernel("inkling2_f32_to_bf16")?,
             copy_f32: lib.kernel("inkling2_copy_f32")?,
             mtp_kernels: Inkling2MtpKernels::from_library(dev, lib)?,
+            quant_ops: shared_lib
+                .and_then(|s| tensa_ops::SharedQuantOps::from_library(dev, s).ok()),
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
     }
@@ -295,6 +298,13 @@ impl<B: Backend> Inkling2Kernels<B> {
     #[inline]
     pub(crate) const fn mtp_kernels(&self) -> &Inkling2MtpKernels<B> {
         &self.mtp_kernels
+    }
+
+    /// Optional shared `tensa-ops` quantized/BF16 LM-head kernels (enables T=1 zero-copy GPU
+    /// argmax without materializing `[vocab]` FP32 logits, `clade:DES-541` #I7).
+    #[inline]
+    pub(crate) const fn quant_ops(&self) -> Option<&tensa_ops::SharedQuantOps<B>> {
+        self.quant_ops.as_ref()
     }
 
     /// Encodes normed token embedding lookup (`embed[id] -> RMSNorm -> bf16`).
@@ -406,6 +416,16 @@ impl<B: Backend> Inkling2Kernels<B> {
         check_len(K, "w", &w, checked_bytes(K, &[n, k], 2)?)?;
         check_len(K, "c", &c, checked_bytes(K, &[m, n], 2)?)?;
 
+        // Unified zero-cold-start CUDA BF16 Tensor Core / GEMV schedule from `tensa-ops`
+        // (`bf16_gemv_nr2`, `bf16_gemm_m16*` TC, zero-cold-start `bf16_gemm_nax` prefill,
+        // and `cuBLASLt` only for ultra-wide `lm_head` `n >= 16384`).
+        if self.is_cuda
+            && let Some(qops) = &self.quant_ops
+            && qops.linear_bf16_cuda(enc, a, w, c, m, k, n)?
+        {
+            return Ok(());
+        }
+
         // Dedicated low-register `bf16_gemv` (`tensa-ops`, 4 rows/TG) for M == 1 decode.
         if m == 1
             && let Some(gemv) = &self.bf16_gemv
@@ -424,29 +444,6 @@ impl<B: Backend> Inkling2Kernels<B> {
             return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
         }
 
-        // Hardware-accelerated `cuBLASLt` / Metal 4 NAX / CUDA Tensor Core GEMM for prefill
-        // (`M >= 5`, production-sized projections `N, K >= 256`, `clade:DES-541` #I3).
-        if self.is_cuda
-            && m >= 16
-            && enc.try_encode_gemm(
-                B::reborrow(a),
-                B::reborrow(w),
-                None,
-                B::reborrow(c),
-                GemmDescriptor {
-                    layout: GemmLayout::Nt,
-                    in_dtype: DType::BF16,
-                    out_dtype: DType::BF16,
-                    m,
-                    n,
-                    k,
-                    alpha: 1.0,
-                    beta: 0.0,
-                },
-            )?
-        {
-            return Ok(());
-        }
         if m >= 5 && n >= 256 && k >= 256 {
             type Dim3 = (usize, usize, usize);
             let gemm_choice: Option<(&B::Kernel, Dim3, Dim3)> = if self.is_cuda {
