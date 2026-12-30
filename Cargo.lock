@@ -7961,11 +7961,13 @@ name = "tensa-ace-music"
 version = "0.19.0"
 dependencies = [
  "arc-swap",
+ "blake3",
  "config",
  "dashmap",
  "dirs",
  "half",
  "proptest",
+ "rayon",
  "realfft",
  "rstest",
  "safetensors",
