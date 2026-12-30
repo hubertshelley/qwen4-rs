@@ -13,7 +13,7 @@
 
 **一个纯 Rust、零 PyTorch 的原生 GPU 推理与后训练平台——单个 `tensa` 二进制同时覆盖 19 个多模态模型家族推理、通用 Causal LM 零 PyTorch 原生后训练（SFT、DPO、生成式 GRPO、Model Router、Context Cartridge 以及 7 原语 HTTP/SSE Trainer API），并内置 PocketPy v2.2.1 零编译 Python 3 脚本训练运行时（`tensa run`），原生运行在 Apple Silicon（macOS Metal 2/3/4 NAX 与 iOS Metal 3.1）与 NVIDIA GPU（CUDA SM75–SM90+ Tensor Cores）。**
 
-`tensa` 启动时 **0.00 GiB 显存空载**，首次请求自动按需加载模型并在空闲 TTL 或内存预算 LRU 时自动回收显存至 `0.00 GiB`；通过统一端口 `http://127.0.0.1:8420` 暴露 OpenAI / Anthropic / Realtime / Decide / Trainer API 与内置 10 标签页 React 19 Studio UI，全部模型、训练、运行时、服务与 CLI crate 强制 `#![forbid(unsafe_code)]`。
+`tensa` 启动时 **0.00 GiB 显存空载**，内置实时 OS/GPU 内存防爆护栏、跨进程 `flock` 预留账本、默认 Unix Socket 单例服务与零拷贝 `mmap` 权重共享（从根源防止 Apple Silicon 统一内存重启与 CUDA OOM），首次请求自动按需加载模型并在空闲 TTL、预算 LRU 或系统内存压力下自动回收显存至 `0.00 GiB`；通过统一端口 `http://127.0.0.1:8420` 暴露 OpenAI / Anthropic / Realtime / Decide / Trainer API 与内置 10 标签页 React 19 Studio UI，全部模型、训练、运行时、服务与 CLI crate 强制 `#![forbid(unsafe_code)]`。
 
 ---
 

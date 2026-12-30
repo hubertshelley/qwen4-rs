@@ -13,7 +13,7 @@
 
 **One pure-Rust, zero-PyTorch native GPU platform for both multimodal inference (19 model families) and post-training (SFT, DPO, generative GRPO, Model Router, Context Cartridge, an embedded PocketPy v2.2.1 zero-compile Python 3 scripting runtime via `tensa run`, and a 7-primitive HTTP/SSE Trainer API) — running natively on Apple Silicon (macOS Metal 2/3/4 NAX & iOS Metal 3.1) and NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores) behind a single `tensa` binary.**
 
-`tensa` boots at **0.00 GiB GPU memory**, loads models on demand with automatic TTL/LRU reclamation back to `0.00 GiB`, serves drop-in OpenAI / Anthropic / Realtime / Decide / Trainer APIs (`http://127.0.0.1:8420`) with an embedded 10-tab React 19 Studio UI, and compiles with `#![forbid(unsafe_code)]` across every model, training, runtime, server, and CLI crate.
+`tensa` boots at **0.00 GiB GPU memory**, enforces live OS/GPU memory guardrails with a cross-process `flock` reservation ledger, default Unix-socket singleton daemon & zero-copy `mmap` weight sharing (preventing unified-memory hard reboots and CUDA OOM), loads models on demand with automatic TTL/LRU/pressure reclamation back to `0.00 GiB`, serves drop-in OpenAI / Anthropic / Realtime / Decide / Trainer APIs (`http://127.0.0.1:8420`) with an embedded 10-tab React 19 Studio UI, and compiles with `#![forbid(unsafe_code)]` across every model, training, runtime, server, and CLI crate.
 
 ---
 
