@@ -33,8 +33,8 @@ use tensa_qwen4_backend::{
 use crate::{
     core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter},
     engine::accelerator::{
-        PrefillAccelerator, PrefillAcceleratorFactory, Qwen4PrefillContext,
-        cache_allows_prefill_accelerator, finalize_pending_accelerator,
+        DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS, PrefillAccelerator, PrefillAcceleratorFactory,
+        Qwen4PrefillContext, cache_allows_prefill_accelerator, finalize_pending_accelerator,
     },
 };
 
@@ -2241,6 +2241,17 @@ impl<B: Backend> Qwen4Model<B> {
     #[must_use]
     pub fn prefill_accelerated_chunks(&self) -> usize {
         self.prefill_accelerated_chunks.load(Ordering::Relaxed)
+    }
+
+    /// Returns the preferred solo cooperative prefill window budget (in 512-token chunks) for the
+    /// attached external prefill accelerator, defaulting to `4` when none is attached.
+    #[must_use]
+    pub fn prefill_accelerator_solo_window_chunks(&self) -> usize {
+        self.prefill_accelerator
+            .as_deref()
+            .map_or(DEFAULT_SOLO_PREFILL_WINDOW_CHUNKS, |a| {
+                a.preferred_solo_window_chunks().max(1)
+            })
     }
 
     pub(crate) fn prefill_context(&self) -> Qwen4PrefillContext<'_, B> {
