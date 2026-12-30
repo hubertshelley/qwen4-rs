@@ -12050,8 +12050,47 @@ impl<B: Backend> Qwen4Model<B> {
         let attn_gated_v = a.view(scratch.attn_gated)?;
         let logits_v = a.view(scratch.logits)?;
 
+        struct PendingBatchGuard<P: PendingWork>(Option<P>);
+        impl<P: PendingWork> PendingBatchGuard<P> {
+            fn wait(mut self) -> Result<()> {
+                if let Some(p) = self.0.take() {
+                    p.wait()?;
+                }
+                Ok(())
+            }
+        }
+        impl<P: PendingWork> Drop for PendingBatchGuard<P> {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = p.wait();
+                }
+            }
+        }
+
         // 1. Quantized Embedding Lookup + 4-Stream HC Tile -> h_stream[S, HC*D]
         let entered_with_prior_dispatches = batch.dispatch_count() > 0;
+        // Overlap Layer-0 GPU execution with CPU Layer-1 Disk PLE `pread` lookup on standalone
+        // solo/short passes (`!entered_with_prior_dispatches && s <= 4`): commit Layer 0
+        // asynchronously right before `disk.encode_lookup_solo` so GPU runs Layer 0 concurrently
+        // while CPU hashes/reads Layer-1 PLE and encodes Layers 1..39. Skip for:
+        // - prior GPU dispatches (e.g. MTP draft+verify) to avoid extra sync round-trips,
+        // - prefill chunks (`s > 4`) where Layer-0 GPU time >> CPU encode time (waiting on
+        //   `pending_l0` before returning `batch` would introduce a GPU idle bubble),
+        // - paged MoE / paged KV sessions where mid-pass flushes would contend for the 2 Metal 4
+        //   command slots while `pending_l0` holds one slot.
+        let overlap_disk_ple_l1 = !entered_with_prior_dispatches
+            && s <= 4
+            && spec_tree.is_none()
+            && !self.has_expert_cache()
+            && !cache.is_paged()
+            && self.layers.first().is_some_and(|l| l.ple.is_none())
+            && self
+                .layers
+                .get(1)
+                .and_then(|l| l.ple.as_ref())
+                .is_some_and(|p| matches!(p.table.active_ref(), PleTableRef::Disk(_)));
+        let mut pending_l0: PendingBatchGuard<<B::Batch as CommandList>::Pending> =
+            PendingBatchGuard(None);
         self.pipes.embedding_tile(
             batch,
             token_ids,
@@ -12226,6 +12265,15 @@ impl<B: Backend> Qwen4Model<B> {
                                 entered_with_prior_dispatches,
                             )?;
                         } else {
+                            let flush_here = if overlap_disk_ple_l1 && li == 1 {
+                                pending_l0.0 = Some(
+                                    std::mem::replace(batch, self.begin_decode_batch()?)
+                                        .commit_async(),
+                                );
+                                false
+                            } else {
+                                entered_with_prior_dispatches
+                            };
                             disk.encode_lookup_solo(
                                 &*self.ctx,
                                 batch,
@@ -12236,7 +12284,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 s,
                                 i64::from(self.eos_token_id),
                                 ple_emb_v,
-                                entered_with_prior_dispatches,
+                                flush_here,
                             )?;
                         }
                     }
@@ -12442,7 +12490,7 @@ impl<B: Backend> Qwen4Model<B> {
                             gdn_p,
                         )?;
                         batch.barrier()?;
-                        self.pipes.gdn_step_only_typed(
+                        self.pipes.gdn_step_and_norm_gated_typed(
                             batch,
                             q_dst,
                             k_dst,
@@ -12452,17 +12500,11 @@ impl<B: Backend> Qwen4Model<B> {
                             recurrent_state.view(),
                             gdn_y_v,
                             rec_out,
-                            gdn_p,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                        batch.barrier()?;
-                        self.pipes.gdn_norm_gated(
-                            batch,
-                            gdn_y_v,
                             ip_dst,
                             gdn.norm_w.view(),
                             attn_gated_v,
                             gdn_p,
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                         *conv_active = nxt_c;
                     } else {
@@ -12654,6 +12696,7 @@ impl<B: Backend> Qwen4Model<B> {
                     self.pipes
                         .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
                 }
+                pending_l0.wait()?;
                 return Ok(());
             }
             if let Some(h_dst) = save_h_out {
@@ -12677,6 +12720,7 @@ impl<B: Backend> Qwen4Model<B> {
                     .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
                 batch.barrier()?;
             }
+            pending_l0.wait()?;
             return Ok(());
         }
 
@@ -12821,7 +12865,9 @@ impl<B: Backend> Qwen4Model<B> {
             && dflash_leviathan.is_none()
             && dflash_tree_sample.is_none()
             && let LinearWeight::Raw(q) = &self.lm_head
-            && self.pipes.can_fuse_lm_head_argmax(proj_s, q.bits, active_v)
+            && self
+                .pipes
+                .prefer_fused_lm_head_argmax(proj_s, q.bits, active_v)
         {
             self.pipes.lm_head_argmax_affine(
                 batch,
@@ -12832,6 +12878,7 @@ impl<B: Backend> Qwen4Model<B> {
                 proj_s,
             )?;
             batch.barrier()?;
+            pending_l0.wait()?;
             return Ok(());
         }
 
@@ -13033,6 +13080,7 @@ impl<B: Backend> Qwen4Model<B> {
             )?;
         }
         batch.barrier()?;
+        pending_l0.wait()?;
         Ok(())
     }
 
@@ -15446,7 +15494,7 @@ impl<B: Backend> Qwen4Model<B> {
                             prof_gdn_p,
                         )?;
                         b.barrier()?;
-                        self.pipes.gdn_step_only_typed(
+                        self.pipes.gdn_step_and_norm_gated_typed(
                             b,
                             q_v,
                             k_v,
@@ -15456,17 +15504,11 @@ impl<B: Backend> Qwen4Model<B> {
                             recurrent_state.view(),
                             gdn_y_v,
                             recurrent_state.view(),
-                            prof_gdn_p,
-                            self.gdn_state_dtype.storage_mode(),
-                        )?;
-                        b.barrier()?;
-                        self.pipes.gdn_norm_gated(
-                            b,
-                            gdn_y_v,
                             in_proj_v,
                             gdn.norm_w.view(),
                             attn_gated_v,
                             prof_gdn_p,
+                            self.gdn_state_dtype.storage_mode(),
                         )?;
                     } else {
                         self.pipes.gdn_core(
