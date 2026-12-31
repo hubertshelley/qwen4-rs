@@ -1,7 +1,7 @@
 //! Qwen4-specific backend contract (`Qwen4Backend`), launch heuristics (`LaunchTuning`,
 //! `SimdgroupRows`), and Metal / CUDA kernel library bindings (`clade:RFC-109`, `clade:DES-439`).
 
-use tensa_core::{Backend, Result};
+use tensa_core::{Backend, BackendError, Result};
 
 /// Qwen4-specific launch heuristics consulted by [`crate::Qwen4Kernels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +122,20 @@ pub trait Qwen4Backend: Backend {
     /// Returns [`tensa_core::BackendError::Pipeline`] if kernel loading or compilation fails.
     fn load_qwen4_library(&self) -> Result<Self::Library>;
 
+    /// Loads the shared `tensa-ops` shader/kernel library (used for native GGUF 3D MoE Top-K
+    /// kernels when loading Qwen4 GGUF checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`tensa_core::BackendError::Pipeline`] if kernel loading or compilation fails, or
+    /// if this backend does not bundle `tensa-ops` GGUF MoE shaders.
+    fn load_tensa_ops_library(&self) -> Result<Self::Library> {
+        Err(BackendError::Pipeline {
+            name: "tensa_ops".to_owned(),
+            reason: "backend does not provide a tensa-ops kernel library".to_owned(),
+        })
+    }
+
     /// Qwen4 launch heuristics tuned for this device.
     fn launch_tuning(&self) -> LaunchTuning;
 }
@@ -185,6 +199,10 @@ mod metal_impl {
     impl Qwen4Backend for MetalContext {
         fn load_qwen4_library(&self) -> Result<MetalLibrary> {
             self.load_tiered_library(&QWEN4_METALLIB)
+        }
+
+        fn load_tensa_ops_library(&self) -> Result<MetalLibrary> {
+            self.load_tiered_library(&tensa_ops::TENSA_OPS_METALLIB)
         }
 
         fn launch_tuning(&self) -> LaunchTuning {
@@ -293,6 +311,10 @@ mod cuda_impl {
     impl Qwen4Backend for CudaContext {
         fn load_qwen4_library(&self) -> Result<CudaLibrary> {
             self.load_source_bundle(&QWEN4_CUDA_BUNDLE)
+        }
+
+        fn load_tensa_ops_library(&self) -> Result<CudaLibrary> {
+            self.load_source_bundle(&tensa_ops::TENSA_OPS_CUDA_BUNDLE)
         }
 
         fn launch_tuning(&self) -> LaunchTuning {
