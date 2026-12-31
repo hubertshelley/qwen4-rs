@@ -2,6 +2,33 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.21.0] - 2026-12-31
+
+Major multimodal, serving, and CUDA/Metal performance release adding **3 new native model families** (**MovieRoll** streaming long-form video, **GroovaMusic** music generation + Studio workbench, and **LLaDA3.0-Live** full-duplex speech-to-speech — bringing `tensa` to **22 model families** and **52 public `tensa-*` crates**), **PagedAttention + Continuous Batching (`max_num_seqs=1024`) + Radix Prefix Cache + `tensa batch-infer` (`clade:RFC-172`)**, **native GGUF v3 reader & Qwen4 GGUF loader**, **Qwen3-Embedding/Reranker + `POST /v1/rerank`**, **`tensa-model-kit` shared DiT/hybrid-cache/WeightSource toolkit**, **Studio Phases 1–4 closed-loop flywheel & multi-model eval arena**, and **end-to-end CUDA/Metal training & inference breakthroughs**.
+
+### Added — New Model Families, Native GGUF v3 & Reranker Serving (`tensa-movieroll`, `tensa-groova`, `tensa-llada3-live`, `tensa-qwen3`, `tensa-qwen4`, `tensa-server-builtins`, `#267`, `#292`, `#301`, `#302`, `#312`, `#317`, `#321`, `#325`)
+- **MovieRoll (`tensa-movieroll`, `#267`, `#292`)**: Native Metal 4 NAX & CUDA streaming long-form video serving engine for Tencent-Hunyuan MovieRoll with real-time CUDA optimizations (SageAttention2 FP8, SpargeAttn, FP8 3D VAE, and fused INT8 epilogues).
+- **GroovaMusic (`tensa-groova`, `apps/studio`, `#301`)**: Native Metal NAX & CUDA GroovaMusic generation engine with integrated Studio workbench.
+- **LLaDA3.0-Live (`tensa-llada3-live`, `tensa-ops`, `#302`)**: Native full-duplex speech-to-speech engine with shared MLA, KDA, RoPE-Shift, and Code2Wav ops.
+- **Native GGUF v3 & Multi-Format `WeightSource` (`tensa-core`, `tensa-ops`, `tensa-model-kit`, `tensa-qwen4`, `#312`, `#317`, `#321`)**: Added zero-unsafe GGUF v3 reader, fused K/I-quant kernels (`Q5_K`, `IQ4_NL`, `Q3_K`), 2D Block-FP8, AWQ/GPTQ repackers, fused 3D MoE kernels, unified `WeightSource` (Safetensors + GGUF), and native Qwen4 GGUF detection/loading.
+- **Qwen3-Embedding, Qwen3-Reranker & `POST /v1/rerank` (`tensa-qwen3`, `tensa-server-builtins`, `#325`)**: Added dedicated Qwen3-Embedding and Qwen3-Reranker engines plus OpenAI/Cohere-compatible `POST /v1/rerank` server plugin.
+
+### Added — PagedAttention, Continuous Batching & `tensa-model-kit` (`tensa-ops`, `tensa-lm-train`, `tensa-model-kit`, `tensa-server`, `tensa-cli`, `#273`, `#278`, `#303`, `#322`, `#326`)
+- **High-Throughput Continuous Batching (`clade:RFC-172`, `#273`, `#278`)**: Added PagedAttention, Radix Prefix Cache, `ContinuousBatchEngine` (scaled to `max_num_seqs = 1024` with VRAM-adaptive auto-sizing), and `tensa batch-infer`.
+- **`tensa-model-kit` Shared Model Platform (`#303`, `#309`–`#311`, `#314`, `#322`, `#326`)**: Consolidated model build, Hub, sampler, `SafetensorsRepo`, and `WeightSource` scaffolding across model families; added `SharedDiffusionOps` + `model_kit::diffusion` DiT toolkit, block-sparse attention ops, and heterogeneous hybrid state cache.
+
+### Added — Studio Phases 1–4 Closed-Loop Flywheel & Multi-Model Eval Arena (`tensa-studio`, `tensa-server`, `apps/studio`, `#271`, `#272`, `#276`, `#284`)
+- Completed **Studio Phases 1–4**: restored Train tab in serve mode with hot-mounted LoRA chat, added multimodal/audio feedback flywheel and table dataset/token inspector, artifact registry, hyperparameter sweeps, PocketPy script runner, multi-model eval arena, and live hardware telemetry.
+
+### Performance — Training P0–P2, Inference P1–P2 & CUDA/Metal Kernel Fusion (`tensa-ops`, `tensa-cuda`, `tensa-lm-train`, `tensa-audio-train`, `tensa-tensor`, `tensa-autograd`, `tensa-nemotron`, `tensa-server`, `#269`, `#279`, `#280`, `#283`, `#285`–`#290`, `#294`–`#296`, `#299`, `#307`, `#318`)
+- **Training P0/P1/P2**: Full-step & multi-bucket grad-accum CUDA graphs, shared-weight GRPO/on-policy distillation rollout bridge, `sm_89+`/Blackwell FP8 training path, SM80+ Tensor Core varlen FlashAttention-2 forward & backward, native BF16 GEMM/strided-BMM/SDPA, multi-tensor fused AdamW, fused QKV and Gate/Up projections, nullspace orthogonal graft merge, `(K+1)`-bucket top-K KL, Causal-LM teacher scoring / delayed QAT / best-eval reranker checkpointing, and fused Conformer/ASR sequence ops + logit-free `LinearTdtLoss` + GPU audio augment.
+- **Inference P1/P2**: Unified Marlin Q4/Q8 Tensor Core optimization & wide-N closure, zero-update CUDA decode graphs, shared speculative decoding, prefix snapshot caching, SM80+ paged FA2 prefill, fused QKV norm+RoPE+scatter + `add_rmsnorm`, `bf16_gemv_nr2`, O(1) streaming detokenization, Nemotron-H SSM quant + MoE acceleration, and lazy Qwen4 startup.
+- **Tensor & Autograd**: Native-dtype `CatSlice` cat/pad, parallel atomic `scatter_add`, and `I32` `linear_tdt` offsets.
+
+### Changed & Fixed — Modularization, Memory Telemetry & CUDA CI Hygiene (`#270`, `#274`, `#275`, `#293`, `#297`, `#298`, `#304`, `#306`, `#315`, `#316`, `#320`, `#323`, `#324`)
+- Modularized all >1,100 LOC monoliths across `tensa-cuda`, `tensa-ops`, `tensa-lm-train`, `tensa-qwen4`, `tensa-qwen4-backend`, `tensa-strands-decider`, and `tensa-server-builtins`; consolidated chat serving runtime into `chat_runtime` and generic model shaders into `tensa-ops`.
+- Refined macOS available memory telemetry for purgeable and compressible inactive pages (`#298`), excluded eager `--lm-model` from `ModelManager` preload lookup (`#297`), and added repo-wide CUDA source hygiene + zero-GPU offline NVRTC compile gate (`#293`).
+
 ## [0.20.0] - 2026-12-30
 
 Major reliability, cross-process sharing, distillation, and inference/training performance release adding **unified OS/GPU memory protection & dual-track cross-process model sharing** (preventing Apple Silicon unified-memory hard reboots and CUDA OOM across `serve`, CLI, training, and tests), **independent `teacher.quant` + offline `cache-topk` distillation + batched BF16 reranker/ASR training**, **ACE-Music 15× faster loading & DSpark 5-layer speculative decoding**, **5 core training engine optimizations**, and **lossless Qwen4 Metal 3 decode / wide-GPU optimizations** — publishing **48 public `tensa-*` crates**.
