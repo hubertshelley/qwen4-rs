@@ -276,6 +276,9 @@ pub struct SharedAudioInferOps<B: Backend> {
     pub(super) gemm_out_to_ct_f32: B::Kernel,
     pub(super) dit_qkv_rope_act_to_cache: B::Kernel,
     pub(super) chunk_causal_flash_sdpa_act: B::Kernel,
+    pub(super) snake_beta_f32: B::Kernel,
+    pub(super) causal_transconv1d_step_f32: B::Kernel,
+    pub(super) transconv1d_col2im: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedAudioInferOps<B> {
@@ -332,6 +335,9 @@ impl<B: Backend> SharedAudioInferOps<B> {
                 .kernel(&format!("audio_infer_dit_qkv_rope_act_to_cache_{s}"))?,
             chunk_causal_flash_sdpa_act: lib
                 .kernel(&format!("audio_infer_chunk_causal_flash_sdpa_act_{s}"))?,
+            snake_beta_f32: lib.kernel("audio_infer_snake_beta_f32")?,
+            causal_transconv1d_step_f32: lib.kernel("audio_infer_causal_transconv1d_step_f32")?,
+            transconv1d_col2im: lib.kernel(&format!("audio_infer_transconv1d_col2im_{s}"))?,
         })
     }
 

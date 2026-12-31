@@ -53,6 +53,9 @@ pub(crate) mod indextts;
 #[cfg(feature = "inkling2")]
 #[doc(hidden)]
 pub mod inkling2;
+#[cfg(feature = "llada3-live")]
+#[doc(hidden)]
+pub mod llada3_live;
 #[cfg(feature = "music")]
 pub(crate) mod music;
 #[cfg(feature = "music")]
@@ -145,6 +148,7 @@ use std::sync::Arc;
     feature = "image",
     feature = "svg",
     feature = "realtime",
+    feature = "llada3-live",
     feature = "decide",
     feature = "embed",
     feature = "train"

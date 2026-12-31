@@ -8524,6 +8524,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-llada3-live"
+version = "0.20.0"
+dependencies = [
+ "half",
+ "rand 0.9.5",
+ "realfft",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-lm-train"
 version = "0.22.0"
 dependencies = [
@@ -8914,6 +8934,7 @@ dependencies = [
  "tensa-hub",
  "tensa-index-tts",
  "tensa-inkling2",
+ "tensa-llada3-live",
  "tensa-lm-train",
  "tensa-ltx",
  "tensa-movieroll",
