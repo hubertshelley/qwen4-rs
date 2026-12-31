@@ -207,17 +207,17 @@ TENSA_KERNEL nope_gqa_attn_bf16(
     }
 }
 
-TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void nope_gqa_decode_splitkv_pass1_bf16_core(
     const bf16_t* Q,
     const bf16_t* KCache,
     const bf16_t* VCache,
     float* PartialO,
     float* PartialLse,
-    NopeAttnParams p
+    NopeAttnParams p,
+    uint kv_len,
+    uint3 tgid,
+    uint lane
 ) {
-    uint3 tgid = threadgroup_position_in_grid();
-    uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
     uint sp = tgid.y;
     if (h >= p.n_heads || sp >= p.num_splits || p.head_dim > 256u) return;
@@ -226,9 +226,9 @@ TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
     uint kvh = h / (p.n_heads / p.n_kv_heads);
     uint kv_stride = p.n_kv_heads * hd;
 
-    uint chunk = (p.kv_len + p.num_splits - 1u) / p.num_splits;
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
     uint k0 = sp * chunk;
-    uint k1 = (k0 + chunk < p.kv_len) ? (k0 + chunk) : p.kv_len;
+    uint k1 = (k0 + chunk < kv_len) ? (k0 + chunk) : kv_len;
     ulong po_base = (static_cast<ulong>(h) * p.num_splits + sp) * hd;
     ulong lse_base = (static_cast<ulong>(h) * p.num_splits + sp) * 2ull;
 
@@ -321,6 +321,21 @@ TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
         uint d = lane + (it << 5);
         if (d < hd) PartialO[po_base + d] = o_reg[it];
     }
+}
+
+TENSA_KERNEL nope_gqa_decode_splitkv_pass1_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Q,
+    const bf16_t* KCache,
+    const bf16_t* VCache,
+    float* PartialO,
+    float* PartialLse,
+    NopeAttnParams p
+) {
+    nope_gqa_decode_splitkv_pass1_bf16_core(
+        Q, KCache, VCache, PartialO, PartialLse, p, p.kv_len,
+        threadgroup_position_in_grid(), threadIdx.x & 31u
+    );
 }
 
 TENSA_KERNEL nope_gqa_decode_splitkv_pass2_bf16(
@@ -848,15 +863,15 @@ TENSA_KERNEL_BOUNDS(128, 2) nope_gqa_attn_fa2_tc_bf16(
 #endif
 }
 
-struct NopePtrTable16 {
-    ulong ptrs[16];
+struct NopePtrTable32 {
+    ulong ptrs[32];
 };
 
-struct NopeU32Table16 {
-    uint vals[16];
+struct NopeU32Table32 {
+    uint vals[32];
 };
 
-// Pointer-table batched single-token KV append for `1 <= B <= 16` BF16 decode slots
+// Pointer-table batched single-token KV append for `1 <= B <= 32` BF16 decode slots
 // (`p.num_tokens == B`). Eliminates `B` per-slot launches per Attention layer.
 // Grid: (ceil(n_kv_heads * head_dim / 64), B, 1), Block: (64, 1, 1).
 TENSA_KERNEL nope_kv_append_batched_bf16(
@@ -864,21 +879,21 @@ TENSA_KERNEL nope_kv_append_batched_bf16(
     const bf16_t* KInAll,
     const bf16_t* VInAll,
     NopeKvAppendParams p,
-    NopePtrTable16 k_ptrs,
-    NopePtrTable16 v_ptrs,
-    NopeU32Table16 start_pos,
-    NopeU32Table16 cap
+    NopePtrTable32 k_ptrs,
+    NopePtrTable32 v_ptrs,
+    NopeU32Table32 start_pos,
+    NopeU32Table32 cap
 ) {
     uint3 gid = thread_position_in_grid();
     uint row_elems = p.n_kv_heads * p.head_dim;
     uint idx = gid.x;
     uint bi = gid.y;
-    if (idx >= row_elems || bi >= p.num_tokens || bi >= 16u) return;
-    uint dst_pos = tensa_select_u32_16(start_pos.vals, bi);
-    if (dst_pos >= tensa_select_u32_16(cap.vals, bi)) return;
+    if (idx >= row_elems || bi >= p.num_tokens || bi >= 32u) return;
+    uint dst_pos = tensa_select_u32_32(start_pos.vals, bi);
+    if (dst_pos >= tensa_select_u32_32(cap.vals, bi)) return;
 
-    bf16_t* KCache = reinterpret_cast<bf16_t*>(tensa_select_u64_16(k_ptrs.ptrs, bi));
-    bf16_t* VCache = reinterpret_cast<bf16_t*>(tensa_select_u64_16(v_ptrs.ptrs, bi));
+    bf16_t* KCache = reinterpret_cast<bf16_t*>(tensa_select_u64_32(k_ptrs.ptrs, bi));
+    bf16_t* VCache = reinterpret_cast<bf16_t*>(tensa_select_u64_32(v_ptrs.ptrs, bi));
     ulong src_off = static_cast<ulong>(bi) * row_elems + idx;
     ulong dst_off = static_cast<ulong>(dst_pos) * row_elems + idx;
     KCache[dst_off] = KInAll[src_off];
@@ -893,34 +908,34 @@ TENSA_KERNEL nope_kv_append_batched_devpos_bf16(
     const bf16_t* VInAll,
     const uint* StartPosDev,
     NopeKvAppendParams p,
-    NopePtrTable16 k_ptrs,
-    NopePtrTable16 v_ptrs,
-    NopeU32Table16 cap
+    NopePtrTable32 k_ptrs,
+    NopePtrTable32 v_ptrs,
+    NopeU32Table32 cap
 ) {
     uint3 gid = thread_position_in_grid();
     uint row_elems = p.n_kv_heads * p.head_dim;
     uint idx = gid.x;
     uint bi = gid.y;
-    if (idx >= row_elems || bi >= p.num_tokens || bi >= 16u) return;
+    if (idx >= row_elems || bi >= p.num_tokens || bi >= 32u) return;
     uint dst_pos = __ldg(StartPosDev + bi);
-    if (dst_pos >= tensa_select_u32_16(cap.vals, bi)) return;
+    if (dst_pos >= tensa_select_u32_32(cap.vals, bi)) return;
 
-    bf16_t* KCache = reinterpret_cast<bf16_t*>(tensa_select_u64_16(k_ptrs.ptrs, bi));
-    bf16_t* VCache = reinterpret_cast<bf16_t*>(tensa_select_u64_16(v_ptrs.ptrs, bi));
+    bf16_t* KCache = reinterpret_cast<bf16_t*>(tensa_select_u64_32(k_ptrs.ptrs, bi));
+    bf16_t* VCache = reinterpret_cast<bf16_t*>(tensa_select_u64_32(v_ptrs.ptrs, bi));
     ulong src_off = static_cast<ulong>(bi) * row_elems + idx;
     ulong dst_off = static_cast<ulong>(dst_pos) * row_elems + idx;
     KCache[dst_off] = KInAll[src_off];
     VCache[dst_off] = VInAll[src_off];
 }
 
-// Shared core for pointer-table batched Split-KV FlashDecoding Pass 1 (`1 <= B <= 16`).
+// Shared core for pointer-table batched Split-KV FlashDecoding Pass 1 (`1 <= B <= 32`).
 __device__ __forceinline__ void nope_gqa_decode_splitkv_batched_pass1_core(
     const bf16_t* QAll,
     float* PartialOAll,
     float* PartialLseAll,
     NopeAttnParams p,
-    NopePtrTable16 k_ptrs,
-    NopePtrTable16 v_ptrs,
+    NopePtrTable32 k_ptrs,
+    NopePtrTable32 v_ptrs,
     uint kv_len,
     uint3 tgid,
     uint lane
@@ -928,7 +943,7 @@ __device__ __forceinline__ void nope_gqa_decode_splitkv_batched_pass1_core(
     uint h = tgid.x;
     uint sp = tgid.y;
     uint bi = tgid.z;
-    if (h >= p.n_heads || sp >= p.num_splits || bi >= p.q_len || bi >= 16u || p.head_dim > 256u) {
+    if (h >= p.n_heads || sp >= p.num_splits || bi >= p.q_len || bi >= 32u || p.head_dim > 256u) {
         return;
     }
 
@@ -957,8 +972,8 @@ __device__ __forceinline__ void nope_gqa_decode_splitkv_batched_pass1_core(
         return;
     }
 
-    const bf16_t* KCache = reinterpret_cast<const bf16_t*>(tensa_select_u64_16(k_ptrs.ptrs, bi));
-    const bf16_t* VCache = reinterpret_cast<const bf16_t*>(tensa_select_u64_16(v_ptrs.ptrs, bi));
+    const bf16_t* KCache = reinterpret_cast<const bf16_t*>(tensa_select_u64_32(k_ptrs.ptrs, bi));
+    const bf16_t* VCache = reinterpret_cast<const bf16_t*>(tensa_select_u64_32(v_ptrs.ptrs, bi));
     const bf16_t* q_row = QAll + (static_cast<ulong>(bi) * p.n_heads + h) * hd;
 
     if (hd == 128u) {
@@ -1051,13 +1066,13 @@ TENSA_KERNEL nope_gqa_decode_splitkv_batched_pass1_bf16(
     float* PartialOAll,
     float* PartialLseAll,
     NopeAttnParams p,
-    NopePtrTable16 k_ptrs,
-    NopePtrTable16 v_ptrs,
-    NopeU32Table16 kv_lens
+    NopePtrTable32 k_ptrs,
+    NopePtrTable32 v_ptrs,
+    NopeU32Table32 kv_lens
 ) {
     uint3 tgid = threadgroup_position_in_grid();
     uint lane = threadIdx.x & 31u;
-    uint kv_len = (tgid.z < 16u) ? tensa_select_u32_16(kv_lens.vals, tgid.z) : 0u;
+    uint kv_len = (tgid.z < 32u) ? tensa_select_u32_32(kv_lens.vals, tgid.z) : 0u;
     nope_gqa_decode_splitkv_batched_pass1_core(
         QAll, PartialOAll, PartialLseAll, p, k_ptrs, v_ptrs, kv_len, tgid, lane
     );
@@ -1072,18 +1087,18 @@ TENSA_KERNEL nope_gqa_decode_splitkv_batched_devlen_pass1_bf16(
     float* PartialLseAll,
     const uint* KvLensDev,
     NopeAttnParams p,
-    NopePtrTable16 k_ptrs,
-    NopePtrTable16 v_ptrs
+    NopePtrTable32 k_ptrs,
+    NopePtrTable32 v_ptrs
 ) {
     uint3 tgid = threadgroup_position_in_grid();
     uint lane = threadIdx.x & 31u;
-    uint kv_len = (tgid.z < p.q_len && tgid.z < 16u) ? __ldg(KvLensDev + tgid.z) : 0u;
+    uint kv_len = (tgid.z < p.q_len && tgid.z < 32u) ? __ldg(KvLensDev + tgid.z) : 0u;
     nope_gqa_decode_splitkv_batched_pass1_core(
         QAll, PartialOAll, PartialLseAll, p, k_ptrs, v_ptrs, kv_len, tgid, lane
     );
 }
 
-// Batched Split-KV FlashDecoding Pass 2 reduction for `1 <= B <= 16` slots.
+// Batched Split-KV FlashDecoding Pass 2 reduction for `1 <= B <= 32` slots.
 // Grid: (n_heads, B, 1), Block: (32, 1, 1).
 TENSA_KERNEL nope_gqa_decode_splitkv_batched_pass2_bf16(
     TENSA_GRID_PARAM,
@@ -1096,7 +1111,7 @@ TENSA_KERNEL nope_gqa_decode_splitkv_batched_pass2_bf16(
     uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
     uint bi = tgid.y;
-    if (h >= p.n_heads || bi >= p.q_len || bi >= 16u || p.head_dim > 256u) return;
+    if (h >= p.n_heads || bi >= p.q_len || bi >= 32u || p.head_dim > 256u) return;
 
     uint hd = p.head_dim;
     uint max_splits = (p.pad0 > 0u) ? p.pad0 : p.num_splits;
@@ -1161,4 +1176,44 @@ TENSA_KERNEL nope_gqa_decode_splitkv_batched_pass2_bf16(
         uint d = lane + (it << 5);
         if (d < hd) out_row[d] = f32_to_bf16(o_reg[it] * inv_l);
     }
+}
+
+// Single-sequence device-position KV append (`T == 1`, zero graph node param updates).
+// Grid: (ceil(n_kv_heads * head_dim / 64), 1, 1), Block: (64, 1, 1).
+TENSA_KERNEL nope_kv_append_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* KIn,
+    const bf16_t* VIn,
+    bf16_t* KCache,
+    bf16_t* VCache,
+    const uint* StartPosDev,
+    NopeKvAppendParams p
+) {
+    uint idx = thread_position_in_grid().x;
+    uint row_elems = p.n_kv_heads * p.head_dim;
+    if (idx >= row_elems) return;
+    uint dst_pos = __ldg(StartPosDev);
+    if (dst_pos >= p.capacity) return;
+
+    ulong dst_off = static_cast<ulong>(dst_pos) * row_elems + idx;
+    KCache[dst_off] = KIn[idx];
+    VCache[dst_off] = VIn[idx];
+}
+
+// Single-sequence device-length Split-KV FlashDecoding Pass 1 (`q_len == 1`, zero graph updates).
+// Grid: (n_heads, num_splits, 1), Block: (32, 1, 1).
+TENSA_KERNEL nope_gqa_decode_splitkv_devlen_pass1_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Q,
+    const bf16_t* KCache,
+    const bf16_t* VCache,
+    float* PartialO,
+    float* PartialLse,
+    const uint* KvLenDev,
+    NopeAttnParams p
+) {
+    nope_gqa_decode_splitkv_pass1_bf16_core(
+        Q, KCache, VCache, PartialO, PartialLse, p, __ldg(KvLenDev),
+        threadgroup_position_in_grid(), threadIdx.x & 31u
+    );
 }

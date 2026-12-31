@@ -64,26 +64,21 @@ kernel void kv_cache_write_bf16(
     v_cache[dst_idx] = v_in[src_idx];
 }
 
-/// Fused QKV split + optional LongRoPE + direct write into Q and K/V buffers (or KV cache).
-/// - `qkv`: `[B * L, (H_q + 2 * H_kv) * D]` BF16
-/// - `q_out`: `[B * L, H_q * D]` BF16
-/// - `k_dst`, `v_dst`: `[>= kv_pos_offset + B * L, H_kv * D]` BF16
-/// Grid: `(D/2, H_q + 2 * H_kv, B * L)`.
-kernel void split_qkv_rope_bf16(
-    device const bf16_t* qkv [[buffer(0)]],
-    device bf16_t* q_out [[buffer(1)]],
-    device bf16_t* k_dst [[buffer(2)]],
-    device bf16_t* v_dst [[buffer(3)]],
-    device const float* cos_table [[buffer(4)]],
-    device const float* sin_table [[buffer(5)]],
-    constant uint& seq_len [[buffer(6)]],
-    constant uint& num_heads [[buffer(7)]],
-    constant uint& num_kv_heads [[buffer(8)]],
-    constant uint& head_dim [[buffer(9)]],
-    constant uint& rope_offset [[buffer(10)]],
-    constant uint& kv_pos_offset [[buffer(11)]],
-    constant uint& apply_rope [[buffer(12)]],
-    uint3 gid [[thread_position_in_grid]]
+static inline void split_qkv_rope_bf16_core(
+    device const bf16_t* qkv,
+    device bf16_t* q_out,
+    device bf16_t* k_dst,
+    device bf16_t* v_dst,
+    device const float* cos_table,
+    device const float* sin_table,
+    uint seq_len,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint rope_offset,
+    uint kv_pos_offset,
+    uint apply_rope,
+    uint3 gid
 ) {
     uint half_d = head_dim >> 1;
     uint total_heads = num_heads + 2u * num_kv_heads;
@@ -132,26 +127,71 @@ kernel void split_qkv_rope_bf16(
     }
 }
 
-/// Causal GQA Scaled Dot-Product Attention (`B == 1`):
-/// - `q`: `[L_q, H_q, D]` BF16
-/// - `k_cache`, `v_cache`: `[>= total_kv_len, H_kv, D]` BF16
-/// - `out`: `[L_q, H_q, D]` BF16
-/// Grid: `(H_q, L_q, 1)` threadgroups, Threadgroup: `(32, 1, 1)` (1 simdgroup per (head, q_pos)).
-/// Supports `head_dim <= 256` (register-resident, FP32 online softmax).
-kernel void sdpa_causal_gqa_bf16(
-    device const bf16_t* q [[buffer(0)]],
-    device const bf16_t* k_cache [[buffer(1)]],
-    device const bf16_t* v_cache [[buffer(2)]],
-    device bf16_t* out [[buffer(3)]],
-    constant uint& l_q [[buffer(4)]],
-    constant uint& total_kv_len [[buffer(5)]],
-    constant uint& q_offset [[buffer(6)]],
+/// Fused QKV split + optional LongRoPE + direct write into Q and K/V buffers (or KV cache).
+/// - `qkv`: `[B * L, (H_q + 2 * H_kv) * D]` BF16
+/// - `q_out`: `[B * L, H_q * D]` BF16
+/// - `k_dst`, `v_dst`: `[>= kv_pos_offset + B * L, H_kv * D]` BF16
+/// Grid: `(D/2, H_q + 2 * H_kv, B * L)`.
+kernel void split_qkv_rope_bf16(
+    device const bf16_t* qkv [[buffer(0)]],
+    device bf16_t* q_out [[buffer(1)]],
+    device bf16_t* k_dst [[buffer(2)]],
+    device bf16_t* v_dst [[buffer(3)]],
+    device const float* cos_table [[buffer(4)]],
+    device const float* sin_table [[buffer(5)]],
+    constant uint& seq_len [[buffer(6)]],
     constant uint& num_heads [[buffer(7)]],
     constant uint& num_kv_heads [[buffer(8)]],
     constant uint& head_dim [[buffer(9)]],
-    constant float& scale [[buffer(10)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    constant uint& rope_offset [[buffer(10)]],
+    constant uint& kv_pos_offset [[buffer(11)]],
+    constant uint& apply_rope [[buffer(12)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    split_qkv_rope_bf16_core(
+        qkv, q_out, k_dst, v_dst, cos_table, sin_table, seq_len, num_heads, num_kv_heads,
+        head_dim, rope_offset, kv_pos_offset, apply_rope, gid
+    );
+}
+
+/// Graph-invariant fused QKV split + LongRoPE + KV write reading both `rope_offset` and
+/// `kv_pos_offset` from device buffer `pos_dev[0]` (zero scalar param updates per decode step).
+kernel void split_qkv_rope_devpos_bf16(
+    device const bf16_t* qkv [[buffer(0)]],
+    device bf16_t* q_out [[buffer(1)]],
+    device bf16_t* k_dst [[buffer(2)]],
+    device bf16_t* v_dst [[buffer(3)]],
+    device const float* cos_table [[buffer(4)]],
+    device const float* sin_table [[buffer(5)]],
+    constant uint& seq_len [[buffer(6)]],
+    constant uint& num_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    device const uint* pos_dev [[buffer(10)]],
+    constant uint& apply_rope [[buffer(11)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint pos_off = pos_dev[0];
+    split_qkv_rope_bf16_core(
+        qkv, q_out, k_dst, v_dst, cos_table, sin_table, seq_len, num_heads, num_kv_heads,
+        head_dim, pos_off, pos_off, apply_rope, gid
+    );
+}
+
+static inline void sdpa_causal_gqa_bf16_core(
+    device const bf16_t* q,
+    device const bf16_t* k_cache,
+    device const bf16_t* v_cache,
+    device bf16_t* out,
+    uint l_q,
+    uint total_kv_len,
+    uint q_offset,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale,
+    uint2 tgid,
+    uint lane
 ) {
     uint head = tgid.x;
     uint q_pos = tgid.y;
@@ -209,6 +249,56 @@ kernel void sdpa_causal_gqa_bf16(
             out_ptr[d] = f32_to_bf16(acc[j] * inv_sum);
         }
     }
+}
+
+/// Causal GQA Scaled Dot-Product Attention (`B == 1`):
+/// - `q`: `[L_q, H_q, D]` BF16
+/// - `k_cache`, `v_cache`: `[>= total_kv_len, H_kv, D]` BF16
+/// - `out`: `[L_q, H_q, D]` BF16
+/// Grid: `(H_q, L_q, 1)` threadgroups, Threadgroup: `(32, 1, 1)` (1 simdgroup per (head, q_pos)).
+/// Supports `head_dim <= 256` (register-resident, FP32 online softmax).
+kernel void sdpa_causal_gqa_bf16(
+    device const bf16_t* q [[buffer(0)]],
+    device const bf16_t* k_cache [[buffer(1)]],
+    device const bf16_t* v_cache [[buffer(2)]],
+    device bf16_t* out [[buffer(3)]],
+    constant uint& l_q [[buffer(4)]],
+    constant uint& total_kv_len [[buffer(5)]],
+    constant uint& q_offset [[buffer(6)]],
+    constant uint& num_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    sdpa_causal_gqa_bf16_core(
+        q, k_cache, v_cache, out, l_q, total_kv_len, q_offset, num_heads, num_kv_heads,
+        head_dim, scale, tgid, lane
+    );
+}
+
+/// Graph-invariant Causal GQA SDPA reading `total_kv_len` and `q_offset` from device buffers
+/// (`kv_len_dev[0]` and `pos_dev[0]`, zero scalar param updates per decode step).
+kernel void sdpa_causal_gqa_devlen_bf16(
+    device const bf16_t* q [[buffer(0)]],
+    device const bf16_t* k_cache [[buffer(1)]],
+    device const bf16_t* v_cache [[buffer(2)]],
+    device bf16_t* out [[buffer(3)]],
+    constant uint& l_q [[buffer(4)]],
+    device const uint* kv_len_dev [[buffer(5)]],
+    device const uint* pos_dev [[buffer(6)]],
+    constant uint& num_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    sdpa_causal_gqa_bf16_core(
+        q, k_cache, v_cache, out, l_q, kv_len_dev[0], pos_dev[0], num_heads, num_kv_heads,
+        head_dim, scale, tgid, lane
+    );
 }
 
 /// Non-causal bidirectional GQA/MHA Scaled Dot-Product Attention for batched `[B, L, H, D]`

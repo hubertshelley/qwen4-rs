@@ -13,6 +13,7 @@ use std::{fs::File, io::Read, path::Path};
 
 use serde::{Deserialize, Serialize};
 use tensa_core::{CheckpointRoot, FileName};
+pub use tensa_ops::{LoadTimeQuantBits, mamba2::SsmStatePrecision};
 
 use crate::error::{NemotronError, Result};
 
@@ -427,6 +428,15 @@ pub struct NemotronConfig {
     pub block_types: Vec<BlockType>,
     /// Optional MLX affine quantization metadata parsed from `config.json`.
     pub mlx_quant: Option<MlxQuantConfig>,
+    /// Mamba-2 SSM recurrent state precision (`Fp32`, `Fp16`, or `Int8PerRow`).
+    /// Overridable via `TENSA_NEMOTRON_SSM_PRECISION`.
+    pub ssm_state_precision: SsmStatePrecision,
+    /// Optional load-time quantization for BF16 `lm_head` (`None`, `Q8`, `Q4`).
+    /// Overridable via `TENSA_NEMOTRON_LM_HEAD_QUANT`.
+    pub lm_head_quant: LoadTimeQuantBits,
+    /// Optional load-time quantization for BF16 Attention projections (`None`, `Q8`, `Q4`).
+    /// Overridable via `TENSA_NEMOTRON_ATTN_QUANT`.
+    pub attn_proj_quant: LoadTimeQuantBits,
 }
 
 impl NemotronConfig {
@@ -593,6 +603,19 @@ impl NemotronConfig {
                 .or(raw.quantization_config.as_ref()),
         )?;
 
+        let ssm_state_precision = std::env::var("TENSA_NEMOTRON_SSM_PRECISION")
+            .ok()
+            .and_then(|v| v.parse::<SsmStatePrecision>().ok())
+            .unwrap_or_default();
+        let lm_head_quant = std::env::var("TENSA_NEMOTRON_LM_HEAD_QUANT")
+            .ok()
+            .and_then(|v| v.parse::<LoadTimeQuantBits>().ok())
+            .unwrap_or_default();
+        let attn_proj_quant = std::env::var("TENSA_NEMOTRON_ATTN_QUANT")
+            .ok()
+            .and_then(|v| v.parse::<LoadTimeQuantBits>().ok())
+            .unwrap_or_default();
+
         let cfg = Self {
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
@@ -626,6 +649,9 @@ impl NemotronConfig {
             pad_token_id: raw.pad_token_id,
             block_types,
             mlx_quant,
+            ssm_state_precision,
+            lm_head_quant,
+            attn_proj_quant,
         };
         cfg.validate()?;
         Ok(cfg)

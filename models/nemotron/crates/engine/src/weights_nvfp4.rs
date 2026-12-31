@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, SafetensorsRepo};
-use tensa_ops::{Nvfp4View, Relu2MoeParams, repack_nvfp4_marlin_2d};
+use tensa_ops::{
+    LoadTimeQuantBits, Nvfp4View, Relu2MoeParams, SharedLinearWeight, repack_nvfp4_marlin_2d,
+};
 
 fn should_repack_sm80_marlin<B: Backend>(dev: &B) -> bool {
     let caps = dev.caps();
@@ -22,7 +24,7 @@ use crate::{
         NemotronLinearTag, NemotronSideWeights, NemotronWeightBackend, NemotronWeightFormat,
         side_weights_bytes,
     },
-    weights_io::{load_bf16_buf, load_scalar_f32, load_u8_bytes},
+    weights_io::{load_bf16_buf, load_scalar_f32, load_shared_bf16_or_quant, load_u8_bytes},
 };
 
 #[derive(Debug)]
@@ -36,11 +38,7 @@ enum Nvfp4OrBf16<B: Backend> {
         in_dim: usize,
         marlin_repacked: bool,
     },
-    Bf16 {
-        buf: B::Buffer,
-        out_dim: usize,
-        in_dim: usize,
-    },
+    Linear(SharedLinearWeight<B>),
 }
 
 fn load_opt_input_scale(repo: &SafetensorsRepo, prefix: &str) -> Result<f32> {
@@ -60,6 +58,26 @@ impl<B: Backend> Nvfp4OrBf16<B> {
         prefix: &str,
         out_dim: usize,
         in_dim: usize,
+    ) -> Result<Self> {
+        Self::load_with_bf16_quant(
+            dev,
+            repo,
+            prefix,
+            out_dim,
+            in_dim,
+            LoadTimeQuantBits::None,
+            false,
+        )
+    }
+
+    fn load_with_bf16_quant(
+        dev: &B,
+        repo: &SafetensorsRepo,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+        bf16_quant: LoadTimeQuantBits,
+        allow_marlin: bool,
     ) -> Result<Self> {
         let sc2_name = format!("{prefix}.weight_scale_2");
         if repo.contains(&sc2_name) {
@@ -96,11 +114,15 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                 marlin_repacked,
             })
         } else {
-            Ok(Self::Bf16 {
-                buf: load_bf16_buf(dev, repo, &format!("{prefix}.weight"), out_dim * in_dim)?,
+            Ok(Self::Linear(load_shared_bf16_or_quant(
+                dev,
+                repo,
+                &format!("{prefix}.weight"),
                 out_dim,
                 in_dim,
-            })
+                bf16_quant,
+                allow_marlin,
+            )?))
         }
     }
 
@@ -171,12 +193,15 @@ impl<B: Backend> Nvfp4OrBf16<B> {
                     )?)
                 }
             }
-            Self::Bf16 {
-                buf,
-                out_dim,
-                in_dim,
-            } => {
-                ops.linear_bf16(enc, x_bf16, buf.view(), out_bf16, m, *in_dim, *out_dim)?;
+            Self::Linear(w) => {
+                w.linear_bf16_with(
+                    enc,
+                    &ops.quant,
+                    x_bf16,
+                    out_bf16,
+                    m,
+                    |enc, x, w_buf, y, m, k, n| ops.linear_bf16(enc, x, w_buf, y, m, k, n),
+                )?;
                 Ok(false)
             }
         }
@@ -185,7 +210,7 @@ impl<B: Backend> Nvfp4OrBf16<B> {
     fn memory_bytes(&self) -> u64 {
         match self {
             Self::Nvfp4 { packed, scales, .. } => (packed.len_bytes() + scales.len_bytes()) as u64,
-            Self::Bf16 { buf, .. } => buf.len_bytes() as u64,
+            Self::Linear(w) => w.memory_bytes() as u64,
         }
     }
 }
@@ -239,7 +264,15 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
         let lm_head = if cfg.tie_word_embeddings {
             None
         } else {
-            Some(Nvfp4OrBf16::load(dev, repo, "lm_head", cfg.vocab_size, d)?)
+            Some(Nvfp4OrBf16::load_with_bf16_quant(
+                dev,
+                repo,
+                "lm_head",
+                cfg.vocab_size,
+                d,
+                cfg.lm_head_quant,
+                false,
+            )?)
         };
 
         let mut mamba_in = Vec::with_capacity(schedule.num_mamba);
@@ -278,33 +311,41 @@ impl<B: Backend> Nvfp4ModelOptWeights<B> {
                     let pfx = format!("backbone.layers.{}.mixer", global.0);
                     let q_dim = cfg.num_attention_heads * cfg.head_dim;
                     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-                    attn_q.push(Nvfp4OrBf16::load(
+                    attn_q.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.q_proj"),
                         q_dim,
                         d,
+                        cfg.attn_proj_quant,
+                        true,
                     )?);
-                    attn_k.push(Nvfp4OrBf16::load(
+                    attn_k.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.k_proj"),
                         kv_dim,
                         d,
+                        cfg.attn_proj_quant,
+                        true,
                     )?);
-                    attn_v.push(Nvfp4OrBf16::load(
+                    attn_v.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.v_proj"),
                         kv_dim,
                         d,
+                        cfg.attn_proj_quant,
+                        true,
                     )?);
-                    attn_o.push(Nvfp4OrBf16::load(
+                    attn_o.push(Nvfp4OrBf16::load_with_bf16_quant(
                         dev,
                         repo,
                         &format!("{pfx}.o_proj"),
                         d,
                         q_dim,
+                        cfg.attn_proj_quant,
+                        true,
                     )?);
                 }
                 LayerSlot::Moe { global, .. } => {
@@ -604,7 +645,7 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
     fn nvfp4_input_scale(&self, tag: NemotronLinearTag) -> Option<f32> {
         match self.linear_weight(tag)? {
             Nvfp4OrBf16::Nvfp4 { input_scale, .. } => Some(*input_scale),
-            Nvfp4OrBf16::Bf16 { .. } => None,
+            Nvfp4OrBf16::Linear(_) => None,
         }
     }
 
@@ -862,25 +903,29 @@ impl<B: Backend> NemotronWeightBackend<B> for Nvfp4ModelOptWeights<B> {
         partial_idxs_u32: B::View<'_>,
         out_idx_u32: B::View<'_>,
     ) -> Result<bool> {
-        let bf16_buf = match self.lm_head.as_ref() {
-            Some(Nvfp4OrBf16::Bf16 { buf, .. }) => Some(buf),
-            Some(Nvfp4OrBf16::Nvfp4 { .. }) => None,
-            None => Some(&self.embeddings),
-        };
-        if let Some(buf) = bf16_buf {
-            ops.quant.lm_head_argmax_bf16(
+        match self.lm_head.as_ref() {
+            Some(Nvfp4OrBf16::Linear(w)) => Ok(w.lm_head_argmax_u32(
                 enc,
+                &ops.quant,
                 x_bf16,
-                buf.view(),
                 partial_vals_f32,
                 partial_idxs_u32,
                 out_idx_u32,
-                self.cfg.vocab_size as u32,
-                self.cfg.hidden_size as u32,
-            )?;
-            Ok(true)
-        } else {
-            Ok(false)
+            )?),
+            Some(Nvfp4OrBf16::Nvfp4 { .. }) => Ok(false),
+            None => {
+                ops.quant.lm_head_argmax_bf16(
+                    enc,
+                    x_bf16,
+                    self.embeddings.view(),
+                    partial_vals_f32,
+                    partial_idxs_u32,
+                    out_idx_u32,
+                    self.cfg.vocab_size as u32,
+                    self.cfg.hidden_size as u32,
+                )?;
+                Ok(true)
+            }
         }
     }
 

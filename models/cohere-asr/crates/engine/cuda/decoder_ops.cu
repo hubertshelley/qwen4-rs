@@ -306,8 +306,7 @@ TENSA_KERNEL logits_bf16_to_f32(
 // Fused Batched Decoder Kernels (supports B=1 single-track & B=2 dual-track)
 // ============================================================================
 
-TENSA_KERNEL dec_qkv_split_norm_rope_kv_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void dec_qkv_split_norm_rope_kv_bf16_core(
     const bfloat* qkv,
     const bfloat* q_norm_w,
     const bfloat* k_norm_w,
@@ -322,10 +321,10 @@ TENSA_KERNEL dec_qkv_split_norm_rope_kv_bf16(
     uint kv_cache_stride,
     uint batch_slot_offset,
     float rope_theta,
-    float eps
+    float eps,
+    uint3 tgid,
+    uint lane
 ) {
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint lane = thread_index_in_simdgroup();
     const uint h_all = tgid.x;
     const uint row = tgid.y;
     const uint b = row / seq_len;
@@ -385,8 +384,57 @@ TENSA_KERNEL dec_qkv_split_norm_rope_kv_bf16(
     }
 }
 
-TENSA_KERNEL_BOUNDS(128, 4) decoder_causal_gqa_batched_bf16(
+TENSA_KERNEL dec_qkv_split_norm_rope_kv_bf16(
     TENSA_GRID_PARAM,
+    const bfloat* qkv,
+    const bfloat* q_norm_w,
+    const bfloat* k_norm_w,
+    bfloat* q_out,
+    bfloat* k_cache,
+    bfloat* v_cache,
+    uint seq_len,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_offset,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    float rope_theta,
+    float eps
+) {
+    dec_qkv_split_norm_rope_kv_bf16_core(
+        qkv, q_norm_w, k_norm_w, q_out, k_cache, v_cache, seq_len, num_q_heads, num_kv_heads,
+        head_dim, pos_offset, kv_cache_stride, batch_slot_offset, rope_theta, eps,
+        threadgroup_position_in_grid(), thread_index_in_simdgroup()
+    );
+}
+
+TENSA_KERNEL dec_qkv_split_norm_rope_kv_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bfloat* qkv,
+    const bfloat* q_norm_w,
+    const bfloat* k_norm_w,
+    bfloat* q_out,
+    bfloat* k_cache,
+    bfloat* v_cache,
+    uint seq_len,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    const uint* pos_offset_dev,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    float rope_theta,
+    float eps
+) {
+    dec_qkv_split_norm_rope_kv_bf16_core(
+        qkv, q_norm_w, k_norm_w, q_out, k_cache, v_cache, seq_len, num_q_heads, num_kv_heads,
+        head_dim, pos_offset_dev[0], kv_cache_stride, batch_slot_offset, rope_theta, eps,
+        threadgroup_position_in_grid(), thread_index_in_simdgroup()
+    );
+}
+
+static __device__ __forceinline__ void decoder_causal_gqa_batched_bf16_core(
     const bfloat* q,
     const bfloat* k_cache,
     const bfloat* v_cache,
@@ -397,11 +445,11 @@ TENSA_KERNEL_BOUNDS(128, 4) decoder_causal_gqa_batched_bf16(
     uint batch_slot_offset,
     uint num_q_heads,
     uint num_kv_heads,
-    uint head_dim
+    uint head_dim,
+    uint3 tgid,
+    uint sg,
+    uint lane
 ) {
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint sg = simdgroup_index_in_threadgroup();
-    const uint lane = thread_index_in_simdgroup();
     const uint hq = tgid.x;
     const uint row = tgid.y;
     if (hq >= num_q_heads) return;
@@ -525,6 +573,48 @@ TENSA_KERNEL_BOUNDS(128, 4) decoder_causal_gqa_batched_bf16(
             }
         }
     }
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) decoder_causal_gqa_batched_bf16(
+    TENSA_GRID_PARAM,
+    const bfloat* q,
+    const bfloat* k_cache,
+    const bfloat* v_cache,
+    bfloat* out,
+    uint t_q,
+    uint pos_offset,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim
+) {
+    decoder_causal_gqa_batched_bf16_core(
+        q, k_cache, v_cache, out, t_q, pos_offset, kv_cache_stride, batch_slot_offset,
+        num_q_heads, num_kv_heads, head_dim,
+        threadgroup_position_in_grid(), simdgroup_index_in_threadgroup(), thread_index_in_simdgroup()
+    );
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) decoder_causal_gqa_batched_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bfloat* q,
+    const bfloat* k_cache,
+    const bfloat* v_cache,
+    bfloat* out,
+    uint t_q,
+    const uint* pos_offset_dev,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim
+) {
+    decoder_causal_gqa_batched_bf16_core(
+        q, k_cache, v_cache, out, t_q, pos_offset_dev[0], kv_cache_stride, batch_slot_offset,
+        num_q_heads, num_kv_heads, head_dim,
+        threadgroup_position_in_grid(), simdgroup_index_in_threadgroup(), thread_index_in_simdgroup()
+    );
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) decoder_cross_attn_fast_bf16(

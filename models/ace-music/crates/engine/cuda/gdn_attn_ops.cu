@@ -192,19 +192,16 @@ TENSA_KERNEL gdn_recurrent_scan_f32(
     }
 }
 
-// Partial NeoX (half-split) RoPE in-place on x[seq_len, num_heads, head_dim] (BF16).
-// Grid: (rotary_dim / 2, num_heads, seq_len).
-TENSA_KERNEL partial_rope_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void partial_rope_bf16_core(
     bf16_t* x,
     uint seq_len,
     uint num_heads,
     uint head_dim,
     uint rotary_dim,
     uint pos_offset,
-    float rope_theta
+    float rope_theta,
+    uint3 gid
 ) {
-    const uint3 gid = thread_position_in_grid();
     const uint half_r = rotary_dim >> 1;
     const uint k = gid.x;
     const uint h = gid.y;
@@ -225,6 +222,58 @@ TENSA_KERNEL partial_rope_bf16(
     x[base + k + half_r] = f32_to_bf16(fmaf(x1, c,  x0 * s));
 }
 
+// Partial NeoX (half-split) RoPE in-place on x[seq_len, num_heads, head_dim] (BF16).
+// Grid: (rotary_dim / 2, num_heads, seq_len).
+TENSA_KERNEL partial_rope_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* x,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim,
+    uint rotary_dim,
+    uint pos_offset,
+    float rope_theta
+) {
+    partial_rope_bf16_core(
+        x, seq_len, num_heads, head_dim, rotary_dim, pos_offset, rope_theta,
+        thread_position_in_grid()
+    );
+}
+
+TENSA_KERNEL partial_rope_devpos_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* x,
+    uint seq_len,
+    uint num_heads,
+    uint head_dim,
+    uint rotary_dim,
+    const uint* pos_dev,
+    float rope_theta
+) {
+    partial_rope_bf16_core(
+        x, seq_len, num_heads, head_dim, rotary_dim, pos_dev[0], rope_theta,
+        thread_position_in_grid()
+    );
+}
+
+static __device__ __forceinline__ void kv_cache_write_bf16_core(
+    const bf16_t* src,
+    bf16_t* cache,
+    uint seq_len,
+    uint row_elems,
+    uint pos_offset,
+    uint max_seq,
+    uint3 gid
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= row_elems || t >= seq_len) return;
+    const uint dst_pos = pos_offset + t;
+    if (dst_pos >= max_seq) return;
+    cache[static_cast<ulong>(dst_pos) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)] =
+        src[static_cast<ulong>(t) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)];
+}
+
 // Copies src[seq_len, num_kv_heads, head_dim] into preallocated KV cache at pos_offset.
 // Grid: (num_kv_heads * head_dim, seq_len, 1).
 TENSA_KERNEL kv_cache_write_bf16(
@@ -236,14 +285,23 @@ TENSA_KERNEL kv_cache_write_bf16(
     uint pos_offset,
     uint max_seq
 ) {
-    const uint3 gid = thread_position_in_grid();
-    const uint d = gid.x;
-    const uint t = gid.y;
-    if (d >= row_elems || t >= seq_len) return;
-    const uint dst_pos = pos_offset + t;
-    if (dst_pos >= max_seq) return;
-    cache[static_cast<ulong>(dst_pos) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)] =
-        src[static_cast<ulong>(t) * static_cast<ulong>(row_elems) + static_cast<ulong>(d)];
+    kv_cache_write_bf16_core(
+        src, cache, seq_len, row_elems, pos_offset, max_seq, thread_position_in_grid()
+    );
+}
+
+TENSA_KERNEL kv_cache_write_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    bf16_t* cache,
+    uint seq_len,
+    uint row_elems,
+    const uint* pos_dev,
+    uint max_seq
+) {
+    kv_cache_write_bf16_core(
+        src, cache, seq_len, row_elems, pos_dev[0], max_seq, thread_position_in_grid()
+    );
 }
 
 // Online-softmax GQA FlashAttention (FP32 accumulation, head_dim <= 256) with optional sigmoid gate.
@@ -334,6 +392,124 @@ TENSA_KERNEL sdpa_gqa_gated_bf16(
             if (has_gate != 0u) {
                 float gv = bf16_to_f32(gate_ptr[d]);
                 val *= ace_gdn_detail::safe_sigmoid_gdn(gv);
+            }
+            out_ptr[d] = f32_to_bf16(val);
+        }
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) sdpa_gqa_gated_devlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const bf16_t* gate,
+    bf16_t* out,
+    uint l_q,
+    const uint* kv_len_dev,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale,
+    uint is_causal,
+    const uint* pos_dev,
+    uint has_gate
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint head = tgid.x;
+    const uint q_idx = tgid.y;
+    if (head >= num_q_heads || q_idx >= l_q) return;
+
+    const uint l_k = kv_len_dev[0];
+    const uint q_offset = pos_dev[0];
+    const uint kv_head = head / (num_q_heads / num_kv_heads);
+    const uint k_limit = (is_causal != 0u)
+        ? ace_gdn_detail::min_u32(l_k, q_offset + q_idx + 1u)
+        : l_k;
+    const uint q_stride = num_q_heads * head_dim;
+    const uint kv_stride = num_kv_heads * head_dim;
+
+    const bf16_t* q_ptr = q + static_cast<ulong>(q_idx) * static_cast<ulong>(q_stride)
+        + static_cast<ulong>(head) * static_cast<ulong>(head_dim);
+
+    float q_reg[8];
+    float acc[8];
+    const uint n_iters = (head_dim + 31u) >> 5;
+    for (uint j = 0u; j < n_iters; ++j) {
+        uint d = (j << 5) + lane;
+        q_reg[j] = (d < head_dim) ? bf16_to_f32(q_ptr[d]) : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+
+    for (uint kp = sg; kp < k_limit; kp += 4u) {
+        const ulong kv_base = static_cast<ulong>(kp) * static_cast<ulong>(kv_stride)
+            + static_cast<ulong>(kv_head) * static_cast<ulong>(head_dim);
+        const bf16_t* k_ptr = k + kv_base;
+        const bf16_t* v_ptr = v + kv_base;
+
+        float dot = 0.0f;
+        for (uint j = 0u; j < n_iters; ++j) {
+            uint d = (j << 5) + lane;
+            if (d < head_dim) {
+                dot = fmaf(q_reg[j], bf16_to_f32(k_ptr[d]), dot);
+            }
+        }
+        const float score = simd_sum(dot) * scale;
+
+        const float new_max = fmaxf(max_score, score);
+        const float alpha = (max_score == -INFINITY) ? 0.0f : expf(max_score - new_max);
+        const float p = expf(score - new_max);
+        sum_exp = sum_exp * alpha + p;
+        max_score = new_max;
+
+        for (uint j = 0u; j < n_iters; ++j) {
+            uint d = (j << 5) + lane;
+            float vv = (d < head_dim) ? bf16_to_f32(v_ptr[d]) : 0.0f;
+            acc[j] = fmaf(p, vv, acc[j] * alpha);
+        }
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4 * 256];
+    if (lane == 0u) {
+        s_m[sg] = max_score;
+        s_l[sg] = sum_exp;
+    }
+    for (uint j = 0u; j < n_iters; ++j) {
+        uint d = (j << 5) + lane;
+        if (d < head_dim) s_acc[sg * 256u + d] = acc[j];
+    }
+    __syncthreads();
+
+    if (sg != 0u) return;
+    const float gm = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+    const float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - gm) : 0.0f;
+    const float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - gm) : 0.0f;
+    const float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - gm) : 0.0f;
+    const float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - gm) : 0.0f;
+    const float gl = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
+    const float inv_sum = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+
+    bf16_t* out_ptr = out + static_cast<ulong>(q_idx) * static_cast<ulong>(q_stride)
+        + static_cast<ulong>(head) * static_cast<ulong>(head_dim);
+    const bf16_t* gate_ptr = gate + static_cast<ulong>(q_idx) * static_cast<ulong>(q_stride)
+        + static_cast<ulong>(head) * static_cast<ulong>(head_dim);
+    for (uint j = 0u; j < n_iters; ++j) {
+        uint d = (j << 5) + lane;
+        if (d < head_dim) {
+            const float o = w0 * s_acc[0u * 256u + d]
+                          + w1 * s_acc[1u * 256u + d]
+                          + w2 * s_acc[2u * 256u + d]
+                          + w3 * s_acc[3u * 256u + d];
+            float val = o * inv_sum;
+            if (has_gate != 0u) {
+                val *= ace_gdn_detail::safe_sigmoid_gdn(bf16_to_f32(gate_ptr[d]));
             }
             out_ptr[d] = f32_to_bf16(val);
         }

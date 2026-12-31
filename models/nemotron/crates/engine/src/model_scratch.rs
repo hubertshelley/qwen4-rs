@@ -4,8 +4,9 @@
 
 use tensa_core::{Backend, DeviceBuffer, DeviceKind, Placement};
 use tensa_ops::{
-    LM_HEAD_ARGMAX_MAX_TGS, LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, MAMBA2_MAX_CHUNK_SIZE,
-    NVFP_MOE_TILE_BYTES, nvfp4_dense_preq_scratch_bytes, nvfp4_moe_preq_scratch_bytes,
+    DevicePosTable, LM_HEAD_ARGMAX_MAX_TGS, LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K,
+    MAMBA2_MAX_CHUNK_SIZE, NVFP_MOE_TILE_BYTES, nvfp4_dense_preq_scratch_bytes,
+    nvfp4_moe_preq_scratch_bytes,
 };
 
 use crate::{
@@ -30,7 +31,7 @@ pub(crate) const MAX_SPEC_VERIFY_TOKENS: usize = 4;
 
 /// Maximum concurrent sequences decoded together in one continuous-batching step
 /// (`decode_batch_topk`).
-pub const MAX_BATCH_DECODE_TOKENS: usize = 16;
+pub const MAX_BATCH_DECODE_TOKENS: usize = 32;
 
 /// Pre-allocated bounded GPU scratch buffers reused across all prefill chunks and decode steps.
 #[derive(Debug)]
@@ -49,6 +50,7 @@ pub(crate) struct NemotronScratch<B: Backend> {
     pub mamba_dt_f32: B::Buffer,
     pub mamba_acs_f32: B::Buffer,
     pub mamba_chunk_states_f32: B::Buffer,
+    pub mamba_ssm_f32_tmp: B::Buffer,
     // MoE scratch
     pub moe_router_logits_bf16: B::Buffer,
     pub moe_topk_idx_u32: B::Buffer,
@@ -70,8 +72,7 @@ pub(crate) struct NemotronScratch<B: Backend> {
     pub attn_out_bf16: B::Buffer,
     pub attn_split_o_f32: B::Buffer,
     pub attn_split_lse_f32: B::Buffer,
-    pub attn_start_pos_host: B::Buffer,
-    pub attn_kv_lens_host: B::Buffer,
+    pub attn_devpos: DevicePosTable<B>,
     // Dense MLP scratch (optional `-` blocks)
     pub mlp_inter_bf16: B::Buffer,
     // LM-head, argmax & GPU Top-K readout scratch (sized for up to MAX_SPEC_VERIFY_TOKENS rows)
@@ -111,10 +112,12 @@ impl<B: Backend> NemotronScratch<B> {
             mamba_dt_f32,
             mamba_acs_f32,
             mamba_chunk_states_f32,
+            mamba_ssm_f32_tmp,
         ) = if schedule.num_mamba > 0 {
             let chunk_q = cfg.chunk_size.clamp(1, MAMBA2_MAX_CHUNK_SIZE);
             let win_chunks = t.div_ceil(chunk_q).clamp(1, max_ssd_chunks);
             let win_tokens = (win_chunks * chunk_q).min(t).max(1);
+            let one_state_f32 = cfg.mamba_num_heads * cfg.mamba_head_dim * cfg.ssm_state_size * 4;
             (
                 alloc_dev(t * cfg.mamba_in_proj_dim() * 2)?,
                 alloc_dev(t * cfg.mamba_conv_dim() * 2)?,
@@ -122,12 +125,12 @@ impl<B: Backend> NemotronScratch<B> {
                 alloc_dev(t * cfg.mamba_d_inner() * 2)?,
                 alloc_dev(win_tokens * cfg.mamba_num_heads * 4)?,
                 alloc_dev(win_tokens * cfg.mamba_num_heads * 4)?,
-                alloc_dev(
-                    win_chunks * cfg.mamba_num_heads * cfg.mamba_head_dim * cfg.ssm_state_size * 4,
-                )?,
+                alloc_dev(win_chunks * one_state_f32)?,
+                alloc_dev(one_state_f32)?,
             )
         } else {
             (
+                alloc_dev(64)?,
                 alloc_dev(64)?,
                 alloc_dev(64)?,
                 alloc_dev(64)?,
@@ -264,6 +267,7 @@ impl<B: Backend> NemotronScratch<B> {
             mamba_dt_f32,
             mamba_acs_f32,
             mamba_chunk_states_f32,
+            mamba_ssm_f32_tmp,
             moe_router_logits_bf16,
             moe_topk_idx_u32,
             moe_topk_w_f32,
@@ -283,8 +287,7 @@ impl<B: Backend> NemotronScratch<B> {
             attn_out_bf16,
             attn_split_o_f32,
             attn_split_lse_f32,
-            attn_start_pos_host: alloc_host(MAX_BATCH_DECODE_TOKENS * 4)?,
-            attn_kv_lens_host: alloc_host(MAX_BATCH_DECODE_TOKENS * 4)?,
+            attn_devpos: DevicePosTable::new(dev, MAX_BATCH_DECODE_TOKENS)?,
             mlp_inter_bf16,
             logits_bf16: alloc_dev(max_rows * cfg.vocab_size * 2)?,
             logits_f32_host: alloc_host(cfg.vocab_size * 4)?,
@@ -299,7 +302,7 @@ impl<B: Backend> NemotronScratch<B> {
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
-        let bufs: [&B::Buffer; 42] = [
+        let bufs: [&B::Buffer; 41] = [
             &self.token_ids_host,
             &self.hidden_bf16,
             &self.norm_bf16,
@@ -311,6 +314,7 @@ impl<B: Backend> NemotronScratch<B> {
             &self.mamba_dt_f32,
             &self.mamba_acs_f32,
             &self.mamba_chunk_states_f32,
+            &self.mamba_ssm_f32_tmp,
             &self.moe_router_logits_bf16,
             &self.moe_topk_idx_u32,
             &self.moe_topk_w_f32,
@@ -330,8 +334,6 @@ impl<B: Backend> NemotronScratch<B> {
             &self.attn_out_bf16,
             &self.attn_split_o_f32,
             &self.attn_split_lse_f32,
-            &self.attn_start_pos_host,
-            &self.attn_kv_lens_host,
             &self.mlp_inter_bf16,
             &self.logits_bf16,
             &self.logits_f32_host,
@@ -343,6 +345,7 @@ impl<B: Backend> NemotronScratch<B> {
             &self.topk_out_vals_host,
             &self.topk_out_idxs_host,
         ];
-        bufs.iter().map(|b| b.len_bytes() as u64).sum()
+        bufs.iter().map(|b| b.len_bytes() as u64).sum::<u64>()
+            + self.attn_devpos.memory_bytes() as u64
     }
 }

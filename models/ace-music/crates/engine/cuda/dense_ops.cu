@@ -758,26 +758,25 @@ TENSA_KERNEL scale_rows_bf16_by_f32(
     out[idx] = f32_to_bf16(bf16_to_f32(x[idx]) * scale[d]);
 }
 
-// Looped Qwen3.5 boundary orthogonal injection.
-// Grid: (M, 1, 1) blocks, Block: (256, 1, 1).
-TENSA_KERNEL loop_ortho_inject_bf16(
-    TENSA_GRID_PARAM,
-    const bf16_t* state,
+static __device__ __forceinline__ void loop_ortho_inject_bf16_core(
+    const bf16_t* state_table,
     const bf16_t* write_buf,
     const float* decay,
     bf16_t* out,
+    uint pos_off,
     uint num_rows,
     uint dim,
     float ortho_eps,
-    uint use_ortho
+    uint use_ortho,
+    uint tgid,
+    uint tid,
+    uint tg_size
 ) {
-    const uint tgid = threadgroup_position_in_grid().x;
-    const uint tid = thread_index_in_threadgroup();
-    const uint tg_size = threads_per_threadgroup().x;
     if (tgid >= num_rows) return;
     __shared__ float sh_rw[8];
     __shared__ float sh_ww[8];
 
+    const ulong st_base = static_cast<ulong>(pos_off + tgid) * static_cast<ulong>(dim);
     const ulong base = static_cast<ulong>(tgid) * static_cast<ulong>(dim);
     float alpha = 0.0f;
 
@@ -785,7 +784,7 @@ TENSA_KERNEL loop_ortho_inject_bf16(
         float partial_rw = 0.0f;
         float partial_ww = 0.0f;
         for (uint d = tid; d < dim; d += tg_size) {
-            float r = bf16_to_f32(state[base + d]) * decay[d];
+            float r = bf16_to_f32(state_table[st_base + d]) * decay[d];
             float w = bf16_to_f32(write_buf[base + d]);
             partial_rw = fmaf(r, w, partial_rw);
             partial_ww = fmaf(w, w, partial_ww);
@@ -815,11 +814,48 @@ TENSA_KERNEL loop_ortho_inject_bf16(
     }
 
     for (uint d = tid; d < dim; d += tg_size) {
-        float r = bf16_to_f32(state[base + d]) * decay[d];
+        float r = bf16_to_f32(state_table[st_base + d]) * decay[d];
         float w = bf16_to_f32(write_buf[base + d]);
         float res = (use_ortho != 0u) ? (r - alpha * w) : r;
         out[base + d] = f32_to_bf16(res + w);
     }
+}
+
+// Looped Qwen3.5 boundary orthogonal injection.
+// Grid: (M, 1, 1) blocks, Block: (256, 1, 1).
+TENSA_KERNEL loop_ortho_inject_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* state,
+    const bf16_t* write_buf,
+    const float* decay,
+    bf16_t* out,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho
+) {
+    loop_ortho_inject_bf16_core(
+        state, write_buf, decay, out, 0u, num_rows, dim, ortho_eps, use_ortho,
+        threadgroup_position_in_grid().x, thread_index_in_threadgroup(), threads_per_threadgroup().x
+    );
+}
+
+TENSA_KERNEL loop_ortho_inject_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* state_table,
+    const bf16_t* write_buf,
+    const float* decay,
+    bf16_t* out,
+    const uint* pos_dev,
+    uint num_rows,
+    uint dim,
+    float ortho_eps,
+    uint use_ortho
+) {
+    loop_ortho_inject_bf16_core(
+        state_table, write_buf, decay, out, pos_dev[0], num_rows, dim, ortho_eps, use_ortho,
+        threadgroup_position_in_grid().x, thread_index_in_threadgroup(), threads_per_threadgroup().x
+    );
 }
 
 // ============================================================================

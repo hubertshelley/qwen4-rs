@@ -214,13 +214,14 @@ kernel void rope_and_kv_write_bf16(
 
 /// Fused QKV split + half-split RoPE + static KV cache write from fused `qkv[S, 3*D]`.
 /// Grid: `(head_dim / 2, num_heads, S)`.
-kernel void rope_and_kv_write_qkv_bf16(
-    const device bfloat* qkv [[buffer(0)]],
-    device bfloat* q_out [[buffer(1)]],
-    device bfloat* k_cache [[buffer(2)]],
-    device bfloat* v_cache [[buffer(3)]],
-    constant RopeKvParams& p [[buffer(4)]],
-    uint3 gid [[thread_position_in_grid]]
+static inline void rope_and_kv_write_qkv_bf16_core(
+    const device bfloat* qkv,
+    device bfloat* q_out,
+    device bfloat* k_cache,
+    device bfloat* v_cache,
+    RopeKvParams p,
+    uint pos_offset,
+    uint3 gid
 ) {
     uint i = gid.x;
     uint h = gid.y;
@@ -230,7 +231,7 @@ kernel void rope_and_kv_write_qkv_bf16(
         return;
     }
 
-    uint pos = p.pos_offset + s;
+    uint pos = pos_offset + s;
     float inv_freq = pow(p.rope_theta, -float(2 * i) / float(p.head_dim));
     float angle = float(pos) * inv_freq;
     float c = cos(angle);
@@ -257,6 +258,31 @@ kernel void rope_and_kv_write_qkv_bf16(
     k_cache[dst_h + i + half_d] = bfloat(fma(k2, c, k1 * sn));
     v_cache[dst_h + i] = v_src[i];
     v_cache[dst_h + i + half_d] = v_src[i + half_d];
+}
+
+kernel void rope_and_kv_write_qkv_bf16(
+    const device bfloat* qkv [[buffer(0)]],
+    device bfloat* q_out [[buffer(1)]],
+    device bfloat* k_cache [[buffer(2)]],
+    device bfloat* v_cache [[buffer(3)]],
+    constant RopeKvParams& p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    rope_and_kv_write_qkv_bf16_core(qkv, q_out, k_cache, v_cache, p, p.pos_offset, gid);
+}
+
+/// Graph-invariant QKV split + half-split RoPE + static KV cache write reading `pos_offset` from
+/// device buffer `pos_dev[0]` (zero scalar param updates across decode steps).
+kernel void rope_and_kv_write_qkv_devpos_bf16(
+    const device bfloat* qkv [[buffer(0)]],
+    device bfloat* q_out [[buffer(1)]],
+    device bfloat* k_cache [[buffer(2)]],
+    device bfloat* v_cache [[buffer(3)]],
+    const device uint* pos_dev [[buffer(4)]],
+    constant RopeKvParams& p [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    rope_and_kv_write_qkv_bf16_core(qkv, q_out, k_cache, v_cache, p, pos_dev[0], gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -341,16 +367,17 @@ struct SplitKvParams {
     float scale;
 };
 
-kernel void decode_flash_attn_split_bf16(
-    const device bfloat* q [[buffer(0)]],
-    const device bfloat* k_cache [[buffer(1)]],
-    const device bfloat* v_cache [[buffer(2)]],
-    device float* partial_o [[buffer(3)]],  // [num_heads, num_splits, 128]
-    device float* partial_m [[buffer(4)]],  // [num_heads, num_splits]
-    device float* partial_l [[buffer(5)]],  // [num_heads, num_splits]
-    constant SplitKvParams& p [[buffer(6)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]]
+static inline void decode_flash_attn_split_bf16_core(
+    const device bfloat* q,
+    const device bfloat* k_cache,
+    const device bfloat* v_cache,
+    device float* partial_o,
+    device float* partial_m,
+    device float* partial_l,
+    SplitKvParams p,
+    uint kv_len,
+    uint lane,
+    uint2 tgid
 ) {
     uint sp = tgid.x;
     uint h = tgid.y;
@@ -358,9 +385,9 @@ kernel void decode_flash_attn_split_bf16(
         return;
     }
 
-    uint chunk = (p.kv_len + p.num_splits - 1) / p.num_splits;
+    uint chunk = (kv_len + p.num_splits - 1) / p.num_splits;
     uint t_start = sp * chunk;
-    uint t_end = min(t_start + chunk, p.kv_len);
+    uint t_end = min(t_start + chunk, kv_len);
 
     uint dim = p.num_heads * p.head_dim;
     size_t head_lane_off = size_t(h * p.head_dim) + size_t(lane * 4);
@@ -403,6 +430,41 @@ kernel void decode_flash_attn_split_bf16(
         partial_m[slot] = m_i;
         partial_l[slot] = l_i;
     }
+}
+
+kernel void decode_flash_attn_split_bf16(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    device float* partial_o [[buffer(3)]],  // [num_heads, num_splits, 128]
+    device float* partial_m [[buffer(4)]],  // [num_heads, num_splits]
+    device float* partial_l [[buffer(5)]],  // [num_heads, num_splits]
+    constant SplitKvParams& p [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    decode_flash_attn_split_bf16_core(
+        q, k_cache, v_cache, partial_o, partial_m, partial_l, p, p.kv_len, lane, tgid
+    );
+}
+
+/// Graph-invariant Split-KV Flash-Decoding pass 1 reading `kv_len` from device buffer
+/// `kv_len_dev[0]` (zero scalar param updates across decode steps).
+kernel void decode_flash_attn_split_devlen_bf16(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    device float* partial_o [[buffer(3)]],
+    device float* partial_m [[buffer(4)]],
+    device float* partial_l [[buffer(5)]],
+    const device uint* kv_len_dev [[buffer(6)]],
+    constant SplitKvParams& p [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    decode_flash_attn_split_bf16_core(
+        q, k_cache, v_cache, partial_o, partial_m, partial_l, p, kv_len_dev[0], lane, tgid
+    );
 }
 
 kernel void decode_flash_attn_reduce_bf16(

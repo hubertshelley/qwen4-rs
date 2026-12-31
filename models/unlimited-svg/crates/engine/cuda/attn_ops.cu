@@ -235,22 +235,22 @@ TENSA_KERNEL rope_and_kv_write_bf16(
     v_cache[dst_h + i + half_d] = v[tok_h + i + half_d];
 }
 
-TENSA_KERNEL rope_and_kv_write_qkv_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void rope_and_kv_write_qkv_bf16_core(
     const bf16_t* qkv,
     bf16_t* q_out,
     bf16_t* k_cache,
     bf16_t* v_cache,
-    RopeKvParams p
+    RopeKvParams p,
+    uint pos_offset,
+    uint3 gid
 ) {
-    const uint3 gid = thread_position_in_grid();
     const uint i = gid.x;
     const uint h = gid.y;
     const uint s = gid.z;
     const uint half_d = p.head_dim >> 1;
     if (i >= half_d || h >= p.num_heads || s >= p.S) return;
 
-    const uint pos = p.pos_offset + s;
+    const uint pos = pos_offset + s;
     const float inv_freq = powf(p.rope_theta, -float(2u * i) / float(p.head_dim));
     const float angle = float(pos) * inv_freq;
     const float c = cosf(angle);
@@ -277,6 +277,33 @@ TENSA_KERNEL rope_and_kv_write_qkv_bf16(
     k_cache[dst_h + i + half_d] = f32_to_bf16(fmaf(k2, c,  k1 * sn));
     v_cache[dst_h + i]          = __ldg(v_src + i);
     v_cache[dst_h + i + half_d] = __ldg(v_src + i + half_d);
+}
+
+TENSA_KERNEL rope_and_kv_write_qkv_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* qkv,
+    bf16_t* q_out,
+    bf16_t* k_cache,
+    bf16_t* v_cache,
+    RopeKvParams p
+) {
+    rope_and_kv_write_qkv_bf16_core(
+        qkv, q_out, k_cache, v_cache, p, p.pos_offset, thread_position_in_grid()
+    );
+}
+
+TENSA_KERNEL rope_and_kv_write_qkv_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* qkv,
+    bf16_t* q_out,
+    bf16_t* k_cache,
+    bf16_t* v_cache,
+    const uint* pos_dev,
+    RopeKvParams p
+) {
+    rope_and_kv_write_qkv_bf16_core(
+        qkv, q_out, k_cache, v_cache, p, pos_dev[0], thread_position_in_grid()
+    );
 }
 
 TENSA_KERNEL causal_flash_attn_bf16(
@@ -335,25 +362,25 @@ TENSA_KERNEL causal_flash_attn_bf16(
     *reinterpret_cast<uint2*>(out + q_off) = make_uint2(lo, hi);
 }
 
-TENSA_KERNEL decode_flash_attn_split_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void decode_flash_attn_split_bf16_core(
     const bf16_t* q,
     const bf16_t* k_cache,
     const bf16_t* v_cache,
     float* partial_o,
     float* partial_m,
     float* partial_l,
-    SplitKvParams p
+    SplitKvParams p,
+    uint kv_len,
+    uint3 tgid,
+    uint lane
 ) {
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint lane = thread_index_in_simdgroup();
     const uint sp = tgid.x;
     const uint h = tgid.y;
     if (sp >= p.num_splits || h >= p.num_heads) return;
 
-    const uint chunk = (p.kv_len + p.num_splits - 1u) / p.num_splits;
+    const uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
     const uint t_start = sp * chunk;
-    const uint t_end = min(t_start + chunk, p.kv_len);
+    const uint t_end = min(t_start + chunk, kv_len);
 
     const uint dim = p.num_heads * p.head_dim;
     const ulong head_lane_off = static_cast<ulong>(h * p.head_dim) + static_cast<ulong>(lane * 4u);
@@ -396,6 +423,39 @@ TENSA_KERNEL decode_flash_attn_split_bf16(
         partial_m[slot] = m_i;
         partial_l[slot] = l_i;
     }
+}
+
+TENSA_KERNEL decode_flash_attn_split_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k_cache,
+    const bf16_t* v_cache,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    SplitKvParams p
+) {
+    decode_flash_attn_split_bf16_core(
+        q, k_cache, v_cache, partial_o, partial_m, partial_l, p, p.kv_len,
+        threadgroup_position_in_grid(), thread_index_in_simdgroup()
+    );
+}
+
+TENSA_KERNEL decode_flash_attn_split_devlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k_cache,
+    const bf16_t* v_cache,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    const uint* kv_len_dev,
+    SplitKvParams p
+) {
+    decode_flash_attn_split_bf16_core(
+        q, k_cache, v_cache, partial_o, partial_m, partial_l, p, kv_len_dev[0],
+        threadgroup_position_in_grid(), thread_index_in_simdgroup()
+    );
 }
 
 TENSA_KERNEL decode_flash_attn_reduce_bf16(

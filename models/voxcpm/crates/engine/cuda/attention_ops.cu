@@ -66,8 +66,7 @@ TENSA_KERNEL kv_cache_write_bf16(
     v_cache[dst_idx] = v_in[src_idx];
 }
 
-TENSA_KERNEL split_qkv_rope_bf16(
-    TENSA_GRID_PARAM,
+static __device__ __forceinline__ void split_qkv_rope_bf16_core(
     const bf16_t* qkv,
     bf16_t* q_out,
     bf16_t* k_dst,
@@ -80,15 +79,16 @@ TENSA_KERNEL split_qkv_rope_bf16(
     uint head_dim,
     uint rope_offset,
     uint kv_pos_offset,
-    uint apply_rope
+    uint apply_rope,
+    uint3 gid,
+    uint grid_z
 ) {
-    const uint3 gid = thread_position_in_grid();
     const uint half_d = head_dim >> 1;
     const uint total_heads = num_heads + 2u * num_kv_heads;
     const uint d = gid.x;
     const uint h = gid.y;
     const uint bl = gid.z;
-    if (d >= half_d || h >= total_heads || bl >= threads_per_grid().z) return;
+    if (d >= half_d || h >= total_heads || bl >= grid_z) return;
 
     const ulong qkv_row_stride = static_cast<ulong>(total_heads) * static_cast<ulong>(head_dim);
     const ulong src_base = static_cast<ulong>(bl) * qkv_row_stride + static_cast<ulong>(h) * static_cast<ulong>(head_dim);
@@ -130,14 +130,53 @@ TENSA_KERNEL split_qkv_rope_bf16(
     }
 }
 
-/// Causal GQA Scaled Dot-Product Attention (`B == 1`):
-/// - `q`: `[L_q, H_q, D]` BF16
-/// - `k_cache`, `v_cache`: `[>= total_kv_len, H_kv, D]` BF16
-/// - `out`: `[L_q, H_q, D]` BF16
-/// Grid: `(H_q, L_q, 1)` threadgroups, Threadgroup: `(32, 1, 1)` (1 warp per (head, q_pos)).
-/// Supports `head_dim <= 256` (register-resident, FP32 online softmax).
-TENSA_KERNEL sdpa_causal_gqa_bf16(
+TENSA_KERNEL split_qkv_rope_bf16(
     TENSA_GRID_PARAM,
+    const bf16_t* qkv,
+    bf16_t* q_out,
+    bf16_t* k_dst,
+    bf16_t* v_dst,
+    const float* cos_table,
+    const float* sin_table,
+    uint seq_len,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint rope_offset,
+    uint kv_pos_offset,
+    uint apply_rope
+) {
+    split_qkv_rope_bf16_core(
+        qkv, q_out, k_dst, v_dst, cos_table, sin_table, seq_len, num_heads, num_kv_heads,
+        head_dim, rope_offset, kv_pos_offset, apply_rope,
+        thread_position_in_grid(), threads_per_grid().z
+    );
+}
+
+TENSA_KERNEL split_qkv_rope_devpos_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* qkv,
+    bf16_t* q_out,
+    bf16_t* k_dst,
+    bf16_t* v_dst,
+    const float* cos_table,
+    const float* sin_table,
+    uint seq_len,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    const uint* pos_dev,
+    uint apply_rope
+) {
+    const uint pos_off = pos_dev[0];
+    split_qkv_rope_bf16_core(
+        qkv, q_out, k_dst, v_dst, cos_table, sin_table, seq_len, num_heads, num_kv_heads,
+        head_dim, pos_off, pos_off, apply_rope,
+        thread_position_in_grid(), threads_per_grid().z
+    );
+}
+
+static __device__ __forceinline__ void sdpa_causal_gqa_bf16_core(
     const bf16_t* q,
     const bf16_t* k_cache,
     const bf16_t* v_cache,
@@ -148,10 +187,10 @@ TENSA_KERNEL sdpa_causal_gqa_bf16(
     uint num_heads,
     uint num_kv_heads,
     uint head_dim,
-    float scale
+    float scale,
+    uint3 tgid,
+    uint lane
 ) {
-    const uint3 tgid = threadgroup_position_in_grid();
-    const uint lane = thread_index_in_simdgroup();
     const uint head = tgid.x;
     const uint q_pos = tgid.y;
     if (head >= num_heads || q_pos >= l_q) return;
@@ -209,6 +248,52 @@ TENSA_KERNEL sdpa_causal_gqa_bf16(
             out_ptr[d] = f32_to_bf16(acc[j] * inv_sum);
         }
     }
+}
+
+/// Causal GQA Scaled Dot-Product Attention (`B == 1`):
+/// - `q`: `[L_q, H_q, D]` BF16
+/// - `k_cache`, `v_cache`: `[>= total_kv_len, H_kv, D]` BF16
+/// - `out`: `[L_q, H_q, D]` BF16
+/// Grid: `(H_q, L_q, 1)` threadgroups, Threadgroup: `(32, 1, 1)` (1 warp per (head, q_pos)).
+/// Supports `head_dim <= 256` (register-resident, FP32 online softmax).
+TENSA_KERNEL sdpa_causal_gqa_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k_cache,
+    const bf16_t* v_cache,
+    bf16_t* out,
+    uint l_q,
+    uint total_kv_len,
+    uint q_offset,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale
+) {
+    sdpa_causal_gqa_bf16_core(
+        q, k_cache, v_cache, out, l_q, total_kv_len, q_offset, num_heads, num_kv_heads,
+        head_dim, scale, threadgroup_position_in_grid(), thread_index_in_simdgroup()
+    );
+}
+
+TENSA_KERNEL sdpa_causal_gqa_devlen_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k_cache,
+    const bf16_t* v_cache,
+    bf16_t* out,
+    uint l_q,
+    const uint* kv_len_dev,
+    const uint* pos_dev,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale
+) {
+    sdpa_causal_gqa_bf16_core(
+        q, k_cache, v_cache, out, l_q, kv_len_dev[0], pos_dev[0], num_heads, num_kv_heads,
+        head_dim, scale, threadgroup_position_in_grid(), thread_index_in_simdgroup()
+    );
 }
 
 /// Non-causal bidirectional GQA/MHA Scaled Dot-Product Attention for batched `[B, L, H, D]`

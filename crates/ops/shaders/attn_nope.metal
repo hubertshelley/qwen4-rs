@@ -217,15 +217,16 @@ kernel void nope_gqa_attn_bf16(
 //    Pass 1: Grid (n_heads, num_splits, 1), TG (32, 1, 1) -> PartialO [H, S, D], PartialLse [H, S, 2]
 //    Pass 2: Grid (n_heads, 1, 1),          TG (32, 1, 1) -> Out [1, H, D]
 // ============================================================================
-kernel void nope_gqa_decode_splitkv_pass1_bf16(
-    const device bf16_t* Q [[buffer(0)]],
-    const device bf16_t* KCache [[buffer(1)]],
-    const device bf16_t* VCache [[buffer(2)]],
-    device float* PartialO [[buffer(3)]],     // [n_heads, num_splits, head_dim]
-    device float* PartialLse [[buffer(4)]],   // [n_heads, num_splits, 2] (max, sum_exp)
-    constant NopeAttnParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+static inline void nope_gqa_decode_splitkv_pass1_bf16_core(
+    const device bf16_t* Q,
+    const device bf16_t* KCache,
+    const device bf16_t* VCache,
+    device float* PartialO,
+    device float* PartialLse,
+    NopeAttnParams p,
+    uint kv_len,
+    uint2 tgid,
+    uint lane
 ) {
     uint h = tgid.x;
     uint sp = tgid.y;
@@ -235,9 +236,9 @@ kernel void nope_gqa_decode_splitkv_pass1_bf16(
     uint kvh = h / (p.n_heads / p.n_kv_heads);
     uint kv_stride = p.n_kv_heads * hd;
 
-    uint chunk = (p.kv_len + p.num_splits - 1u) / p.num_splits;
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
     uint k0 = sp * chunk;
-    uint k1 = min(k0 + chunk, p.kv_len);
+    uint k1 = min(k0 + chunk, kv_len);
 
     ulong po_base = (ulong(h) * p.num_splits + sp) * hd;
     ulong lse_base = (ulong(h) * p.num_splits + sp) * 2ul;
@@ -320,6 +321,21 @@ kernel void nope_gqa_decode_splitkv_pass1_bf16(
         uint d = lane + (it << 5);
         if (d < hd) PartialO[po_base + d] = o_reg[it];
     }
+}
+
+kernel void nope_gqa_decode_splitkv_pass1_bf16(
+    const device bf16_t* Q [[buffer(0)]],
+    const device bf16_t* KCache [[buffer(1)]],
+    const device bf16_t* VCache [[buffer(2)]],
+    device float* PartialO [[buffer(3)]],     // [n_heads, num_splits, head_dim]
+    device float* PartialLse [[buffer(4)]],   // [n_heads, num_splits, 2] (max, sum_exp)
+    constant NopeAttnParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    nope_gqa_decode_splitkv_pass1_bf16_core(
+        Q, KCache, VCache, PartialO, PartialLse, p, p.kv_len, tgid, lane
+    );
 }
 
 kernel void nope_gqa_decode_splitkv_pass2_bf16(
@@ -669,4 +685,51 @@ kernel void nope_gqa_decode_splitkv_rotq4_pass1_bf16(
         uint d = lane + (it << 5);
         if (d < hd) PartialO[po_base + d] = o_reg[it];
     }
+}
+
+// ============================================================================
+// 6. Single-Sequence Device-Position KV Append (`T == 1`, zero-graph-update B=1)
+//    Reads `start_pos = StartPosDev[0]` from device memory so scalar params stay
+//    100% invariant across decode steps.
+//    Grid: (ceil(n_kv_heads * head_dim / 64), 1, 1), TG: (64, 1, 1)
+// ============================================================================
+kernel void nope_kv_append_devpos_bf16(
+    const device bf16_t* KIn [[buffer(0)]],
+    const device bf16_t* VIn [[buffer(1)]],
+    device bf16_t* KCache [[buffer(2)]],
+    device bf16_t* VCache [[buffer(3)]],
+    const device uint* StartPosDev [[buffer(4)]],
+    constant NopeKvAppendParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint row_elems = p.n_kv_heads * p.head_dim;
+    if (gid >= row_elems) return;
+    uint dst_pos = StartPosDev[0];
+    if (dst_pos >= p.capacity) return;
+
+    ulong dst_off = ulong(dst_pos) * row_elems + gid;
+    KCache[dst_off] = KIn[gid];
+    VCache[dst_off] = VIn[gid];
+}
+
+// ============================================================================
+// 7. Single-Sequence Device-Length Split-KV FlashDecoding Pass 1 (`q_len == 1`)
+//    Reads `kv_len = KvLenDev[0]` from device memory so grid & scalar params stay
+//    100% invariant across all decode steps (0 graph node param updates!).
+//    Grid: (n_heads, num_splits, 1), TG: (32, 1, 1)
+// ============================================================================
+kernel void nope_gqa_decode_splitkv_devlen_pass1_bf16(
+    const device bf16_t* Q [[buffer(0)]],
+    const device bf16_t* KCache [[buffer(1)]],
+    const device bf16_t* VCache [[buffer(2)]],
+    device float* PartialO [[buffer(3)]],
+    device float* PartialLse [[buffer(4)]],
+    const device uint* KvLenDev [[buffer(5)]],
+    constant NopeAttnParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    nope_gqa_decode_splitkv_pass1_bf16_core(
+        Q, KCache, VCache, PartialO, PartialLse, p, KvLenDev[0], tgid, lane
+    );
 }

@@ -288,24 +288,24 @@ kernel void logits_bf16_to_f32(
 /// Input: `qkv` [B * T, (H_q + 2 * H_kv) * D].
 /// Writes `q_out` [B * T, H_q, D], `k_cache` & `v_cache` at slot `(b + batch_slot_offset) * kv_cache_stride + pos_offset + t`.
 /// Grid: (H_q + 2 * H_kv, B * T, 1), Threadgroup: (32, 1, 1).
-kernel void dec_qkv_split_norm_rope_kv_bf16(
-    device const bfloat* qkv [[buffer(0)]],
-    device const bfloat* q_norm_w [[buffer(1)]],
-    device const bfloat* k_norm_w [[buffer(2)]],
-    device bfloat* q_out [[buffer(3)]],
-    device bfloat* k_cache [[buffer(4)]],
-    device bfloat* v_cache [[buffer(5)]],
-    constant uint& seq_len [[buffer(6)]],
-    constant uint& num_q_heads [[buffer(7)]],
-    constant uint& num_kv_heads [[buffer(8)]],
-    constant uint& head_dim [[buffer(9)]],
-    constant uint& pos_offset [[buffer(10)]],
-    constant uint& kv_cache_stride [[buffer(11)]],
-    constant uint& batch_slot_offset [[buffer(12)]],
-    constant float& rope_theta [[buffer(13)]],
-    constant float& eps [[buffer(14)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+static inline void dec_qkv_split_norm_rope_kv_bf16_core(
+    device const bfloat* qkv,
+    device const bfloat* q_norm_w,
+    device const bfloat* k_norm_w,
+    device bfloat* q_out,
+    device bfloat* k_cache,
+    device bfloat* v_cache,
+    uint seq_len,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_offset,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    float rope_theta,
+    float eps,
+    uint2 tgid,
+    uint lane
 ) {
     uint h_all = tgid.x;
     uint row = tgid.y;
@@ -363,23 +363,76 @@ kernel void dec_qkv_split_norm_rope_kv_bf16(
     }
 }
 
-/// 4-warp Split-KV Batched Causal GQA Self-Attention over `[B, kv_cache_stride, H_kv, D]`.
-/// Grid: (H_q, B * T_q, 1), Threadgroup: (128, 1, 1).
-kernel void decoder_causal_gqa_batched_bf16(
-    device const bfloat* q [[buffer(0)]],
-    device const bfloat* k_cache [[buffer(1)]],
-    device const bfloat* v_cache [[buffer(2)]],
-    device bfloat* out [[buffer(3)]],
-    constant uint& t_q [[buffer(4)]],
-    constant uint& pos_offset [[buffer(5)]],
-    constant uint& kv_cache_stride [[buffer(6)]],
-    constant uint& batch_slot_offset [[buffer(7)]],
-    constant uint& num_q_heads [[buffer(8)]],
-    constant uint& num_kv_heads [[buffer(9)]],
-    constant uint& head_dim [[buffer(10)]],
+kernel void dec_qkv_split_norm_rope_kv_bf16(
+    device const bfloat* qkv [[buffer(0)]],
+    device const bfloat* q_norm_w [[buffer(1)]],
+    device const bfloat* k_norm_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_cache [[buffer(4)]],
+    device bfloat* v_cache [[buffer(5)]],
+    constant uint& seq_len [[buffer(6)]],
+    constant uint& num_q_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    constant uint& pos_offset [[buffer(10)]],
+    constant uint& kv_cache_stride [[buffer(11)]],
+    constant uint& batch_slot_offset [[buffer(12)]],
+    constant float& rope_theta [[buffer(13)]],
+    constant float& eps [[buffer(14)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
+) {
+    dec_qkv_split_norm_rope_kv_bf16_core(
+        qkv, q_norm_w, k_norm_w, q_out, k_cache, v_cache, seq_len, num_q_heads, num_kv_heads,
+        head_dim, pos_offset, kv_cache_stride, batch_slot_offset, rope_theta, eps, tgid, lane
+    );
+}
+
+/// Graph-invariant fused QKV split + QK-Norm + RoPE + KV write reading `pos_offset` from device
+/// buffer `pos_offset_dev[0]` (zero scalar param updates across decode steps).
+kernel void dec_qkv_split_norm_rope_kv_devpos_bf16(
+    device const bfloat* qkv [[buffer(0)]],
+    device const bfloat* q_norm_w [[buffer(1)]],
+    device const bfloat* k_norm_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_cache [[buffer(4)]],
+    device bfloat* v_cache [[buffer(5)]],
+    constant uint& seq_len [[buffer(6)]],
+    constant uint& num_q_heads [[buffer(7)]],
+    constant uint& num_kv_heads [[buffer(8)]],
+    constant uint& head_dim [[buffer(9)]],
+    device const uint* pos_offset_dev [[buffer(10)]],
+    constant uint& kv_cache_stride [[buffer(11)]],
+    constant uint& batch_slot_offset [[buffer(12)]],
+    constant float& rope_theta [[buffer(13)]],
+    constant float& eps [[buffer(14)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    dec_qkv_split_norm_rope_kv_bf16_core(
+        qkv, q_norm_w, k_norm_w, q_out, k_cache, v_cache, seq_len, num_q_heads, num_kv_heads,
+        head_dim, pos_offset_dev[0], kv_cache_stride, batch_slot_offset, rope_theta, eps, tgid, lane
+    );
+}
+
+static inline void decoder_causal_gqa_batched_bf16_core(
+    device const bfloat* q,
+    device const bfloat* k_cache,
+    device const bfloat* v_cache,
+    device bfloat* out,
+    uint t_q,
+    uint pos_offset,
+    uint kv_cache_stride,
+    uint batch_slot_offset,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint2 tgid,
+    uint sg,
+    uint lane,
+    threadgroup float* s_m,
+    threadgroup float* s_l,
+    threadgroup float* s_acc
 ) {
     uint hq = tgid.x;
     uint row = tgid.y;
@@ -447,9 +500,6 @@ kernel void decoder_causal_gqa_batched_bf16(
         }
     }
 
-    threadgroup float s_m[4];
-    threadgroup float s_l[4];
-    threadgroup float s_acc[4 * 128];
     if (lane == 0u) {
         s_m[sg] = m_max;
         s_l[sg] = l_sum;
@@ -494,6 +544,60 @@ kernel void decoder_causal_gqa_batched_bf16(
             }
         }
     }
+}
+
+/// 4-warp Split-KV Batched Causal GQA Self-Attention over `[B, kv_cache_stride, H_kv, D]`.
+/// Grid: (H_q, B * T_q, 1), Threadgroup: (128, 1, 1).
+kernel void decoder_causal_gqa_batched_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant uint& t_q [[buffer(4)]],
+    constant uint& pos_offset [[buffer(5)]],
+    constant uint& kv_cache_stride [[buffer(6)]],
+    constant uint& batch_slot_offset [[buffer(7)]],
+    constant uint& num_q_heads [[buffer(8)]],
+    constant uint& num_kv_heads [[buffer(9)]],
+    constant uint& head_dim [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_m[4];
+    threadgroup float s_l[4];
+    threadgroup float s_acc[4 * 128];
+    decoder_causal_gqa_batched_bf16_core(
+        q, k_cache, v_cache, out, t_q, pos_offset, kv_cache_stride, batch_slot_offset,
+        num_q_heads, num_kv_heads, head_dim, tgid, sg, lane, s_m, s_l, s_acc
+    );
+}
+
+/// Graph-invariant 4-warp Split-KV Batched Causal GQA Self-Attention reading `pos_offset` from
+/// device buffer `pos_offset_dev[0]` (zero scalar param updates across decode steps).
+kernel void decoder_causal_gqa_batched_devpos_bf16(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant uint& t_q [[buffer(4)]],
+    device const uint* pos_offset_dev [[buffer(5)]],
+    constant uint& kv_cache_stride [[buffer(6)]],
+    constant uint& batch_slot_offset [[buffer(7)]],
+    constant uint& num_q_heads [[buffer(8)]],
+    constant uint& num_kv_heads [[buffer(9)]],
+    constant uint& head_dim [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_m[4];
+    threadgroup float s_l[4];
+    threadgroup float s_acc[4 * 128];
+    decoder_causal_gqa_batched_bf16_core(
+        q, k_cache, v_cache, out, t_q, pos_offset_dev[0], kv_cache_stride, batch_slot_offset,
+        num_q_heads, num_kv_heads, head_dim, tgid, sg, lane, s_m, s_l, s_acc
+    );
 }
 
 /// 4-warp Split-KV Cross-Attention over static Encoder KV cache (works for any t_q = B * T).

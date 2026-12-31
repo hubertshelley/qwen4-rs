@@ -5,6 +5,7 @@
 use half::{bf16, f16};
 use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, QuantWeight, SafetensorsRepo};
+use tensa_ops::{LoadTimeQuantBits, SharedLinearWeight};
 
 use crate::error::{NemotronError, Result};
 
@@ -153,6 +154,97 @@ pub(crate) fn load_mlx_quant_weight<B: Backend>(
         bits,
         group_size,
     })
+}
+
+/// Loads a dense BF16/F16/F32 weight tensor into a [`SharedLinearWeight`], optionally quantizing
+/// at load time (`Q8` or `Q4`, with automatic Marlin repacking on CUDA SM80+ when `allow_marlin`
+/// is `true`).
+pub(crate) fn load_shared_bf16_or_quant<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    name: &str,
+    out_dim: usize,
+    in_dim: usize,
+    quant_bits: LoadTimeQuantBits,
+    allow_marlin: bool,
+) -> Result<SharedLinearWeight<B>> {
+    let (dtype, shape, bytes) = read_raw_bytes(repo, name)?;
+    let elems: usize = shape.iter().product();
+    if elems != out_dim * in_dim {
+        return Err(NemotronError::Weights(format!(
+            "tensor `{name}` element count {elems} != expected {} (shape={shape:?})",
+            out_dim * in_dim
+        )));
+    }
+    let bf16_bytes = to_bf16_bytes(name, dtype, &bytes)?;
+    Ok(SharedLinearWeight::from_bf16_bytes(
+        dev,
+        &bf16_bytes,
+        out_dim,
+        in_dim,
+        quant_bits,
+        allow_marlin,
+    )?)
+}
+
+/// Loads an MLX-Affine Q4/Q8 projection (automatically Marlin-repacked on CUDA SM80+ when
+/// `allow_marlin` is `true`), falling back to dense BF16 when `{prefix}.scales` is absent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_shared_mlx_or_bf16<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    prefix: &str,
+    out_dim: usize,
+    in_dim: usize,
+    bits: u32,
+    group_size: u32,
+    allow_marlin: bool,
+) -> Result<SharedLinearWeight<B>> {
+    let s_name = format!("{prefix}.scales");
+    if !repo.contains(&s_name) {
+        return load_shared_bf16_or_quant(
+            dev,
+            repo,
+            &format!("{prefix}.weight"),
+            out_dim,
+            in_dim,
+            LoadTimeQuantBits::None,
+            false,
+        );
+    }
+    let w_name = format!("{prefix}.weight");
+    let b_name = format!("{prefix}.biases");
+    let (_, w_shape, w_bytes) = read_raw_bytes(repo, &w_name)?;
+    let expected_w_bytes = out_dim * in_dim * (bits as usize) / 8;
+    if w_bytes.len() != expected_w_bytes {
+        return Err(NemotronError::Weights(format!(
+            "MLX weight `{w_name}` byte len {} != expected {expected_w_bytes} (shape={w_shape:?})",
+            w_bytes.len()
+        )));
+    }
+    let groups = in_dim / (group_size as usize);
+    let (s_dt, s_sh, s_raw) = read_raw_bytes(repo, &s_name)?;
+    let (b_dt, b_sh, b_raw) = read_raw_bytes(repo, &b_name)?;
+    let s_elems: usize = s_sh.iter().product();
+    let b_elems: usize = b_sh.iter().product();
+    if s_elems != out_dim * groups || b_elems != out_dim * groups {
+        return Err(NemotronError::Weights(format!(
+            "MLX scales/biases `{prefix}` element count mismatch"
+        )));
+    }
+    let s_bf16_bytes = to_bf16_bytes(&s_name, s_dt, &s_raw)?;
+    let b_bf16_bytes = to_bf16_bytes(&b_name, b_dt, &b_raw)?;
+    Ok(SharedLinearWeight::from_mlx_quant_bf16_bytes(
+        dev,
+        &w_bytes,
+        &s_bf16_bytes,
+        &b_bf16_bytes,
+        out_dim,
+        in_dim,
+        bits,
+        group_size,
+        allow_marlin,
+    )?)
 }
 
 /// Loads a single scalar `f32` tensor (e.g. ModelOpt NVFP4 `weight_scale_2`).
