@@ -30,13 +30,13 @@ use tensa_ops::{
 };
 
 use crate::{
-    checkpointing::CheckpointingMode,
     data::CausalExample,
     error::{LmTrainError, Result},
+    fp8_delayed::Fp8DelayedState,
     model::CausalLmModel,
     step_graph::{
-        StepGraphCache, StepGraphKey, StepGraphStats, collect_step_stats,
-        prepare_bucketed_packed_inputs, write_packed_inputs_dev,
+        StepGraphCache, StepGraphKey, collect_step_stats, prepare_bucketed_packed_inputs,
+        write_packed_inputs_dev,
     },
 };
 
@@ -50,6 +50,7 @@ pub struct CausalLoraTrainer<B: Backend> {
     pub(crate) scratch: TrainScratch<B>,
     pub(super) cce_scratch: CceScratch<B>,
     pub(super) optim_ops: Option<SharedOptimFusedOps<B>>,
+    pub(super) fp8_state: Option<Fp8DelayedState<B>>,
     pub(super) step_graphs: Option<StepGraphCache<B>>,
     pub(super) step: u64,
     pub(super) adapter_revision: u64,
@@ -67,7 +68,7 @@ impl<B: Backend> std::fmt::Debug for CausalLoraTrainer<B> {
     }
 }
 
-impl<B: Backend> CausalLoraTrainer<B> {
+impl<B: TrainBackend> CausalLoraTrainer<B> {
     /// Initializes a zero-PyTorch Causal LM LoRA trainer attached to `model` (zero duplicate
     /// base weights).
     ///
@@ -146,6 +147,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
             CceScratch::allocate(dev, config.cce_chunk_s, config.cce_chunk_v)?
         };
 
+        let fp8_state = if config.fp8.enabled {
+            Some(Fp8DelayedState::new(&model.dev, cfg, config.fp8, 256)?)
+        } else {
+            None
+        };
         let step_graphs = Some(StepGraphCache::with_enabled(
             Arc::clone(&model.dev),
             config.cuda_graph,
@@ -158,33 +164,15 @@ impl<B: Backend> CausalLoraTrainer<B> {
             scratch,
             cce_scratch,
             optim_ops: None,
+            fp8_state,
             step_graphs,
             step: 0,
             adapter_revision: 0,
         })
     }
+}
 
-    /// Whole-step CUDA Graph capture/replay telemetry (`clade:DES-569`).
-    #[must_use]
-    pub fn step_graph_stats(&self) -> StepGraphStats {
-        self.step_graphs
-            .as_ref()
-            .map(StepGraphCache::stats)
-            .unwrap_or_default()
-    }
-
-    /// Effective activation checkpointing mode active in the scratch workspace.
-    #[must_use]
-    pub const fn resolved_checkpointing(&self) -> CheckpointingMode {
-        self.scratch.resolved_checkpointing
-    }
-
-    pub(crate) fn invalidate_step_graphs(&mut self) {
-        if let Some(ref mut sg) = self.step_graphs {
-            sg.invalidate_all();
-        }
-    }
-
+impl<B: Backend> CausalLoraTrainer<B> {
     /// Grows RoPE and scratch workspaces as needed, invalidating cached whole-step CUDA Graphs
     /// immediately after each reallocation so a partial OOM can never leave dangling pointers.
     pub(crate) fn ensure_step_capacity(
@@ -204,6 +192,11 @@ impl<B: Backend> CausalLoraTrainer<B> {
             self.config.rank,
             total_s,
         )? {
+            self.invalidate_step_graphs();
+        }
+        if let Some(ref mut fp8) = self.fp8_state
+            && fp8.ensure_capacity(self.model.dev.as_ref(), &self.model.config, total_s)?
+        {
             self.invalidate_step_graphs();
         }
         Ok(())
@@ -248,7 +241,13 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .flat_map(LayerLora::iter)
             .map(LoraParam::memory_bytes)
             .sum();
-        lora_b + self.scratch.memory_bytes() + self.cce_scratch.memory_bytes()
+        lora_b
+            + self.scratch.memory_bytes()
+            + self.cce_scratch.memory_bytes()
+            + self
+                .fp8_state
+                .as_ref()
+                .map_or(0, Fp8DelayedState::memory_bytes)
     }
 
     /// GPU memory occupied by the Apple CCE workspace in bytes.
@@ -700,17 +699,26 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 }
                 Ok(())
             };
-            if let Some(ref mut sg) = cache {
-                sg.execute(graph_key, allow_capture, readback_metrics, encode)
-            } else {
-                let mut batch = self.model.dev.begin_batch()?;
-                encode(&mut batch)?;
-                batch.commit_and_wait()?;
-                Ok(false)
-            }
+            let fp8_before = self
+                .fp8_state
+                .as_ref()
+                .map(Fp8DelayedState::counter_snapshot);
+            let res = crate::step_graph::execute_step_or_eager(
+                self.model.dev.as_ref(),
+                &mut cache,
+                graph_key,
+                allow_capture,
+                readback_metrics,
+                encode,
+            );
+            (res, fp8_before)
         };
         self.step_graphs = cache;
-        let _replayed = exec_res?;
+        let (exec_res, fp8_before) = exec_res;
+        let replayed = exec_res?;
+        if let (Some(fp8), Some(before)) = (self.fp8_state.as_mut(), fp8_before) {
+            fp8.finish_step_graph_exec(graph_key, replayed, before);
+        }
 
         if !readback_metrics {
             return Ok(Vec::new());
